@@ -263,8 +263,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if cli.session {
-        // We're starting as a session. Import our variables (the same after a restart).
-        if !start_kind.is_restart() {
+        // We're starting as a session. Import our variables. After an in-place restart they are
+        // the same, but import them again: anything run since (a nested compositor's client
+        // calling `systemctl --user import-environment`) may have overwritten the user manager's
+        // WAYLAND_DISPLAY, and services started from it (portals) then can't open a display.
+        // Services are already running then, so don't hold up the restart for it.
+        if start_kind.is_restart() {
+            std::thread::spawn(import_environment);
+        } else {
             import_environment();
         }
 
