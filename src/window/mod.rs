@@ -377,7 +377,24 @@ impl ResolvedWindowRules {
         (min_size, max_size)
     }
 
-    pub fn compute_open_floating(&self, toplevel: &ToplevelSurface) -> bool {
+    /// Whether a new window opens floating. `docking` is `layout { docking { enable } }`: with
+    /// docking off, everything opens floating (`open-docked` and remembered docked places are
+    /// ignored).
+    ///
+    /// `dock_next`: `spawn-docked` asked to dock the next new window; it docks unless it is a
+    /// dialog.
+    pub fn compute_open_floating(
+        &self,
+        toplevel: &ToplevelSurface,
+        docking: bool,
+        dock_next: bool,
+    ) -> bool {
+        if !docking {
+            return true;
+        }
+        if dock_next && toplevel.parent().is_none() {
+            return false;
+        }
         if let Some(res) = self.open_floating {
             return res;
         }

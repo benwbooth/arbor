@@ -1486,6 +1486,109 @@ impl<W: LayoutElement> DockSpace<W> {
         self.update_camera(true);
     }
 
+    /// Saves the current camera position and focused window as view `n` (1-based). Returns
+    /// whether `n` was valid.
+    pub fn camera_save_view(&mut self, n: usize) -> bool {
+        let Some(slot) = n.checked_sub(1).filter(|i| *i < crate::layout::camera::SAVED_VIEWS)
+        else {
+            return false;
+        };
+        self.camera.saved[slot] = Some((
+            self.camera.target,
+            self.camera.mode,
+            self.active.map(|id| id.0),
+        ));
+        true
+    }
+
+    /// Goes to saved view `n` (1-based), focusing what was focused then. Returns whether that
+    /// view was saved.
+    pub fn camera_recall_view(&mut self, n: usize) -> bool {
+        let Some((view, mode, focus)) = n
+            .checked_sub(1)
+            .and_then(|i| self.camera.saved.get(i).copied().flatten())
+        else {
+            return false;
+        };
+        self.camera.push_history(self.active.map(|id| id.0));
+        self.apply_camera(view, mode, focus);
+        true
+    }
+
+    /// The saved view numbers (1-based).
+    pub fn saved_views(&self) -> Vec<u8> {
+        (1..=crate::layout::camera::SAVED_VIEWS as u8)
+            .filter(|n| self.camera.saved[usize::from(*n) - 1].is_some())
+            .collect()
+    }
+
+    /// Forgets saved view `n` (1-based).
+    pub fn camera_forget_view(&mut self, n: usize) {
+        if let Some(slot) = n.checked_sub(1).and_then(|i| self.camera.saved.get_mut(i)) {
+            *slot = None;
+        }
+    }
+
+    /// All saved views (in-place restarts keep them).
+    pub fn saved_view_entries(&self) -> [Option<crate::layout::camera::HistoryEntry>; crate::layout::camera::SAVED_VIEWS] {
+        self.camera.saved
+    }
+
+    /// Puts saved views back (in-place restarts).
+    pub fn restore_saved_views(&mut self, saved: [Option<crate::layout::camera::HistoryEntry>; crate::layout::camera::SAVED_VIEWS]) {
+        self.camera.saved = saved;
+    }
+
+    /// Whether camera-back / camera-forward have somewhere to go.
+    pub fn camera_history_state(&self) -> (bool, bool) {
+        (self.camera.can_go_back(), self.camera.can_go_forward())
+    }
+
+    /// Frames a rectangle given in view coordinates (zoom to a dragged rectangle).
+    pub fn camera_frame_view_rect(&mut self, rect: Rect) {
+        if rect.size.w < 8. || rect.size.h < 8. {
+            return;
+        }
+        let cam = self.camera_view();
+        let canvas = Rect::new(
+            cam.to_canvas(rect.loc),
+            rect.size.downscale(cam.zoom),
+        );
+        let area = self.working_area;
+        // Never past actual size (framing caps the zoom at 1).
+        let view = CameraView::framing(canvas, area);
+        self.camera.push_history(self.active.map(|id| id.0));
+        self.camera.mode = CameraMode::Free;
+        let anim = Some(self.camera_anim());
+        self.camera.move_to(view, area, anim);
+    }
+
+    /// Back to following the focused window at actual size.
+    pub fn camera_reset(&mut self) {
+        if self.camera.mode != CameraMode::Follow || self.camera.target.zoom != 1. {
+            self.camera.push_history(self.active.map(|id| id.0));
+            self.camera.mode = CameraMode::Follow;
+            self.update_camera(true);
+        }
+    }
+
+    /// Gives every split's children equal shares (Arrange Windows tidies up with it).
+    pub fn equalize(&mut self) {
+        fn walk<W: LayoutElement>(node: &mut Node<W>) {
+            if let Node::Split(split) = node {
+                let n = split.children.len().max(1);
+                split.fractions = vec![1. / n as f64; split.children.len()];
+                for child in &mut split.children {
+                    walk(child);
+                }
+            }
+        }
+        if let Some(root) = self.root.as_mut() {
+            walk(root);
+        }
+        self.relayout(true, true, None);
+    }
+
     /// Zooms freely around a point in view coordinates (pinch gestures).
     pub fn camera_zoom_by(&mut self, factor: f64, around: Point<f64, Logical>) {
         let current = self.camera_view();
@@ -3519,7 +3622,6 @@ impl<W: LayoutElement> DockSpace<W> {
     }
 
     /// Leaf id of a window, for building dock targets.
-    #[cfg(test)]
     pub fn leaf_id_of(&self, window: &W::Id) -> Option<LeafId> {
         self.leaf_by_window(window).map(|leaf| leaf.id)
     }

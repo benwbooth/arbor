@@ -177,6 +177,10 @@ pub struct SavedWorkspace {
     pub tree: Option<DockShape<u32>>,
     #[serde(default)]
     pub camera: Option<SavedCamera>,
+    /// Saved camera views 1..=9 as `[x, y, zoom]` (free views: they don't depend on which
+    /// window had focus, whose ids don't survive a restart).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<Option<[f64; 3]>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -501,10 +505,20 @@ impl State {
                 let (mode, view) = ws.camera_state();
                 SavedCamera::new(mode, view)
             });
+            let saved = ws.dock().saved_view_entries();
+            let views = if saved.iter().any(Option::is_some) {
+                saved
+                    .iter()
+                    .map(|e| e.map(|(view, _, _)| [view.offset.x, view.offset.y, view.zoom]))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             workspaces.push(SavedWorkspace {
                 workspace,
                 tree,
                 camera,
+                views,
             });
         }
 
@@ -879,22 +893,23 @@ impl State {
             return;
         };
         let claimed = pending.claimed.clone();
-        let trees: Vec<(DockShape<Window>, Option<SavedCamera>)> = pending
+        type Views = Vec<Option<[f64; 3]>>;
+        let trees: Vec<(DockShape<Window>, Option<SavedCamera>, Views)> = pending
             .file
             .workspaces
             .iter()
-            .filter_map(|ws| Some((ws.tree.as_ref()?, ws.camera.clone())))
-            .filter_map(|(tree, camera)| {
+            .filter_map(|ws| Some((ws.tree.as_ref()?, ws.camera.clone(), ws.views.clone())))
+            .filter_map(|(tree, camera, views)| {
                 let tree = tree.filter_map(&|slot| {
                     claimed
                         .iter()
                         .find(|(s, _)| s == slot)
                         .map(|(_, w)| w.clone())
                 })?;
-                Some((tree, camera))
+                Some((tree, camera, views))
             })
             .collect();
-        for (tree, camera) in trees {
+        for (tree, camera, views) in trees {
             let mut ids = Vec::new();
             tree.ids(&mut ids);
             let Some(first) = ids.first() else { continue };
@@ -902,6 +917,19 @@ impl State {
             if let Some(camera) = camera {
                 let (mode, view) = camera.get();
                 self.arbor.layout.restore_camera_for(first, mode, view);
+            }
+            if !views.is_empty() {
+                let mut saved = [None; crate::layout::camera::SAVED_VIEWS];
+                for (slot, v) in saved.iter_mut().zip(views) {
+                    *slot = v.map(|[x, y, zoom]| {
+                        let view = CameraView {
+                            offset: smithay::utils::Point::from((x, y)),
+                            zoom: if zoom > 0. { zoom } else { 1. },
+                        };
+                        (view, CameraMode::Free, None)
+                    });
+                }
+                self.arbor.layout.restore_saved_views_for(first, saved);
             }
         }
     }

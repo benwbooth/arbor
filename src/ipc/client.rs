@@ -59,6 +59,7 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
         Msg::EventStream => Request::EventStream,
         Msg::RequestError => Request::ReturnError,
         Msg::OverviewState => Request::OverviewState,
+        Msg::Docking => Request::Docking,
         Msg::Casts => Request::Casts,
         Msg::Session { action } => Request::Action(match action {
             SessionMsg::Save => Action::SessionSave {},
@@ -561,6 +562,9 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
                     Event::ZoneDragChanged { drag } => {
                         println!("Zone drag changed: {drag:?}");
                     }
+                    Event::DockingChanged { state } => {
+                        println!("Docking changed: {state:?}");
+                    }
                     Event::CastsChanged { casts } => {
                         println!("Casts changed: {casts:?}");
                     }
@@ -590,6 +594,44 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
                 println!("Overview is open.");
             } else {
                 println!("Overview is closed.");
+            }
+        }
+        Msg::Docking => {
+            let Response::Docking(state) = response else {
+                bail!("unexpected response: expected Docking, got {response:?}");
+            };
+            if json {
+                let state = serde_json::to_string(&state).context("error formatting response")?;
+                println!("{state}");
+                return Ok(());
+            }
+            let on = if state.enabled { "on" } else { "off" };
+            println!("Docking is {on}.");
+            println!(
+                "Focused workspace: {} docked, {} floating window(s).",
+                state.docked, state.floating
+            );
+            let camera = if state.showing_all {
+                "showing everything"
+            } else if state.zoomed {
+                "zoomed out"
+            } else {
+                "actual size"
+            };
+            println!("Camera: {camera}.");
+            println!(
+                "Back: {}, forward: {}.",
+                if state.can_go_back { "yes" } else { "no" },
+                if state.can_go_forward { "yes" } else { "no" }
+            );
+            if state.saved_views.is_empty() {
+                println!("No saved views.");
+            } else {
+                let views: Vec<String> = state.saved_views.iter().map(u8::to_string).collect();
+                println!("Saved views: {}.", views.join(", "));
+            }
+            if state.desktop_hidden {
+                println!("The Desktop (floating windows) is hidden.");
             }
         }
         Msg::Casts => {

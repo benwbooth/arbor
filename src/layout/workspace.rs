@@ -16,6 +16,8 @@ use smithay::wayland::shell::xdg::SurfaceCachedState;
 
 #[path = "workspace_dock.rs"]
 mod dock_ops;
+#[path = "docking_ops.rs"]
+mod docking_ops;
 
 use super::dock::{DockInsert, DockSpace, DockSpaceRenderElement, MovedTile};
 use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
@@ -51,6 +53,9 @@ pub struct Workspace<W: LayoutElement> {
 
     /// Whether the floating layout is active instead of the scrolling layout.
     floating_is_active: FloatingActive,
+
+    /// arbor: the Desktop (floating windows) is hidden by `toggle-desktop`.
+    desktop_hidden: bool,
 
     /// The original output of this workspace.
     ///
@@ -256,6 +261,7 @@ impl<W: LayoutElement> Workspace<W> {
             dock,
             floating,
             floating_is_active: FloatingActive::No,
+            desktop_hidden: false,
             original_output,
             scale,
             transform: output.current_transform(),
@@ -320,6 +326,7 @@ impl<W: LayoutElement> Workspace<W> {
             dock,
             floating,
             floating_is_active: FloatingActive::No,
+            desktop_hidden: false,
             output: None,
             scale,
             transform: Transform::Normal,
@@ -1340,6 +1347,10 @@ impl<W: LayoutElement> Workspace<W> {
             .unwrap();
 
         if self.floating.has_window(&id) {
+            // Docking off: nothing docks (floating a docked window still works).
+            if !self.options.layout.docking.enabled {
+                return;
+            }
             let removed = self.floating.remove_tile(&id);
             // FIXME: compute closest pos?
             self.dock.add_tile(
@@ -1668,6 +1679,10 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn is_floating_visible(&self) -> bool {
+        // arbor: the Desktop is hidden (toggle-desktop) until a floating window gets focus.
+        if self.desktop_hidden && self.floating_is_active != FloatingActive::Yes {
+            return false;
+        }
         // If the focus is on a fullscreen scrolling window, hide the floating windows.
         matches!(
             self.floating_is_active,
@@ -1812,6 +1827,12 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn refresh(&mut self, is_active: bool, is_focused: bool) {
+        // arbor: focusing a floating window shows the Desktop again; so does an empty dock tree.
+        if self.desktop_hidden
+            && (self.floating_is_active == FloatingActive::Yes || self.dock.is_empty())
+        {
+            self.desktop_hidden = false;
+        }
         self.dock
             .refresh(is_active && !self.floating_is_active.get(), is_focused);
         self.floating
@@ -1901,6 +1922,10 @@ impl<W: LayoutElement> Workspace<W> {
         pos: Point<f64, Logical>,
         is_floating: bool,
     ) -> InsertPosition {
+        // Docking off: every drop floats.
+        if !self.options.layout.docking.enabled {
+            return InsertPosition::Floating;
+        }
         if is_floating {
             self.dock.floating_drop_position(pos)
         } else {
@@ -1967,7 +1992,6 @@ impl<W: LayoutElement> Workspace<W> {
         self.layout_config.as_ref()
     }
 
-    #[cfg(test)]
     pub fn floating(&self) -> &FloatingSpace<W> {
         &self.floating
     }

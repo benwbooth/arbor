@@ -316,6 +316,9 @@ pub struct Arbor {
     pub session_restore: Option<crate::session::PendingRestore>,
     /// Where every app's window was last time (window_memory.rs).
     pub window_memory: crate::window_memory::WindowMemory,
+    /// arbor: `spawn-docked` armed this: the next new window (not a dialog) opening before
+    /// then docks beside the focused window instead of floating.
+    pub dock_next_window: Option<std::time::Instant>,
     /// Session lock state last sent to the supervisor (supervisor.rs).
     pub supervisor_locked: bool,
     /// The supervisor's Wayland socket, not accepting yet after a restart, and since when.
@@ -438,6 +441,8 @@ pub struct Arbor {
     pub title_bar_last_click: Option<(std::time::Duration, smithay::desktop::Window)>,
     /// arbor: last pinch scale of a Mod+pinch camera zoom in progress.
     pub camera_pinch: Option<f64>,
+    /// arbor: the rectangle being dragged for `camera-zoom-to-rectangle`.
+    pub camera_rect: Option<crate::input::camera_rect_grab::CameraRectPick>,
     pub tablet_cursor_location: Option<Point<f64, Logical>>,
     pub gesture_swipe_3f_cumulative: Option<(f64, f64)>,
     /// arbor: the ongoing workspace switch gesture follows horizontal finger movement.
@@ -2477,6 +2482,12 @@ impl State {
 }
 
 impl Arbor {
+    /// Whether `spawn-docked` asked to dock the next new window (see `dock_next_window`).
+    pub fn dock_next_armed(&self) -> bool {
+        self.dock_next_window
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
     pub fn new(
         config: Rc<RefCell<Config>>,
         event_loop: LoopHandle<'static, State>,
@@ -2860,6 +2871,7 @@ impl Arbor {
                 crate::session::default_session_path()
             },
             session_restore: None,
+            dock_next_window: None,
             window_memory: crate::window_memory::WindowMemory::load(if cfg!(test) {
                 None
             } else {
@@ -2973,6 +2985,7 @@ impl Arbor {
             floating_edge_hover: false,
             title_bar_last_click: None,
             camera_pinch: None,
+            camera_rect: None,
             tablet_cursor_location: None,
             gesture_swipe_3f_cumulative: None,
             gesture_swipe_horizontal_ws: false,
@@ -4708,6 +4721,11 @@ impl Arbor {
         // Draw the hotkey overlay on top.
         if let Some(element) = self.hotkey_overlay.render(ctx.renderer, output) {
             push(element.into());
+        }
+
+        // arbor: the rectangle being dragged to zoom the camera to.
+        if let Some(pick) = &self.camera_rect {
+            pick.render(output, &mut |elem| push(elem.into()));
         }
 
         // Then, the Alt-Tab switcher.

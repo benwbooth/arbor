@@ -130,6 +130,8 @@ pub enum Msg {
     RequestError,
     /// Print the overview state.
     OverviewState,
+    /// Print the docking state of the focused workspace (switch, camera, saved views).
+    Docking,
     /// List screencasts.
     Casts,
     /// Save, restore or clear the saved session (the running apps and their places).

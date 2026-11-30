@@ -167,7 +167,12 @@ pub struct Camera {
     history: Vec<HistoryEntry>,
     /// Position in `history` of the current position when navigating it.
     history_idx: usize,
+    /// Saved views 1..=9 (`camera-save-view N` / `camera-recall-view N`).
+    pub saved: [Option<HistoryEntry>; SAVED_VIEWS],
 }
+
+/// How many views can be saved (keys 1 to 9).
+pub const SAVED_VIEWS: usize = 9;
 
 const HISTORY_LEN: usize = 32;
 
@@ -182,6 +187,7 @@ impl Default for Camera {
             anim: None,
             history: Vec::new(),
             history_idx: 0,
+            saved: [None; SAVED_VIEWS],
         }
     }
 }
@@ -236,6 +242,16 @@ impl Camera {
         }
         self.history_idx -= 1;
         Some(self.history[self.history_idx])
+    }
+
+    /// Whether `back` has somewhere to go.
+    pub fn can_go_back(&self) -> bool {
+        self.history_idx > 0
+    }
+
+    /// Whether `forward` has somewhere to go.
+    pub fn can_go_forward(&self) -> bool {
+        self.history_idx + 1 < self.history.len()
     }
 
     /// Steps forward in history; returns the position to go to.

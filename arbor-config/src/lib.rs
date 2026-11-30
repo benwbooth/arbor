@@ -50,7 +50,7 @@ pub mod workspace;
 pub use crate::animations::{Animation, Animations};
 pub use crate::appearance::*;
 pub use crate::binds::*;
-pub use crate::camera::{Camera, CameraPart};
+pub use crate::camera::{Camera, CameraPart, Docking, DockingPart};
 pub use crate::debug::Debug;
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
 pub use crate::gestures::Gestures;
@@ -1551,6 +1551,10 @@ mod tests {
                     min_leaf_height: 320.0,
                     icon_threshold: 160.0,
                 },
+                docking: Docking {
+                    enabled: true,
+                    pinch_anywhere: false,
+                },
             },
             prefer_no_csd: true,
             cursor: Cursor {
@@ -2592,6 +2596,9 @@ mod tests {
 
         -                0.6666666666666666,
         +                0.66667,
+
+        -            enabled: true,
+        +            enabled: false,
         "#,
         );
     }

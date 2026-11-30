@@ -54,6 +54,9 @@ pub struct IpcServer {
     event_stream_state: Rc<RefCell<EventStreamState>>,
     /// arbor: the zone drag last sent in `Event::ZoneDragChanged`.
     last_zone_drag: RefCell<Option<arbor_ipc::ZoneDrag>>,
+    /// arbor: the docking state last sent in `Event::DockingChanged` (also answers
+    /// `Request::Docking`).
+    last_docking: RefCell<arbor_ipc::DockingState>,
 }
 
 struct ClientCtx {
@@ -111,6 +114,7 @@ impl IpcServer {
                 event_streams: Rc::new(RefCell::new(Vec::new())),
                 event_stream_state: Rc::new(RefCell::new(EventStreamState::default())),
                 last_zone_drag: RefCell::new(None),
+                last_docking: RefCell::new(Default::default()),
             });
         }
         let inherited = wayland_socket_name
@@ -160,6 +164,7 @@ impl IpcServer {
             event_streams: Rc::new(RefCell::new(Vec::new())),
             event_stream_state: Rc::new(RefCell::new(EventStreamState::default())),
             last_zone_drag: RefCell::new(None),
+            last_docking: RefCell::new(Default::default()),
         })
     }
 
@@ -572,6 +577,17 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             let _ = rx.recv().await;
             Response::Handled
         }
+        Request::Docking => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let _ = tx.send_blocking(state.arbor.layout.docking_state());
+            });
+            let docking = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error getting the docking state"))?;
+            Response::Docking(docking)
+        }
         Request::SetDockTargets(req) => {
             let (tx, rx) = async_channel::bounded(1);
             ctx.event_loop.insert_idle(move |state| {
@@ -810,6 +826,21 @@ impl State {
         self.ipc_refresh_windows();
         self.ipc_refresh_overview();
         self.ipc_refresh_zone_drag();
+        self.ipc_refresh_docking();
+    }
+
+    /// arbor: tells the event stream when the docking state of the focused workspace changes.
+    fn ipc_refresh_docking(&mut self) {
+        let Some(server) = &self.arbor.ipc_server else {
+            return;
+        };
+        let state = self.arbor.layout.docking_state();
+        let mut last = server.last_docking.borrow_mut();
+        if *last == state {
+            return;
+        }
+        *last = state.clone();
+        server.send_event(Event::DockingChanged { state });
     }
 
     /// arbor: tells the event stream when a zone-snapping drag starts, changes zone or ends.

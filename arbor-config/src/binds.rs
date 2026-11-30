@@ -426,6 +426,19 @@ pub enum Action {
     CameraPanDown,
     CameraBack,
     CameraForward,
+    CameraSaveView(#[knuffel(argument)] u8),
+    CameraRecallView(#[knuffel(argument)] u8),
+    #[knuffel(skip)]
+    CameraForgetView(u8),
+    #[knuffel(skip)]
+    CameraFrameRectangle(f64, f64, f64, f64),
+    /// Start a Mod+Shift style rectangle zoom with the pointer (bind to a mouse button).
+    CameraZoomToRectangle,
+    ToggleDesktop,
+    ArrangeWindows,
+    FloatAllWindows,
+    BalanceDockedWindows,
+    SpawnDocked(#[knuffel(arguments)] Vec<String>),
 }
 
 impl From<arbor_ipc::Action> for Action {
@@ -783,6 +796,20 @@ impl From<arbor_ipc::Action> for Action {
             arbor_ipc::Action::CameraPanDown {} => Self::CameraPanDown,
             arbor_ipc::Action::CameraBack {} => Self::CameraBack,
             arbor_ipc::Action::CameraForward {} => Self::CameraForward,
+            arbor_ipc::Action::CameraSaveView { view } => Self::CameraSaveView(view),
+            arbor_ipc::Action::CameraRecallView { view } => Self::CameraRecallView(view),
+            arbor_ipc::Action::CameraForgetView { view } => Self::CameraForgetView(view),
+            arbor_ipc::Action::CameraFrameRectangle {
+                x,
+                y,
+                width,
+                height,
+            } => Self::CameraFrameRectangle(x, y, width, height),
+            arbor_ipc::Action::ToggleDesktop {} => Self::ToggleDesktop,
+            arbor_ipc::Action::ArrangeWindows {} => Self::ArrangeWindows,
+            arbor_ipc::Action::FloatAllWindows {} => Self::FloatAllWindows,
+            arbor_ipc::Action::BalanceDockedWindows {} => Self::BalanceDockedWindows,
+            arbor_ipc::Action::SpawnDocked { command } => Self::SpawnDocked(command),
         }
     }
 }

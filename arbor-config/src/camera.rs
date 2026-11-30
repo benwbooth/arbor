@@ -1,6 +1,6 @@
 //! arbor: the dock tree camera.
 
-use crate::utils::MergeWith;
+use crate::utils::{Flag, MergeWith};
 use crate::FloatOrInt;
 
 /// Camera over the dock tree: the tree is laid out on a canvas that grows past the screen when
@@ -47,4 +47,43 @@ pub struct CameraPart {
     pub min_leaf_height: Option<FloatOrInt<0, 65535>>,
     #[knuffel(child, unwrap(argument))]
     pub icon_threshold: Option<FloatOrInt<0, 65535>>,
+}
+
+/// arbor: docking (windows side by side in the dock tree, under the camera). Opt-in for new
+/// users: hearth writes `layout { docking { enable true } }` once the user turns it on. Turning
+/// it off stops new docking (drags, `open-docked` rules, toggle-window-floating); windows docked
+/// already stay docked until floated (`float-all-windows`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Docking {
+    pub enabled: bool,
+    /// Touchpad pinch zooms the camera over windows too, without holding Mod.
+    pub pinch_anywhere: bool,
+}
+
+impl Default for Docking {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pinch_anywhere: false,
+        }
+    }
+}
+
+impl MergeWith<DockingPart> for Docking {
+    fn merge_with(&mut self, part: &DockingPart) {
+        if let Some(x) = part.enable {
+            self.enabled = x.0;
+        }
+        if let Some(x) = part.pinch_anywhere {
+            self.pinch_anywhere = x.0;
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+pub struct DockingPart {
+    #[knuffel(child)]
+    pub enable: Option<Flag>,
+    #[knuffel(child)]
+    pub pinch_anywhere: Option<Flag>,
 }

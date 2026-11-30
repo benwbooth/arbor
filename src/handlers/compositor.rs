@@ -150,7 +150,15 @@ impl CompositorHandler for State {
                     // The GTK about dialog sets min/max size after the initial configure but
                     // before mapping, so we need to compute open_floating at the last possible
                     // moment, that is here.
-                    let is_floating = rules.compute_open_floating(toplevel);
+                    let is_floating = rules.compute_open_floating(
+                        toplevel,
+                        self.arbor.config.borrow().layout.docking.enabled,
+                        self.arbor.dock_next_armed(),
+                    );
+                    // spawn-docked: this was the window it was waiting for.
+                    if toplevel.parent().is_none() && self.arbor.dock_next_window.is_some() {
+                        self.arbor.dock_next_window = None;
+                    }
 
                     // Figure out if we should activate the window.
                     let activate = rules.open_focused.map(|focus| {

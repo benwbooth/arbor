@@ -27,6 +27,17 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Puts back the saved camera views of the workspace holding `window` (restarts, login).
+    pub fn restore_saved_views_for(
+        &mut self,
+        window: &W::Id,
+        saved: [Option<super::camera::HistoryEntry>; super::camera::SAVED_VIEWS],
+    ) {
+        if let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(window)) {
+            ws.dock_mut().restore_saved_views(saved);
+        }
+    }
+
     pub fn minimize_window(&mut self, window: Option<&W::Id>) {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if window.is_none_or(|win| win == move_.tile.window().id()) {
@@ -250,6 +261,73 @@ impl<W: LayoutElement> Layout<W> {
                     return;
                 }
             }
+        }
+    }
+}
+
+/// arbor: whole-workspace docking operations and the docking state for IPC.
+impl<W: LayoutElement> Layout<W> {
+    /// Hides or shows the Desktop (floating windows) of the focused workspace.
+    pub fn toggle_desktop(&mut self) {
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.toggle_desktop();
+        }
+    }
+
+    /// Floats every docked window of the focused workspace where it is.
+    pub fn float_all_windows(&mut self) {
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.float_all_windows();
+        }
+    }
+
+    /// Docks every floating window of the focused workspace in a grid.
+    pub fn arrange_windows(&mut self) {
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.arrange_windows();
+        }
+    }
+
+    /// Gives every docked window of the focused workspace an equal share.
+    pub fn balance_docked_windows(&mut self) {
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.dock_mut().equalize();
+        }
+    }
+
+    /// Zooms the camera of `output`'s active workspace to `rect` (output-local).
+    pub fn camera_frame_output_rect(
+        &mut self,
+        output: &Output,
+        rect: smithay::utils::Rectangle<f64, Logical>,
+    ) {
+        if let Some(mon) = self.monitor_for_output_mut(output) {
+            mon.active_workspace().dock_mut().camera_frame_view_rect(rect);
+        }
+    }
+
+    /// Docking state of the focused workspace.
+    pub fn docking_state(&self) -> arbor_ipc::DockingState {
+        let enabled = self.options.layout.docking.enabled;
+        let Some(ws) = self.active_workspace() else {
+            return arbor_ipc::DockingState {
+                enabled,
+                ..Default::default()
+            };
+        };
+        let dock = ws.dock();
+        let (mode, _) = dock.camera_state();
+        let (can_go_back, can_go_forward) = dock.camera_history_state();
+        arbor_ipc::DockingState {
+            enabled,
+            docked: dock.tiles().count() as u32,
+            floating: ws.floating().tiles().count() as u32,
+            zoomed: dock.is_zoomed(),
+            showing_all: mode == super::camera::CameraMode::ShowAll,
+            can_go_back,
+            can_go_forward,
+            saved_views: dock.saved_views(),
+            desktop_hidden: ws.is_desktop_hidden(),
         }
     }
 }

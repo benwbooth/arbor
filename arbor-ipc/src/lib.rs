@@ -191,6 +191,35 @@ pub enum Request {
     /// changes. Windows without a target on their output shrink toward its bottom edge.
     /// Replies [`Response::Handled`].
     SetDockTargets(SetDockTargets),
+    /// arbor: docking state of the focused workspace (switch, camera, saved views, Desktop).
+    /// Replies [`Response::Docking`]; the event stream sends [`Event::DockingChanged`] when it
+    /// changes.
+    Docking,
+}
+
+/// Docking state of the focused workspace, see [`Request::Docking`].
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct DockingState {
+    /// Docking is on (`layout { docking { enable } }`): drags, rules and keys can dock windows.
+    pub enabled: bool,
+    /// Docked windows on the focused workspace (minimized ones included).
+    pub docked: u32,
+    /// Floating windows on the focused workspace (the Desktop; dialogs included).
+    pub floating: u32,
+    /// The camera shows the docked windows scaled down (zoomed out).
+    pub zoomed: bool,
+    /// The camera shows everything (`camera-show-all`).
+    pub showing_all: bool,
+    /// `camera-back` has somewhere to go.
+    pub can_go_back: bool,
+    /// `camera-forward` has somewhere to go.
+    pub can_go_forward: bool,
+    /// Saved view numbers (1 to 9), see [`Action::CameraSaveView`].
+    pub saved_views: Vec<u8>,
+    /// The Desktop (floating windows) is hidden, see [`Action::ToggleDesktop`].
+    pub desktop_hidden: bool,
 }
 
 /// Minimize targets on one output, see [`Request::SetDockTargets`].
@@ -507,6 +536,8 @@ pub enum Response {
     ImportedKdeShortcuts(u32),
     /// Working area `[x, y, width, height]` (output-local logical px) per output name.
     WorkingAreas(HashMap<String, [f64; 4]>),
+    /// arbor: docking state, see [`Request::Docking`].
+    Docking(DockingState),
 }
 
 /// A global shortcut registered by an app through the GlobalShortcuts portal.
@@ -1457,6 +1488,52 @@ pub enum Action {
     CameraBack {},
     /// Go forward in camera history (arbor).
     CameraForward {},
+    /// Remember the camera position and focused window as view N, 1 to 9 (arbor).
+    CameraSaveView {
+        /// View number, 1 to 9.
+        #[cfg_attr(feature = "clap", arg())]
+        view: u8,
+    },
+    /// Go to saved view N, 1 to 9 (arbor).
+    CameraRecallView {
+        /// View number, 1 to 9.
+        #[cfg_attr(feature = "clap", arg())]
+        view: u8,
+    },
+    /// Forget saved view N, 1 to 9 (arbor).
+    CameraForgetView {
+        /// View number, 1 to 9.
+        #[cfg_attr(feature = "clap", arg())]
+        view: u8,
+    },
+    /// Zoom the camera to a rectangle of the focused output, in output-local logical px
+    /// (arbor; the Mod+Shift drag does this interactively).
+    CameraFrameRectangle {
+        #[cfg_attr(feature = "clap", arg())]
+        x: f64,
+        #[cfg_attr(feature = "clap", arg())]
+        y: f64,
+        #[cfg_attr(feature = "clap", arg())]
+        width: f64,
+        #[cfg_attr(feature = "clap", arg())]
+        height: f64,
+    },
+    /// Hide the Desktop (floating windows) to see the docked windows, or show it again (arbor).
+    ToggleDesktop {},
+    /// Dock every floating window of the focused workspace in a tidy grid and give every
+    /// docked window an equal share (arbor; needs docking on).
+    ArrangeWindows {},
+    /// Float every docked window of the focused workspace where it is (arbor).
+    FloatAllWindows {},
+    /// Give every docked window of the focused workspace an equal share (arbor).
+    BalanceDockedWindows {},
+    /// Run a command and dock its next window beside the focused window (arbor; the focused
+    /// window docks first if it floats). Needs docking on, else the window floats.
+    SpawnDocked {
+        /// Command to spawn.
+        #[cfg_attr(feature = "clap", arg(last = true, required = true))]
+        command: Vec<String>,
+    },
 }
 
 /// Change in window or column size.
@@ -2236,6 +2313,11 @@ pub enum Event {
     ZoneDragChanged {
         /// The drag, or `None` when there is none (any more).
         drag: Option<ZoneDrag>,
+    },
+    /// arbor: the docking state of the focused workspace changed (see [`Request::Docking`]).
+    DockingChanged {
+        /// The new state.
+        state: DockingState,
     },
     /// The configuration was reloaded.
     ///

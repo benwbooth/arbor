@@ -34,7 +34,7 @@ use smithay::input::SeatHandler;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, Scale, Transform, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
 use smithay::wayland::tablet_manager::{TabletDescriptor, TabletSeatTrait};
@@ -63,6 +63,7 @@ mod floating_edge;
 mod expose;
 pub mod move_grab;
 pub mod pick_color_grab;
+pub mod camera_rect_grab;
 pub mod pick_window_grab;
 pub mod resize_grab;
 pub mod scroll_swipe_gesture;
@@ -2525,6 +2526,77 @@ impl State {
                 self.arbor.layout.camera_action(|d| d.camera_forward());
                 self.arbor.queue_redraw_all();
             }
+            Action::CameraSaveView(n) => {
+                self.arbor
+                    .layout
+                    .camera_action(|d| {
+                        d.camera_save_view(usize::from(n));
+                    });
+                self.ipc_refresh_layout();
+            }
+            Action::CameraRecallView(n) => {
+                self.arbor
+                    .layout
+                    .camera_action(|d| {
+                        d.camera_recall_view(usize::from(n));
+                    });
+                self.maybe_warp_cursor_to_focus();
+                self.arbor.queue_redraw_all();
+            }
+            Action::CameraForgetView(n) => {
+                self.arbor
+                    .layout
+                    .camera_action(|d| d.camera_forget_view(usize::from(n)));
+                self.ipc_refresh_layout();
+            }
+            Action::CameraFrameRectangle(x, y, w, h) => {
+                let rect = Rectangle::new(Point::from((x, y)), Size::from((w, h)));
+                self.arbor
+                    .layout
+                    .camera_action(|d| d.camera_frame_view_rect(rect));
+                self.arbor.queue_redraw_all();
+            }
+            Action::CameraZoomToRectangle => {
+                self.start_camera_rect_pick();
+            }
+            Action::ToggleDesktop => {
+                self.arbor.layout.toggle_desktop();
+                self.arbor.queue_redraw_all();
+            }
+            Action::ArrangeWindows => {
+                self.arbor.layout.arrange_windows();
+                self.arbor.queue_redraw_all();
+            }
+            Action::FloatAllWindows => {
+                self.arbor.layout.float_all_windows();
+                self.arbor.queue_redraw_all();
+            }
+            Action::BalanceDockedWindows => {
+                self.arbor.layout.balance_docked_windows();
+                self.arbor.queue_redraw_all();
+            }
+            Action::SpawnDocked(command) => {
+                if self.arbor.config.borrow().layout.docking.enabled {
+                    // A floating focused window docks first, so the new one has a neighbour.
+                    let focused_floats = self
+                        .arbor
+                        .layout
+                        .active_workspace()
+                        .and_then(|ws| {
+                            ws.active_window()
+                                .map(|win| ws.is_floating(&win.window))
+                        })
+                        .unwrap_or(false);
+                    if focused_floats {
+                        self.arbor.layout.set_window_floating(None, false);
+                    }
+                    self.arbor.dock_next_window =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
+                }
+                let (token, _) = self.arbor.activation_state.create_external_token(None);
+                spawn(command, Some(token.clone()));
+                self.arbor.queue_redraw_all();
+            }
             Action::FocusTabNext => {
                 self.arbor.layout.focus_tab(true);
                 self.arbor.queue_redraw_all();
@@ -4909,7 +4981,10 @@ impl State {
     fn grab_can_be_cancelled_with_esc(grab: &(dyn PointerGrab<State> + 'static)) -> bool {
         let grab = grab.as_any();
 
-        grab.is::<PickWindowGrab>() || grab.is::<PickColorGrab>() || Self::is_dnd_grab(grab)
+        grab.is::<PickWindowGrab>()
+            || grab.is::<PickColorGrab>()
+            || grab.is::<camera_rect_grab::CameraRectGrab>()
+            || Self::is_dnd_grab(grab)
     }
 }
 

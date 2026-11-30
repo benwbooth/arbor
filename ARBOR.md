@@ -80,6 +80,12 @@ An arbor session sets `XDG_CURRENT_DESKTOP=arbor:KDE`.
 
 - A workspace holds a **dock tree** plus a floating space
   (the "Desktop": windows float freely there).
+- **Docking is opt-in** (`layout { docking { enable true } }`; hearth writes it from
+  Settings > Docking or its docking tutorial). Off, every drop floats, `open-docked`
+  rules and remembered docked places are ignored and `toggle-window-floating` doesn't
+  dock; windows docked already stay docked (turning it off never moves anything).
+  arbor's built-in default is on; the shipped `default-config.kdl` turns it off for new
+  users. See "Docking workspace tools" below.
 - Dock tree nodes are `Split { axis, children, fractions }` or `Leaf(Tile)`.
   Children of a split never overlap; dividers sit in the gaps.
 - **Nothing moves until you dock something.** New windows open floating
@@ -101,6 +107,30 @@ An arbor session sets `XDG_CURRENT_DESKTOP=arbor:KDE`.
   back in the same slot (the tree remembers a placeholder).
 - **Double-click title / maximize:** frame that window on its own (camera),
   again to return.
+
+## Docking workspace tools
+
+TrellisWM-style tools on the focused workspace (actions, binds and IPC):
+
+| Action | Does |
+| --- | --- |
+| `camera-save-view N` / `camera-recall-view N` / `camera-forget-view N` | Saved views 1–9: the camera position and focused window; recalling is a camera move (back returns). Kept across in-place restarts and logins (session file `views`, as free views) |
+| `camera-zoom-to-rectangle` | Drag a rectangle with the pointer and the camera frames it (never past actual size). Bound to a mouse button (`Mod+Shift+MouseLeft`) the drag starts at once; from a key or IPC it waits for the press. Escape or another button cancels |
+| `camera-frame-rectangle X Y W H` | The same with output-local coordinates (IPC) |
+| `toggle-desktop` | Hides the floating windows (the Desktop) so the docked ones show unobstructed, or shows them again; focusing a floating window shows them too |
+| `arrange-windows` | Docks every floating window (not dialogs, minimized or fullscreen ones) in a grid in reading order beside what is docked, then gives every split equal shares. Needs docking on |
+| `float-all-windows` | Floats every docked window where it is on screen, at its current size (the way back to free-floating windows; works with docking off) |
+| `balance-docked-windows` | Equal shares for every split |
+| `spawn-docked CMD...` | Runs CMD and docks its next window (not a dialog, within 15 s) beside the focused window; a floating focused window docks first ("split with a new file manager window") |
+
+`layout { docking { pinch-anywhere } }` lets a touchpad pinch zoom the camera over windows
+too, without Mod (panels excluded).
+
+IPC: `Request::Docking` (`arbor msg docking`) answers the focused workspace's
+`DockingState { enabled, docked, floating, zoomed, showing_all, can_go_back,
+can_go_forward, saved_views, desktop_hidden }`; the event stream sends
+`DockingChanged { state }` when it changes (not replayed on connect: ask once). Code:
+`src/layout/docking_ops.rs`, `src/layout/dock_ops.rs`, `src/input/camera_rect_grab.rs`.
 
 ## Touchpad
 
@@ -266,7 +296,7 @@ layout {
      tab's window (client move request or Mod+drag) tears it off.
      Fullscreen/maximize belong to the shown tab and drop on tab switch.
      Minimizing any tab minimizes the whole group.
-   - [ ] saved views
+   - [x] saved views (`camera-save-view` / `camera-recall-view`, 1–9)
    - [x] resting ~400 ms over the middle of a docked window arms the tab
      drop (floating and docked drags)
 4. KDE appmenu protocol and GTK's gtk_shell1 (GMenuModel addresses) for

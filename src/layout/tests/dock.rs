@@ -1594,3 +1594,188 @@ fn maximize_of_minimized_window_restores_it() {
     ];
     check_ops(ops);
 }
+
+// arbor: docking opt-in, whole-workspace operations and saved views.
+
+fn floating_params(id: usize) -> TestWindowParams {
+    let mut p = TestWindowParams::new(id);
+    p.is_floating = true;
+    p
+}
+
+#[test]
+fn docking_off_never_docks() {
+    let mut options = Options::default();
+    options.layout.docking.enabled = false;
+    let mut layout = check_ops_with_options(
+        options,
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: floating_params(1),
+            },
+            Op::AddWindow {
+                params: floating_params(2),
+            },
+        ],
+    );
+
+    // The screen edge would dock with docking on.
+    check_ops_on_layout(&mut layout, floating_drag(2, (640., 360.), (10., 360.)));
+    let ws = layout.active_workspace().unwrap();
+    assert!(ws.dock().is_empty());
+    assert!(ws.is_floating(&2));
+
+    // Super+D (toggle-window-floating) doesn't dock either.
+    check_ops_on_layout(&mut layout, [Op::ToggleWindowFloating { id: Some(1) }]);
+    let ws = layout.active_workspace().unwrap();
+    assert!(ws.dock().is_empty());
+    assert!(ws.is_floating(&1));
+
+    // Arrange does nothing with docking off.
+    layout.arrange_windows();
+    assert!(layout.active_workspace().unwrap().dock().is_empty());
+}
+
+#[test]
+fn arrange_then_float_all() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: floating_params(2),
+        },
+        Op::AddWindow {
+            params: floating_params(3),
+        },
+        Op::AddWindow {
+            params: floating_params(4),
+        },
+    ]);
+
+    layout.arrange_windows();
+    layout.verify_invariants();
+    let ws = layout.active_workspace().unwrap();
+    for id in 1..=4 {
+        assert!(!ws.is_floating(&id), "{id} still floats");
+    }
+    assert_eq!(ws.dock().tiles().count(), 4);
+    let state = layout.docking_state();
+    assert_eq!((state.docked, state.floating), (4, 0));
+
+    layout.float_all_windows();
+    layout.verify_invariants();
+    let ws = layout.active_workspace().unwrap();
+    assert!(ws.dock().is_empty());
+    for id in 1..=4 {
+        assert!(ws.is_floating(&id), "{id} still docked");
+    }
+}
+
+#[test]
+fn balance_gives_equal_shares() {
+    let mut s = space();
+    add(&mut s, 1);
+    dock(&mut s, 2, 1, DockSide::Right);
+    dock(&mut s, 3, 2, DockSide::Right);
+    assert_eq!(s.tree_string(), "H[1,2,3]");
+    let w = |s: &DockSpace<TestWindow>, id| s.window_rect(&id).unwrap().size.w;
+    assert!((w(&s, 1) - w(&s, 3)).abs() > 1.);
+    s.equalize();
+    s.verify_invariants();
+    assert!((w(&s, 1) - w(&s, 2)).abs() <= 1., "{} {} {}", w(&s, 1), w(&s, 2), w(&s, 3));
+    assert!((w(&s, 2) - w(&s, 3)).abs() <= 1.);
+}
+
+#[test]
+fn saved_views_recall() {
+    let mut s = camera_space();
+    add(&mut s, 1);
+    add(&mut s, 2);
+    add(&mut s, 3);
+    s.advance_animations();
+
+    s.camera_show_all();
+    s.advance_animations();
+    let all = s.camera_view();
+    assert!(s.camera_save_view(1));
+    assert!(!s.camera_save_view(0));
+    assert!(!s.camera_save_view(10));
+
+    s.camera_frame_window(Some(&2));
+    s.advance_animations();
+    assert!(s.camera_save_view(5));
+    assert_eq!(s.saved_views(), vec![1, 5]);
+
+    s.camera_zoom_in();
+    s.advance_animations();
+    assert!(s.camera_recall_view(1));
+    s.advance_animations();
+    assert_eq!(s.camera_view(), all);
+
+    // Recalling restores the focus of the time too.
+    assert!(s.camera_recall_view(5));
+    s.advance_animations();
+    assert_eq!(active(&s), 2);
+
+    assert!(!s.camera_recall_view(3));
+    s.camera_forget_view(5);
+    assert_eq!(s.saved_views(), vec![1]);
+    // A recall is a camera move: back returns.
+    assert!(s.camera_history_state().0);
+}
+
+#[test]
+fn frame_rectangle_zooms_out_not_in() {
+    let mut s = camera_space();
+    add(&mut s, 1);
+    add(&mut s, 2);
+    add(&mut s, 3);
+    s.camera_show_all();
+    s.advance_animations();
+    let before = s.camera_view().zoom;
+    assert!(before < 1.);
+    // A small rectangle zooms in, but never past actual size.
+    s.camera_frame_view_rect(Rectangle::new(Point::from((10., 10.)), Size::from((50., 50.))));
+    s.advance_animations();
+    assert_eq!(s.camera_view().zoom, 1.);
+    // Too small to mean anything: ignored.
+    let v = s.camera_view();
+    s.camera_frame_view_rect(Rectangle::new(Point::from((10., 10.)), Size::from((2., 2.))));
+    s.advance_animations();
+    assert_eq!(s.camera_view(), v);
+}
+
+#[test]
+fn toggle_desktop_hides_floating_until_focused() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: floating_params(2),
+        },
+    ]);
+    let ws = layout.active_workspace().unwrap();
+    assert!(ws.is_floating_visible());
+
+    layout.toggle_desktop();
+    let ws = layout.active_workspace().unwrap();
+    assert!(ws.is_desktop_hidden());
+    assert!(!ws.is_floating_visible());
+    assert!(layout.docking_state().desktop_hidden);
+    assert_eq!(
+        layout.active_workspace().unwrap().active_window().map(|w| *w.id()),
+        Some(1)
+    );
+
+    // Focusing a floating window brings the Desktop back.
+    check_ops_on_layout(&mut layout, [Op::FocusWindow(2)]);
+    let ws = layout.active_workspace().unwrap();
+    assert!(ws.is_floating_visible());
+    layout.refresh(true);
+    assert!(!layout.active_workspace().unwrap().is_desktop_hidden());
+}

@@ -508,6 +508,8 @@ impl XdgShellHandler for State {
     }
 
     fn unmaximize_request(&mut self, toplevel: ToplevelSurface) {
+        let docking_enabled = self.arbor.config.borrow().layout.docking.enabled;
+        let dock_next = self.arbor.dock_next_armed();
         if let Some((mapped, _)) = self
             .arbor
             .layout
@@ -594,7 +596,11 @@ impl XdgShellHandler for State {
                             state.states.unset(xdg_toplevel::State::Maximized);
                         });
 
-                        let is_floating = rules.compute_open_floating(&toplevel);
+                        let is_floating = rules.compute_open_floating(
+                            &toplevel,
+                            docking_enabled,
+                            dock_next,
+                        );
                         let configure_width = if is_floating {
                             *floating_width
                         } else if *is_full_width {
@@ -721,6 +727,8 @@ impl XdgShellHandler for State {
     }
 
     fn unfullscreen_request(&mut self, toplevel: ToplevelSurface) {
+        let docking_enabled = self.arbor.config.borrow().layout.docking.enabled;
+        let dock_next = self.arbor.dock_next_armed();
         if let Some((mapped, _)) = self
             .arbor
             .layout
@@ -806,7 +814,11 @@ impl XdgShellHandler for State {
                             }
                         });
 
-                        let is_floating = rules.compute_open_floating(&toplevel);
+                        let is_floating = rules.compute_open_floating(
+                            &toplevel,
+                            docking_enabled,
+                            dock_next,
+                        );
                         let configure_width = if is_floating {
                             *floating_width
                         } else if *is_full_width {
@@ -1058,6 +1070,7 @@ impl State {
 
         // arbor: where this app's window was last time (window_memory.rs).
         self.window_memory_prepare(toplevel);
+        let dock_next = self.arbor.dock_next_armed();
         let unmapped = self
             .arbor
             .unmapped_windows
@@ -1141,7 +1154,12 @@ impl State {
         let mut height = None;
         let mut floating_height = None;
         let is_full_width = rules.open_maximized.unwrap_or(false);
-        let is_floating = rules.compute_open_floating(toplevel);
+        let is_floating =
+            rules.compute_open_floating(
+            toplevel,
+            config.layout.docking.enabled,
+            dock_next,
+        );
 
         // Tell the surface the preferred size and bounds for its likely output.
         let ws = rules

@@ -18,7 +18,12 @@ impl State {
         let mod_key = self.backend.mod_key(&self.arbor.config.borrow());
         let mod_down = modifiers_from_state(mods).contains(mod_key.to_modifiers());
 
-        let ours = mod_down || {
+        // `layout { docking { pinch-anywhere } }`: over windows too (not over panels).
+        let anywhere = {
+            let config = self.arbor.config.borrow();
+            config.layout.docking.enabled && config.layout.docking.pinch_anywhere
+        } && self.arbor.pointer_contents.layer.is_none();
+        let ours = mod_down || anywhere || {
             let pointer = self.arbor.seat.get_pointer().unwrap();
             self.arbor.pointer_contents.layer.is_none()
                 && self

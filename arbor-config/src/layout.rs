@@ -31,6 +31,8 @@ pub struct Layout {
     pub title_bars: TitleBars,
     /// arbor: the dock tree camera.
     pub camera: crate::Camera,
+    /// arbor: docking on or off.
+    pub docking: crate::Docking,
 }
 
 impl Default for Layout {
@@ -59,6 +61,7 @@ impl Default for Layout {
             background_color: DEFAULT_BACKGROUND_COLOR,
             title_bars: TitleBars::default(),
             camera: crate::Camera::default(),
+            docking: crate::Docking::default(),
         }
     }
 }
@@ -74,6 +77,7 @@ impl MergeWith<LayoutPart> for Layout {
             insert_hint,
             title_bars,
             camera,
+            docking,
             empty_workspace_above_first,
             fullscreen_own_workspace,
             gaps,
@@ -136,6 +140,9 @@ pub struct LayoutPart {
     /// arbor: the dock tree camera.
     #[knuffel(child)]
     pub camera: Option<crate::CameraPart>,
+    /// arbor: docking on or off.
+    #[knuffel(child)]
+    pub docking: Option<crate::DockingPart>,
 }
 
 #[derive(knuffel::Decode, Debug, Clone, Copy, PartialEq)]
