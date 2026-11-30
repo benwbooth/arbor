@@ -946,6 +946,34 @@ impl State {
     /// Under the supervisor: after a restart, put back the previous compositor's windows as they
     /// reconnect and relaunch apps that died; save the layout periodically for the next restart.
     pub fn restart_start(&mut self, kind: crate::supervisor::StartKind) {
+        // Say why arbor restarted (not at login, a first start): a new build swapped in, or back
+        // after a crash. Through the desktop's notification server (hearth's, which outlives
+        // the compositor through the supervisor's proxy).
+        let (summary, body) = match kind {
+            crate::supervisor::StartKind::Reload => (
+                "arbor was updated",
+                "A new build of the window manager is running. Your windows stayed where they were.",
+            ),
+            crate::supervisor::StartKind::Crash => (
+                "arbor restarted after a crash",
+                "The window manager stopped unexpectedly and started again; your windows were put back. Details: journalctl --user -b | grep arbor",
+            ),
+            crate::supervisor::StartKind::First => ("", ""),
+        };
+        if !summary.is_empty() {
+            crate::utils::spawning::spawn(
+                vec![
+                    "notify-send".to_owned(),
+                    "-a".to_owned(),
+                    "arbor".to_owned(),
+                    "-i".to_owned(),
+                    "preferences-system-windows".to_owned(),
+                    summary.to_owned(),
+                    body.to_owned(),
+                ],
+                None,
+            );
+        }
         if kind.is_restart() {
             match crate::supervisor::state_path().map(|p| (load(&p), p)) {
                 Some((Ok(mut file), _)) => {
