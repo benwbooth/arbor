@@ -134,6 +134,14 @@
               # The linker wrapper rejects output paths outside the build dir.
               export NIX_ENFORCE_PURITY=0
               cd "$workDir/src"
+              # fs::copy also chmods its destination, which only the owner
+              # may: a writable file another nixbld user left in a build
+              # script's out/ fails. Copy such files over themselves (mode
+              # and times kept) so this user owns them.
+              find "$workDir"/target/*/build -path '*/out/*' -type f ! -user "$(id -u)" -print0 2>/dev/null |
+                while IFS= read -r -d "" f; do
+                  cp -p "$f" "$f.own" 2>/dev/null && mv -f "$f.own" "$f" || rm -f "$f.own"
+                done
               # (No LTO and incremental: a change rebuilds in seconds, not
               # the whole crate and its link-time optimisation in minutes.)
               CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_INCREMENTAL=true \
