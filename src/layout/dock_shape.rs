@@ -234,6 +234,7 @@ impl<W: LayoutElement> DockSpace<W> {
             tiles: Vec::new(),
             active_tab: 0,
             tab_indicator: TabIndicator::new(self.options.layout.tab_indicator),
+            tab_strip: super::tab_strip::TabStrip::default(),
             is_pending_fullscreen: false,
             is_pending_maximized: false,
             minimized: None,

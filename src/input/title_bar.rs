@@ -37,6 +37,36 @@ impl State {
             return false;
         };
         let output = output.clone();
+
+        // arbor: a tab of a tab group's strip: show it, and dragging it tears it off.
+        let tab = self
+            .arbor
+            .layout
+            .window_under(&output, pos_within_output)
+            .and_then(|(mapped, hit)| {
+                matches!(
+                    hit,
+                    crate::layout::HitType::Activate {
+                        is_tab_indicator: true
+                    }
+                )
+                .then(|| mapped.window.clone())
+            });
+        if let Some(window) = tab {
+            self.arbor.layout.activate_window(&window);
+            let start_data = PointerGrabStartData {
+                focus: None,
+                button: button_code,
+                location,
+            };
+            let start_data = PointerOrTouchStartData::Pointer(start_data);
+            if let Some(grab) = MoveGrab::new(self, start_data, window, Some(CursorIcon::Default)) {
+                pointer.set_grab(self, grab, serial, Focus::Clear);
+            }
+            self.arbor.queue_redraw_all();
+            return true;
+        }
+
         let Some((window, hit)) = self
             .arbor
             .layout

@@ -26,7 +26,8 @@ use super::closing_window::{ClosingWindow, ClosingWindowRenderElement};
 use super::icon_tile::{relative_rect, IconTiles, TileContent};
 use super::monitor::InsertPosition;
 use super::sizing::{compute_toplevel_bounds, compute_working_area, ColumnWidth, ScrollDirection};
-use super::tab_indicator::{TabIndicator, TabIndicatorRenderElement, TabInfo};
+use super::tab_indicator::{TabIndicator, TabIndicatorRenderElement};
+use super::tab_strip::{TabStrip, TAB_STRIP_HEIGHT};
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
 use super::{ConfigureIntent, HitType, InteractiveResizeData, LayoutElement, Options, RemovedTile};
 use crate::animation::{Animation, Clock};
@@ -153,6 +154,7 @@ arbor_render_elements! {
         Tile = TileRenderElement<R>,
         ClosingWindow = ClosingWindowRenderElement,
         TabIndicator = TabIndicatorRenderElement,
+        TabStrip = PrimaryGpuTextureRenderElement,
     }
 }
 
@@ -174,8 +176,10 @@ pub struct DockLeaf<W: LayoutElement> {
     tiles: Vec<Tile<W>>,
     /// Index of the shown tab.
     active_tab: usize,
-    /// Tab indicator, shown for tab groups.
+    /// Tab indicator (niri's; kept for its open animation, not drawn: see `tab_strip`).
     tab_indicator: TabIndicator,
+    /// arbor: the tab strip along the top of a tab group (titles, click to switch).
+    tab_strip: TabStrip,
     /// Compositor-side fullscreen state of the active tab (changes immediately on request).
     is_pending_fullscreen: bool,
     /// Compositor-side maximized state of the active tab; can be true together with fullscreen,
@@ -286,6 +290,7 @@ impl<W: LayoutElement> DockLeaf<W> {
             tiles: vec![tile],
             active_tab: 0,
             tab_indicator,
+            tab_strip: TabStrip::default(),
             is_pending_fullscreen: mode.is_fullscreen(),
             is_pending_maximized: mode.is_maximized(),
             minimized: None,
@@ -349,13 +354,22 @@ impl<W: LayoutElement> DockLeaf<W> {
     fn tiles_rect(&self) -> Rect {
         let mut rect = self.rect;
         if self.is_tabbed() {
+            // arbor: the tab strip takes the top of the group.
             let scale = self.tile().scale();
-            let extra = self.tab_indicator.extra_size(self.tiles.len(), scale);
-            rect.loc += self.tab_indicator.content_offset(self.tiles.len(), scale);
-            rect.size.w = f64::max(0., rect.size.w - extra.w);
-            rect.size.h = f64::max(0., rect.size.h - extra.h);
+            let h = crate::utils::round_logical_in_physical(scale, TAB_STRIP_HEIGHT);
+            rect.loc.y += h;
+            rect.size.h = f64::max(0., rect.size.h - h);
         }
         rect
+    }
+
+    /// Height of the tab strip above the shown tile (0 when there is none).
+    fn tab_strip_height(&self) -> f64 {
+        if self.shows_tab_indicator() {
+            crate::utils::round_logical_in_physical(self.tile().scale(), TAB_STRIP_HEIGHT)
+        } else {
+            0.
+        }
     }
 
     /// Area of the tab indicator, relative to the tile origin.
@@ -1098,32 +1112,19 @@ impl<W: LayoutElement> DockSpace<W> {
                 tile.update_render_elements(is_active && idx == active_tab, view_rect);
             }
 
-            // The tab indicator, in coordinates relative to the shown tile.
-            let enabled = leaf.shows_tab_indicator();
-            let area = leaf.tab_indicator_area();
-            let config = leaf.tab_indicator.config();
-            let scale = leaf.tile().scale();
-            let tabs = leaf.tiles.iter().enumerate().map(|(idx, tile)| {
-                let is_urgent = tile.window().is_urgent();
-                TabInfo::from_tile(
-                    tile,
-                    Point::default(),
-                    idx == active_tab,
-                    is_urgent,
-                    &config,
-                )
-            });
-            let tabs: Vec<_> = tabs.collect();
-            let count = tabs.len();
-            leaf.tab_indicator.update_render_elements(
-                enabled,
-                area,
-                view_rect,
-                count,
-                tabs.into_iter(),
-                is_active,
-                scale,
-            );
+            // arbor: the tab strip, as wide as the shown tile.
+            if leaf.shows_tab_indicator() {
+                let width = leaf.tile().animated_tile_size().w;
+                let scale = leaf.tile().scale();
+                let titles = leaf
+                    .tiles
+                    .iter()
+                    .map(|tile| tile.window().title().unwrap_or_default())
+                    .collect();
+                let config = leaf.tile().options().layout.title_bars;
+                leaf.tab_strip
+                    .update(width, scale, titles, active_tab, is_active, config);
+            }
         }
     }
 
@@ -2596,13 +2597,15 @@ impl<W: LayoutElement> DockSpace<W> {
             let tile_pos = tile_pos
                 .to_physical_precise_round(self.scale)
                 .to_logical(self.scale);
-            // The indicator only shows for normal tiles, which go through the camera.
-            if let Some(idx) = leaf.tab_indicator.hit(
-                leaf.tab_indicator_area(),
-                leaf.tiles.len(),
-                self.scale,
-                (pos - tile_pos).downscale(cam.zoom),
-            ) {
+            // The strip only shows for normal tiles, which go through the camera.
+            let local = (pos - tile_pos).downscale(cam.zoom);
+            let strip_h = leaf.tab_strip_height();
+            let width = leaf.tile().animated_tile_size().w;
+            let in_strip = local.y >= -strip_h && local.y < 0.;
+            if let Some(idx) = in_strip
+                .then(|| super::tab_strip::hit(width, leaf.tiles.len(), local.x))
+                .flatten()
+            {
                 let hit = HitType::Activate {
                     is_tab_indicator: true,
                 };
@@ -2725,9 +2728,13 @@ impl<W: LayoutElement> DockSpace<W> {
                 .to_physical_precise_round(self.scale)
                 .to_logical(self.scale);
 
-            // The tab indicator goes on top of the tile.
-            leaf.tab_indicator
-                .render(ctx.renderer, tile_pos, &mut |elem| push_elem(elem.into()));
+            // arbor: the tab strip, above the shown tile.
+            if leaf.shows_tab_indicator() {
+                let strip_pos = tile_pos - Point::from((0., leaf.tab_strip_height()));
+                if let Some(elem) = leaf.tab_strip.render(ctx.renderer, strip_pos) {
+                    push_elem(DockInnerRenderElement::TabStrip(elem));
+                }
+            }
 
             let focus_ring = focus_ring && Some(leaf.id) == active;
             let xray_pos = xray_pos.offset(tile_pos);

@@ -89,6 +89,7 @@ mod own_space;
 pub mod shadow;
 pub mod sizing;
 pub mod tab_indicator;
+pub mod tab_strip;
 pub mod tile;
 pub mod title_bar;
 pub mod workspace;

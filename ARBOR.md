@@ -302,8 +302,11 @@ layout {
      Enter on the focused tile, frames the whole tile (the collapsed
      subtree).
 3. Tab groups (reuse niri's tabbed column display), saved views.
-   - [x] tab groups: a leaf holds several tiles with one shown and niri's
-     tab indicator; dropping a docked window on the middle of another joins
+   - [x] tab groups: a leaf holds several tiles with one shown and a tab
+     strip along the top (one tab per window with its title, the shown one
+     highlighted; click a tab to show it, drag a tab to tear it off;
+     `src/layout/tab_strip.rs`, it replaced niri's thin indicator, which sat
+     outside the group and went off screen with no gaps); dropping a docked window on the middle of another joins
      its group (insert hint = whole target); `focus-tab-next/prev` cycle;
      clicking the indicator or activating a hidden tab shows it; dragging a
      tab's window (client move request or Mod+drag) tears it off.
