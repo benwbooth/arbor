@@ -1865,19 +1865,22 @@ impl<W: LayoutElement> Monitor<W> {
 
             let xray_pos = XrayPos::new(geo.loc, zoom);
 
-            // arbor: topmost first; docked windows go on top while one has the focus.
-            let dock_on_top = ws.dock_on_top();
-            if dock_on_top {
-                ws.render_scrolling(ctx.r(), xray_pos, focus_ring, push!());
-            }
-            ws.render_floating(ctx.r(), xray_pos, focus_ring, push!());
-
+            // arbor: the insert hint over every window of the workspace (it is see-through):
+            // under the floating windows it was hidden whenever the target was one (docking
+            // beside a floating window) or a floating window covered the target.
             if let Some(loc) = insert_hint_render_loc {
                 if loc.workspace == InsertWorkspace::Existing(ws.id()) {
                     self.insert_hint_element
                         .render(ctx.renderer, loc.location, push!());
                 }
             }
+
+            // arbor: topmost first; docked windows go on top while one has the focus.
+            let dock_on_top = ws.dock_on_top();
+            if dock_on_top {
+                ws.render_scrolling(ctx.r(), xray_pos, focus_ring, push!());
+            }
+            ws.render_floating(ctx.r(), xray_pos, focus_ring, push!());
 
             if !dock_on_top {
                 ws.render_scrolling(ctx.r(), xray_pos, focus_ring, push!());
