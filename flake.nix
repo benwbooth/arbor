@@ -40,6 +40,7 @@
           installShellFiles,
           rsync,
           mold,
+          flock,
           withDbus ? true,
           withSystemd ? true,
           withScreencastSupport ? true,
@@ -87,6 +88,7 @@
             installShellFiles
             rsync
             mold
+            flock
           ];
 
           buildInputs =
@@ -131,6 +133,20 @@
               umask 000
               mkdir -p "$workDir/src" "$workDir/target"
               touch "$workDir"
+              # One build at a time in this directory: devloop's builds of the
+              # working tree (home-services devloop/nix-dev-build) run these
+              # same steps, and two syncs into src/ would mix their files.
+              exec {lock}>>"$workDir/.lock"
+              flock "$lock"
+              # Nix seeds GCC with the output's hash (-frandom-seed), which
+              # differs per commit and in devloop's builds; bindgen reruns on
+              # any change to its clang flags, and everything above it with
+              # it. A fixed seed keeps builds deterministic and reusable.
+              for v in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*-frandom-seed=.*/\1/p'); do
+                case ''${!v} in *-frandom-seed=*)
+                  export "$v=$(sed 's/-frandom-seed=[^ ]*/-frandom-seed=arbor/g' <<<"''${!v}")" ;;
+                esac
+              done
               # Only rewrite changed files; cargo's freshness check uses mtimes.
               rsync -rc --no-times --no-perms --chmod=a+rwX --delete ./ "$workDir/src/"
               # The linker wrapper rejects output paths outside the build dir.
