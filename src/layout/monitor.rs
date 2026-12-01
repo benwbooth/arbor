@@ -10,7 +10,7 @@ use smithay::backend::renderer::element::utils::{
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
-use super::dock::{DockInsert, MovedTile};
+use super::dock::{DockInsert, DockSide, MovedTile};
 use super::insert_hint_element::{InsertHintElement, InsertHintRenderElement};
 use super::sizing::ColumnWidth;
 use super::tile::Tile;
@@ -141,6 +141,9 @@ pub(super) enum InsertPosition {
     Floating,
     /// arbor: dock into the dock tree.
     Dock(DockInsert),
+    /// arbor: dock beside a floating window (the `index`-th floating tile of the workspace),
+    /// which docks too: dropping a floating window on the edge of another floating one.
+    DockBesideFloating { index: usize, side: DockSide },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -642,6 +645,29 @@ impl<W: LayoutElement> Monitor<W> {
         if allow_to_activate_workspace {
             self.activate_workspace(workspace_idx);
         }
+    }
+
+    /// arbor: docks `tile` beside the `index`-th floating window of a workspace, docking that
+    /// one too (see [`InsertPosition::DockBesideFloating`]).
+    pub fn add_tile_beside_floating(
+        &mut self,
+        workspace_idx: usize,
+        index: usize,
+        side: DockSide,
+        tile: Tile<W>,
+        allow_to_activate_workspace: bool,
+    ) {
+        let workspace = &mut self.workspaces[workspace_idx];
+        let Some(dock) = workspace.dock_floating_for_drop(index, side) else {
+            // The target went away: dock beside everything.
+            let dock = DockInsert {
+                target: super::dock::DockTarget::Root,
+                side,
+            };
+            self.add_tile_docked(workspace_idx, dock, tile, allow_to_activate_workspace);
+            return;
+        };
+        self.add_tile_docked(workspace_idx, dock, tile, allow_to_activate_workspace);
     }
 
     pub fn add_tile_to_column(

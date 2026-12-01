@@ -19,7 +19,9 @@ mod dock_ops;
 #[path = "docking_ops.rs"]
 mod docking_ops;
 
-use super::dock::{DockInsert, DockSpace, DockSpaceRenderElement, MovedTile};
+use super::dock::{
+    DockInsert, DockSide, DockSpace, DockSpaceRenderElement, DockTarget, MovedTile,
+};
 use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
 use super::shadow::Shadow;
 use super::sizing::{ColumnWidth, ScrollDirection};
@@ -1353,17 +1355,17 @@ impl<W: LayoutElement> Workspace<W> {
             }
             let removed = self.floating.remove_tile(&id);
             // FIXME: compute closest pos?
+            // arbor: the docked window takes focus and the docked windows come in front of
+            // the floating ones, else it could dock out of sight behind them.
             self.dock.add_tile(
                 None,
                 removed.tile,
-                target_is_active,
+                true,
                 removed.width,
                 removed.is_full_width,
                 None,
             );
-            if target_is_active {
-                self.floating_is_active = FloatingActive::No;
-            }
+            self.floating_is_active = FloatingActive::No;
         } else {
             let mut removed = self.dock.remove_tile(&id, Transaction::new());
             removed.tile.stop_move_animations();
@@ -1883,6 +1885,10 @@ impl<W: LayoutElement> Workspace<W> {
         if !self.is_floating_visible() {
             return None;
         }
+        // Docked windows on top cover the floating windows' edges.
+        if self.dock_on_top() && self.dock.window_under(pos).is_some() {
+            return None;
+        }
         for (tile, tile_pos) in self
             .floating
             .tiles_with_render_positions()
@@ -1902,8 +1908,9 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn dock_divider_under(&self, pos: Point<f64, Logical>) -> Option<(W::Id, ResizeEdge)> {
-        // Floating windows are above the dividers.
+        // Floating windows are above the dividers (unless the docked ones are on top).
         if self.is_floating_visible()
+            && !self.dock_on_top()
             && self
                 .floating
                 .tiles_with_render_positions()
@@ -1927,16 +1934,128 @@ impl<W: LayoutElement> Workspace<W> {
             return InsertPosition::Floating;
         }
         if is_floating {
-            self.dock.floating_drop_position(pos)
+            // The edge of another floating window (when the floating windows are on top):
+            // dock the two side by side.
+            if !self.dock_on_top() {
+                if let Some((index, side)) = self.floating_edge_target(pos) {
+                    return InsertPosition::DockBesideFloating { index, side };
+                }
+            }
+            match self.dock.floating_drop_position(pos) {
+                InsertPosition::Floating => match self.floating_edge_target(pos) {
+                    Some((index, side)) => InsertPosition::DockBesideFloating { index, side },
+                    None => InsertPosition::Floating,
+                },
+                position => position,
+            }
         } else {
             self.dock.insert_position(pos)
         }
+    }
+
+    /// arbor: the floating window (index in `floating.tiles()`) whose edge band is under
+    /// `pos`, topmost first, and that edge. The middle of a window is no target (it stays a
+    /// plain floating drop).
+    fn floating_edge_target(&self, pos: Point<f64, Logical>) -> Option<(usize, DockSide)> {
+        if !self.is_floating_visible() {
+            return None;
+        }
+        let ids: Vec<W::Id> = self
+            .floating
+            .tiles()
+            .map(|tile| tile.window().id().clone())
+            .collect();
+        for (tile, tile_pos) in self.floating.tiles_with_render_positions() {
+            let id = tile.window().id();
+            if self.floating.is_minimized(id) || !tile.window().sizing_mode().is_normal() {
+                continue;
+            }
+            let rect = Rectangle::new(tile_pos, tile.tile_size());
+            if !rect.contains(pos) {
+                continue;
+            }
+            let band_x = f64::min(super::dock::LEAF_EDGE_BAND, rect.size.w / 4.);
+            let band_y = f64::min(super::dock::LEAF_EDGE_BAND, rect.size.h / 4.);
+            let edges = [
+                (DockSide::Left, (pos.x - rect.loc.x) / band_x),
+                (DockSide::Right, (rect.loc.x + rect.size.w - pos.x) / band_x),
+                (DockSide::Top, (pos.y - rect.loc.y) / band_y),
+                (DockSide::Bottom, (rect.loc.y + rect.size.h - pos.y) / band_y),
+            ];
+            let (side, d) = edges
+                .into_iter()
+                .min_by(|(_, a), (_, b)| f64::total_cmp(a, b))
+                .unwrap();
+            // Topmost window under the pointer decides, edge or not.
+            if d >= 1. {
+                return None;
+            }
+            let index = ids.iter().position(|x| x == id)?;
+            return Some((index, side));
+        }
+        None
+    }
+
+    /// arbor: docks the `index`-th floating window (a drop target, see
+    /// [`InsertPosition::DockBesideFloating`]) beside everything docked, and returns where the
+    /// dropped window goes: on its `side`.
+    pub(super) fn dock_floating_for_drop(
+        &mut self,
+        index: usize,
+        side: DockSide,
+    ) -> Option<DockInsert> {
+        let id = self.floating.tiles().nth(index)?.window().id().clone();
+        let removed = self.floating.remove_tile(&id);
+        let mut tile = removed.tile;
+        tile.stop_move_animations();
+        tile.restore_to_floating = false;
+        // Beside everything docked already, on the side away from where the new one goes.
+        let root_side = match side {
+            DockSide::Left => DockSide::Right,
+            DockSide::Right => DockSide::Left,
+            DockSide::Top => DockSide::Bottom,
+            DockSide::Bottom => DockSide::Top,
+        };
+        let root_side = if self.dock.is_empty() { side } else { root_side };
+        self.dock.add_tile_docked(
+            tile,
+            DockInsert {
+                target: DockTarget::Root,
+                side: root_side,
+            },
+            false,
+        );
+        let leaf = self.dock.leaf_id_of(&id)?;
+        Some(DockInsert {
+            target: DockTarget::Leaf(leaf),
+            side,
+        })
     }
 
     pub(super) fn insert_hint_area(
         &self,
         position: InsertPosition,
     ) -> Option<Rectangle<f64, Logical>> {
+        if let InsertPosition::DockBesideFloating { index, side } = position {
+            // The half of the target window the dropped one will take.
+            let (tile, pos) = self.floating.tiles_with_render_positions().find(|(t, _)| {
+                self.floating.tiles().nth(index).map(|x| x.window().id()) == Some(t.window().id())
+            })?;
+            let size = tile.tile_size();
+            let (loc, size) = match side {
+                DockSide::Left => (pos, Size::from((size.w / 2., size.h))),
+                DockSide::Right => (
+                    pos + Point::from((size.w / 2., 0.)),
+                    Size::from((size.w / 2., size.h)),
+                ),
+                DockSide::Top => (pos, Size::from((size.w, size.h / 2.))),
+                DockSide::Bottom => (
+                    pos + Point::from((0., size.h / 2.)),
+                    Size::from((size.w, size.h / 2.)),
+                ),
+            };
+            return Some(Rectangle::new(loc, size));
+        }
         self.dock.insert_hint_area(position)
     }
 

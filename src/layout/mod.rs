@@ -4196,6 +4196,15 @@ impl<W: LayoutElement> Layout<W> {
                     InsertPosition::Dock(dock) => {
                         mon.add_tile_docked(ws_idx, dock, move_.tile, allow_to_activate_workspace);
                     }
+                    InsertPosition::DockBesideFloating { index, side } => {
+                        mon.add_tile_beside_floating(
+                            ws_idx,
+                            index,
+                            side,
+                            move_.tile,
+                            allow_to_activate_workspace,
+                        );
+                    }
                     InsertPosition::InColumn(column_idx, tile_idx) => {
                         mon.add_tile_to_column(
                             ws_idx,

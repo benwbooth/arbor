@@ -97,11 +97,19 @@ An arbor session sets `XDG_CURRENT_DESKTOP=arbor:KDE`.
     axes match);
   - the edge band of the screen: it docks beside everything (new root
     split);
+  - the edge band of a *floating* window (when no docked window is under the pointer, or
+    the floating windows are on top): both dock, the target beside everything docked
+    already and the dropped one on that side of it (insert hint: that half of the target);
   - the middle of a docked window (center 50%), resting there ~400 ms:
     tab group (for floating and docked drags alike; the insert hint switches
     to the whole target when it arms).
   - empty Desktop area: floats.
   An insert hint shows the target rectangle while dragging.
+- **Stacking:** floating windows draw above docked ones while a floating window has focus;
+  focusing (clicking) a docked window brings the docked windows in front, and so does docking
+  any window (drag, Super+D, `move-window-to-tiling` for a window without focus, which then
+  takes focus, Arrange Windows), so a window never docks out of sight behind floating ones.
+  Dividers and floating windows' resize edges follow the same order.
 - **Dividers:** dragging the gap between two siblings resizes just those two.
 - **Minimize:** a docked window's siblings take its space; restoring puts it
   back in the same slot (the tree remembers a placeholder).

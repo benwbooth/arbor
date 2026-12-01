@@ -68,7 +68,7 @@ const DIVIDER_HIT: f64 = 8.;
 
 /// Largest depth of the edge band of a docked window where a window dragged from the Desktop
 /// docks beside it.
-const LEAF_EDGE_BAND: f64 = 80.;
+pub(super) const LEAF_EDGE_BAND: f64 = 80.;
 
 /// A docked window taken off one workspace to be docked on another (the `move-column-to-*`
 /// actions).
@@ -2428,7 +2428,7 @@ impl<W: LayoutElement> DockSpace<W> {
                 self.camera_view()
                     .rect_to_view(self.hint_rect(self.default_insert())),
             ),
-            InsertPosition::Floating => None,
+            InsertPosition::Floating | InsertPosition::DockBesideFloating { .. } => None,
         }
     }
 

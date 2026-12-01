@@ -168,17 +168,7 @@ impl<W: LayoutElement> Workspace<W> {
             self.dock.activate_window(&active);
         }
         self.desktop_hidden = false;
-        self.floating_is_active = if self.floating.is_empty() {
-            FloatingActive::No
-        } else {
-            self.floating_is_active
-        };
-        if self.dock.active_window().is_some()
-            && placed
-                .iter()
-                .any(|id| Some(id) == self.active_window().map(|w| w.id()))
-        {
-            self.floating_is_active = FloatingActive::No;
-        }
+        // The arranged windows come in front of what still floats (dialogs).
+        self.floating_is_active = FloatingActive::No;
     }
 }

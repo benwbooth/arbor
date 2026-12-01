@@ -595,7 +595,7 @@ fn floating_drag_docks_only_on_dock_zones() {
     ]);
 
     // Dropping a floating window in the middle of a docked window keeps it floating.
-    check_ops_on_layout(&mut layout, floating_drag(3, (640., 360.), (600., 300.)));
+    check_ops_on_layout(&mut layout, floating_drag(3, (640., 360.), (300., 360.)));
     let ws = layout.active_workspace().unwrap();
     assert_eq!(ws.dock().tree_string(), "1");
     assert!(ws.is_floating(&3));
@@ -1778,4 +1778,69 @@ fn toggle_desktop_hides_floating_until_focused() {
     assert!(ws.is_floating_visible());
     layout.refresh(true);
     assert!(!layout.active_workspace().unwrap().is_desktop_hidden());
+}
+
+#[test]
+fn floating_drop_on_floating_edge_docks_both() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: floating_params(1),
+        },
+        Op::AddWindow {
+            params: floating_params(2),
+        },
+    ]);
+    // Window 1's right edge band, as drawn.
+    let ws = layout.active_workspace().unwrap();
+    let (pos, size) = ws
+        .floating()
+        .tiles_with_render_positions()
+        .find(|(t, _)| *t.window().id() == 1)
+        .map(|(t, p)| (p, t.tile_size()))
+        .unwrap();
+    let to = (pos.x + size.w - 5., pos.y + size.h / 2.);
+    // Start the drag well away from window 1 (window 2 is dragged).
+    check_ops_on_layout(&mut layout, floating_drag(2, (1200., 700.), to));
+    let ws = layout.active_workspace().unwrap();
+    assert!(!ws.is_floating(&1), "the target docks too");
+    assert!(!ws.is_floating(&2));
+    assert_eq!(ws.dock().tree_string(), "H[1,2]");
+    assert!(ws.dock_on_top());
+}
+
+#[test]
+fn docking_brings_docked_windows_forward() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: floating_params(2),
+        },
+        Op::AddWindow {
+            params: floating_params(3),
+        },
+    ]);
+    // A floating window has focus: the floating windows are on top.
+    check_ops_on_layout(&mut layout, [Op::FocusWindow(3)]);
+    assert!(!layout.active_workspace().unwrap().dock_on_top());
+
+    // Docking 2 (not the focused one, as hearth's tutorial does over IPC) brings the docked
+    // windows in front and focuses it.
+    check_ops_on_layout(
+        &mut layout,
+        [Op::SetWindowFloating {
+            id: Some(2),
+            floating: false,
+        }],
+    );
+    let ws = layout.active_workspace().unwrap();
+    assert!(ws.dock_on_top());
+    assert_eq!(ws.active_window().map(|w| *w.id()), Some(2));
+
+    // Clicking a floating window puts the floating windows back on top.
+    check_ops_on_layout(&mut layout, [Op::FocusWindow(3)]);
+    assert!(!layout.active_workspace().unwrap().dock_on_top());
 }
