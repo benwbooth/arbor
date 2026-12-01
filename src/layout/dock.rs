@@ -3453,7 +3453,10 @@ impl<W: LayoutElement> DockSpace<W> {
             self.drag_divider(&drag, dy);
         }
 
-        self.relayout(false, false, None);
+        // One transaction for every window the divider resizes: their new sizes show
+        // together once all of them have redrawn (or after the transaction's time limit),
+        // so the windows never part with a gap between them while one is slower to redraw.
+        self.relayout(false, false, Some(Transaction::new()));
         true
     }
 
