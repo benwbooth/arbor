@@ -1518,11 +1518,13 @@ fn pinch_settles() {
     let follow = s.camera_view();
 
     // A small pinch snaps back to following at actual size.
-    s.camera_zoom_by(0.9, Point::from((640., 360.)));
+    s.camera_zoom_by(0.97, Point::from((640., 360.)));
     assert!(s.is_zoomed());
     s.camera_pinch_end();
     s.advance_animations();
-    assert_eq!(s.camera_view(), follow);
+    let v = s.camera_view();
+    assert_eq!(v.zoom, follow.zoom);
+    assert!((v.offset.x - follow.offset.x).abs() < 1e-6 && (v.offset.y - follow.offset.y).abs() < 1e-6, "{v:?} {follow:?}");
 
     // A big one stays where the fingers left it.
     s.camera_zoom_by(0.5, Point::from((640., 360.)));

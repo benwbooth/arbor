@@ -62,7 +62,7 @@ const TAB_HOVER_DELAY: Duration = Duration::from_millis(400);
 const TAB_HOVER_GAP: Duration = Duration::from_millis(1000);
 
 /// A pinch released at this zoom or closer to actual size snaps back to actual size.
-const PINCH_SNAP_ZOOM: f64 = 0.85;
+const PINCH_SNAP_ZOOM: f64 = 0.95;
 
 /// Smallest thickness of the band around a divider that grabs it (matters when gaps are small).
 const DIVIDER_HIT: f64 = 8.;
@@ -1642,6 +1642,10 @@ impl<W: LayoutElement> DockSpace<W> {
     /// Settles the camera after a pinch: close to actual size snaps back to following the
     /// focused window, animated.
     pub fn camera_pinch_end(&mut self) {
+        debug!(
+            "camera pinch ends at zoom {:.3} ({:?})",
+            self.camera.target.zoom, self.camera.mode
+        );
         if self.camera.mode == CameraMode::Free && self.camera.target.zoom >= PINCH_SNAP_ZOOM {
             self.camera.mode = CameraMode::Follow;
             self.update_camera(true);

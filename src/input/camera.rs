@@ -33,6 +33,7 @@ impl State {
                         self.arbor.layout.camera_pinch_allowed(output, pos)
                     })
         };
+        debug!("pinch begin: mod {mod_down}, camera takes it: {ours}");
         if !ours {
             return false;
         }
@@ -60,9 +61,10 @@ impl State {
     }
 
     pub(super) fn camera_pinch_end(&mut self) -> bool {
-        if self.arbor.camera_pinch.take().is_none() {
+        let Some(last) = self.arbor.camera_pinch.take() else {
             return false;
-        }
+        };
+        debug!("pinch end at scale {last:.3}");
         // Settle: close to actual size snaps back to it, animated.
         let pointer = self.arbor.seat.get_pointer().unwrap();
         if let Some((output, pos)) = self.arbor.output_under(pointer.current_location()) {
