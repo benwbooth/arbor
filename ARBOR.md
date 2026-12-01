@@ -103,7 +103,8 @@ An arbor session sets `XDG_CURRENT_DESKTOP=arbor:KDE`.
   - the edge band of a *floating* window (when no docked window is under the pointer, or
     the floating windows are on top): both dock, the target beside everything docked
     already and the dropped one on that side of it (insert hint: that half of the target);
-  - the middle of a docked window (center 50%), resting there ~400 ms:
+  - over a docked window away from its edge bands (anywhere but the outer 80 px, or a
+    quarter of a small window), resting there ~400 ms:
     tab group (for floating and docked drags alike; the insert hint switches
     to the whole target when it arms).
   - empty Desktop area: floats.

@@ -1883,3 +1883,77 @@ fn floating_window_put_next_to_another_docks_both() {
     assert!(!ws.is_floating(&2));
     assert_eq!(ws.dock().tree_string(), "H[1,2]");
 }
+
+#[test]
+fn docked_window_above_rests_into_tab_group() {
+    // Ben's tutorial: B docked above A (V[2,1]), B dragged by its title bar into A's middle.
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+    ]);
+    {
+        let ws = layout.active_workspace_mut().unwrap();
+        let tile = {
+            let w = TestWindow::new(TestWindowParams::new(2));
+            Tile::new(
+                w,
+                ws.dock().view_size(),
+                1.,
+                ws.dock().clock().clone(),
+                ws.dock().options().clone(),
+            )
+        };
+        let leaf = ws.dock().leaf_id_of(&1).unwrap();
+        ws.add_tile_docked(
+            tile,
+            DockInsert {
+                target: DockTarget::Leaf(leaf),
+                side: DockSide::Top,
+            },
+            true,
+        );
+    }
+    let ws = layout.active_workspace().unwrap();
+    assert_eq!(ws.dock().tree_string(), "V[2,1]");
+    let r1 = ws.dock().window_rect(&1).unwrap();
+    let r2 = ws.dock().window_rect(&2).unwrap();
+    let grab = (r2.loc.x + r2.size.w / 2., r2.loc.y + 10.);
+    let mid = (r1.loc.x + r1.size.w / 2., r1.loc.y + r1.size.h / 2.);
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::InteractiveMoveBegin {
+                window: 2,
+                output_idx: 1,
+                px: grab.0,
+                py: grab.1,
+            },
+            Op::InteractiveMoveUpdate {
+                window: 2,
+                dx: 0.,
+                dy: 0.,
+                output_idx: 1,
+                px: grab.0,
+                py: grab.1,
+            },
+            Op::InteractiveMoveUpdate {
+                window: 2,
+                dx: mid.0 - grab.0,
+                dy: mid.1 - grab.1,
+                output_idx: 1,
+                px: mid.0,
+                py: mid.1,
+            },
+        ],
+    );
+    // Holding still for 1.5 s: frames keep coming, nothing moves.
+    for _ in 0..15 {
+        layout.update_render_elements(None);
+        check_ops_on_layout(&mut layout, [Op::AdvanceAnimations { msec_delta: 100 }]);
+    }
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 2 }]);
+    let ws = layout.active_workspace().unwrap();
+    assert_eq!(ws.dock().tree_string(), "T[1,*2]");
+}

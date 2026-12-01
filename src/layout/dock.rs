@@ -2282,10 +2282,16 @@ impl<W: LayoutElement> DockSpace<W> {
             if !rect.contains(pos) {
                 return false;
             }
-            let rel_x = (pos.x - rect.loc.x) / rect.size.w;
-            let rel_y = (pos.y - rect.loc.y) / rect.size.h;
-            let center = |rel: f64| (TAB_ZONE_START..=1. - TAB_ZONE_START).contains(&rel);
-            center(rel_x) && center(rel_y)
+            // Anywhere but the edge bands (where a drop docks beside it): when a docked
+            // window is picked up its neighbours grow at once, so "the middle" the user aimed
+            // at can end up well off the new centre (the docking tutorial's tab step docked
+            // below instead).
+            let band_x = f64::min(LEAF_EDGE_BAND, rect.size.w * TAB_ZONE_START);
+            let band_y = f64::min(LEAF_EDGE_BAND, rect.size.h * TAB_ZONE_START);
+            pos.x - rect.loc.x >= band_x
+                && rect.loc.x + rect.size.w - pos.x >= band_x
+                && pos.y - rect.loc.y >= band_y
+                && rect.loc.y + rect.size.h - pos.y >= band_y
         });
         let Some(id) = under.map(|leaf| leaf.id) else {
             self.tab_hover.set(None);
