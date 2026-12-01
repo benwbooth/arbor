@@ -39,6 +39,7 @@
           wayland,
           installShellFiles,
           rsync,
+          mold,
           withDbus ? true,
           withSystemd ? true,
           withScreencastSupport ? true,
