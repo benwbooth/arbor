@@ -2298,19 +2298,20 @@ impl<W: LayoutElement> DockSpace<W> {
             return None;
         };
 
+        // Still over the same window since the hover began: keep its start, however long ago
+        // the last look was (the pointer resting still sends no motion, and frames may not
+        // come). A new drag starts afresh (`reset_tab_hover`).
         let since = match self.tab_hover.get() {
-            Some((prev, since, last))
-                if prev == id
-                    && last <= now
-                    && since <= now
-                    && now.saturating_sub(last) <= TAB_HOVER_GAP =>
-            {
-                since
-            }
+            Some((prev, since, _)) if prev == id && since <= now => since,
             _ => now,
         };
         self.tab_hover.set(Some((id, since, now)));
         (now.saturating_sub(since) >= TAB_HOVER_DELAY).then_some(id)
+    }
+
+    /// Forgets the drag resting over a window (a drag begins or ends).
+    pub fn reset_tab_hover(&self) {
+        self.tab_hover.set(None);
     }
 
     /// Whether a drag is resting over the middle of a docked window, still waiting to become a

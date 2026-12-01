@@ -1195,16 +1195,12 @@ fn floating_drag_rests_into_tab_group() {
 
     // Resting there joins the tab group.
     let [begin, update0, update1, end] = floating_drag(2, (900., 500.), (640., 360.));
+    check_ops_on_layout(&mut layout, [begin, update0, update1.clone()]);
+    // A frame after the pointer arrives looks at where it is (the insert hint).
+    layout.update_render_elements(None);
     check_ops_on_layout(
         &mut layout,
-        [
-            begin,
-            update0,
-            update1.clone(),
-            Op::AdvanceAnimations { msec_delta: 450 },
-            update1,
-            end,
-        ],
+        [Op::AdvanceAnimations { msec_delta: 450 }, update1, end],
     );
     let ws = layout.active_workspace().unwrap();
     assert_eq!(ws.dock().tree_string(), "T[1,*2]");
@@ -1954,6 +1950,62 @@ fn docked_window_above_rests_into_tab_group() {
         check_ops_on_layout(&mut layout, [Op::AdvanceAnimations { msec_delta: 100 }]);
     }
     check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 2 }]);
+    let ws = layout.active_workspace().unwrap();
+    assert_eq!(ws.dock().tree_string(), "T[1,*2]");
+}
+
+#[test]
+fn resting_without_frames_still_tabs() {
+    // The pointer rests still for 1.5 s and no frame updates the hint meanwhile: letting go
+    // still makes a tab (the rest counts from when the pointer arrived).
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+    ]);
+    let ws = layout.active_workspace().unwrap();
+    let r2 = ws.dock().window_rect(&2).unwrap();
+    let grab = (r2.loc.x + r2.size.w / 2., r2.loc.y + 10.);
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::InteractiveMoveBegin {
+                window: 2,
+                output_idx: 1,
+                px: grab.0,
+                py: grab.1,
+            },
+            Op::InteractiveMoveUpdate {
+                window: 2,
+                dx: 0.,
+                dy: 0.,
+                output_idx: 1,
+                px: grab.0,
+                py: grab.1,
+            },
+            Op::InteractiveMoveUpdate {
+                window: 2,
+                dx: 640. - grab.0,
+                dy: 360. - grab.1,
+                output_idx: 1,
+                px: 640.,
+                py: 360.,
+            },
+        ],
+    );
+    // One frame after the pointer arrives, then nothing for 1.5 s.
+    layout.update_render_elements(None);
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::AdvanceAnimations { msec_delta: 1500 },
+            Op::InteractiveMoveEnd { window: 2 },
+        ],
+    );
     let ws = layout.active_workspace().unwrap();
     assert_eq!(ws.dock().tree_string(), "T[1,*2]");
 }

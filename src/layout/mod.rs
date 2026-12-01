@@ -3793,6 +3793,11 @@ impl<W: LayoutElement> Layout<W> {
             f64::clamp(pointer_offset_within_window.y / window_size.h, 0., 1.),
         );
 
+        // arbor: a resting drag counts from this drag on.
+        for (_, _, ws) in self.workspaces() {
+            ws.dock().reset_tab_hover();
+        }
+
         self.interactive_move = Some(InteractiveMoveState::Starting {
             window_id,
             pointer_delta: Point::from((0., 0.)),
@@ -4136,6 +4141,12 @@ impl<W: LayoutElement> Layout<W> {
                                     )
                                 };
 
+                                debug!(
+                                    "drop of {:?}: pointer {pos_within_workspace:?}, floating {}, \
+                                     zone {zone_rect:?} -> {position:?}",
+                                    move_.tile.window().id(),
+                                    move_.is_floating,
+                                );
                                 (position, Some(geo.loc))
                             }
                             InsertWorkspace::NewAt(_) => {
