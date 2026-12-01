@@ -85,6 +85,7 @@
             pkg-config
             installShellFiles
             rsync
+            mold
           ];
 
           buildInputs =
@@ -133,6 +134,8 @@
               rsync -rc --no-times --no-perms --chmod=a+rwX --delete ./ "$workDir/src/"
               # The linker wrapper rejects output paths outside the build dir.
               export NIX_ENFORCE_PURITY=0
+              # mold links several times faster than the default linker.
+              export RUSTFLAGS="''${RUSTFLAGS:-} -C link-arg=-fuse-ld=mold"
               cd "$workDir/src"
               # fs::copy also chmods its destination, which only the owner
               # may: a writable file another nixbld user left in a build
