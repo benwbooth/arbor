@@ -5,7 +5,9 @@
 
 use std::cell::RefCell;
 
-use arbor_config::{Color, TitleBars};
+use std::f64::consts::PI;
+
+use arbor_config::{Color, CornerRadius, TitleBars};
 use pangocairo::cairo::{self, ImageSurface};
 use pangocairo::pango::{Alignment, EllipsizeMode, FontDescription};
 use smithay::backend::allocator::Fourcc;
@@ -32,6 +34,7 @@ struct Key {
     active: usize,
     is_active: bool,
     config: TitleBars,
+    radius: CornerRadius,
 }
 
 /// A tab strip's cached rendering.
@@ -68,6 +71,7 @@ impl TabStrip {
         active: usize,
         is_active: bool,
         config: TitleBars,
+        radius: CornerRadius,
     ) {
         let size = Size::from((
             to_physical_precise_round::<i32>(scale, width),
@@ -80,6 +84,7 @@ impl TabStrip {
             active,
             is_active,
             config,
+            radius,
         };
         if self.key.as_ref() == Some(&key) {
             return;
@@ -141,6 +146,24 @@ fn draw(key: &Key) -> anyhow::Result<MemoryBuffer> {
     let surface = ImageSurface::create(cairo::Format::ARgb32, w, h)?;
     let cr = cairo::Context::new(&surface)?;
     let config = &key.config;
+
+    // The window's rounded top corners belong to the strip (the title bar under it is
+    // square): clip everything to them.
+    let rtl = (f64::from(key.radius.top_left) * s).min(hf).min(wf / 2.);
+    let rtr = (f64::from(key.radius.top_right) * s).min(hf).min(wf / 2.);
+    cr.new_path();
+    cr.move_to(0., hf);
+    cr.line_to(0., rtl);
+    if rtl > 0. {
+        cr.arc(rtl, rtl, rtl, PI, 1.5 * PI);
+    }
+    cr.line_to(wf - rtr, 0.);
+    if rtr > 0. {
+        cr.arc(wf - rtr, rtr, rtr, 1.5 * PI, 2. * PI);
+    }
+    cr.line_to(wf, hf);
+    cr.close_path();
+    cr.clip();
 
     // The strip: the inactive title bar colour.
     set_color(&cr, config.inactive_color, 1.);

@@ -1122,8 +1122,14 @@ impl<W: LayoutElement> DockSpace<W> {
                     .map(|tile| tile.window().title().unwrap_or_default())
                     .collect();
                 let config = leaf.tile().options().layout.title_bars;
+                let radius = leaf.tile().window().geometry_corner_radius();
                 leaf.tab_strip
-                    .update(width, scale, titles, active_tab, is_active, config);
+                    .update(width, scale, titles, active_tab, is_active, config, radius);
+            }
+            // The shown tab's title bar goes square on top under the strip.
+            let under = leaf.shows_tab_indicator();
+            for (idx, tile) in leaf.tiles.iter_mut().enumerate() {
+                tile.under_tab_strip = under && idx == active_tab;
             }
         }
     }

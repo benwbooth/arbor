@@ -60,6 +60,10 @@ pub struct Tile<W: LayoutElement> {
     /// server-side, title bars on, and not turned off by a window rule).
     has_title_bar: bool,
 
+    /// arbor: the tile is the shown tab of a tab group: the tab strip above it has the
+    /// rounded top corners, so its title bar's top corners are square.
+    pub(super) under_tab_strip: bool,
+
     /// This tile's current sizing mode.
     ///
     /// This will update only when the `window` actually goes maximized or fullscreen, rather than
@@ -210,6 +214,7 @@ impl<W: LayoutElement> Tile<W> {
             shadow: Shadow::new(shadow_config),
             title_bar: TitleBar::default(),
             has_title_bar,
+            under_tab_strip: false,
             sizing_mode,
             fullscreen_backdrop: SolidColorBuffer::new((0., 0.), [0., 0., 0., 1.]),
             restore_to_floating: false,
@@ -561,10 +566,14 @@ impl<W: LayoutElement> Tile<W> {
 
         // arbor: the title bar.
         if let Some(rect) = self.title_bar_rect() {
-            let radius = self
+            let mut radius = self
                 .window
                 .geometry_corner_radius()
                 .scaled_by(1. - expanded_progress as f32);
+            if self.under_tab_strip {
+                radius.top_left = 0.;
+                radius.top_right = 0.;
+            }
             let title = self.window.title().unwrap_or_default();
             let config = self.options.layout.title_bars;
             let is_maximized = self.sizing_mode.is_maximized();
