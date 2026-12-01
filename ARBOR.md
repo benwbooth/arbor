@@ -91,7 +91,8 @@ An arbor session sets `XDG_CURRENT_DESKTOP=arbor:KDE`.
 - **Nothing moves until you dock something.** New windows open floating
   (on the Desktop) unless a window rule says `open-docked`.
 - **Docking by drag:** drag a window by its title bar (client-side move
-  requests work too) over:
+  requests work too) over (a docked window is drawn as a small preview, at most 520 px on its longest side,
+  held where it was grabbed, so the windows under it and the insert hint stay visible):
   - the edge band of a docked window: it docks beside that window
     (splitting it along that axis, or joining the parent split when the
     axes match);

@@ -6,6 +6,9 @@ use smithay::utils::{Logical, Point};
 use super::title_bar::TitleBarHit;
 use super::{InteractiveMoveState, Layout, LayoutElement, MonitorSet};
 
+/// arbor: longest side (logical px) a docked window is drawn at while it is dragged.
+const DRAG_PREVIEW_MAX: f64 = 520.;
+
 impl<W: LayoutElement> Layout<W> {
     /// Minimizes a docked window (the focused one if `window` is `None`).
     /// Rearranges the dock tree of the workspace holding `window` into `shape`.
@@ -136,7 +139,17 @@ impl<W: LayoutElement> Layout<W> {
             .monitor_for_output(&move_.output)
             .and_then(|mon| mon.workspace_under(move_.pointer_pos_within_output))
             .map_or(1., |(ws, _)| ws.dock().camera_view().zoom);
-        zoom * camera_zoom
+        // A docked window is dragged as a small preview held where it was grabbed: at its docked
+        // size it covered the windows it could dock beside, and the insert hint drawn on them
+        // (the docking tutorial's tab step: A never seemed to light up under a big B).
+        let size = move_.tile.tile_size();
+        let longest = f64::max(size.w, size.h) * camera_zoom;
+        let preview = if longest > DRAG_PREVIEW_MAX {
+            DRAG_PREVIEW_MAX / longest
+        } else {
+            1.
+        };
+        zoom * camera_zoom * preview
     }
 
     /// Runs a camera action on the active workspace's dock tree.
