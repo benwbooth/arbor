@@ -2314,6 +2314,22 @@ pub enum Event {
         /// The drag, or `None` when there is none (any more).
         drag: Option<ZoneDrag>,
     },
+    /// arbor: the modifier keys held on the keyboard changed.
+    ///
+    /// For a shell's panels, which never get keyboard focus and so never hear about modifiers
+    /// from Wayland (wl_keyboard.modifiers goes only to the focused client): Ctrl- or
+    /// Super-dragging a panel item needs them. Only Ctrl, Shift, Alt and Super, never keys.
+    ModifiersChanged {
+        /// Ctrl is held.
+        ctrl: bool,
+        /// Shift is held.
+        shift: bool,
+        /// Alt is held.
+        alt: bool,
+        /// Super (the logo key) is held.
+        #[serde(rename = "super")]
+        super_: bool,
+    },
     /// arbor: the docking state of the focused workspace changed (see [`Request::Docking`]).
     DockingChanged {
         /// The new state.

@@ -442,6 +442,7 @@ impl State {
                 let modified = keysym.modified_sym();
                 let raw = keysym.raw_latin_sym_or_raw_current_sym();
                 let modifiers = modifiers_from_state(*mods);
+                this.ipc_modifiers_changed(mods.ctrl, mods.shift, mods.alt, mods.logo);
 
                 // After updating XKB state from accessibility-grabbed keys, return right away and
                 // don't handle them.

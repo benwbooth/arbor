@@ -562,6 +562,11 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
                     Event::ZoneDragChanged { drag } => {
                         println!("Zone drag changed: {drag:?}");
                     }
+                    Event::ModifiersChanged { ctrl, shift, alt, super_ } => {
+                        println!(
+                            "Modifiers changed: ctrl {ctrl}, shift {shift}, alt {alt}, super {super_}"
+                        );
+                    }
                     Event::DockingChanged { state } => {
                         println!("Docking changed: {state:?}");
                     }

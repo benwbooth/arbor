@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -57,6 +57,8 @@ pub struct IpcServer {
     /// arbor: the docking state last sent in `Event::DockingChanged` (also answers
     /// `Request::Docking`).
     last_docking: RefCell<arbor_ipc::DockingState>,
+    /// arbor: the modifiers last sent in `Event::ModifiersChanged` (ctrl, shift, alt, super).
+    last_modifiers: Cell<(bool, bool, bool, bool)>,
 }
 
 struct ClientCtx {
@@ -115,6 +117,7 @@ impl IpcServer {
                 event_stream_state: Rc::new(RefCell::new(EventStreamState::default())),
                 last_zone_drag: RefCell::new(None),
                 last_docking: RefCell::new(Default::default()),
+                last_modifiers: Cell::new((false, false, false, false)),
             });
         }
         let inherited = wayland_socket_name
@@ -165,6 +168,7 @@ impl IpcServer {
             event_stream_state: Rc::new(RefCell::new(EventStreamState::default())),
             last_zone_drag: RefCell::new(None),
             last_docking: RefCell::new(Default::default()),
+            last_modifiers: Cell::new((false, false, false, false)),
         })
     }
 
@@ -841,6 +845,24 @@ impl State {
         }
         *last = state.clone();
         server.send_event(Event::DockingChanged { state });
+    }
+
+    /// arbor: tells the event stream when the held modifier keys change (for the shell's
+    /// panels, which never have keyboard focus).
+    pub fn ipc_modifiers_changed(&mut self, ctrl: bool, shift: bool, alt: bool, super_: bool) {
+        let Some(server) = &self.arbor.ipc_server else {
+            return;
+        };
+        let now = (ctrl, shift, alt, super_);
+        if server.last_modifiers.replace(now) == now {
+            return;
+        }
+        server.send_event(Event::ModifiersChanged {
+            ctrl,
+            shift,
+            alt,
+            super_,
+        });
     }
 
     /// arbor: tells the event stream when a zone-snapping drag starts, changes zone or ends.
