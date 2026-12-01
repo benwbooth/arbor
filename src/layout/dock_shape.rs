@@ -238,6 +238,7 @@ impl<W: LayoutElement> DockSpace<W> {
             is_pending_maximized: false,
             minimized: None,
             rect: Rect::default(),
+            anchor_end: (false, false),
         }
     }
 }

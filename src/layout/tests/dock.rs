@@ -2009,3 +2009,43 @@ fn resting_without_frames_still_tabs() {
     let ws = layout.active_workspace().unwrap();
     assert_eq!(ws.dock().tree_string(), "T[1,*2]");
 }
+
+#[test]
+fn divider_drag_hangs_tiles_from_the_edge_that_stays() {
+    // Test windows keep their old size until they commit: what the screen shows while a
+    // window hasn't redrawn yet.
+    let mut s = space();
+    let mut clock = s.clock().clone();
+    clock.set_complete_instantly(true);
+    add(&mut s, 1);
+    dock(&mut s, 2, 1, DockSide::Right);
+    s.advance_animations();
+    let pos = |s: &DockSpace<TestWindow>, id: usize| {
+        s.tiles_with_render_positions()
+            .find(|(t, _, _)| *t.window().id() == id)
+            .map(|(t, p, _)| (p, t.tile_size()))
+            .unwrap()
+    };
+
+    assert!(s.interactive_resize_begin(1, ResizeEdge::RIGHT));
+    assert!(s.interactive_resize_update(&1, Point::from((100., 0.))));
+    let r1 = s.window_rect(&1).unwrap();
+    let r2 = s.window_rect(&2).unwrap();
+    // Window 1 keeps its left edge; window 2 hangs from its right edge (which stays), so its
+    // old-size picture ends where its slot ends instead of starting at the moved divider.
+    // (Render positions are in view coordinates: compare against window 1's left edge.)
+    let (p1, _) = pos(&s, 1);
+    let (p2, size2) = pos(&s, 2);
+    let right2 = r2.loc.x + r2.size.w - r1.loc.x;
+    assert!((p2.x + size2.w - p1.x - right2).abs() < 1., "{p1:?} {p2:?} {size2:?} {r1:?} {r2:?}");
+    s.interactive_resize_end(Some(&1));
+
+    // The next ordinary relayout lets go of it.
+    add(&mut s, 3);
+    s.advance_animations();
+    let r1 = s.window_rect(&1).unwrap();
+    let r2 = s.window_rect(&2).unwrap();
+    let (p1, _) = pos(&s, 1);
+    let (p2, _) = pos(&s, 2);
+    assert!((p2.x - p1.x - (r2.loc.x - r1.loc.x)).abs() < 1.);
+}

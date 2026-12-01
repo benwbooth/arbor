@@ -186,6 +186,11 @@ pub struct DockLeaf<W: LayoutElement> {
     minimized: Option<u64>,
     /// Layout rectangle from the last relayout.
     rect: Rect,
+    /// During a divider drag: the shown tile hangs from its right (`.0`) / bottom (`.1`) edge
+    /// instead of its left / top one, the edge that stays put. Until the window has redrawn at
+    /// its new size it is drawn at the old size against that edge, so it keeps meeting its
+    /// neighbour (which waits for the same transaction) instead of leaving a gap.
+    anchor_end: (bool, bool),
 }
 
 #[derive(Debug)]
@@ -285,6 +290,7 @@ impl<W: LayoutElement> DockLeaf<W> {
             is_pending_maximized: mode.is_maximized(),
             minimized: None,
             rect: Rect::default(),
+            anchor_end: (false, false),
         }
     }
 
@@ -413,7 +419,20 @@ impl<W: LayoutElement> DockLeaf<W> {
     /// becomes fullscreen or maximized.
     fn origin(&self, parent_area: Rect) -> Point<f64, Logical> {
         match self.tile().sizing_mode() {
-            SizingMode::Normal => self.tiles_rect().loc,
+            SizingMode::Normal => {
+                let rect = self.tiles_rect();
+                let mut loc = rect.loc;
+                if self.anchor_end != (false, false) {
+                    let size = self.tile().tile_size();
+                    if self.anchor_end.0 {
+                        loc.x += rect.size.w - size.w;
+                    }
+                    if self.anchor_end.1 {
+                        loc.y += rect.size.h - size.h;
+                    }
+                }
+                loc
+            }
             SizingMode::Maximized => parent_area.loc,
             SizingMode::Fullscreen => Point::from((0., 0.)),
         }
@@ -1636,6 +1655,12 @@ impl<W: LayoutElement> DockSpace<W> {
             .map(|leaf| (leaf.id, leaf.origin(parent_area)))
             .collect();
 
+        let old_rects: HashMap<LeafId, Rect> = self
+            .leaves()
+            .into_iter()
+            .map(|leaf| (leaf.id, leaf.rect))
+            .collect();
+
         let rect = self.canvas_rect();
         let gaps = self.options.layout.gaps;
         let scale = self.scale;
@@ -1643,6 +1668,23 @@ impl<W: LayoutElement> DockSpace<W> {
             let camera = self.options.layout.camera;
             let min = Size::from((camera.min_leaf_width, camera.min_leaf_height));
             root.layout(rect, gaps, scale, min);
+        }
+        // Divider drag: hang each tile from the edge of its rect that stays put.
+        let resizing = self.interactive_resize.is_some();
+        for leaf in self.leaves_mut() {
+            leaf.anchor_end = match old_rects.get(&leaf.id) {
+                Some(old) if resizing => {
+                    let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+                    let new = leaf.rect;
+                    let x = near(old.loc.x + old.size.w, new.loc.x + new.size.w)
+                        && !near(old.loc.x, new.loc.x);
+                    let y = near(old.loc.y + old.size.h, new.loc.y + new.size.h)
+                        && !near(old.loc.y, new.loc.y);
+                    // Once set during this drag, it stays (the edge stays put all along).
+                    (x || leaf.anchor_end.0, y || leaf.anchor_end.1)
+                }
+                _ => (false, false),
+            };
         }
         self.update_camera(animate_moves);
 
