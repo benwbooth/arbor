@@ -191,7 +191,10 @@ use crate::window::mapped::MappedId;
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped, WindowRef};
 use crate::zoom::{zoom_element, ScreenZoom};
 
-const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
+// arbor: black, not niri's dark red: shown for a moment on every wake, while the shell draws
+// the lock screen for the output that came back, and the lock screen itself fades in from
+// black (2026-12-01).
+const CLEAR_COLOR_LOCKED: [f32; 4] = [0., 0., 0., 1.];
 
 // We'll try to send frame callbacks at least once a second. We'll make a timer that fires once a
 // second, so with the worst timing the maximum interval between two frame callbacks for a surface
