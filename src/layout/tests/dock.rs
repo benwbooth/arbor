@@ -1844,3 +1844,42 @@ fn docking_brings_docked_windows_forward() {
     check_ops_on_layout(&mut layout, [Op::FocusWindow(3)]);
     assert!(!layout.active_workspace().unwrap().dock_on_top());
 }
+
+#[test]
+fn floating_window_put_next_to_another_docks_both() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: floating_params(1),
+        },
+        Op::AddWindow {
+            params: floating_params(2),
+        },
+    ]);
+    let rect = |layout: &Layout<TestWindow>, id: usize| {
+        let ws = layout.active_workspace().unwrap();
+        ws.floating()
+            .tiles_with_render_positions()
+            .find(|(t, _)| *t.window().id() == id)
+            .map(|(t, p)| Rectangle::new(p, t.tile_size()))
+            .unwrap()
+    };
+    // Move 2 away first so the drag below starts with nothing in common.
+    let r2 = rect(&layout, 2);
+    let grab = (r2.loc.x + r2.size.w / 2., r2.loc.y + 10.);
+    check_ops_on_layout(&mut layout, floating_drag(2, grab, (grab.0 + 400., grab.1 + 150.)));
+    let ws = layout.active_workspace().unwrap();
+    assert!(ws.is_floating(&2), "far away: still floating");
+
+    // Now put 2's left edge just right of 1's right edge (a 6 px gap), holding 2 by its
+    // middle: the pointer is over 2, not over 1's edge.
+    let (r1, r2) = (rect(&layout, 1), rect(&layout, 2));
+    let grab = (r2.loc.x + r2.size.w / 2., r2.loc.y + 10.);
+    let dx = r1.loc.x + r1.size.w + 6. - r2.loc.x;
+    let dy = r1.loc.y - r2.loc.y;
+    check_ops_on_layout(&mut layout, floating_drag(2, grab, (grab.0 + dx, grab.1 + dy)));
+    let ws = layout.active_workspace().unwrap();
+    assert!(!ws.is_floating(&1));
+    assert!(!ws.is_floating(&2));
+    assert_eq!(ws.dock().tree_string(), "H[1,2]");
+}

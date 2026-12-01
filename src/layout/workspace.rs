@@ -45,6 +45,10 @@ use crate::utils::{
 };
 use crate::window::ResolvedWindowRules;
 
+/// arbor: how close (gap or overlap, logical px) a dragged window's edge must come to another
+/// floating window's edge to dock beside it.
+const ADJACENT_SNAP: f64 = 48.;
+
 #[derive(Debug)]
 pub struct Workspace<W: LayoutElement> {
     /// The tiling layout: the dock tree.
@@ -1928,6 +1932,7 @@ impl<W: LayoutElement> Workspace<W> {
         &self,
         pos: Point<f64, Logical>,
         is_floating: bool,
+        dragged: Option<Rectangle<f64, Logical>>,
     ) -> InsertPosition {
         // Docking off: every drop floats.
         if !self.options.layout.docking.enabled {
@@ -1942,7 +1947,10 @@ impl<W: LayoutElement> Workspace<W> {
                 }
             }
             match self.dock.floating_drop_position(pos) {
-                InsertPosition::Floating => match self.floating_edge_target(pos) {
+                InsertPosition::Floating => match self
+                    .floating_edge_target(pos)
+                    .or_else(|| dragged.and_then(|r| self.floating_adjacent_target(r)))
+                {
                     Some((index, side)) => InsertPosition::DockBesideFloating { index, side },
                     None => InsertPosition::Floating,
                 },
@@ -1994,6 +2002,56 @@ impl<W: LayoutElement> Workspace<W> {
             return Some((index, side));
         }
         None
+    }
+
+    /// arbor: the floating window (index in `floating.tiles()`) that the dragged window's rect
+    /// sits against: one of its edges within [`ADJACENT_SNAP`] of the other's opposite edge
+    /// (a small gap or overlap), overlapping along that edge by at least a third of the shorter
+    /// window. "Put it next to it" docks it there, wherever the pointer is.
+    fn floating_adjacent_target(
+        &self,
+        dragged: Rectangle<f64, Logical>,
+    ) -> Option<(usize, DockSide)> {
+        if !self.is_floating_visible() {
+            return None;
+        }
+        let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| f64::min(a1, b1) - f64::max(a0, b0);
+        let (d, r) = (dragged.loc, dragged.loc + dragged.size.to_point());
+        let mut best: Option<(f64, usize, DockSide)> = None;
+        for (index, tile) in self.floating.tiles().enumerate() {
+            let id = tile.window().id();
+            if self.floating.is_minimized(id) || !tile.window().sizing_mode().is_normal() {
+                continue;
+            }
+            let Some((_, pos)) = self
+                .floating
+                .tiles_with_render_positions()
+                .find(|(t, _)| t.window().id() == id)
+            else {
+                continue;
+            };
+            let size = tile.tile_size();
+            let (t0, t1) = (pos, pos + size.to_point());
+            let v = overlap(d.y, r.y, t0.y, t1.y);
+            let h = overlap(d.x, r.x, t0.x, t1.x);
+            let need_v = f64::min(dragged.size.h, size.h) / 3.;
+            let need_h = f64::min(dragged.size.w, size.w) / 3.;
+            let candidates = [
+                (DockSide::Right, (d.x - t1.x).abs(), v >= need_v),
+                (DockSide::Left, (r.x - t0.x).abs(), v >= need_v),
+                (DockSide::Bottom, (d.y - t1.y).abs(), h >= need_h),
+                (DockSide::Top, (r.y - t0.y).abs(), h >= need_h),
+            ];
+            for (side, dist, overlaps) in candidates {
+                if overlaps
+                    && dist <= ADJACENT_SNAP
+                    && best.is_none_or(|(b, _, _)| dist < b)
+                {
+                    best = Some((dist, index, side));
+                }
+            }
+        }
+        best.map(|(_, index, side)| (index, side))
     }
 
     /// arbor: docks the `index`-th floating window (a drop target, see

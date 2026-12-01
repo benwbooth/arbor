@@ -2902,7 +2902,11 @@ impl<W: LayoutElement> Layout<W> {
                     let position = if zone.is_some() {
                         InsertPosition::Floating
                     } else {
-                        ws.drop_position(pos_within_workspace, move_.is_floating)
+                        let dragged = Rectangle::new(
+                            (move_.tile_render_location(zoom) - geo.loc).downscale(zoom),
+                            move_.tile.tile_size(),
+                        );
+                        ws.drop_position(pos_within_workspace, move_.is_floating, Some(dragged))
                     };
 
                     let border_width = move_.tile.effective_border_width().unwrap_or(0.);
@@ -4120,7 +4124,16 @@ impl<W: LayoutElement> Layout<W> {
                                 let position = if zone_rect.is_some() {
                                     InsertPosition::Floating
                                 } else {
-                                    ws.drop_position(pos_within_workspace, move_.is_floating)
+                                    let dragged = Rectangle::new(
+                                        (move_.tile_render_location(zoom) - geo.loc)
+                                            .downscale(zoom),
+                                        move_.tile.tile_size(),
+                                    );
+                                    ws.drop_position(
+                                        pos_within_workspace,
+                                        move_.is_floating,
+                                        Some(dragged),
+                                    )
                                 };
 
                                 (position, Some(geo.loc))

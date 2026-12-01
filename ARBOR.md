@@ -97,6 +97,9 @@ An arbor session sets `XDG_CURRENT_DESKTOP=arbor:KDE`.
     axes match);
   - the edge band of the screen: it docks beside everything (new root
     split);
+  - put it next to a *floating* window: its edge within 48 px (gap or overlap) of that
+    window's opposite edge, overlapping along it by a third of the shorter one, wherever the
+    pointer is: both dock, side by side;
   - the edge band of a *floating* window (when no docked window is under the pointer, or
     the floating windows are on top): both dock, the target beside everything docked
     already and the dropped one on that side of it (insert hint: that half of the target);
