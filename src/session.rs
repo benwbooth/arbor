@@ -10,6 +10,12 @@
 //! reopen its windows itself, as browsers do), and each window that maps is matched by app id,
 //! in saved order, and put back in its place. Windows that don't show up within
 //! `RESTORE_TIMEOUT` are forgotten.
+//!
+//! Apps hidden in the system tray have no window, so they are tracked apart: an app whose
+//! windows are all gone while its process keeps running is saved under `background`, and at the
+//! next login it is launched again in the background (with the app's start-hidden flag, from
+//! its desktop entry's `X-Arbor-Background-Args` or a list of common tray apps), unless an
+//! autostart entry starts it anyway.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -126,6 +132,147 @@ pub struct SavedWindow {
     pub window_id: Option<u64>,
 }
 
+/// An app running without a window (hidden in the system tray).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedBackgroundApp {
+    pub app_id: String,
+    /// How to launch it (as for windows), without the start-hidden flag.
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub desktop_entry: Option<String>,
+    /// Its process when saved, and that process's command line (to tell a reused pid apart).
+    #[serde(default)]
+    pub pid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cmdline: Vec<String>,
+}
+
+/// Apps seen with a window in this compositor (and background apps carried over from the
+/// session it restored), by app id: once their windows are gone, those whose process still
+/// runs are the background apps.
+static SEEN_APPS: std::sync::Mutex<std::collections::BTreeMap<String, SavedBackgroundApp>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn seen_apps() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, SavedBackgroundApp>> {
+    SEEN_APPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Carries a restored session's background apps over, so they are saved again once their
+/// process is found running (they never map a window to be seen by).
+fn seed_background(file: &SessionFile) {
+    let mut seen = seen_apps();
+    for app in &file.background {
+        seen.entry(app.app_id.clone()).or_insert_with(|| app.clone());
+    }
+}
+
+/// Whether `app`'s process is still running; looks it up by its program (argv[0]) when the
+/// saved pid is gone (a relaunch at login), and remembers the pid it finds.
+fn background_alive(app: &mut SavedBackgroundApp) -> bool {
+    if let Some(pid) = app.pid {
+        if pid_alive(pid) && (app.cmdline.is_empty() || proc_cmdline(pid) == app.cmdline) {
+            return true;
+        }
+    }
+    let Some(program) = app.cmdline.first().cloned() else {
+        return false;
+    };
+    let me = std::process::id() as i32;
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in dir.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        if pid == me || !pid_alive(pid) {
+            continue;
+        }
+        let cmdline = proc_cmdline(pid);
+        // The program, and its first argument too (the script, for an interpreter).
+        if cmdline.first() == Some(&program) && cmdline.get(1) == app.cmdline.get(1) {
+            app.pid = Some(pid);
+            app.cmdline = cmdline;
+            return true;
+        }
+    }
+    false
+}
+
+/// Arguments that start a tray app hidden: the desktop entry's `X-Arbor-Background-Args`, or
+/// the flag of a well-known tray app.
+fn background_args(app: &SavedBackgroundApp, data_dirs: &[PathBuf]) -> Vec<String> {
+    let names: Vec<String> = app
+        .desktop_entry
+        .iter()
+        .cloned()
+        .chain([app.app_id.clone(), app.app_id.to_lowercase()])
+        .collect();
+    for dir in data_dirs {
+        for name in &names {
+            let path = dir.join("applications").join(format!("{name}.desktop"));
+            if let Some(args) = desktop_key(&path, "X-Arbor-Background-Args") {
+                return parse_exec(&args);
+            }
+        }
+    }
+    let id = app.app_id.to_lowercase();
+    let flag: &[&str] = match id.as_str() {
+        "steam" => &["-silent"],
+        "brave-browser" | "chromium-browser" | "chromium" | "google-chrome" => {
+            &["--no-startup-window"]
+        }
+        "discord" | "com.discordapp.discord" | "vesktop" | "dev.vencord.vesktop" => {
+            &["--start-minimized"]
+        }
+        "org.telegram.desktop" | "telegramdesktop" => &["-startintray"],
+        "org.keepassxc.keepassxc" | "keepassxc" => &["--minimized"],
+        "com.nextcloud.desktopclient.nextcloud" | "nextcloud" => &["--background"],
+        "signal" | "signal-desktop" | "org.signal.signal" => &["--start-in-tray"],
+        _ => &[],
+    };
+    flag.iter().map(|s| s.to_string()).collect()
+}
+
+/// The value of `key` in a desktop file's `[Desktop Entry]` group.
+fn desktop_key(path: &Path, key: &str) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let mut in_entry = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+        } else if in_entry {
+            if let Some(v) = line.strip_prefix(key).and_then(|r| r.strip_prefix('=')) {
+                return Some(v.trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Whether the user's autostart folder starts this app at login already.
+fn autostarted(app: &SavedBackgroundApp) -> bool {
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|c| c.join("autostart"));
+    let Some(dir) = dir else {
+        return false;
+    };
+    let names: Vec<String> = app
+        .desktop_entry
+        .iter()
+        .cloned()
+        .chain([app.app_id.clone(), app.app_id.to_lowercase()])
+        .collect();
+    names.iter().any(|name| {
+        let path = dir.join(format!("{name}.desktop"));
+        path.is_file() && desktop_key(&path, "Hidden").as_deref() != Some("true")
+    })
+}
+
 /// A dock camera (in-place restarts).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedCamera {
@@ -203,6 +350,9 @@ pub struct SessionFile {
     /// every swap until a zone layout was picked again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zones: Option<arbor_ipc::SetZones>,
+    /// Apps running without a window (hidden in the tray), launched again in the background.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<SavedBackgroundApp>,
 }
 
 impl SessionFile {
@@ -523,6 +673,38 @@ impl State {
         }
 
         let focused = focused.and_then(|f| slots.iter().find(|(w, _)| *w == f).map(|(_, s)| *s));
+
+        // Background apps: seen with a window before, none now, process still running.
+        let mut background = Vec::new();
+        {
+            let mut seen = seen_apps();
+            for w in &windows {
+                if w.command.is_empty() {
+                    continue;
+                }
+                seen.insert(
+                    w.app_id.clone(),
+                    SavedBackgroundApp {
+                        app_id: w.app_id.clone(),
+                        command: w.command.clone(),
+                        desktop_entry: w.desktop_entry.clone(),
+                        pid: w.pid,
+                        cmdline: w.pid.map(proc_cmdline).unwrap_or_default(),
+                    },
+                );
+            }
+            seen.retain(|app_id, app| {
+                if windows.iter().any(|w| &w.app_id == app_id) {
+                    return true;
+                }
+                if excluded.contains(app_id) || !background_alive(app) {
+                    return false;
+                }
+                background.push(app.clone());
+                true
+            });
+        }
+
         SessionFile {
             version: SESSION_VERSION,
             windows,
@@ -531,6 +713,7 @@ impl State {
             portal_sessions: Vec::new(),
             kde_shortcuts: None,
             zones: None,
+            background,
         }
     }
 
@@ -562,7 +745,7 @@ impl State {
             return;
         }
         let file = self.session_collect();
-        if file.windows.is_empty() {
+        if file.windows.is_empty() && file.background.is_empty() {
             return;
         }
         self.session_write(&file);
@@ -602,9 +785,30 @@ impl State {
             .clone();
         let mut file = file;
         file.windows.retain(|w| !excluded.contains(&w.app_id));
-        info!("restoring session: {} windows", file.windows.len());
+        file.background.retain(|a| !excluded.contains(&a.app_id));
+        info!(
+            "restoring session: {} windows, {} background apps",
+            file.windows.len(),
+            file.background.len()
+        );
+        seed_background(&file);
         if launch {
             for command in file.launch_commands() {
+                spawn(gated_launch(command), None);
+            }
+            let data_dirs = crate::layout::icon_tile::data_dirs();
+            for app in &file.background {
+                let mut probe = app.clone();
+                if app.command.is_empty()
+                    || file.windows.iter().any(|w| w.app_id == app.app_id)
+                    || autostarted(app)
+                    || background_alive(&mut probe)
+                {
+                    continue;
+                }
+                let mut command = app.command.clone();
+                command.extend(background_args(app, &data_dirs));
+                info!("relaunching {} in the background: {command:?}", app.app_id);
                 spawn(gated_launch(command), None);
             }
         }
@@ -1011,6 +1215,7 @@ impl State {
                     );
                     // The clipboard copy the previous compositor held for an app that quit.
                     self.restore_handed_over_selections();
+                    seed_background(&file);
                     let portal_sessions = std::mem::take(&mut file.portal_sessions);
                     // Windows get their ids back as they map: new ones come after those.
                     if let Some(max) = file.windows.iter().filter_map(|w| w.window_id).max() {
@@ -1192,6 +1397,7 @@ mod tests {
             portal_sessions: vec![],
             kde_shortcuts: None,
             zones: None,
+            background: vec![],
         };
         assert_eq!(file.launch_commands(), [vec!["a"], vec!["b"]]);
 
