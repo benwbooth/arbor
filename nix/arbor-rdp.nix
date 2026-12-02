@@ -23,6 +23,7 @@
   libva,
   libxkbcommon,
   aws-lc,
+  zstd,
   mesa,
   pipewire,
   pam,
@@ -59,8 +60,10 @@ rustPlatform.buildRustPackage rec {
     libva
     libxkbcommon
     mesa
-    # NixOS 26.11's cargo hook sets AWS_LC_SYS_USE_SYSTEM=1.
+    # NixOS 26.11's cargo hook sets AWS_LC_SYS_USE_SYSTEM=1 and
+    # ZSTD_SYS_USE_PKG_CONFIG=1.
     aws-lc
+    zstd
     pipewire
     pam
     wayland

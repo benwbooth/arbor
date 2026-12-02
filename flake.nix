@@ -27,6 +27,10 @@
           dbus,
           libGL,
           libdisplay-info,
+          # NixOS 26.11's libdisplay-info is 0.4, which the libdisplay-info
+          # crate (0.3) rejects; 26.11 keeps 0.3 as libdisplay-info_0_3.
+          libdisplay-info_0_3 ? null,
+          sqlite,
           libinput,
           seatd,
           libxkbcommon,
@@ -96,7 +100,9 @@
               cairo
               dbus
               libGL
-              libdisplay-info
+              (if libdisplay-info_0_3 != null then libdisplay-info_0_3 else libdisplay-info)
+              # 26.11's cargo hook sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1 (rusqlite's bundled copy is skipped).
+              sqlite
               libinput
               seatd
               libxkbcommon
