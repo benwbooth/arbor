@@ -460,7 +460,18 @@ impl<W: LayoutElement> FloatingSpace<W> {
     }
 
     pub fn add_tile(&mut self, tile: Tile<W>, activate: bool) {
-        self.add_tile_at(0, tile, activate);
+        // arbor: a window that doesn't get focus opens just below the focused one, not on top
+        // of it (like macOS): an app restarted in the background came up over the window being
+        // typed in, even without the focus.
+        let idx = if activate {
+            0
+        } else {
+            self.active_window_id
+                .as_ref()
+                .and_then(|id| self.idx_of(id))
+                .map_or(0, |i| i + 1)
+        };
+        self.add_tile_at(idx, tile, activate);
     }
 
     fn add_tile_at(&mut self, mut idx: usize, mut tile: Tile<W>, activate: bool) {
