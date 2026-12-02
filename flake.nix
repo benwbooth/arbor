@@ -172,6 +172,11 @@
                 while IFS= read -r -d "" f; do
                   cp -p "$f" "$f.own" 2>/dev/null && mv -f "$f.own" "$f" || rm -f "$f.own"
                 done
+              # A build script that copies a read-only file out of the store
+              # (libsqlite3-sys's bindgen.rs) leaves a read-only copy, and its next
+              # run can't copy over it: make such files writable first.
+              find "$workDir"/target -path '*/build/*/out/*' -type f -user "$(id -u)" ! -perm -u+w \
+                -exec chmod a+rwX {} + 2>/dev/null || true
               # (No LTO and incremental: a change rebuilds in seconds, not
               # the whole crate and its link-time optimisation in minutes.)
               CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_INCREMENTAL=true \
