@@ -22,6 +22,7 @@
   libgbm,
   libva,
   libxkbcommon,
+  aws-lc,
   mesa,
   pipewire,
   pam,
@@ -58,6 +59,8 @@ rustPlatform.buildRustPackage rec {
     libva
     libxkbcommon
     mesa
+    # NixOS 26.11's cargo hook sets AWS_LC_SYS_USE_SYSTEM=1.
+    aws-lc
     pipewire
     pam
     wayland
