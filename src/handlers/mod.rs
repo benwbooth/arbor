@@ -790,7 +790,7 @@ impl GammaControlHandler for State {
 }
 delegate_gamma_control!(State);
 
-struct UrgentOnlyMarker;
+pub(crate) struct UrgentOnlyMarker;
 
 impl XdgActivationHandler for State {
     fn activation_state(&mut self) -> &mut XdgActivationState {

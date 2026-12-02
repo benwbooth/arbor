@@ -171,8 +171,14 @@ impl CompositorHandler for State {
                     let activate = activate.unwrap_or_else(|| {
                         // Check the token timestamp again in case the window took a while between
                         // requesting activation and mapping.
+                        // arbor: an urgent-only token (made by an app nobody was using) doesn't
+                        // count: it used to focus a window that wasn't mapped yet.
                         let token = activation_token_data.filter(|token| {
                             token.timestamp.elapsed() < XDG_ACTIVATION_TOKEN_TIMEOUT
+                                && token
+                                    .user_data
+                                    .get::<crate::handlers::UrgentOnlyMarker>()
+                                    .is_none()
                         });
                         if token.is_some() {
                             ActivateWindow::Yes
@@ -181,7 +187,29 @@ impl CompositorHandler for State {
                             if config.debug.strict_new_window_focus_policy {
                                 ActivateWindow::No
                             } else {
-                                ActivateWindow::Smart
+                                // arbor: focus-stealing prevention for new windows (like
+                                // macOS). Without a token from what you're using (the dock,
+                                // the launcher, a notification you clicked), a window of
+                                // another app than the focused one opens without focus: apps
+                                // that devloop restarted after a rebuild came up in front of
+                                // whatever you were typing in (2026-12-02). Your own app
+                                // opening another window still gets focus.
+                                let new_client = surface.client().map(|c| c.id());
+                                let other_app_in_use = self
+                                    .arbor
+                                    .layout
+                                    .focus_with_output()
+                                    .and_then(|(focused, _)| {
+                                        focused.window.toplevel().and_then(|t| t.wl_surface().client())
+                                    })
+                                    .is_some_and(|c| Some(c.id()) != new_client);
+                                if other_app_in_use {
+                                    let app_id = crate::utils::with_toplevel_role(toplevel, |role| role.app_id.clone());
+                                    tracing::info!("new window {app_id:?} opens without focus: no activation token and another app is in use");
+                                    ActivateWindow::No
+                                } else {
+                                    ActivateWindow::Smart
+                                }
                             }
                         }
                     });
