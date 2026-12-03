@@ -1215,7 +1215,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating.has_window(window) {
             if is_fullscreen {
                 restore_to_floating = true;
-                self.toggle_window_floating(Some(window));
+                self.toggle_window_floating_inner(Some(window), true);
             } else {
                 // Floating windows are never fullscreen, so this is an unfullscreen request for an
                 // already unfullscreen window.
@@ -1341,6 +1341,13 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn toggle_window_floating(&mut self, id: Option<&W::Id>) {
+        self.toggle_window_floating_inner(id, false);
+    }
+
+    /// `for_fullscreen`: a floating window going fullscreen moves into the dock (which hosts
+    /// fullscreen windows) even with docking off; skipped there, `set_fullscreen()` then found
+    /// no docked tile and arbor panicked on any fullscreen request.
+    fn toggle_window_floating_inner(&mut self, id: Option<&W::Id>, for_fullscreen: bool) {
         let active_id = self.active_window().map(|win| win.id().clone());
         let target_is_active = id.is_none_or(|id| Some(id) == active_id.as_ref());
         let Some(id) = id.cloned().or(active_id) else {
@@ -1354,7 +1361,7 @@ impl<W: LayoutElement> Workspace<W> {
 
         if self.floating.has_window(&id) {
             // Docking off: nothing docks (floating a docked window still works).
-            if !self.options.layout.docking.enabled {
+            if !self.options.layout.docking.enabled && !for_fullscreen {
                 return;
             }
             let removed = self.floating.remove_tile(&id);
