@@ -160,6 +160,9 @@ impl CompositorHandler for State {
                         self.arbor.dock_next_window = None;
                     }
 
+                    // arbor: set when focus-stealing prevention opens the window in the
+                    // background; it's then marked urgent so the dock shows it.
+                    let mut opened_in_background = false;
                     // Figure out if we should activate the window.
                     let activate = rules.open_focused.map(|focus| {
                         if focus {
@@ -195,17 +198,27 @@ impl CompositorHandler for State {
                                 // whatever you were typing in (2026-12-02). Your own app
                                 // opening another window still gets focus.
                                 let new_client = surface.client().map(|c| c.id());
-                                let other_app_in_use = self
-                                    .arbor
-                                    .layout
-                                    .focus_with_output()
-                                    .and_then(|(focused, _)| {
-                                        focused.window.toplevel().and_then(|t| t.wl_surface().client())
-                                    })
+                                let focused = self.arbor.layout.focus_with_output().map(|(f, _)| f);
+                                let other_app_in_use = focused
+                                    .and_then(|f| f.window.toplevel().and_then(|t| t.wl_surface().client()))
                                     .is_some_and(|c| Some(c.id()) != new_client);
-                                if other_app_in_use {
+                                // A process the app in use started (DOSBox run from Turbine, an
+                                // app run from a terminal) is that app opening a window: you
+                                // asked for it, so it comes to the front.
+                                let started_by_app_in_use = other_app_in_use
+                                    && match (
+                                        crate::utils::get_credentials_for_surface(surface).map(|c| c.pid),
+                                        focused.and_then(|f| f.credentials()).map(|c| c.pid),
+                                    ) {
+                                        (Some(new_pid), Some(focused_pid)) => {
+                                            crate::utils::pid_descends_from(new_pid, focused_pid)
+                                        }
+                                        _ => false,
+                                    };
+                                if other_app_in_use && !started_by_app_in_use {
                                     let app_id = crate::utils::with_toplevel_role(toplevel, |role| role.app_id.clone());
                                     tracing::info!("new window {app_id:?} opens without focus: no activation token and another app is in use");
+                                    opened_in_background = true;
                                     ActivateWindow::No
                                 } else {
                                     ActivateWindow::Smart
@@ -309,6 +322,12 @@ impl CompositorHandler for State {
 
                     self.session_restore_place(&window);
                     self.arbor.layout.own_space_on_map(&window);
+
+                    if opened_in_background {
+                        if let Some((mapped, _)) = self.arbor.layout.find_window_and_output_mut(surface) {
+                            mapped.set_urgent(true);
+                        }
+                    }
 
                     if let Some(output) = output {
                         self.arbor.layout.start_open_animation_for_window(&window);
