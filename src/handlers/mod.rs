@@ -844,6 +844,24 @@ impl XdgActivationHandler for State {
             creator.is_some() && focus.and_then(|s| s.client()).map(|c| c.id()) == creator
         };
         if holds(keyboard.current_focus()) || holds(pointer.current_focus()) {
+            // arbor: holding the focus with one window doesn't let an app raise another of its
+            // windows by itself. A token made for a window other than the one in use only marks
+            // it urgent: Latch's login checker drove a second Brave window that raised itself
+            // every few seconds over the Brave window being used (2026-12-03). A token made on
+            // the window in use (a link opening in another window) still raises.
+            let in_use = keyboard.current_focus().or_else(|| pointer.current_focus());
+            if let (Some(token_surface), Some(in_use)) = (data.surface.as_ref(), in_use) {
+                let token_root = self.arbor.find_root_shell_surface(token_surface);
+                let in_use_root = self.arbor.find_root_shell_surface(&in_use);
+                let both_windows = self.arbor.layout.find_window_and_output(&token_root).is_some()
+                    && self.arbor.layout.find_window_and_output(&in_use_root).is_some();
+                if both_windows && token_root != in_use_root {
+                    tracing::info!(
+                        "xdg-activation: token made for a window other than the one in use: urgent only"
+                    );
+                    data.user_data.insert_if_missing(|| UrgentOnlyMarker);
+                }
+            }
             return true;
         }
         data.user_data.insert_if_missing(|| UrgentOnlyMarker);
