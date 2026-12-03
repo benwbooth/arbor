@@ -219,6 +219,10 @@ impl CompositorHandler for State {
                                     ) {
                                         (Some(new_pid), Some(focused_pid)) => {
                                             crate::utils::pid_descends_from(new_pid, focused_pid)
+                                                || crate::utils::with_toplevel_role(toplevel, |role| role.app_id.clone())
+                                                    .is_some_and(|app_id| {
+                                                        crate::utils::x11_window_started_by(new_pid, &app_id, focused_pid)
+                                                    })
                                         }
                                         _ => false,
                                     };

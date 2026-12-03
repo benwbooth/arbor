@@ -502,6 +502,36 @@ pub fn pid_descends_from(pid: i32, ancestor: i32) -> bool {
     false
 }
 
+/// arbor: for an X11 window (its Wayland client is xwayland-satellite, so the pid is the
+/// satellite's): whether a process started by `ancestor` runs the program the window is named
+/// after (X11 apps' app id is their WM_CLASS, normally the program's name).
+pub fn x11_window_started_by(satellite_pid: i32, app_id: &str, ancestor: i32) -> bool {
+    let is_satellite = std::fs::read_link(format!("/proc/{satellite_pid}/exe"))
+        .is_ok_and(|p| p.to_string_lossy().contains("xwayland-satellite"));
+    if !is_satellite {
+        return false;
+    }
+    let norm = |s: &str| {
+        let s = s.trim_start_matches('.').to_lowercase();
+        s.strip_suffix("-wrapped").map(str::to_owned).unwrap_or(s)
+    };
+    let want = norm(app_id);
+    if want.is_empty() {
+        return false;
+    }
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|&pid| pid != ancestor)
+        .any(|pid| {
+            let name = std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            name.is_some_and(|n| norm(&n) == want) && pid_descends_from(pid, ancestor)
+        })
+}
+
 pub fn get_credentials_for_surface(surface: &WlSurface) -> Option<Credentials> {
     let handle = surface.handle().upgrade()?;
     let dh = DisplayHandle::from(handle);
