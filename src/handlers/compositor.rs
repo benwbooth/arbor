@@ -163,6 +163,13 @@ impl CompositorHandler for State {
                     // arbor: set when focus-stealing prevention opens the window in the
                     // background; it's then marked urgent so the dock shows it.
                     let mut opened_in_background = false;
+                    // arbor: a window the supervisor's proxy is putting back after arbor
+                    // restarted in place isn't new: no urgency, no "opened behind" notice (every
+                    // app was marked urgent after each swap).
+                    let restored = surface
+                        .client()
+                        .and_then(|c| c.get_data::<crate::arbor::ClientState>().and_then(|d| d.restored_at))
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60));
                     // Figure out if we should activate the window.
                     let activate = rules.open_focused.map(|focus| {
                         if focus {
@@ -218,7 +225,7 @@ impl CompositorHandler for State {
                                 if other_app_in_use && !started_by_app_in_use {
                                     let app_id = crate::utils::with_toplevel_role(toplevel, |role| role.app_id.clone());
                                     tracing::info!("new window {app_id:?} opens without focus: no activation token and another app is in use");
-                                    opened_in_background = true;
+                                    opened_in_background = !restored;
                                     ActivateWindow::No
                                 } else {
                                     ActivateWindow::Smart
@@ -260,7 +267,7 @@ impl CompositorHandler for State {
                     // restore: nothing to tell the shell about (checked before the restore
                     // claims the window).
                     let quiet_if_behind =
-                        rules.open_focused == Some(false) || self.arbor.session_restore.is_some();
+                        rules.open_focused == Some(false) || self.arbor.session_restore.is_some() || restored;
 
                     let parent = toplevel
                         .parent()
