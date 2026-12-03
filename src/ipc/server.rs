@@ -865,6 +865,14 @@ impl State {
         });
     }
 
+    /// arbor: tells the event stream a new window opened without focus (see
+    /// `Event::WindowOpenedBehind`).
+    pub fn ipc_window_opened_behind(&mut self, id: u64) {
+        if let Some(server) = &self.arbor.ipc_server {
+            server.send_event(Event::WindowOpenedBehind { id });
+        }
+    }
+
     /// arbor: tells the event stream when a zone-snapping drag starts, changes zone or ends.
     fn ipc_refresh_zone_drag(&mut self) {
         let Some(server) = &self.arbor.ipc_server else {

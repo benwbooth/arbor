@@ -567,6 +567,9 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
                             "Modifiers changed: ctrl {ctrl}, shift {shift}, alt {alt}, super {super_}"
                         );
                     }
+                    Event::WindowOpenedBehind { id } => {
+                        println!("Window opened behind: {id}");
+                    }
                     Event::DockingChanged { state } => {
                         println!("Docking changed: {state:?}");
                     }

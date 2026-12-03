@@ -2330,6 +2330,15 @@ pub enum Event {
         #[serde(rename = "super")]
         super_: bool,
     },
+    /// arbor: a new window opened without focus, behind the one in use (focus-stealing
+    /// prevention, or a fullscreen window in front), so a shell can say so. Not for windows a
+    /// window rule opens unfocused on purpose, nor for those a session restore brings back.
+    /// Sent after the window's [`Event::WindowOpenedOrChanged`] may still be pending: look the
+    /// window up when it arrives.
+    WindowOpenedBehind {
+        /// Id of the new window.
+        id: u64,
+    },
     /// arbor: the docking state of the focused workspace changed (see [`Request::Docking`]).
     DockingChanged {
         /// The new state.

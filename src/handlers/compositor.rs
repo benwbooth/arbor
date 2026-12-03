@@ -243,6 +243,12 @@ impl CompositorHandler for State {
                         activate
                     };
 
+                    // Opened behind on purpose (a window rule), or brought back by a session
+                    // restore: nothing to tell the shell about (checked before the restore
+                    // claims the window).
+                    let quiet_if_behind =
+                        rules.open_focused == Some(false) || self.arbor.session_restore.is_some();
+
                     let parent = toplevel
                         .parent()
                         .and_then(|parent| self.arbor.layout.find_window_and_output(&parent))
@@ -312,6 +318,12 @@ impl CompositorHandler for State {
                             // We activated the newly opened window.
                             self.maybe_warp_cursor_to_focus();
                             self.arbor.layer_shell_on_demand_focus = None;
+                        } else if !quiet_if_behind {
+                            // arbor: it opened behind the window in use: the shell can say so.
+                            if let Some((mapped, _)) = self.arbor.layout.find_window_and_output(surface) {
+                                let id = mapped.id().get();
+                                self.ipc_window_opened_behind(id);
+                            }
                         }
 
                         self.arbor.queue_redraw(&output);
