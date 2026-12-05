@@ -1,12 +1,10 @@
 #[macro_use]
 extern crate tracing;
 
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::{env, mem};
 
@@ -376,42 +374,49 @@ fn import_environment() {
     ]
     .join(" ");
 
-    let mut init_system_import = String::new();
-    if cfg!(feature = "systemd") {
-        write!(
-            init_system_import,
-            "systemctl --user import-environment {variables};"
-        )
-        .unwrap();
-    }
-
-    let rv = Command::new("/bin/sh")
-        .args([
-            "-c",
-            &format!(
-                "{init_system_import}\
-                 hash dbus-update-activation-environment 2>/dev/null && \
-                 dbus-update-activation-environment {variables}"
-            ),
-        ])
-        .spawn();
-    // Wait for the import process to complete, otherwise services will start too fast without
-    // environment variables available.
-    match rv {
-        Ok(mut child) => match child.wait() {
-            Ok(status) => {
-                if !status.success() {
-                    warn!("import environment shell exited with {status}");
-                }
-            }
+    // Over D-Bus, in process: systemd's user manager (SetEnvironment, what
+    // `systemctl --user import-environment` does) and the bus's activation
+    // environment (`dbus-update-activation-environment`). Unset names are
+    // skipped, as there. Waited for: services must not start without them.
+    let vars: Vec<(String, String)> = variables
+        .split(' ')
+        .filter_map(|n| env::var(n).ok().map(|v| (n.to_owned(), v)))
+        .collect();
+    #[cfg(feature = "dbus")]
+    {
+        let conn = match zbus::blocking::Connection::session() {
+            Ok(c) => c,
             Err(err) => {
-                warn!("error waiting for import environment shell: {err:?}");
+                warn!("error connecting to the session bus to import the environment: {err:?}");
+                return;
             }
-        },
-        Err(err) => {
-            warn!("error spawning shell to import environment: {err:?}");
+        };
+        if cfg!(feature = "systemd") {
+            let assigns: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            if let Err(err) = conn.call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "SetEnvironment",
+                &(assigns,),
+            ) {
+                warn!("error importing the environment into systemd: {err:?}");
+            }
+        }
+        let map: std::collections::HashMap<&str, &str> =
+            vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if let Err(err) = conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "UpdateActivationEnvironment",
+            &(map,),
+        ) {
+            warn!("error updating the D-Bus activation environment: {err:?}");
         }
     }
+    #[cfg(not(feature = "dbus"))]
+    let _ = vars;
 }
 
 fn env_config_path() -> Option<PathBuf> {

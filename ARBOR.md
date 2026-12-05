@@ -648,7 +648,7 @@ also implements:
 
 - **Wallpaper** (`SetWallpaperURI`): arbor draws no wallpaper, so it runs a
   command with the image path appended. The image is first copied (or, for
-  http(s), downloaded with `curl`) to `$XDG_CACHE_HOME/arbor/wallpaper/`
+  http(s), downloaded in process) to `$XDG_CACHE_HOME/arbor/wallpaper/`
   under a new name, so it outlives the app's document-portal grant and path
   watchers notice. `set-on` picks the command(s); `show-preview` is ignored
   (no dialog). Response 2 when no command is configured or it fails.

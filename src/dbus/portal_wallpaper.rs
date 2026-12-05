@@ -100,13 +100,13 @@ fn fetch(uri: &str) -> anyhow::Result<PathBuf> {
     if let Some(path) = file_uri_path(uri).or_else(|| uri.starts_with('/').then(|| uri.into())) {
         std::fs::copy(&path, &dest)?;
     } else if uri.starts_with("http://") || uri.starts_with("https://") {
-        let status = Command::new("curl")
-            .args(["-fsSL", "--max-time", "60", "-o"])
-            .arg(&dest)
-            .arg(uri)
-            .stdin(Stdio::null())
-            .status()?;
-        anyhow::ensure!(status.success(), "curl failed: {status}");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(60)))
+            .build()
+            .into();
+        let mut resp = agent.get(uri).call()?;
+        let bytes = resp.body_mut().with_config().limit(256 << 20).read_to_vec()?;
+        std::fs::write(&dest, bytes)?;
     } else {
         anyhow::bail!("unsupported URI");
     }
