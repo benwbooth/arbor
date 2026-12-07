@@ -12,7 +12,13 @@
 //! process ends), so a long stretch of work (a big relayout, a stuck loop) costs realtime, not
 //! the session.
 //!
-//! Off with ARBOR_NO_REALTIME=1, and never on the headless backend (test rigs).
+//! OFF BY DEFAULT since 2026-12-07: opt in with ARBOR_REALTIME=1 (never on the headless backend).
+//! The safety net doesn't hold when the stretch is inside the kernel: the soft and hard limits
+//! are only checked on the way back to user space, so a long ioctl (amdgpu re-training the
+//! DisplayPort link when the monitor wakes, a slow atomic commit) comes back past both at once
+//! and the kernel SIGKILLs arbor before the SIGXCPU handler runs. Four kills on Dec 7, the last
+//! two in a row on monitor wake, black screen, reboot. rtkit caps the hard limit at 200 ms, so
+//! it can't simply be raised.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
@@ -43,7 +49,7 @@ pub fn demoted() -> bool {
 /// Asks rtkit to make the calling thread (call it on the main thread) realtime. The D-Bus call
 /// runs on its own thread; failures are logged and leave normal scheduling.
 pub fn make_main_thread_realtime() {
-    if std::env::var_os("ARBOR_NO_REALTIME").is_some_and(|v| v != "0")
+    if !std::env::var_os("ARBOR_REALTIME").is_some_and(|v| v != "0")
         || std::env::var("ARBOR_BACKEND").is_ok_and(|b| b == "headless")
     {
         return;
