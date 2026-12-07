@@ -337,6 +337,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.restart_start(start_kind);
     }
 
+    // arbor: realtime scheduling for this (the main) thread, via rtkit (utils/realtime.rs).
+    if cli.session {
+        arbor::utils::realtime::make_main_thread_realtime();
+    }
+
     // Run the compositor.
     event_loop
         .run(None, &mut state, |state| state.refresh_and_flush_clients())

@@ -37,6 +37,7 @@ use crate::arbor::ClientState;
 use crate::handlers::KdeDecorationsModeState;
 
 pub mod id;
+pub mod realtime;
 pub mod region;
 pub mod scale;
 pub mod signals;
