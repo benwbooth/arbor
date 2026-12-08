@@ -23,6 +23,10 @@ pub struct Ids {
     pub temps: HashMap<u32, &'static Interface>,
     gc2s: HashMap<u32, u32>,
     gs2c: HashMap<u32, u32>,
+    /// Client names of globals already removed from `gc2s`/`gs2c`, kept so every `wl_registry`
+    /// the client created (e.g. QtWayland + EGL) still receives `global_remove` instead of
+    /// having all but the first swallowed.
+    removed_gs2c: HashMap<u32, u32>,
     /// Client-view ids for compositor-made objects that would clash with ones the app still
     /// has are appended here (libwayland only takes a new id at the end of its table or in a
     /// slot it has seen).
@@ -168,6 +172,7 @@ impl Ids {
             }
             ("wl_registry", "global") => {
                 if let Some(A::Uint(name)) = msg.args.first_mut() {
+                    self.removed_gs2c.remove(name);
                     let c = match self.gs2c.get(name) {
                         Some(c) => *c,
                         None => {
@@ -187,12 +192,14 @@ impl Ids {
             }
             ("wl_registry", "global_remove") => {
                 if let Some(A::Uint(name)) = msg.args.first_mut() {
-                    match self.gs2c.remove(name) {
-                        Some(c) => {
-                            self.gc2s.remove(&c);
-                            *name = c;
-                        }
-                        None => return Fate::Swallow,
+                    if let Some(c) = self.gs2c.remove(name) {
+                        self.gc2s.remove(&c);
+                        self.removed_gs2c.insert(*name, c);
+                        *name = c;
+                    } else if let Some(&c) = self.removed_gs2c.get(name) {
+                        *name = c;
+                    } else {
+                        return Fate::Swallow;
                     }
                 }
                 return Fate::Keep;
@@ -219,5 +226,53 @@ impl Ids {
             }
         }
         Fate::Keep
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wl_proxy::interfaces;
+
+    #[test]
+    fn global_remove_reaches_every_registry() {
+        let mut ids = Ids::default();
+        ids.reset();
+        ids.pair(2, 2);
+        ids.pair(3, 3);
+        ids.pair_global(10, 42);
+
+        let reg = interfaces::by_name("wl_registry").unwrap();
+        let remove = &reg.events[1];
+        assert_eq!(remove.name, "global_remove");
+
+        // First wl_registry receives global_remove(42) -> translated to 10.
+        let mut m1 = Msg {
+            object: 2,
+            opcode: 1,
+            args: vec![A::Uint(42)],
+        };
+        assert!(matches!(ids.event(&mut m1, reg, remove, |_| false, 0), Fate::Keep));
+        assert!(matches!(m1.args.as_slice(), [A::Uint(10)]));
+
+        // Second wl_registry also receives global_remove(42) -> translated to 10, not swallowed.
+        let mut m2 = Msg {
+            object: 3,
+            opcode: 1,
+            args: vec![A::Uint(42)],
+        };
+        assert!(matches!(ids.event(&mut m2, reg, remove, |_| false, 0), Fate::Keep));
+        assert!(matches!(m2.args.as_slice(), [A::Uint(10)]));
+
+        // Unknown/hidden global is still swallowed.
+        let mut m3 = Msg {
+            object: 2,
+            opcode: 1,
+            args: vec![A::Uint(99)],
+        };
+        assert!(matches!(ids.event(&mut m3, reg, remove, |_| false, 0), Fate::Swallow));
+
+        // Client can no longer bind the removed global.
+        assert_eq!(ids.global_c2s(10), None);
     }
 }

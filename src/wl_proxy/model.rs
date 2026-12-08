@@ -691,12 +691,13 @@ impl Model {
                         self.hidden.insert(*name);
                         return false;
                     }
+                    self.hidden.remove(name);
                     self.globals.insert(*name, (i, *v));
                 }
             }
             ("wl_registry", "global_remove") => {
                 if let Some(A::Uint(name)) = msg.args.first() {
-                    if self.hidden.remove(name) {
+                    if self.hidden.contains(name) {
                         return false;
                     }
                     self.globals.remove(name);
