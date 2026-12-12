@@ -492,9 +492,19 @@ pub fn pid_descends_from(pid: i32, ancestor: i32) -> bool {
             return false;
         };
         // "pid (comm) state ppid ...": comm may hold spaces and parentheses.
-        let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
+        let Some((head, rest)) = stat.rfind(')').map(|i| (&stat[..i], &stat[i + 1..])) else {
             return false;
         };
+        // Background agent / LSP subprocesses (e.g. Antigravity's language_server
+        // running workflows or tests) aren't the user launching a window from the
+        // focused app: don't let them steal focus.
+        if cur != pid {
+            if let Some(comm) = head.find('(').map(|i| &head[i + 1..]) {
+                if comm == "language_server" {
+                    return false;
+                }
+            }
+        }
         let Some(ppid) = rest.split_whitespace().nth(1).and_then(|p| p.parse::<i32>().ok()) else {
             return false;
         };

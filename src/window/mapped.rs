@@ -470,9 +470,11 @@ impl Mapped {
     pub fn freeze(&self, renderer: &mut GlesRenderer, scale: Scale<f64>, duration: Duration) -> bool {
         let until = std::time::Instant::now() + duration;
         if let Some(f) = self.frozen.borrow_mut().as_mut() {
-            // Already frozen: keep the picture from before, extend the time.
-            f.until = until;
-            return true;
+            if std::time::Instant::now() < f.until {
+                // Already frozen: keep the picture from before, extend the time.
+                f.until = until;
+                return true;
+            }
         }
         let snapshot = self.render_snapshot(renderer);
         let ctx = RenderCtx {
