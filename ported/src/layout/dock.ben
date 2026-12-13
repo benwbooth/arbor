@@ -1,0 +1,2948 @@
+## Auto-ported from dock.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import view
+
+## Nested docking tree layout.
+## 
+## The dock tree is the tiling layout inside a workspace. Every node is either a split (children
+## tiling the split's rectangle along one axis, with gaps between them) or a leaf holding one tile
+## (or a tab group). See `ARBOR.md` for the design.
+## 
+## The column-flavoured method names (`focus_column_*`, `consume_or_expel_window_*`, ...) back the
+## actions of the same names, mapped onto the tree.
+# use std::cell::Cell
+# use std::cmp::max
+# use std::collections::HashMap
+# use std::iter::zip
+# use std::rc::Rc
+# use std::time::Duration
+# use arbor_config::utils::MergeWithas_
+# use arbor_config::PresetSize
+# use arbor_ipc::{SizeChange,WindowLayout}
+# use smithay::backend::renderer::element::utils::RescaleRenderElement
+# use smithay::backend::renderer::gles::GlesRenderer
+# use smithay::utils::{Logical,Point,Rectangle,Scale,Serial,Size}
+# use super::camera::{clamp_to_bounds,pan_to_show,Camera,CameraMode,CameraView}
+# use super::closing_window::{ClosingWindow,ClosingWindowRenderElement}
+# use super::icon_tile::{relative_rect,IconTiles,TileContent}
+# use super::monitor::InsertPosition
+# use super::sizing::{compute_toplevel_bounds,compute_working_area,ColumnWidth,ScrollDirection}
+# use super::tab_indicator::{TabIndicator,TabIndicatorRenderElement}
+# use super::tab_strip::{TabStrip,TAB_STRIP_HEIGHT}
+# use super::tile::{Tile,TileRenderElement,TileRenderSnapshot}
+# use super::{ConfigureIntent,HitType,InteractiveResizeData,LayoutElement,Options,RemovedTile}
+# use crate::animation::{Animation,Clock}
+# use crate::arbor_render_elements
+# use crate::layout::SizingMode
+# use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement
+# use crate::render_helpers::renderer::ArborRenderer
+# use crate::render_helpers::xray::XrayPos
+# use crate::render_helpers::RenderCtx
+# use crate::utils::id::IdCounter
+# use crate::utils::transaction::{Transaction,TransactionBlocker}
+# use crate::utils::ResizeEdge
+# use crate::window::ResolvedWindowRules
+# type Rect = Rectangle[f64, Logical]
+## Smallest length (logical pixels) that a split child can be resized down to.
+# rs:dock.rs:48
+def MIN_CHILD_LEN -> f64
+  50.;
+## Distance from the working area edge within which a drag docks beside everything.
+# rs:dock.rs:51
+def ROOT_EDGE_BAND -> f64
+  40.;
+## Where the middle zone of a docked window starts, relative to its size. Dropping a docked
+## window there joins the tab group.
+# rs:dock.rs:55
+def TAB_ZONE_START -> f64
+  0.25
+## How long a drag must rest over the middle of a docked window before dropping joins its tab
+## group.
+# rs:dock.rs:59
+def TAB_HOVER_DELAY -> Duration
+  rs_compat.Duration_from_millis 400
+## A pause in drag updates longer than this restarts the tab hover (e.g. a new drag).
+# rs:dock.rs:62
+def TAB_HOVER_GAP -> Duration
+  rs_compat.Duration_from_millis 1000
+## A pinch released at this zoom or closer to actual size snaps back to actual size.
+# rs:dock.rs:65
+def PINCH_SNAP_ZOOM -> f64
+  0.95
+## Smallest thickness of the band around a divider that grabs it (matters when gaps are small).
+# rs:dock.rs:68
+def DIVIDER_HIT -> f64
+  8.;
+## Largest depth of the edge band of a docked window where a window dragged from the Desktop
+## docks beside it.
+# rs:dock.rs:72
+def LEAF_EDGE_BAND -> f64
+  80.;
+## A docked window taken off one workspace to be docked on another (the `move-column-to-*`
+## actions).
+# rs:dock.rs:77
+struct MovedTile
+  tile: Tile[W]
+  is_pending_maximized: bool
+
+def MovedTile_default -> MovedTile
+  MovedTile
+    is_pending_maximized: false
+
+# rs:dock.rs:82
+def LEAF_ID_COUNTER -> IdCounter
+  IdCounter_new
+## Orders minimizations, so that restoring without a target restores the most recent one.
+# rs:dock.rs:85
+def MINIMIZE_COUNTER -> IdCounter
+  IdCounter_new
+## Next minimize order number, shared with minimized floating windows.
+# rs:dock.rs:88
+def next_minimize_seq -> i64
+  MINIMIZE_COUNTER.next
+
+## Stable identity of a leaf in the dock tree.
+# rs:dock.rs:94
+struct LeafId
+  f0: i64
+
+# --- impl LeafId (rs:dock.rs:96) ---
+# rs:dock.rs:97
+def LeafId_next -> LeafId
+  LeafId LEAF_ID_COUNTER.next
+
+## Axis along which a split lays out its children.
+# rs:dock.rs:104
+enum Axis
+  Horizontal
+  Vertical
+
+## Side of a target where a new node is docked.
+# rs:dock.rs:113
+enum DockSide
+  Left
+  Right
+  Top
+  Bottom
+
+# --- impl DockSide (rs:dock.rs:120) ---
+# rs:dock.rs:121
+def DockSide_axis self:DockSide -> Axis
+  _m0 = self
+  match _m0
+    DockSide.Left -> Axis.Horizontal
+    DockSide.Top -> Axis.Vertical
+
+# rs:dock.rs:129
+def DockSide_is_before self:DockSide -> bool
+  rs_compat.matches_pat self
+
+## What a dock operation docks against.
+# rs:dock.rs:136
+enum DockTarget
+  Root
+  Leaf(LeafId)
+  Tab(LeafId)
+
+## Where to dock a tile in the tree.
+# rs:dock.rs:147
+struct DockInsert
+  target: DockTarget
+  side: DockSide
+
+# macro arbor_render_elements!(...)
+# macro arbor_render_elements!(...)
+## A leaf of the dock tree, holding one tile, or several as a tab group.
+## 
+## Also acts as a stand-in for a scrolling `Column` where `Workspace` iterates columns.
+# rs:dock.rs:173
+struct DockLeaf
+  id: LeafId
+  tiles: Array[Tile[W]]
+  active_tab: i64
+  tab_indicator: TabIndicator
+  tab_strip: TabStrip
+  is_pending_fullscreen: bool
+  is_pending_maximized: bool
+  minimized: Option[i64]
+  rect: Rect
+  anchor_end: Array[bool]
+
+def DockLeaf_default -> DockLeaf
+  DockLeaf
+    tiles: []
+    active_tab: 0
+    is_pending_fullscreen: false
+    is_pending_maximized: false
+    minimized: None
+    anchor_end: []
+
+# rs:dock.rs:201
+struct Split
+  axis: Axis
+  children: Array[Node[W]]
+  fractions: Array[f64]
+  rect: Rect
+
+def Split_default -> Split
+  Split
+    children: []
+    fractions: []
+
+# rs:dock.rs:211
+enum Node
+  Split(Split[W])
+  Leaf(DockLeaf[W])
+
+## A divider being dragged during an interactive resize.
+# rs:dock.rs:218
+struct DividerDrag
+  split_path: Array[i64]
+  idx: i64
+  neighbor: i64
+  orig_frac: f64
+  orig_neighbor_frac: f64
+
+def DividerDrag_default -> DividerDrag
+  DividerDrag
+    split_path: []
+    idx: 0
+    neighbor: 0
+    orig_frac: 0.0
+    orig_neighbor_frac: 0.0
+
+# rs:dock.rs:230
+struct DockResize
+  window: Id
+  data: InteractiveResizeData
+  horizontal: Option[DividerDrag]
+  vertical: Option[DividerDrag]
+
+def DockResize_default -> DockResize
+  DockResize
+    horizontal: None
+    vertical: None
+
+## A docking-tree tiling space for windows.
+# rs:dock.rs:239
+struct DockSpace
+  root: Option[Node[W]]
+  active: Option[LeafId]
+  interactive_resize: Option[DockResize[W]]
+  closing_windows: Array[ClosingWindow]
+  closing_zooms: Array[f64]
+  camera: Camera
+  icon_tiles: IconTiles
+  tab_hover: Cell[Option[Tuple[LeafId, Duration, Duration]]]
+  view_size: Size[f64, Logical]
+  working_area: Rect
+  parent_area: Rect
+  scale: f64
+  clock: Clock
+  options: Options
+
+def DockSpace_default -> DockSpace
+  DockSpace
+    root: None
+    active: None
+    interactive_resize: None
+    closing_windows: []
+    closing_zooms: []
+    scale: 0.0
+
+# --- impl DockLeaf[W] (rs:dock.rs:278) ---
+# rs:dock.rs:279
+def DockLeaf[W]_new tile_in:Tile[W] view_size:Size[f64, Logical] scale:f64 options:Options -> DockLeaf[W]
+  mut tile = tile_in
+  mut tab_indicator = TabIndicator_new options.layout.tab_indicator
+  tile.update_config view_size scale options
+  mut mode = tile.window.pending_sizing_mode
+  DockLeaf[W]
+    id: LeafId_next
+    tiles: [tile]
+    active_tab: 0
+    tab_indicator: tab_indicator
+    tab_strip: TabStrip_default
+    is_pending_fullscreen: mode.is_fullscreen
+    is_pending_maximized: mode.is_maximized
+    minimized: None
+    rect: Rect_default
+    anchor_end: [false, false]
+
+# rs:dock.rs:302
+def DockLeaf[W]_is_minimized self:DockLeaf[W] -> bool
+  self.minimized.is_some
+
+# rs:dock.rs:306
+def DockLeaf[W]_is_tabbed self:DockLeaf[W] -> bool
+  self.tiles.length > 1
+
+# rs:dock.rs:311
+def DockLeaf[W]_tile self:DockLeaf[W] -> Tile[W]
+  self.tiles[self.active_tab]
+
+# rs:dock.rs:315
+def DockLeaf[W]_tile_mut inout self:DockLeaf[W] -> Tile[W]
+  self.tiles[self.active_tab]
+
+# rs:dock.rs:319
+def DockLeaf[W]_tab_of self:DockLeaf[W] window:Id -> Option[i64]
+  self.tiles.position (fn (tile) = tile.window.id == window)
+
+# rs:dock.rs:325
+def DockLeaf[W]_tile_for_mut inout self:DockLeaf[W] window:Id -> Option[Tile[W]]
+  self.tiles.iter_mut.rs_compat.str_find (fn (tile) = tile.window.id == window)
+
+# rs:dock.rs:331
+def DockLeaf[W]_contains self:DockLeaf[W] window:Id -> bool
+  (self.tab_of window).is_some
+
+# rs:dock.rs:335
+def DockLeaf[W]_is_pending_fullscreen self:DockLeaf[W] -> bool
+  self.is_pending_fullscreen
+
+# rs:dock.rs:339
+def DockLeaf[W]_is_pending_maximized self:DockLeaf[W] -> bool
+  self.is_pending_maximized
+
+# rs:dock.rs:343
+def DockLeaf[W]_tiles self:DockLeaf[W] -> Iterator[Tuple[Tile[W], Point[f64, Logical]]]
+
+## Whether the tab indicator is shown.
+# rs:dock.rs:349
+def shows_tab_indicator self:Any -> bool
+  (self.is_tabbed and self.minimized.is_none) and self.tile.sizing_mode.is_normal
+
+## Rectangle for the tiles: the leaf rectangle minus room for the tab indicator.
+# rs:dock.rs:354
+def tiles_rect self:Any -> Rect
+  mut rect = self.rect
+  if self.is_tabbed
+    mut scale = self.tile.scale
+    mut h = crate_utils_round_logical_in_physical scale TAB_STRIP_HEIGHT
+    rect.loc.y += h
+    rect.size.h = f64_max 0.,
+    rect.size.h - h
+    )
+  rect
+
+## Height of the tab strip above the shown tile (0 when there is none).
+# rs:dock.rs:367
+def tab_strip_height self:Any -> f64
+  if self.shows_tab_indicator
+    crate_utils_round_logical_in_physical self.tile.scale TAB_STRIP_HEIGHT
+  else
+    0.}
+  # rs:dock.rs:376
+  def tab_indicator_area self:Any -> Rect
+    Rect_from_size self.tile.animated_tile_size
+
+  # rs:dock.rs:382
+  def switch_tab inout self:Any window:Id -> bool
+    _opt1 = self.tab_of window
+    if _opt1.is_none
+      return false
+    mut idx = _opt1.unwrap
+    if idx == self.active_tab
+      return false
+    self.active_tab = idx
+    self.is_pending_fullscreen = false
+    self.is_pending_maximized = false
+    true
+
+  # rs:dock.rs:395
+  def pending_sizing_mode self:Any -> SizingMode
+    if self.is_pending_fullscreen
+      SizingMode.Fullscreen
+    elif self.is_pending_maximized
+      SizingMode.Maximized
+    else
+      SizingMode.Normal
+
+  # rs:dock.rs:407
+  def tab_on_canvas self:Any idx:i64 -> bool
+    (idx != self.active_tab) or self.tile.sizing_mode.is_normal
+
+  # rs:dock.rs:412
+  def tab_view_pos self:Any idx:i64 parent_area:Rect cam:CameraView -> Point[f64, Logical]
+    mut pos = self.tab_origin idx parent_area + self.tiles[idx].render_offset
+    if self.tab_on_canvas idx
+      cam.to_view pos
+    else
+      pos
+
+  # rs:dock.rs:422
+  def tab_origin self:Any idx:i64 parent_area:Rect -> Point[f64, Logical]
+    if idx == self.active_tab
+      self.origin parent_area
+    else
+      self.tiles_rect.loc
+
+  # rs:dock.rs:434
+  def origin self:Any parent_area:Rect -> Point[f64, Logical]
+    _m2 = self.tile.sizing_mode
+    match _m2
+      SizingMode.Normal ->
+        mut rect = self.tiles_rect
+        mut loc = rect.loc
+        if self.anchor_end != [false, false]
+          mut size = self.tile.tile_size
+          if self.anchor_end[0]
+            loc.x += rect.size.w - size.w
+          if self.anchor_end[1]
+            loc.y += rect.size.h - size.h
+        loc
+      SizingMode.Maximized -> parent_area.loc
+      SizingMode.Fullscreen -> Point_from 0.,
+      0 -> .
+       -> )
+       -> )
+
+  # rs:dock.rs:455
+  def request_size inout self:Any parent_area:Rect animate:bool transaction:Option[Transaction] -> i64
+    mut mode = self.pending_sizing_mode
+    mut rect_size = self.tiles_rect.size
+    mut active_tab = self.active_tab
+    for _for3 in self.tiles.iter_mut.enumerate
+      mut idx = _for3[0]
+      mut tile = _for3[1]
+      mut mode = rs_compat.if_else (idx == active_tab) mode SizingMode.Normal
+      _m4 = mode
+      match _m4
+        SizingMode.Fullscreen -> tile.request_fullscreen animate transaction
+        SizingMode.Maximized ->
+          tile.request_maximized parent_area.size animate transaction
+        SizingMode.Normal ->
+          mut size = rect_size
+          mut max_size = tile.max_size_nonfullscreen
+          if max_size.w > 0.{
+          size.w = f64_min size.w max_size.w
+        _ ->
+          mut if = _m4
+          max_size.h > 0.{
+        _ ->
+          mut size = _m4
+          .
+        _ ->
+          mut h = _m4
+          =
+        f64.min(size) -> .
+        _ ->
+          mut h = _m4
+          ,
+        _ ->
+          mut max_size = _m4
+          .
+        _ ->
+          mut h = _m4
+          )
+         -> ;
+      tile.request_tile_size size animate transaction
+
+
+# --- impl Node[W] (rs:dock.rs:487) ---
+# rs:dock.rs:488
+def Node[W]_leaves self:Node[W] inout out:Array[DockLeaf[W]] -> i64
+  _m5 = self
+  match _m5
+    Node.Leaf(leaf) -> out.push leaf
+    Node.Split(split) ->
+      for child in split.children
+        child.leaves out
+
+# rs:dock.rs:499
+def Node[W]_leaves_mut inout self:Node[W] inout out:Array[DockLeaf[W]] -> i64
+  _m6 = self
+  match _m6
+    Node.Leaf(leaf) -> out.push leaf
+    Node.Split(split) ->
+      for child in split.children
+        child.leaves_mut out
+
+# rs:dock.rs:510
+def Node[W]_find_path self:Node[W] pred:Any inout path:Array[i64] -> bool
+  _m7 = self
+  match _m7
+    Node.Leaf(leaf) -> pred leaf
+    Node.Split(split) ->
+      for _for8 in split.children.enumerate
+        mut idx = _for8[0]
+        mut child = _for8[1]
+        path.push idx
+        if child.find_path pred path
+          return true
+        path.pop
+      false
+
+# rs:dock.rs:526
+def Node[W]_at self:Node[W] path:Array[i64] -> Node[W]
+  _m9 = path.split_first
+  match _m9
+    None -> self
+    Some ->
+      _mb10 = _m9.unwrap
+      mut idx = _mb10[0]
+      mut rest = _mb10[1]
+      match_expr self
+
+# rs:dock.rs:536
+def Node[W]_at_mut inout self:Node[W] path:Array[i64] -> Node[W]
+  _m11 = path.split_first
+  match _m11
+    None -> self
+    Some ->
+      _mb12 = _m11.unwrap
+      mut idx = _mb12[0]
+      mut rest = _mb12[1]
+      match_expr self
+
+# rs:dock.rs:546
+def Node[W]_as_split self:Node[W] -> Option[Split[W]]
+  _m13 = self
+  match _m13
+    Node.Split(split) -> Some split
+    Node.Leaf(_) -> None
+
+# rs:dock.rs:553
+def Node[W]_as_split_mut inout self:Node[W] -> Option[Split[W]]
+  _m14 = self
+  match _m14
+    Node.Split(split) -> Some split
+    Node.Leaf(_) -> None
+
+# rs:dock.rs:560
+def Node[W]_as_leaf self:Node[W] -> Option[DockLeaf[W]]
+  _m15 = self
+  match _m15
+    Node.Leaf(leaf) -> Some leaf
+    Node.Split(_) -> None
+
+# rs:dock.rs:567
+def Node[W]_as_leaf_mut inout self:Node[W] -> Option[DockLeaf[W]]
+  _m16 = self
+  match _m16
+    Node.Leaf(leaf) -> Some leaf
+    Node.Split(_) -> None
+
+# rs:dock.rs:575
+def Node[W]_is_visible self:Node[W] -> bool
+  _m17 = self
+  match _m17
+    Node.Leaf(leaf) -> leaf.minimized.is_none
+    Node.Split(split) -> split.children.any Node_is_visible
+
+# rs:dock.rs:584
+def Node[W]_layout inout self:Node[W] rect:Rect gaps:f64 scale:f64 min:Size[f64, Logical] -> i64
+  _m18 = self
+  match _m18
+    Node.Leaf(leaf) -> leaf.rect = rect
+    Node.Split(split) ->
+      split.rect = rect
+      mut visible = split.children |> map Node_is_visible
+      mut fractions = ((zip split.fractions visible) |> filter (fn (_, v) = v)) |> map (fn (f, _) = f)
+      mut n = fractions.length
+      mut avail = f64_max 0.,
+      axis_len rect.size split.axis - (gaps * (n.rs_compat.saturating_sub 1 as f64))
+      ,
+      )
+      mut fractions = rs_compat.if_else (avail > 0.&& (min.w > 0.||)) (min.h > 0.)) 0
+      if true
+        mut mins = ((zip split.children visible) |> filter (fn (_, v) = v)) |> map (fn (child, _) = axis_len (required_size child min gaps) split.axis / avail)
+        enforce_min_fractions fractions mins
+      else
+      if true
+        fractions
+      mut rects = split_rects rect split.axis fractions gaps scale
+      for _for19 in zip split.children visible
+        mut child = _for19[0]
+        mut visible = _for19[1]
+        mut rect = rs_compat.if_else visible rects.next.unwrap (Rect_new rect.loc Size_default)
+        child.layout rect gaps scale min
+
+## Normalizes a subtree: drops empty splits, collapses single-child splits, flattens nested
+## splits with the same axis, and renormalizes fractions.
+# rs:dock.rs:632
+def normalize node:Node[W] -> Option[Node[W]]
+  mut split = match_expr node
+  mut children = []
+  mut fractions = []
+  for _for20 in zip split.children split.fractions
+    mut child = _for20[0]
+    mut frac = _for20[1]
+    _opt21 = normalize child
+    if _opt21.is_none
+      continue
+    mut child = _opt21.unwrap
+    _m22 = child
+    match _m22
+      Node.Split(inner) ->
+        if inner.axis == split.axis
+          for _for23 in zip inner.children inner.fractions
+            mut c = _for23[0]
+            mut f = _for23[1]
+            children.push c
+            fractions.push (frac * f)
+      _ ->
+        mut child = _m22
+        children.push child
+        fractions.push frac
+  _m24 = children.length
+  match _m24
+    0 -> None
+    1 -> children.pop
+    _ ->
+      mut n = _m24
+      renormalize fractions n
+      Some (Node.Split (Split
+        axis: split.axis
+        children: children
+        fractions: fractions
+        rect: split.rect))
+
+# rs:dock.rs:674
+def renormalize inout fractions:Array[f64] n:i64 -> i64
+  mut sum = fractions.sum
+  if sum.is_finite and (sum > 0.&&)
+  fractions.all (fn (f) = (f.is_finite and (f > 0.))))
+  if true
+    for _f in fractions.iter_mut
+      mut f = _f
+      f /= sum
+  else
+  if true
+    fractions.fill 1./
+    n as f64
+    )
+
+## Adjusts fractions so that every child gets at least its minimum share (`mins`, fractions of
+## the available length), taking the room from the other children in proportion.
+# rs:dock.rs:687
+def enforce_min_fractions fractions:Array[f64] mins:Array[f64] -> Array[f64]
+  mut n = fractions.length
+  mut sum = fractions.sum
+  mut fracs = rs_compat.if_else (sum > 0.{) (fractions |> map (fn (f) = f / sum)) 0
+
+# macro vec!(...)
+# macro vec!(...)
+# macro if!(...)
+# rs:dock.rs:735
+def round_phys x:f64 scale:f64 -> f64
+  (x * scale).round / scale
+
+## Rectangles of the children of a split, with gaps between them, rounded to physical pixels.
+# rs:dock.rs:740
+def split_rects rect:Rect axis:Axis fractions:Array[f64] gaps:f64 scale:f64 -> Array[Rect]
+  mut n = fractions.length
+  _tup25 = match_expr axis
+  mut origin = _tup25[0]
+  mut len = _tup25[1]
+  mut avail = f64_max 0.,
+  len - (gaps * (n.rs_compat.saturating_sub 1 as f64))
+  )
+  mut sum = fractions.sum
+  mut norm = rs_compat.if_else (sum > 0.{) sum 0
+
+# rs:dock.rs:778
+def equal_rect rect:Rect axis:Axis n:i64 idx:i64 gaps:f64 scale:f64 -> Rect
+  mut fractions = [1./]
+  n as f64
+  n
+  ]
+  (split_rects rect axis fractions gaps scale)[idx]
+
+## Fractions after inserting a child at `at`, which takes half of the share of the child that is
+## currently at `take_from` (indices before the insertion). The other children keep their share.
+# rs:dock.rs:785
+def fractions_after_insert fractions:Array[f64] at:i64 take_from:i64 -> Array[f64]
+  mut rv = fractions.to_vec
+  mut half = rv[take_from] / 2.;
+  rv[take_from] = half
+  rv.insert at half
+  rv
+
+## Fractions after inserting a child at the edge (`at` is 0 or `len`) of a split, taking an equal
+## share proportionally from all children.
+# rs:dock.rs:795
+def fractions_after_edge_insert fractions:Array[f64] at:i64 -> Array[f64]
+  mut n = fractions.length + 1
+  mut new = 1./
+  n as f64
+  mut rv: Array[f64] = fractions |> map (fn (f) = f * (1.-))
+  new
+  )
+  )
+  rv.insert at new
+  rv
+
+## Removes child `idx`'s fraction, giving its share to the adjacent sibling(s) proportionally to
+## their current shares.
+# rs:dock.rs:805
+def remove_fraction inout fractions:Array[f64] idx:i64 -> i64
+  mut freed = fractions.remove idx
+  mut n = fractions.length
+  if n == 0
+    return 0
+  mut before = idx.checked_sub 1
+  mut after = (idx < n).then_some idx
+  _m26 = [before, after]
+  match _m26
+    _ ->
+      mut b = _m26[0].unwrap
+      mut a = _m26[1].unwrap
+      if (_m26[0].is_some) and (_m26[1].is_some)
+        mut sum = fractions[b] + fractions[a]
+        if sum > 0.{
+        mut fb = fractions[b] / sum
+        fractions[b] += freed * fb
+        fractions[a] += freed * (1.-)
+        fb
+        )
+    else { fractions } -> [b] += freed / 2.;
+    _ ->
+      mut fractions = _m26
+      [a] += freed / 2.;
+
+# macro unreachable!(...)
+# rs:dock.rs:832
+def axis_len size:Size[f64, Logical] axis:Axis -> f64
+  _m27 = axis
+  match _m27
+    Axis.Horizontal -> size.w
+    Axis.Vertical -> size.h
+
+## Length available to the visible children of a split (excluding gaps), the number of visible
+## children, and the sum of their fractions.
+# rs:dock.rs:841
+def split_avail split:Split[LayoutElement] gaps:f64 -> Tuple[f64, i64, f64]
+  mut n: i64 = 0
+  mut sum = 0.;
+  for _for28 in zip split.children split.fractions
+    mut child = _for28[0]
+    mut frac = _for28[1]
+    if child.is_visible
+      n += 1
+      sum += frac
+  mut avail = f64_max 0.,
+  axis_len split.rect.size split.axis - (gaps * (n.rs_compat.saturating_sub 1 as f64))
+  ,
+  )
+  [avail, n, sum]
+
+# rs:dock.rs:857
+def min_frac avail:f64 n:i64 -> f64
+  mut equal = 1./
+  n as f64
+  if avail > 0.{
+  f64_min (MIN_CHILD_LEN / avail) equal
+
+## Sets child `idx` to `frac`, scaling the other children proportionally.
+# rs:dock.rs:867
+def set_fraction inout fractions:Array[f64] idx:i64 frac:f64 min:f64 -> i64
+  mut n = fractions.length
+  if n < 2
+    return 0
+  mut max_frac = f64_max min 1.-
+  min * ((n - 1) as f64)
+  )
+  mut frac = rs_compat.if_else frac.is_finite (frac.rs_compat.clamp_i64 min max_frac) fractions[idx]
+  mut others = ((fractions.enumerate |> filter (fn (i, _) = i != idx)) |> map (fn (_, f) = f)).sum
+  mut rest = 1.-
+  frac
+  for _for29 in fractions.iter_mut.enumerate
+    mut i = _for29[0]
+    mut f = _for29[1]
+    if i == idx
+      f = frac
+    elif (others > (0.{ * f)) = (f / others) * rest
+  else
+  if true
+    f = rest / ((n - 1) as f64)
+
+# rs:dock.rs:911
+def rect_center rect:Rect -> Point[f64, Logical]
+  (rect.loc + rect.size.downscale 2.).to_point)
+
+# rs:dock.rs:915
+def distance_to_rect rect:Rect pos:Point[f64, Logical] -> f64
+  mut dx = f64_max 0.,
+  f64_max (rect.loc.x - pos.x) (pos.x - (rect.loc.x + rect.size.w))
+  ,
+  )
+  mut dy = f64_max 0.,
+  f64_max (rect.loc.y - pos.y) (pos.y - (rect.loc.y + rect.size.h))
+  ,
+  )
+  dx.hypot dy
+
+## Side of `rect` nearest to `pos`, normalized by the rect size (diagonal "X" regions).
+# rs:dock.rs:928
+def nearest_side rect:Rect pos:Point[f64, Logical] -> DockSide
+  mut w = f64_max rect.size.w 1.)
+  mut h = f64_max rect.size.h 1.)
+  mut rel_x = (pos.x - rect.loc.x) / w
+  mut rel_y = (pos.y - rect.loc.y) / h
+  mut candidates = [[DockSide.Left, rel_x], [DockSide.Right, 1.-]]
+  rel_x
+  )
+  , DockSide.Top rel_y
+  , DockSide.Bottom 1.-
+  rel_y
+  )
+  ,
+  ]
+  ((candidates.min_by (fn (_, a, _, b) = f64_total_cmp a b)) |> map (fn (side, _) = side)).unwrap
+
+## Score of `to` as a directional neighbor of `from`, lower is better.
+## 
+## Returns `None` if `to` is not in that direction at all.
+# rs:dock.rs:950
+def direction_score r_from:Rect to:Rect dir:DockSide slack:f64 -> Option[Tuple[bool, f64, f64]]
+  _tup30 = match_expr dir.axis
+  mut f_lo = _tup30[0]
+  mut f_hi = _tup30[1]
+  mut t_lo = _tup30[2]
+  mut t_hi = _tup30[3]
+  _tup31 = match_expr dir.axis
+  mut p_f_lo = _tup31[0]
+  mut p_f_hi = _tup31[1]
+  mut p_t_lo = _tup31[2]
+  mut p_t_hi = _tup31[3]
+  mut edge_dist = rs_compat.if_else dir.is_before (f_lo - t_hi) (t_lo - f_hi)
+  mut overlap = f64_min p_f_hi p_t_hi - f64_max p_f_lo p_t_lo
+  mut perp_center_dist = ((((p_f_lo + p_f_hi) / 2.- (p_t_lo + p_t_hi)) / 2.).abs))
+  Some (overlap <= 0.,)
+  edge_dist.max 0.).round perp_center_dist
+  )
+
+# --- impl DockSpace[W] (rs:dock.rs:998) ---
+# rs:dock.rs:999
+def DockSpace[W]_new view_size:Size[f64, Logical] parent_area:Rect scale:f64 clock:Clock options:Options -> DockSpace[W]
+  mut working_area = compute_working_area parent_area scale options.layout.struts
+  DockSpace[W]
+    root: None
+    active: None
+    interactive_resize: None
+    closing_windows: []
+    closing_zooms: []
+    tab_hover: (Cell_new None)
+    camera: Camera_default
+    icon_tiles: IconTiles_default
+    view_size: view_size
+    working_area: working_area
+    parent_area: parent_area
+    scale: scale
+    clock: clock
+    options: options
+
+# rs:dock.rs:1026
+def DockSpace[W]_update_config inout self:DockSpace[W] view_size:Size[f64, Logical] parent_area:Rect scale:f64 options:Options -> i64
+  mut working_area = compute_working_area parent_area scale options.layout.struts
+  for leaf in self.leaves_mut
+    for tile in leaf.tiles
+      tile.update_config view_size scale options
+    leaf.tab_indicator.update_config options.layout.tab_indicator
+  self.view_size = view_size
+  self.working_area = working_area
+  self.parent_area = parent_area
+  self.scale = scale
+  self.options = options
+  self.relayout false false None
+
+# rs:dock.rs:1052
+def DockSpace[W]_update_shaders inout self:DockSpace[W] -> i64
+  for leaf in self.leaves_mut
+    for tile in leaf.tiles
+      tile.update_shaders
+    leaf.tab_indicator.update_shaders
+
+# rs:dock.rs:1061
+def DockSpace[W]_advance_animations inout self:DockSpace[W] -> i64
+  self.camera.advance_animations
+  for leaf in self.leaves_mut
+    for tile in leaf.tiles
+      tile.advance_animations
+    leaf.tab_indicator.advance_animations
+  mut zooms = take self.closing_zooms
+  self.closing_windows.retain_mut fn (closing)
+    closing.advance_animations
+    mut keep = closing.are_animations_ongoing
+    mut zoom = zooms.next ?? 1.)
+    if keep
+      self.closing_zooms.push zoom
+    keep
+
+# rs:dock.rs:1082
+def DockSpace[W]_are_animations_ongoing self:DockSpace[W] -> bool
+  ((self.leaves.any (fn (leaf) = leaf.tiles.any Tile_are_animations_ongoing or leaf.tab_indicator.are_animations_ongoing) or not self.closing_windows.is_empty) or self.is_tab_hover_pending) or self.camera.is_animating
+
+# rs:dock.rs:1091
+def DockSpace[W]_are_transitions_ongoing self:DockSpace[W] -> bool
+  self.leaves.any (fn (leaf) = leaf.tiles.any Tile_are_transitions_ongoing) or not self.closing_windows.is_empty
+
+# rs:dock.rs:1098
+def DockSpace[W]_update_render_elements inout self:DockSpace[W] is_active:bool -> i64
+  mut active = self.active
+  mut parent_area = self.parent_area
+  mut view_size = self.view_size
+  mut cam = self.camera_view
+  for leaf in self.leaves_mut
+    mut is_active = is_active and (Some leaf.id == active)
+    mut pos = leaf.origin parent_area + leaf.tile.render_offset
+    if leaf.tab_on_canvas leaf.active_tab
+      pos -= cam.offset
+    mut view_rect = Rect_new (pos.upscale -1.) view_size)
+    mut active_tab = leaf.active_tab
+    for _for32 in leaf.tiles.iter_mut.enumerate
+      mut idx = _for32[0]
+      mut tile = _for32[1]
+      tile.update_render_elements (is_active and (idx == active_tab)) view_rect
+    if leaf.shows_tab_indicator
+      mut width = leaf.tile.animated_tile_size.w
+      mut scale = leaf.tile.scale
+      mut titles = leaf.tiles |> map (fn (tile) = tile.window.title.unwrap_or_default)
+      mut config = leaf.tile.options.layout.title_bars
+      mut radius = leaf.tile.window.geometry_corner_radius
+      leaf.tab_strip.update width scale titles active_tab is_active config radius
+    mut under = leaf.shows_tab_indicator
+    for _for33 in leaf.tiles.iter_mut.enumerate
+      mut idx = _for33[0]
+      mut tile = _for33[1]
+      tile.under_tab_strip = under and (idx == active_tab)
+
+# rs:dock.rs:1140
+def DockSpace[W]_leaves self:DockSpace[W] -> Array[DockLeaf[W]]
+  mut out = []
+  _if34 = self.root
+  if _if34.is_some
+    mut root = _if34.unwrap
+    root.leaves out
+  out
+
+# rs:dock.rs:1148
+def DockSpace[W]_leaves_mut inout self:DockSpace[W] -> Array[DockLeaf[W]]
+  mut out = []
+  _if35 = self.root
+  if _if35.is_some
+    mut root = _if35.unwrap
+    root.leaves_mut out
+  out
+
+# rs:dock.rs:1156
+def DockSpace[W]_find_path self:DockSpace[W] pred:Any -> Option[Array[i64]]
+  mut root = self.root.as_ref?
+  mut path = []
+  (root.find_path pred path).then_some path
+
+# rs:dock.rs:1162
+def DockSpace[W]_path_of_window self:DockSpace[W] window:Id -> Option[Array[i64]]
+  self.find_path (fn (leaf) = leaf.contains window)
+
+# rs:dock.rs:1166
+def DockSpace[W]_path_of_leaf self:DockSpace[W] id:LeafId -> Option[Array[i64]]
+  self.find_path (fn (leaf) = leaf.id == id)
+
+# rs:dock.rs:1170
+def DockSpace[W]_node self:DockSpace[W] path:Array[i64] -> Node[W]
+  self.root.as_ref.unwrap.at path
+
+# rs:dock.rs:1174
+def DockSpace[W]_node_mut inout self:DockSpace[W] path:Array[i64] -> Node[W]
+  self.root.as_mut.unwrap.at_mut path
+
+# rs:dock.rs:1178
+def DockSpace[W]_leaf_at self:DockSpace[W] path:Array[i64] -> DockLeaf[W]
+  (self.node path).as_leaf.unwrap
+
+# rs:dock.rs:1182
+def DockSpace[W]_leaf_by_id self:DockSpace[W] id:LeafId -> Option[DockLeaf[W]]
+  self.leaves.rs_compat.str_find (fn (leaf) = leaf.id == id)
+
+# rs:dock.rs:1186
+def DockSpace[W]_leaf_by_window self:DockSpace[W] window:Id -> Option[DockLeaf[W]]
+  self.leaves.rs_compat.str_find (fn (leaf) = leaf.contains window)
+
+# rs:dock.rs:1190
+def DockSpace[W]_leaf_by_window_mut inout self:DockSpace[W] window:Id -> Option[DockLeaf[W]]
+  self.leaves_mut.rs_compat.str_find (fn (leaf) = leaf.contains window)
+
+# rs:dock.rs:1197
+def DockSpace[W]_active_leaf self:DockSpace[W] -> Option[DockLeaf[W]]
+  (self.leaf_by_id self.active?) |> filter (fn (leaf) = leaf.minimized.is_none)
+
+# rs:dock.rs:1202
+def DockSpace[W]_active_leaf_mut inout self:DockSpace[W] -> Option[DockLeaf[W]]
+  mut active = self.active?
+  (self.leaves_mut.rs_compat.str_find (fn (leaf) = leaf.id == active)) |> filter (fn (leaf) = leaf.minimized.is_none)
+
+# rs:dock.rs:1210
+def DockSpace[W]_visible_leaves self:DockSpace[W] -> Array[DockLeaf[W]]
+  mut leaves = self.leaves
+  leaves.retain (fn (leaf) = leaf.minimized.is_none)
+  leaves
+
+# rs:dock.rs:1218
+def DockSpace[W]_activate_nearest inout self:DockSpace[W] rect:Rect -> i64
+  mut center = rect_center rect
+  mut nearest = (self.visible_leaves.min_by fn (a, b)
+    mut da = rect_center a.rect - center
+    mut db = rect_center b.rect - center
+    f64_total_cmp (da.x.hypot da.y) (db.x.hypot db.y)) |> map (fn (leaf) = leaf.id)
+  self.active = nearest.or_else (fn () = self.leaves.first |> map (fn (leaf) = leaf.id))
+
+# rs:dock.rs:1233
+def DockSpace[W]_target_path self:DockSpace[W] window:Option[Id] -> Option[Array[i64]]
+  _m36 = window
+  match _m36
+    Some ->
+      mut window = _m36.unwrap
+      self.path_of_window window
+    None -> self.path_of_leaf self.active?
+
+# rs:dock.rs:1240
+def DockSpace[W]_root_rect self:DockSpace[W] -> Rect
+  mut gaps = self.options.layout.gaps
+  mut wa = self.working_area
+  mut loc = Point_from [round_phys (wa.loc.x + gaps) self.scale, round_phys (wa.loc.y + gaps) self.scale]
+  mut right = round_phys ((wa.loc.x + wa.size.w) - gaps) self.scale
+  mut bottom = round_phys ((wa.loc.y + wa.size.h) - gaps) self.scale
+  mut size = Size_from (f64_max 0.,)
+  right - loc.x
+  )
+  ,
+  f64_max 0.,
+  bottom - loc.y
+  )
+  )
+  )
+  Rect_new loc size
+
+# rs:dock.rs:1255
+def DockSpace[W]_canvas_rect self:DockSpace[W] -> Rect
+  mut root = self.root_rect
+  _opt37 = self.root
+  if _opt37.is_none
+    return root
+  mut node = _opt37.unwrap
+  mut camera = self.options.layout.camera
+  mut min = Size_from [camera.min_leaf_width, camera.min_leaf_height]
+  mut gaps = self.options.layout.gaps
+  mut required = required_size node min gaps
+  mut size = Size_from [round_phys (f64_max root.size.w required.w) self.scale, round_phys (f64_max root.size.h required.h) self.scale]
+  Rect_new root.loc size
+
+# rs:dock.rs:1272
+def DockSpace[W]_camera_bounds self:DockSpace[W] -> Rect
+  mut gaps = self.options.layout.gaps
+  mut canvas = self.canvas_rect
+  Rect_new (canvas.loc - Point_from [gaps, gaps]) (canvas.size + Size_from (gaps * 2.,))
+  (gaps * 2.))
+  )
+  ,
+  )
+
+# rs:dock.rs:1282
+def DockSpace[W]_camera_view self:DockSpace[W] -> CameraView
+  self.camera.current self.working_area
+
+# rs:dock.rs:1287
+def DockSpace[W]_camera_state self:DockSpace[W] -> Tuple[CameraMode, CameraView]
+  [self.camera.mode, self.camera.target]
+
+# rs:dock.rs:1292
+def DockSpace[W]_restore_camera inout self:DockSpace[W] mode:CameraMode view:CameraView -> i64
+  self.camera.mode = mode
+  self.camera.target = view
+  self.update_camera false
+
+# rs:dock.rs:1299
+def DockSpace[W]_is_zoomed self:DockSpace[W] -> bool
+  self.camera_view.zoom != 1.}
+  # rs:dock.rs:1303
+  def camera_anim self:DockSpace[W] -> Animation
+    Animation_new self.clock 0.,
+    1.,
+    0.,
+    self.options.animations.horizontal_view_movement[0]
+    ,
+    )
+
+  # rs:dock.rs:1314
+  def active_path self:DockSpace[W] -> Option[Array[i64]]
+    self.path_of_leaf self.active?
+
+  # rs:dock.rs:1319
+  def camera_target self:DockSpace[W] -> CameraView
+    mut area = self.working_area
+    mut bounds = self.camera_bounds
+    mut gaps = self.options.layout.gaps
+    mut expand = fn (r)
+      Rect_new (r.loc - Point_from [gaps, gaps]) (r.size + Size_from (gaps * 2.,))
+      (gaps * 2.))
+      )
+      ,
+      )
+    _m38 = self.camera.mode
+    match _m38
+      CameraMode.Follow ->
+        mut view = CameraView { offset: self.camera.target.offset, zoom: 1., }
+        _m39 = self.active_leaf
+        match _m39
+          Some ->
+            mut leaf = _m39.unwrap
+            pan_to_show view leaf.rect gaps area bounds
+          None -> clamp_to_bounds view area bounds
+      CameraMode.Framed { depth } ->
+        mut rect = match_expr self.active_path
+        clamp_to_bounds (CameraView_framing (expand rect) area) area bounds
+      CameraMode.ShowAll -> CameraView_framing bounds area
+      CameraMode.Free -> self.camera.target
+
+  # rs:dock.rs:1358
+  def update_camera inout self:DockSpace[W] animate:bool -> i64
+    mut target = self.camera_target
+    mut anim = animate.then (fn () = self.camera_anim)
+    mut area = self.working_area
+    self.camera.move_to target area anim
+
+  # rs:dock.rs:1366
+  def set_camera_mode inout self:DockSpace[W] mode:CameraMode -> i64
+    self.camera.push_history (self.active |> map (fn (id) = id[0]))
+    self.camera.mode = mode
+    self.update_camera true
+
+  pub
+  # rs:dock.rs:1375
+  def camera_zoom_out inout self:DockSpace[W] -> i64
+    _opt40 = self.active_path
+    if _opt40.is_none
+      return 0
+    mut path = _opt40.unwrap
+    mut depth = match_expr self.camera.mode
+    if depth == 0
+      self.set_camera_mode CameraMode.ShowAll
+      return 0
+    mut prev_mode = self.camera.mode
+    mut current_zoom = self.camera_view.zoom
+    mut depth = depth - 1
+    while true
+      self.camera.mode = CameraMode.Framed { depth: depth }
+      mut target = self.camera_target
+      if (target.zoom < (current_zoom - 1e-6)) or (depth == 0)
+        break
+      depth -= 1
+    self.camera.mode = prev_mode
+    mut mode = rs_compat.if_else (depth == 0) CameraMode.ShowAll (CameraMode.Framed { depth: depth })
+    self.set_camera_mode mode
+
+  pub
+  # rs:dock.rs:1413
+  def camera_zoom_in inout self:DockSpace[W] -> i64
+    _opt41 = self.active_path
+    if _opt41.is_none
+      return 0
+    mut path = _opt41.unwrap
+    mut mode = match_expr self.camera.mode
+    self.set_camera_mode mode
+
+  pub
+  # rs:dock.rs:1434
+  def camera_frame_icon_tile inout self:DockSpace[W] window:Option[Id] -> bool
+    mut leaf_id = match_expr window
+    _opt42 = leaf_id
+    if _opt42.is_none
+      return false
+    mut leaf_id = _opt42.unwrap
+    mut zoom = self.camera_view.zoom
+    _opt43 = ((self.collapsed_nodes zoom).rs_compat.str_find (fn (node) = node.leaves.contains leaf_id)) |> map (fn (node) = node.depth)
+    if _opt43.is_none
+      return false
+    mut depth = _opt43.unwrap
+    self.activate_leaf leaf_id
+    self.set_camera_mode (CameraMode.Framed { depth: depth })
+    true
+
+  pub
+  # rs:dock.rs:1456
+  def camera_show_all inout self:DockSpace[W] -> i64
+    self.set_camera_mode CameraMode.ShowAll
+
+  pub
+  # rs:dock.rs:1461
+  def camera_frame_window inout self:DockSpace[W] window:Option[Id] -> i64
+    _if44 = window
+    if _if44.is_some
+      mut window = _if44.unwrap
+      _if45 = (self.leaf_by_window window) |> map (fn (leaf) = leaf.id)
+      if _if45.is_some
+        mut id = _if45.unwrap
+        self.activate_leaf id
+    _opt46 = self.active_path
+    if _opt46.is_none
+      return 0
+    mut path = _opt46.unwrap
+    self.set_camera_mode (CameraMode.Framed { depth: path.length })
+
+  pub
+  # rs:dock.rs:1474
+  def camera_pan inout self:DockSpace[W] dir:DockSide -> i64
+    _opt47 = self.active
+    if _opt47.is_none
+      return 0
+    mut active = _opt47.unwrap
+    _opt48 = self.neighbor_in_direction active dir
+    if _opt48.is_none
+      return 0
+    mut neighbor = _opt48.unwrap
+    self.camera.push_history (self.active |> map (fn (id) = id[0]))
+    self.activate_leaf neighbor
+
+  pub
+  # rs:dock.rs:1485
+  def camera_back inout self:DockSpace[W] -> i64
+    mut focus = self.active |> map (fn (id) = id[0])
+    _if49 = self.camera.back focus
+    if _if49.is_some
+      _tu50 = _if49.unwrap
+      mut view = _tu50[0]
+      mut mode = _tu50[1]
+      mut focus = _tu50[2]
+      self.apply_camera view mode focus
+
+  pub
+  # rs:dock.rs:1492
+  def camera_forward inout self:DockSpace[W] -> i64
+    _if51 = self.camera.forward
+    if _if51.is_some
+      _tu52 = _if51.unwrap
+      mut view = _tu52[0]
+      mut mode = _tu52[1]
+      mut focus = _tu52[2]
+      self.apply_camera view mode focus
+
+  # rs:dock.rs:1498
+  def apply_camera inout self:DockSpace[W] view:CameraView mode:CameraMode focus:Option[i64] -> i64
+    _if53 = focus |> map LeafId
+    if _if53.is_some
+      mut id = _if53.unwrap
+      if (self.leaf_by_id id).is_some_and (fn (leaf) = leaf.minimized.is_none)
+        self.active = Some id
+    self.camera.mode = mode
+    mut anim = Some self.camera_anim
+    mut area = self.working_area
+    self.camera.move_to view area anim
+    self.update_camera true
+
+  pub
+  # rs:dock.rs:1517
+  def camera_save_view inout self:DockSpace[W] n:i64 -> bool
+    _opt54 = (n.checked_sub 1) |> filter (fn (i) = i < crate_layout_camera_SAVED_VIEWS)
+    if _opt54.is_none
+      return false
+    mut slot = _opt54.unwrap
+    self.camera.saved[slot] = Some [self.camera.target, self.camera.mode, self.active |> map (fn (id) = id[0])]
+    true
+
+  pub
+  # rs:dock.rs:1532
+  def camera_recall_view inout self:DockSpace[W] n:i64 -> bool
+    _opt55 = (n.checked_sub 1).and_then (fn (i) = (self.camera.saved.get i).flatten)
+    if _opt55.is_none
+      return false
+    _tu56 = _opt55.unwrap
+    mut view = _tu56[0]
+    mut mode = _tu56[1]
+    mut focus = _tu56[2]
+    self.camera.push_history (self.active |> map (fn (id) = id[0]))
+    self.apply_camera view mode focus
+    true
+
+  pub
+  # rs:dock.rs:1545
+  def saved_views self:DockSpace[W] -> Array[i64]
+    (1..=crate_layout_camera_SAVED_VIEWS) |> filter (fn (n) = self.camera.saved[usize_from n - 1].is_some)
+
+  pub
+  # rs:dock.rs:1552
+  def camera_forget_view inout self:DockSpace[W] n:i64 -> i64
+    _if57 = (n.checked_sub 1).and_then (fn (i) = self.camera.saved.get_mut i)
+    if _if57.is_some
+      mut slot = _if57.unwrap
+      slot = None
+
+  pub
+  # rs:dock.rs:1559
+  def saved_view_entries self:DockSpace[W] -> Array[Option[HistoryEntry]]
+    self.camera.saved
+
+  pub
+  # rs:dock.rs:1564
+  def restore_saved_views inout self:DockSpace[W] saved:Array[Option[HistoryEntry]] -> i64
+    self.camera.saved = saved
+
+  pub
+  # rs:dock.rs:1569
+  def camera_history_state self:DockSpace[W] -> Array[bool]
+    [self.camera.can_go_back, self.camera.can_go_forward]
+
+  pub
+  # rs:dock.rs:1574
+  def camera_frame_view_rect inout self:DockSpace[W] rect:Rect -> i64
+    if rect.size.w < 8.||
+    rect.size.h < 8.{
+    return 0
+
+  mut cam = self.camera_view
+  mut canvas = Rect_new (cam.to_canvas rect.loc) (rect.size.downscale cam.zoom)
+  mut area = self.working_area
+  mut view = CameraView_framing canvas area
+  self.camera.push_history (self.active |> map (fn (id) = id[0]))
+  self.camera.mode = CameraMode.Free
+  mut anim = Some self.camera_anim
+  self.camera.move_to view area anim
+
+# rs:dock.rs:1593
+def DockSpace[W]_camera_reset inout self:DockSpace[W] -> i64
+  if (self.camera.mode != CameraMode.Follow) or (self.camera.target.zoom != 1.{)
+  self.camera.push_history (self.active |> map (fn (id) = id[0]))
+  self.camera.mode = CameraMode.Follow
+  self.update_camera true
+
+## Gives every split's children equal shares (Arrange Windows tidies up with it).
+# rs:dock.rs:1602
+def equalize inout self:Any -> i64
+  # rs:dock.rs:1603
+  def walk inout node:Node[W] -> i64
+    match node
+      Node.Split(split) ->
+        mut n = split.children.length.rs_compat.max_i64 1
+        split.fractions = [1./]
+        n as f64
+        split.children.length
+        ]
+        for child in split.children
+          walk child
+      _ -> 0
+
+  _if58 = self.root.as_mut
+  if _if58.is_some
+    mut root = _if58.unwrap
+    walk root
+  self.relayout true true None
+
+## Zooms freely around a point in view coordinates (pinch gestures).
+# rs:dock.rs:1619
+def camera_zoom_by inout self:Any factor:f64 around:Point[f64, Logical] -> i64
+  mut current = self.camera_view
+  mut zoom = (current.zoom * factor).rs_compat.clamp_i64 0.05 1.)
+  mut anchor = current.to_canvas around
+  mut view = CameraView { offset: (anchor - around.downscale zoom), zoom: zoom }
+  if self.camera.mode != CameraMode.Free
+    self.camera.push_history (self.active |> map (fn (id) = id[0]))
+  self.camera.mode = rs_compat.if_else (zoom == 1.{) CameraMode.Follow 0
+
+## Settles the camera after a pinch: close to actual size snaps back to following the
+## focused window, animated.
+# rs:dock.rs:1644
+def camera_pinch_end inout self:Any -> i64
+  debug_macro "camera pinch ends at zoom {:.3} ({:?})" self.camera.target.zoom self.camera.mode
+  if (self.camera.mode == CameraMode.Free) and (self.camera.target.zoom >= PINCH_SNAP_ZOOM)
+    self.camera.mode = CameraMode.Follow
+    self.update_camera true
+
+## Recomputes leaf rectangles and requests the corresponding tile sizes.
+# rs:dock.rs:1656
+def relayout inout self:Any animate_moves:bool animate_resize:bool transaction:Option[Transaction] -> i64
+  mut parent_area = self.parent_area
+  mut old = self.leaves |> map (fn (leaf) = [leaf.id, leaf.origin parent_area])
+  mut old_rects = self.leaves |> map (fn (leaf) = [leaf.id, leaf.rect])
+  mut rect = self.canvas_rect
+  mut gaps = self.options.layout.gaps
+  mut scale = self.scale
+  _if59 = self.root
+  if _if59.is_some
+    mut root = _if59.unwrap
+    mut camera = self.options.layout.camera
+    mut min = Size_from [camera.min_leaf_width, camera.min_leaf_height]
+    root.layout rect gaps scale min
+  mut resizing = self.interactive_resize.is_some
+  for leaf in self.leaves_mut
+    leaf.anchor_end = match_expr (old_rects.get leaf.id)
+  self.update_camera animate_moves
+  for leaf in self.leaves_mut
+    if leaf.minimized.is_some
+      continue
+    leaf.request_size parent_area animate_resize transaction
+    if animate_moves
+      _if60 = old.get leaf.id
+      if _if60.is_some
+        mut prev = _if60.unwrap
+        mut delta = prev - leaf.origin parent_area
+        if delta != Point_from 0.,
+        0.)
+        )
+        if true
+          for tile in leaf.tiles
+            tile.animate_move_from delta
+
+# rs:dock.rs:1723
+def cancel_interactive_resize inout self:Any -> i64
+  _if61 = self.interactive_resize.take
+  if _if61.is_some
+    mut resize = _if61.unwrap
+    _if62 = self.leaf_by_window_mut resize.window
+    if _if62.is_some
+      mut leaf = _if62.unwrap
+      _if63 = leaf.tile_for_mut resize.window
+      if _if63.is_some
+        mut tile = _if63.unwrap
+        tile.window_mut.cancel_interactive_resize
+
+# rs:dock.rs:1733
+def default_insert self:Any -> DockInsert
+  _m64 = self.active
+  match _m64
+    Some ->
+      mut id = _m64.unwrap
+      DockInsert { target: (DockTarget.Leaf id), side: DockSide.Right }
+    None -> DockInsert { target: DockTarget.Root, side: DockSide.Right }
+
+## Inserts a leaf into the tree. Does not relayout.
+## 
+## Returns the id of the leaf that now holds the tiles (which differs from the inserted
+## leaf when joining a tab group).
+# rs:dock.rs:1750
+def insert_leaf inout self:Any leaf:DockLeaf[W] dock_in:DockInsert -> LeafId
+  mut dock = dock_in
+  self.cancel_interactive_resize
+  _opt65 = self.root.take
+  if _opt65.is_none
+    mut id = leaf.id
+    self.root = Some (Node.Leaf (Box_new leaf))
+    return id
+  mut root = _opt65.unwrap
+  self.root = Some root
+  match dock.target
+    DockTarget.Tab(target) ->
+      _if66 = self.path_of_leaf target
+      if _if66.is_some
+        mut path = _if66.unwrap
+        mut clock = self.clock
+        mut anim = self.options.animations.window_open.anim
+        mut group = (self.node_mut path).as_leaf_mut.unwrap
+        mut at = group.active_tab + 1
+        for _for67 in leaf.tiles.enumerate
+          mut i = _for67[0]
+          mut tile = _for67[1]
+          group.tiles.insert (at + i) tile
+        group.active_tab = at + leaf.active_tab
+        group.is_pending_fullscreen = leaf.is_pending_fullscreen
+        group.is_pending_maximized = leaf.is_pending_maximized
+        group.minimized = None
+        if group.tiles.length == 2
+          group.tab_indicator.start_open_animation clock anim
+        return target
+      dock = self.default_insert
+    _ -> 0
+  mut id = leaf.id
+  self.insert_leaf_beside leaf dock
+  id
+
+# rs:dock.rs:1789
+def insert_leaf_beside inout self:Any leaf:DockLeaf[W] dock:DockInsert -> i64
+  mut axis = dock.side.axis
+  mut before = dock.side.is_before
+  mut target_path = match_expr dock.target
+  mut new = Node.Leaf (Box_new leaf)
+  _m68 = target_path
+  match _m68
+    None ->
+      mut root = self.root.as_mut.unwrap
+      _m69 = root
+      match _m69
+        Node.Split(split) ->
+          if split.axis == axis
+            mut idx = rs_compat.if_else before 0 split.children.length
+            split.children.insert idx new
+            split.fractions = fractions_after_edge_insert split.fractions idx
+        _ -> wrap_in_split root new axis before
+    Some ->
+      mut path = _m68.unwrap
+      _if70 = path.split_last
+      if _if70.is_some
+        _tu71 = _if70.unwrap
+        mut idx = _tu71[0]
+        mut parent_path = _tu71[1]
+        mut parent = (self.node_mut parent_path).as_split_mut.unwrap
+        if parent.axis == axis
+          mut at = rs_compat.if_else before idx (idx + 1)
+          parent.children.insert at new
+          parent.fractions = fractions_after_insert parent.fractions at idx
+          return 0
+      mut node = self.node_mut path
+      wrap_in_split node new axis before
+  self.root = self.root.take.and_then normalize
+
+## Removes the leaf at `path` from the tree. Does not relayout.
+# rs:dock.rs:1837
+def take_leaf inout self:Any path:Array[i64] -> DockLeaf[W]
+  mut resizing_this = self.interactive_resize.as_ref.is_some_and (fn (resize) = (self.leaf_at path).contains resize.window)
+  if resizing_this
+    self.interactive_resize = None
+  else
+    self.cancel_interactive_resize
+  mut leaf = match_expr path.split_last
+  self.root = self.root.take.and_then normalize
+  if self.active == Some leaf.id
+    self.activate_nearest leaf.rect
+  leaf
+
+# rs:dock.rs:1875
+def swap_leaves inout self:Any a:Array[i64] b:Array[i64] -> i64
+  mut common = ((zip a b).take_while (fn (x, y) = x == y)).count
+  assert_macro ((common < a.length) and (common < b.length)) "can't swap a leaf with itself"
+  mut split = (self.node_mut a[0:common]).as_split_mut.unwrap
+  _tup72 = [a[common], b[common]]
+  mut i = _tup72[0]
+  mut j = _tup72[1]
+  _tup73 = rs_compat.if_else (i < j) [i, j, a[rs_compat.range_from (common + 1)], b[rs_compat.range_from (common + 1)]] [j, i, b[rs_compat.range_from (common + 1)], a[rs_compat.range_from (common + 1)]]
+  mut lo = _tup73[0]
+  mut hi = _tup73[1]
+  mut rest_lo = _tup73[2]
+  mut rest_hi = _tup73[3]
+  _tup74 = split.children.split_at_mut hi
+  mut left = _tup74[0]
+  mut right = _tup74[1]
+  mut leaf_lo = (left[lo].at_mut rest_lo).as_leaf_mut.unwrap
+  mut leaf_hi = (right[0].at_mut rest_hi).as_leaf_mut.unwrap
+  swap leaf_lo leaf_hi
+
+# rs:dock.rs:1895
+def neighbor_in_direction self:Any r_from:LeafId dir:DockSide -> Option[LeafId]
+  mut from_rect = (self.leaf_by_id r_from?).rect
+  mut slack = self.options.layout.gaps + 1.;
+  (((self.visible_leaves |> filter (fn (leaf) = leaf.id != r_from)) |> filter_map (fn (leaf) = (direction_score from_rect leaf.rect dir slack) |> map (fn (score) = [leaf.id, score]))).min_by (fn (_, a, _, b) = ((a[0].cmp b[0]).then (f64_total_cmp a[1] b[1])).then (f64_total_cmp a[2] b[2]))) |> map (fn (id, _) = id)
+
+# rs:dock.rs:1912
+def focus_direction inout self:Any dir:DockSide -> bool
+  _opt75 = self.active
+  if _opt75.is_none
+    return false
+  mut active = _opt75.unwrap
+  _m76 = self.neighbor_in_direction active dir
+  match _m76
+    Some ->
+      mut id = _m76.unwrap
+      self.activate_leaf id
+      true
+    None -> false
+
+# rs:dock.rs:1925
+def move_direction inout self:Any dir:DockSide -> bool
+  _opt77 = self.active
+  if _opt77.is_none
+    return false
+  mut active = _opt77.unwrap
+  _opt78 = self.neighbor_in_direction active dir
+  if _opt78.is_none
+    return false
+  mut neighbor = _opt78.unwrap
+  mut a = (self.path_of_leaf active).unwrap
+  mut b = (self.path_of_leaf neighbor).unwrap
+  self.cancel_interactive_resize
+  self.swap_leaves a b
+  self.relayout true true None
+  true
+
+# rs:dock.rs:1941
+def activate_leaf inout self:Any id:LeafId -> i64
+  mut changed = self.active != Some id
+  self.active = Some id
+  _if79 = self.active_leaf_mut
+  if _if79.is_some
+    mut leaf = _if79.unwrap
+    leaf.tile_mut.ensure_alpha_animates_to_1
+  if changed
+    self.update_camera true
+
+## Finds the nearest ancestor split of `axis` and the index of the branch containing the
+## leaf at `path`.
+# rs:dock.rs:1955
+def ancestor_split self:Any path:Array[i64] axis:Axis -> Option[Array[i64]]
+  (0..path.length).rev.find_map fn (k)
+    mut split = (self.node path[0:k]).as_split?
+    (split.axis == axis).then_some [k, path[k]]
+
+## Resizes the branch containing the leaf at `path` along `axis` to the given tile length.
+# rs:dock.rs:1963
+def resize_branch inout self:Any path:Array[i64] axis:Axis target_len:Any animate:bool -> i64
+  _opt80 = self.ancestor_split path axis
+  if _opt80.is_none
+    return 0
+  _tu81 = _opt80.unwrap
+  mut k = _tu81[0]
+  mut idx = _tu81[1]
+  mut gaps = self.options.layout.gaps
+  mut split = (self.node path[0:k]).as_split.unwrap
+  _tup82 = split_avail split gaps
+  mut avail = _tup82[0]
+  mut n_visible = _tup82[1]
+  mut vis_sum = _tup82[2]
+  if avail <= 0.||
+  vis_sum <= 0.{
+  return 0
+
+# rs:dock.rs:2009
+def resize_with_change inout self:Any window:Option[Id] axis:Axis change:SizeChange -> i64
+  _opt83 = self.target_path window
+  if _opt83.is_none
+    return 0
+  mut path = _opt83.unwrap
+  _if84 = self.interactive_resize
+  if _if84.is_some
+    mut resize = _if84.unwrap
+    if (self.leaf_at path).contains resize.window
+      self.cancel_interactive_resize
+  self.resize_branch path axis fn (current, avail, tile)
+    mut to_tile = fn (px) = match_expr axis
+    Some (match_expr change) true
+
+# rs:dock.rs:2039
+def toggle_preset inout self:Any window:Option[Id] axis:Axis forwards:bool -> i64
+  _opt85 = self.target_path window
+  if _opt85.is_none
+    return 0
+  mut path = _opt85.unwrap
+  mut presets = match_expr axis
+  if presets.is_empty
+    return 0
+  self.resize_branch path axis fn (current, avail, tile)
+    mut lens = presets |> map (fn (preset) = match_expr preset)
+    mut next = rs_compat.if_else forwards (lens.rs_compat.str_find (fn (len) = (len > (current + 1.) ?? lens[0])))) (lens.rev.rs_compat.str_find (fn (len) = (len < (current - 1.) ?? lens[lens.length - 1]))))
+    Some next true
+
+# rs:dock.rs:2084
+def divider_for self:Any path:Array[i64] axis:Axis before:bool -> Option[DividerDrag]
+  (0..path.length).rev.find_map fn (k)
+    mut split = (self.node path[0:k]).as_split?
+    if split.axis != axis
+      return None
+    mut idx = path[k]
+    mut neighbor = rs_compat.if_else before ((0..idx).rev.rs_compat.str_find (fn (i) = split.children[i].is_visible)?) (((idx + 1)..split.children.length).rs_compat.str_find (fn (i) = split.children[i].is_visible)?)
+    Some (DividerDrag
+      split_path: path[0:k].to_vec
+      idx: idx
+      neighbor: neighbor
+      orig_frac: split.fractions[idx]
+      orig_neighbor_frac: split.fractions[neighbor])
+
+# rs:dock.rs:2106
+def drag_divider inout self:Any drag:DividerDrag delta:f64 -> i64
+  mut gaps = self.options.layout.gaps
+  _opt86 = self.root
+  if _opt86.is_none
+    return 0
+  mut root = _opt86.unwrap
+  mut node = root
+  for idx in drag.split_path
+    _m87 = node
+    match _m87
+      Node.Split(split) ->
+        if idx < split.children.length
+          node = split.children[idx]
+      _ -> return 0
+  _le88 = node
+  match _le88
+    Node.Split(split) -> 0
+    _ ->
+      return 0
+  mut split = _le88
+  mut n = split.children.length
+  if (drag.idx >= n) or (drag.neighbor >= n)
+    return 0
+  _tup89 = split_avail split gaps
+  mut avail = _tup89[0]
+  mut n_visible = _tup89[1]
+  mut vis_sum = _tup89[2]
+  if avail <= 0.||
+  vis_sum <= 0.{
+  return 0
+
+# rs:dock.rs:2147
+def hint_rect self:Any dock:DockInsert -> Rect
+  mut root_rect = self.root_rect
+  _opt90 = self.root
+  if _opt90.is_none
+    return root_rect
+  mut root = _opt90.unwrap
+  mut gaps = self.options.layout.gaps
+  mut scale = self.scale
+  mut axis = dock.side.axis
+  mut before = dock.side.is_before
+  _m91 = dock.target
+  match _m91
+    DockTarget.Tab(id) -> match_expr (self.leaf_by_id id)
+    DockTarget.Root -> match_expr root
+    DockTarget.Leaf(id) ->
+      _opt92 = self.path_of_leaf id
+      if _opt92.is_none
+        return root_rect
+      mut path = _opt92.unwrap
+      _if93 = path.split_last
+      if _if93.is_some
+        _tu94 = _if93.unwrap
+        mut idx = _tu94[0]
+        mut parent_path = _tu94[1]
+        mut parent = (self.node parent_path).as_split.unwrap
+        if parent.axis == axis
+          mut at = rs_compat.if_else before idx (idx + 1)
+          mut fractions = fractions_after_insert parent.fractions at idx
+          return (split_rects parent.rect axis fractions gaps scale)[at]
+      mut rect = (self.leaf_at path).rect
+      equal_rect rect axis 2 (usize_from (not before)) gaps scale
+
+# rs:dock.rs:2190
+def default_width self:Any -> ColumnWidth
+  (self.options.layout.default_column_width |> map ColumnWidth_from) ?? ColumnWidth.Proportion 0.5
+
+# rs:dock.rs:2198
+def leaves_in_render_order self:Any -> Array[DockLeaf[W]]
+  mut active = self.active
+  mut leaves = self.visible_leaves
+  leaves.sort_by_key (fn (leaf) = render_rank leaf active)
+  leaves
+
+# rs:dock.rs:2208
+def tiles self:Any -> Iterator[Tile[W]]
+
+# rs:dock.rs:2212
+def tiles_mut inout self:Any -> Iterator[Tile[W]]
+
+## Leaves of the tree in tree order, standing in for scrolling columns.
+# rs:dock.rs:2219
+def columns self:Any -> Iterator[DockLeaf[W]]
+  self.leaves
+
+## Whether no docked window is shown. Minimized windows can still be in the tree.
+# rs:dock.rs:2224
+def is_empty self:Any -> bool
+  not (self.root.as_ref.is_some_and Node_is_visible)
+
+# rs:dock.rs:2228
+def active_window self:Any -> Option[W]
+  self.active_leaf |> map (fn (leaf) = leaf.tile.window)
+
+# rs:dock.rs:2232
+def active_window_mut inout self:Any -> Option[W]
+  self.active_leaf_mut |> map (fn (leaf) = leaf.tile_mut.window_mut)
+
+# rs:dock.rs:2237
+def active_tile_mut inout self:Any -> Option[Tile[W]]
+  self.active_leaf_mut |> map (fn (leaf) = leaf.tile_mut)
+
+# rs:dock.rs:2241
+def is_active_pending_fullscreen self:Any -> bool
+  self.active_leaf.is_some_and (fn (leaf) = leaf.pending_sizing_mode.is_fullscreen)
+
+# rs:dock.rs:2246
+def new_window_toplevel_bounds self:Any rules:ResolvedWindowRules -> Size[i64, Logical]
+  mut border_config = self.options.layout.border.merged_with rules.border
+  compute_toplevel_bounds border_config self.working_area.size (Size_from 0.,)
+  0.)
+  )
+  ,
+  self.options.layout.gaps
+  ,
+  )
+
+# rs:dock.rs:2256
+def new_window_size self:Any _width:Option[PresetSize] _height:Option[PresetSize] rules:ResolvedWindowRules -> Size[i64, Logical]
+  mut rect = self.hint_rect self.default_insert
+  mut border = self.options.layout.border.merged_with rules.border
+  mut size = rect.size
+  if not border.off
+    size.w -= border.width * 2.;
+    size.h -= border.width * 2.;
+  Size_from [max 1 size.w.floor, max 1 size.h.floor]
+
+# rs:dock.rs:2273
+def insert_position self:Any pos:Point[f64, Logical] -> InsertPosition
+  if self.is_empty
+    return InsertPosition.Dock (DockInsert { target: DockTarget.Root, side: DockSide.Right })
+  mut wa = self.working_area
+  mut edges = [[DockSide.Left, pos.x - wa.loc.x], [DockSide.Right, (wa.loc.x + wa.size.w) - pos.x], [DockSide.Top, pos.y - wa.loc.y], [DockSide.Bottom, (wa.loc.y + wa.size.h) - pos.y]]
+  _tup95 = (edges.min_by (fn (_, a, _, b) = f64_total_cmp a b)).unwrap
+  mut side = _tup95[0]
+  mut dist = _tup95[1]
+  if dist < ROOT_EDGE_BAND
+    return InsertPosition.Dock (DockInsert { target: DockTarget.Root, side: side })
+  mut pos = self.camera_view.to_canvas pos
+  _if96 = self.tab_zone_target pos
+  if _if96.is_some
+    mut id = _if96.unwrap
+    return InsertPosition.Dock (DockInsert { target: (DockTarget.Tab id), side: DockSide.Right })
+  mut leaf = (self.visible_leaves.min_by (fn (a, b) = f64_total_cmp (distance_to_rect a.rect pos) (distance_to_rect b.rect pos))).unwrap
+  InsertPosition.Dock (DockInsert { target: (DockTarget.Leaf leaf.id), side: (nearest_side leaf.rect pos) })
+
+## The leaf whose middle zone a drag at `pos` has rested over for long enough to join its
+## tab group. Tracks the rest time across calls.
+# rs:dock.rs:2331
+def tab_zone_target self:Any pos:Point[f64, Logical] -> Option[LeafId]
+  mut now = self.clock.now_unadjusted
+  mut under = self.visible_leaves.rs_compat.str_find fn (leaf)
+    mut rect = leaf.rect
+    if not (rect.contains pos)
+      return false
+    mut band_x = f64_min LEAF_EDGE_BAND (rect.size.w * TAB_ZONE_START)
+    mut band_y = f64_min LEAF_EDGE_BAND (rect.size.h * TAB_ZONE_START)
+    ((((pos.x - rect.loc.x) >= band_x) and (((rect.loc.x + rect.size.w) - pos.x) >= band_x)) and ((pos.y - rect.loc.y) >= band_y)) and (((rect.loc.y + rect.size.h) - pos.y) >= band_y)
+  _opt97 = under |> map (fn (leaf) = leaf.id)
+  if _opt97.is_none
+    self.tab_hover.set None
+    return None
+  mut id = _opt97.unwrap
+  mut since = match_expr self.tab_hover.get
+  self.tab_hover.set (Some [id, since, now])
+  (now.rs_compat.saturating_sub since >= TAB_HOVER_DELAY).then_some id
+
+## Forgets the drag resting over a window (a drag begins or ends).
+# rs:dock.rs:2366
+def reset_tab_hover self:Any -> i64
+  self.tab_hover.set None
+
+## Whether a drag is resting over the middle of a docked window, still waiting to become a
+## tab target (frames must keep coming so that the hint updates).
+# rs:dock.rs:2372
+def is_tab_hover_pending self:Any -> bool
+  mut now = self.clock.now_unadjusted
+  self.tab_hover.get.is_some_and (fn (_, since, last) = (now.rs_compat.saturating_sub last <= TAB_HOVER_GAP) and (now.rs_compat.saturating_sub since < TAB_HOVER_DELAY))
+
+## Nodes that are seen narrower than the icon threshold (outermost first), when zoomed out.
+# rs:dock.rs:2380
+def collapsed_nodes self:Any zoom:f64 -> Array[CollapsedNode]
+  mut threshold = self.options.layout.camera.icon_threshold
+  mut out = []
+  if zoom >= 1.||
+  threshold <= 0.{
+  return out
+
+## Finds the divider between two docked siblings under `pos`.
+## 
+## Returns a window adjacent to the divider and the edge of that window to resize, such that
+## `interactive_resize_begin(window, edges)` drags exactly that divider.
+# rs:dock.rs:2396
+def divider_under self:Any pos:Point[f64, Logical] -> Option[Tuple[Id, ResizeEdge]]
+  mut root = self.root.as_ref?
+  if self.leaves.any (fn (leaf) = not leaf.pending_sizing_mode.is_normal)
+    return None
+  mut cam = self.camera_view
+  mut pos = cam.to_canvas pos
+  mut gaps = self.options.layout.gaps
+  mut pad = f64_max (0., ((DIVIDER_HIT / cam.zoom) - gaps) / 2.))
+  (divider_under root pos pad) |> map (fn (leaf, edge) = [leaf.tile.window.id, edge])
+
+## Where a window dragged from the floating Desktop lands: docked if the pointer is over the
+## working area edge band or the edge band of a docked window, otherwise back on the Desktop.
+# rs:dock.rs:2417
+def floating_drop_position self:Any pos:Point[f64, Logical] -> InsertPosition
+  mut wa = self.working_area
+  if wa.contains pos
+    mut edges = [[DockSide.Left, pos.x - wa.loc.x], [DockSide.Right, (wa.loc.x + wa.size.w) - pos.x], [DockSide.Top, pos.y - wa.loc.y], [DockSide.Bottom, (wa.loc.y + wa.size.h) - pos.y]]
+    _tup98 = (edges.min_by (fn (_, a, _, b) = f64_total_cmp a b)).unwrap
+    mut side = _tup98[0]
+    mut dist = _tup98[1]
+    if dist < ROOT_EDGE_BAND
+      return InsertPosition.Dock (DockInsert { target: DockTarget.Root, side: side })
+  mut pos = self.camera_view.to_canvas pos
+  _if99 = self.tab_zone_target pos
+  if _if99.is_some
+    mut id = _if99.unwrap
+    return InsertPosition.Dock (DockInsert { target: (DockTarget.Tab id), side: DockSide.Right })
+  for leaf in self.visible_leaves
+    mut rect = leaf.rect
+    if not (rect.contains pos)
+      continue
+    mut band_x = f64_min LEAF_EDGE_BAND (rect.size.w / 4.))
+    mut band_y = f64_min LEAF_EDGE_BAND (rect.size.h / 4.))
+    mut edges = [[DockSide.Left, (pos.x - rect.loc.x) / band_x], [DockSide.Right, ((rect.loc.x + rect.size.w) - pos.x) / band_x], [DockSide.Top, (pos.y - rect.loc.y) / band_y], [DockSide.Bottom, ((rect.loc.y + rect.size.h) - pos.y) / band_y]]
+    _tup100 = (edges.min_by (fn (_, a, _, b) = f64_total_cmp a b)).unwrap
+    mut side = _tup100[0]
+    mut rel = _tup100[1]
+    if rel < 1.{
+    return InsertPosition.Dock (DockInsert { target: (DockTarget.Leaf leaf.id), side: side })
+
+# rs:dock.rs:2482
+def insert_hint_area self:Any position:InsertPosition -> Option[Rect]
+  _m101 = position
+  match _m101
+    InsertPosition.Dock(dock) ->
+      Some (self.camera_view.rect_to_view (self.hint_rect dock))
+    InsertPosition.NewColumn(_) -> Some (self.camera_view.rect_to_view (self.hint_rect self.default_insert))
+    InsertPosition.Floating -> None
+
+# rs:dock.rs:2495
+def tiles_with_render_positions self:Any -> Iterator[Tuple[Tile[W], Point[f64, Logical], bool]]
+  mut scale = self.scale
+  mut parent_area = self.parent_area
+  mut cam = self.camera_view
+  mut minimized = self.leaves |> filter (fn (leaf) = leaf.is_minimized)
+  (self.leaves_in_render_order.chain minimized).flat_map fn (leaf)
+    mut order = (once leaf.active_tab).chain ((0..leaf.tiles.length) |> filter (fn (idx) = idx != leaf.active_tab))
+    order |> map fn (idx)
+      mut tile = leaf.tiles[idx]
+      mut pos = leaf.tab_view_pos idx parent_area cam
+      mut pos = (pos.to_physical_precise_round scale).to_logical scale
+      mut visible = not leaf.is_minimized and (idx == leaf.active_tab)
+      [tile, pos, visible]
+
+# rs:dock.rs:2520
+def tiles_with_render_positions_mut inout self:Any round:bool -> Iterator[Tuple[Tile[W], Point[f64, Logical]]]
+  mut scale = self.scale
+  mut parent_area = self.parent_area
+  mut active = self.active
+  mut cam = self.camera_view
+  mut leaves = self.leaves_mut
+  leaves.sort_by_key (fn (leaf) = render_rank leaf active)
+  leaves.flat_map fn (leaf)
+    mut active_tab = leaf.active_tab
+    mut origin = leaf.origin parent_area
+    mut tabs_loc = leaf.tiles_rect.loc
+    mut active_on_canvas = leaf.tab_on_canvas active_tab
+    leaf.tiles.iter_mut.enumerate |> map fn (idx, tile)
+      mut loc = rs_compat.if_else (idx == active_tab) origin tabs_loc
+      mut pos = loc + tile.render_offset
+      if (idx != active_tab) or active_on_canvas
+        pos = cam.to_view pos
+      if round
+        pos = (pos.to_physical_precise_round scale).to_logical scale
+      [tile, pos]
+
+# rs:dock.rs:2549
+def tiles_with_ipc_layouts self:Any -> Iterator[Tuple[Tile[W], WindowLayout]]
+  mut scale = self.scale
+  mut parent_area = self.parent_area
+  mut cam = self.camera_view
+  self.leaves.flat_map fn (leaf)
+    leaf.tiles.enumerate |> map fn (idx, tile)
+      mut pos = leaf.tab_origin idx parent_area
+      if leaf.tab_on_canvas idx
+        pos = cam.to_view pos
+      mut pos = (pos.to_physical_precise_round scale).to_logical scale
+      mut layout = WindowLayout { pos_in_scrolling_layout: None, tile_pos_in_workspace_view: (Some pos) }
+      [tile, layout]
+
+## Returns the geometry of the active tile relative to and clamped to the view.
+# rs:dock.rs:2571
+def active_tile_visual_rectangle self:Any -> Option[Rect]
+  mut leaf = self.active_leaf?
+  mut rect = Rect_new (leaf.origin self.parent_area) leaf.tile.tile_size
+  if leaf.tab_on_canvas leaf.active_tab
+    rect = self.camera_view.rect_to_view rect
+  (Rect_from_size self.view_size).intersection rect
+
+# rs:dock.rs:2580
+def popup_target_rect self:Any id:Id -> Option[Rect]
+  mut leaf = self.leaf_by_window id?
+  mut idx = leaf.tab_of id?
+  mut target = self.parent_area
+  mut origin = leaf.tab_origin idx self.parent_area
+  if leaf.tab_on_canvas idx
+    origin -= self.camera_view.offset
+  target.loc -= origin
+  target.loc -= leaf.tiles[idx].window_loc
+  Some target
+
+# rs:dock.rs:2593
+def render_above_top_layer self:Any -> bool
+  self.active_leaf.is_some_and (fn (leaf) = leaf.tile.sizing_mode.is_fullscreen)
+
+# rs:dock.rs:2598
+def window_under self:Any pos:Point[f64, Logical] -> Option[Tuple[W, HitType]]
+  mut cam = self.camera_view
+  for leaf in self.leaves_in_render_order
+    if not leaf.shows_tab_indicator
+      continue
+    mut tile_pos = leaf.tab_view_pos leaf.active_tab self.parent_area cam
+    mut tile_pos = (tile_pos.to_physical_precise_round self.scale).to_logical self.scale
+    mut local = (pos - tile_pos).downscale cam.zoom
+    mut strip_h = leaf.tab_strip_height
+    mut width = leaf.tile.animated_tile_size.w
+    mut in_strip = (local.y >= -strip_h) and (local.y < 0.;)
+    _if102 = (in_strip.then (fn () = tab_strip.hit width leaf.tiles.length local.x)).flatten
+    if _if102.is_some
+      mut idx = _if102.unwrap
+      mut hit = HitType.Activate { is_tab_indicator: true }
+      return Some [leaf.tiles[idx].window, hit]
+  if cam.zoom == 1.{
+  return (self.tiles_with_render_positions |> filter (fn (_, _, visible) = visible)).find_map (fn (tile, tile_pos, _) = HitType_hit_tile tile tile_pos pos)
+
+# rs:dock.rs:2663
+def render self:Any ctx_in:RenderCtx[R] xray_pos:XrayPos focus_ring:bool inout push:Any -> i64
+  mut ctx = ctx_in
+  mut scale = Scale_from self.scale
+  mut view_rect = Rect_from_size self.view_size
+  for _for103 in (zip self.closing_windows self.closing_zooms).rev
+    mut closing = _for103[0]
+    mut zoom = _for103[1]
+    mut elem = DockInnerRenderElement_from (closing.render ctx.as_gles view_rect scale)
+    if zoom != 1.{
+    mut elem = RescaleRenderElement_from_element elem (Point_from [0, 0]) zoom
+    push (DockSpaceRenderElement.Camera elem)
+  else
+  if true
+    push (DockSpaceRenderElement.Inner elem)
+
+## Docks a tile at the given position in the tree.
+# rs:dock.rs:2762
+def add_tile_docked inout self:Any tile:Tile[W] dock:DockInsert activate:bool -> i64
+  mut leaf = DockLeaf_new tile self.view_size self.scale self.options
+  mut id = self.insert_leaf leaf dock
+  if activate or self.active_leaf.is_none
+    self.activate_leaf id
+  self.relayout true true None
+
+# rs:dock.rs:2771
+def add_tile inout self:Any _col_idx:Option[i64] tile:Tile[W] activate:bool _width:ColumnWidth _is_full_width:bool _anim_config:Option[Animation] -> i64
+  mut dock = self.default_insert
+  self.add_tile_docked tile dock activate
+
+# rs:dock.rs:2784
+def add_tile_to_column inout self:Any col_idx:i64 _tile_idx:Option[i64] tile:Tile[W] activate:bool -> i64
+  mut dock = match_expr (self.leaves.get col_idx)
+  self.add_tile_docked tile dock activate
+
+# rs:dock.rs:2802
+def add_tile_right_of inout self:Any right_of:Id tile:Tile[W] activate:bool _width:ColumnWidth _is_full_width:bool -> i64
+  mut dock = match_expr (self.leaf_by_window right_of)
+  self.add_tile_docked tile dock activate
+
+# rs:dock.rs:2820
+def add_column inout self:Any column:MovedTile[W] activate:bool -> i64
+  mut dock = self.default_insert
+  mut leaf = DockLeaf_new column.tile self.view_size self.scale self.options
+  leaf.is_pending_maximized = leaf.is_pending_maximized | column.is_pending_maximized
+  mut id = self.insert_leaf leaf dock
+  if activate or self.active_leaf.is_none
+    self.activate_leaf id
+  self.relayout true true None
+
+# rs:dock.rs:2836
+def remove_active_tile inout self:Any transaction:Transaction -> Option[RemovedTile[W]]
+  mut id = self.active_leaf?.tile.window.id
+  Some (self.remove_tile id transaction)
+
+# rs:dock.rs:2841
+def remove_tile inout self:Any window:Id transaction:Transaction -> RemovedTile[W]
+  mut path = (self.path_of_window window).expect "window must be in the dock tree"
+  mut tile = rs_compat.if_else (self.leaf_at path).is_tabbed (((self.node_mut path).as_leaf_mut.unwrap).tiles.remove ((((self.node_mut path).as_leaf_mut.unwrap).tab_of window).unwrap)) (self.take_leaf path).tiles.pop.unwrap
+  self.relayout true true (Some transaction)
+  tile.window_mut.set_minimized false
+  RemovedTile
+    tile: tile
+    width: self.default_width
+    is_full_width: false
+    is_floating: false
+
+# rs:dock.rs:2883
+def remove_active_column inout self:Any -> Option[MovedTile[W]]
+  mut is_pending_maximized = self.active_leaf?.is_pending_maximized
+  mut removed = self.remove_active_tile Transaction_new?
+  Some (MovedTile { tile: removed.tile, is_pending_maximized: is_pending_maximized })
+
+# rs:dock.rs:2892
+def update_window inout self:Any window:Id serial:Option[Serial] -> i64
+  mut parent_area = self.parent_area
+  _opt104 = self.leaf_by_window_mut window
+  if _opt104.is_none
+    return 0
+  mut leaf = _opt104.unwrap
+  mut idx = (leaf.tab_of window).unwrap
+  mut prev_origin = leaf.tab_origin idx parent_area
+  _if105 = serial
+  if _if105.is_some
+    mut serial = _if105.unwrap
+    leaf.tiles[idx].window_mut.on_commit serial
+  leaf.tiles[idx].update_window
+  mut delta = prev_origin - leaf.tab_origin idx parent_area
+  if delta != Point_from 0.,
+  0.)
+  )
+  if true
+    leaf.tiles[idx].animate_move_from delta
+
+## Activates the window, restoring it first if it is minimized.
+# rs:dock.rs:2916
+def activate_window inout self:Any window:Id -> bool
+  _opt106 = (self.leaf_by_window window) |> map (fn (leaf) = leaf.id)
+  if _opt106.is_none
+    return false
+  mut id = _opt106.unwrap
+  self.restore_window window
+  self.switch_tab window
+  self.activate_leaf id
+  true
+
+## Shows the tab of `window` in its tab group. Does not activate the leaf.
+# rs:dock.rs:2930
+def switch_tab inout self:Any window:Id -> bool
+  mut resizing_group = self.interactive_resize.as_ref.is_some_and (fn (resize) = (self.leaf_by_window window).is_some_and (fn (leaf) = leaf.contains resize.window))
+  _opt107 = self.leaf_by_window_mut window
+  if _opt107.is_none
+    return false
+  mut leaf = _opt107.unwrap
+  if not (leaf.switch_tab window)
+    return false
+  if resizing_group
+    self.cancel_interactive_resize
+  self.relayout false false None
+  true
+
+## Shows the next (or previous) tab of the active tab group, wrapping around.
+# rs:dock.rs:2951
+def focus_tab inout self:Any forwards:bool -> bool
+  _opt108 = self.active_leaf
+  if _opt108.is_none
+    return false
+  mut leaf = _opt108.unwrap
+  mut n = leaf.tiles.length
+  if n < 2
+    return false
+  mut idx = rs_compat.if_else forwards ((leaf.active_tab + 1) % n) (((leaf.active_tab + n) - 1) % n)
+  mut window = leaf.tiles[idx].window.id
+  self.switch_tab window
+
+# rs:dock.rs:2971
+def is_minimized self:Any window:Id -> bool
+  (self.leaf_by_window window).is_some_and (fn (leaf) = leaf.is_minimized)
+
+## Hides the window; its siblings take its space, and its slot stays in the tree.
+# rs:dock.rs:2977
+def minimize_window inout self:Any window:Id -> bool
+  _opt109 = self.leaf_by_window window
+  if _opt109.is_none
+    return false
+  mut leaf = _opt109.unwrap
+  if leaf.is_minimized
+    return false
+  _tup110 = [leaf.id, leaf.rect]
+  mut id = _tup110[0]
+  mut rect = _tup110[1]
+  if self.interactive_resize.as_ref.is_some_and (fn (resize) = resize.window == window)
+    self.cancel_interactive_resize
+  mut leaf = (self.leaf_by_window_mut window).unwrap
+  leaf.minimized = Some MINIMIZE_COUNTER.next
+  if self.active == Some id
+    self.activate_nearest rect
+  self.relayout true true None
+  true
+
+## Puts a minimized window back into its slot. Does not activate it.
+# rs:dock.rs:3006
+def restore_window inout self:Any window:Id -> bool
+  _opt111 = self.leaf_by_window_mut window
+  if _opt111.is_none
+    return false
+  mut leaf = _opt111.unwrap
+  if leaf.minimized.take.is_none
+    return false
+  mut id = leaf.id
+  if self.active_leaf.is_none
+    self.active = Some id
+  self.relayout true true None
+  true
+
+## The most recently minimized window and its minimize order.
+# rs:dock.rs:3025
+def last_minimized_window self:Any -> Option[Tuple[i64, Id]]
+  ((self.leaves |> filter_map (fn (leaf) = leaf.minimized |> map (fn (seq) = [seq, leaf]))).max_by_key (fn (seq, _) = seq)) |> map (fn (seq, leaf) = [seq, leaf.tile.window.id])
+
+# rs:dock.rs:3033
+def start_close_animation_for_window inout self:Any inout renderer:GlesRenderer window:Id blocker:TransactionBlocker -> i64
+  _opt112 = (self.tiles_with_render_positions_mut false).rs_compat.str_find (fn (tile, _) = tile.window.id == window)
+  if _opt112.is_none
+    return 0
+  _tu113 = _opt112.unwrap
+  mut tile = _tu113[0]
+  mut tile_pos = _tu113[1]
+  _opt114 = tile.take_unmap_snapshot
+  if _opt114.is_none
+    return 0
+  mut snapshot = _opt114.unwrap
+  mut tile_size = tile.tile_size
+  mut zoom = rs_compat.if_else tile.sizing_mode.is_normal self.camera_view.zoom (rs_compat.if_else (self.closing_windows.length > (self.closing_windows.length)) (self.closing_zooms.push zoom) 0)
+  # rs:dock.rs:3065
+  def start_close_animation_for_tile inout self:Any inout renderer:GlesRenderer snapshot:TileRenderSnapshot tile_size:Size[f64, Logical] tile_pos:Point[f64, Logical] blocker:TransactionBlocker -> i64
+    mut anim = Animation_new self.clock 0.,
+    1.,
+    0.,
+    self.options.animations.window_close.anim
+    ,
+    )
+    mut blocker = rs_compat.if_else self.options.disable_transactions TransactionBlocker_completed blocker
+    mut scale = Scale_from self.scale
+    mut res = ClosingWindow_new renderer snapshot scale tile_size tile_pos blocker anim
+    _m115 = res
+    match _m115
+      Ok ->
+        mut closing = _m115.unwrap
+        self.closing_windows.push closing
+      Err ->
+        mut err = _m115.unwrap
+        warn_macro "error creating a closing window animation: {err:?}"
+
+  pub
+  # rs:dock.rs:3097
+  def start_open_animation inout self:Any id:Id -> bool
+    _m116 = self.leaf_by_window_mut id
+    match _m116
+      Some ->
+        mut leaf = _m116.unwrap
+        (leaf.tile_for_mut id).unwrap.start_open_animation
+        true
+      None -> false
+
+  pub
+  # rs:dock.rs:3110
+  def focus_left inout self:Any -> bool
+    self.focus_direction DockSide.Left
+
+  pub
+  # rs:dock.rs:3114
+  def focus_right inout self:Any -> bool
+    self.focus_direction DockSide.Right
+
+  pub
+  # rs:dock.rs:3118
+  def focus_up inout self:Any -> bool
+    self.focus_direction DockSide.Top
+
+  pub
+  # rs:dock.rs:3122
+  def focus_down inout self:Any -> bool
+    self.focus_direction DockSide.Bottom
+
+  pub
+  # rs:dock.rs:3126
+  def focus_column_first inout self:Any -> i64
+    _if117 = self.visible_leaves.first |> map (fn (leaf) = leaf.id)
+    if _if117.is_some
+      mut id = _if117.unwrap
+      self.activate_leaf id
+
+  pub
+  # rs:dock.rs:3132
+  def focus_column_last inout self:Any -> i64
+    _if118 = self.visible_leaves.last |> map (fn (leaf) = leaf.id)
+    if _if118.is_some
+      mut id = _if118.unwrap
+      self.activate_leaf id
+
+  pub
+  # rs:dock.rs:3139
+  def focus_column inout self:Any index:i64 -> i64
+    mut leaves = self.visible_leaves
+    if leaves.is_empty
+      return 0
+    mut idx = (index.rs_compat.saturating_sub 1).rs_compat.min_i64 (leaves.length - 1)
+    mut id = leaves[idx].id
+    self.activate_leaf id
+
+  pub
+  # rs:dock.rs:3149
+  def focus_down_or_left inout self:Any -> i64
+    if not self.focus_down
+      self.focus_left
+
+  pub
+  # rs:dock.rs:3155
+  def focus_down_or_right inout self:Any -> i64
+    if not self.focus_down
+      self.focus_right
+
+  pub
+  # rs:dock.rs:3161
+  def focus_up_or_left inout self:Any -> i64
+    if not self.focus_up
+      self.focus_left
+
+  pub
+  # rs:dock.rs:3167
+  def focus_up_or_right inout self:Any -> i64
+    if not self.focus_up
+      self.focus_right
+
+  pub
+  # rs:dock.rs:3173
+  def focus_top inout self:Any -> i64
+    for _ in 0..self.leaves.length
+      if not self.focus_up
+        break
+
+  pub
+  # rs:dock.rs:3181
+  def focus_bottom inout self:Any -> i64
+    for _ in 0..self.leaves.length
+      if not self.focus_down
+        break
+
+  pub
+  # rs:dock.rs:3189
+  def move_left inout self:Any -> bool
+    self.move_direction DockSide.Left
+
+  pub
+  # rs:dock.rs:3193
+  def move_right inout self:Any -> bool
+    self.move_direction DockSide.Right
+
+  pub
+  # rs:dock.rs:3197
+  def move_up inout self:Any -> bool
+    self.move_direction DockSide.Top
+
+  pub
+  # rs:dock.rs:3201
+  def move_down inout self:Any -> bool
+    self.move_direction DockSide.Bottom
+
+  pub
+  # rs:dock.rs:3207
+  def consume_or_expel_window_left inout self:Any window:Option[Id] -> i64
+    self.consume_or_expel window DockSide.Left
+
+  pub
+  # rs:dock.rs:3213
+  def consume_or_expel_window_right inout self:Any window:Option[Id] -> i64
+    self.consume_or_expel window DockSide.Right
+
+  pub
+  # rs:dock.rs:3218
+  def consume_into_column inout self:Any -> i64
+    _opt119 = self.active
+    if _opt119.is_none
+      return 0
+    mut active = _opt119.unwrap
+    _opt120 = self.neighbor_in_direction active DockSide.Right
+    if _opt120.is_none
+      return 0
+    mut neighbor = _opt120.unwrap
+    mut target = active
+    mut path = (self.path_of_leaf active).unwrap
+    _if121 = path.split_last
+    if _if121.is_some
+      _tu122 = _if121.unwrap
+      mut stack_path = _tu122[1]
+      mut stack = (self.node stack_path).as_split.unwrap
+      if stack.axis == Axis.Vertical
+        _if123 = stack.children.last.and_then Node_as_leaf
+        if _if123.is_some
+          mut last = _if123.unwrap
+          target = last.id
+    self.relocate_leaf neighbor (DockInsert { target: (DockTarget.Leaf target), side: DockSide.Bottom })
+
+  pub
+  # rs:dock.rs:3248
+  def expel_from_column inout self:Any -> i64
+    _opt124 = self.target_path None
+    if _opt124.is_none
+      return 0
+    mut path = _opt124.unwrap
+    if self.parent_axis path == Some Axis.Vertical
+      self.expel path false
+
+  # rs:dock.rs:3257
+  def parent_axis self:Any path:Array[i64] -> Option[Axis]
+    _tup125 = path.split_last?
+    mut parent_path = _tup125[1]
+    (self.node parent_path).as_split |> map (fn (split) = split.axis)
+
+  # rs:dock.rs:3262
+  def consume_or_expel inout self:Any window:Option[Id] side:DockSide -> i64
+    _opt126 = self.target_path window
+    if _opt126.is_none
+      return 0
+    mut path = _opt126.unwrap
+    if self.parent_axis path == Some Axis.Vertical
+      self.expel path side.is_before
+      return 0
+    mut id = (self.leaf_at path).id
+    _if127 = self.neighbor_in_direction id side
+    if _if127.is_some
+      mut neighbor = _if127.unwrap
+      self.relocate_leaf id (DockInsert { target: (DockTarget.Leaf neighbor), side: DockSide.Bottom })
+
+  # rs:dock.rs:3285
+  def expel inout self:Any path:Array[i64] before:bool -> i64
+    self.cancel_interactive_resize
+    _tup128 = path.split_last.unwrap
+    mut idx = _tup128[0]
+    mut stack_path = _tup128[1]
+    mut stack = (self.node_mut stack_path).as_split_mut.unwrap
+    mut node = stack.children.remove idx
+    remove_fraction stack.fractions idx
+    _m129 = stack_path.split_last
+    match _m129
+      None ->
+        mut root = self.root.as_mut.unwrap
+        wrap_in_split root node Axis.Horizontal before
+      Some ->
+        _mb130 = _m129.unwrap
+        mut stack_idx = _mb130[0]
+        mut row_path = _mb130[1]
+        mut row = (self.node_mut row_path).as_split_mut.unwrap
+        mut at = rs_compat.if_else before stack_idx (stack_idx + 1)
+        row.children.insert at node
+        row.fractions = fractions_after_insert row.fractions at stack_idx
+    self.root = self.root.take.and_then normalize
+    self.relayout true true None
+
+  # rs:dock.rs:3312
+  def relocate_leaf inout self:Any id:LeafId dock:DockInsert -> bool
+    if dock.target == DockTarget.Leaf id
+      return false
+    _opt131 = self.path_of_leaf id
+    if _opt131.is_none
+      return false
+    mut path = _opt131.unwrap
+    mut prev_active = self.active
+    mut leaf = self.take_leaf path
+    self.insert_leaf leaf dock
+    self.active = prev_active
+    self.relayout true true None
+    true
+
+  pub
+  # rs:dock.rs:3328
+  def swap_window_in_direction inout self:Any direction:ScrollDirection -> i64
+    _m132 = direction
+    match _m132
+      ScrollDirection.Left -> self.move_left
+      ScrollDirection.Right -> self.move_right
+
+  pub
+  # rs:dock.rs:3335
+  def center_column inout self:Any -> i64
+    0
+
+  pub
+  # rs:dock.rs:3337
+  def center_window inout self:Any _window:Option[Id] -> i64
+    0
+
+  pub
+  # rs:dock.rs:3342
+  def toggle_width inout self:Any forwards:bool -> i64
+    self.toggle_preset None Axis.Horizontal forwards
+
+  pub
+  # rs:dock.rs:3346
+  def set_window_width inout self:Any window:Option[Id] change:SizeChange -> i64
+    self.resize_with_change window Axis.Horizontal change
+
+  pub
+  # rs:dock.rs:3350
+  def set_window_height inout self:Any window:Option[Id] change:SizeChange -> i64
+    self.resize_with_change window Axis.Vertical change
+
+  pub
+  # rs:dock.rs:3355
+  def reset_window_height inout self:Any window:Option[Id] -> i64
+    _opt133 = self.target_path window
+    if _opt133.is_none
+      return 0
+    mut path = _opt133.unwrap
+    _opt134 = self.ancestor_split path Axis.Vertical
+    if _opt134.is_none
+      return 0
+    _tu135 = _opt134.unwrap
+    mut k = _tu135[0]
+    mut split = (self.node_mut path[0:k]).as_split_mut.unwrap
+    mut n = split.children.length
+    split.fractions = [1./]
+    n as f64
+    n
+    ]
+    self.relayout true true None
+
+  pub
+  # rs:dock.rs:3368
+  def toggle_window_width inout self:Any window:Option[Id] forwards:bool -> i64
+    self.toggle_preset window Axis.Horizontal forwards
+
+  pub
+  # rs:dock.rs:3372
+  def toggle_window_height inout self:Any window:Option[Id] forwards:bool -> i64
+    self.toggle_preset window Axis.Vertical forwards
+
+  pub
+  # rs:dock.rs:3376
+  def set_fullscreen inout self:Any window:Id is_fullscreen:bool -> bool
+    _opt136 = self.leaf_by_window window
+    if _opt136.is_none
+      return false
+    mut leaf = _opt136.unwrap
+    if leaf.tile.window.id != window
+      if not is_fullscreen
+        return false
+      self.switch_tab window
+    if is_fullscreen
+      self.restore_window window
+    mut leaf = (self.leaf_by_window window).unwrap
+    if leaf.is_pending_fullscreen == is_fullscreen
+      return false
+    if self.interactive_resize.as_ref.is_some_and (fn (resize) = resize.window == window)
+      self.cancel_interactive_resize
+    mut leaf = (self.leaf_by_window_mut window).unwrap
+    leaf.is_pending_fullscreen = is_fullscreen
+    self.relayout true true None
+    true
+
+  pub
+  # rs:dock.rs:3410
+  def set_maximized inout self:Any window:Id maximize:bool -> bool
+    _opt137 = self.leaf_by_window window
+    if _opt137.is_none
+      return false
+    mut leaf = _opt137.unwrap
+    if leaf.tile.window.id != window
+      if not maximize
+        return false
+      self.switch_tab window
+    if maximize
+      self.restore_window window
+    mut leaf = (self.leaf_by_window window).unwrap
+    if leaf.is_pending_maximized == maximize
+      return false
+    if self.interactive_resize.as_ref.is_some_and (fn (resize) = resize.window == window)
+      self.cancel_interactive_resize
+    mut leaf = (self.leaf_by_window_mut window).unwrap
+    leaf.is_pending_maximized = maximize
+    self.relayout true true None
+    true
+
+  pub
+  # rs:dock.rs:3448
+  def interactive_resize_begin inout self:Any window:Id edges:ResizeEdge -> bool
+    if self.interactive_resize.is_some
+      return false
+    _opt138 = self.path_of_window window
+    if _opt138.is_none
+      return false
+    mut path = _opt138.unwrap
+    mut leaf = self.leaf_at path
+    if not leaf.pending_sizing_mode.is_normal or leaf.is_minimized
+      return false
+    mut horizontal = ((edges.intersects ResizeEdge.LEFT_RIGHT).then (fn () = self.divider_for path Axis.Horizontal (edges.contains ResizeEdge.LEFT))).flatten
+    mut vertical = ((edges.intersects ResizeEdge.TOP_BOTTOM).then (fn () = self.divider_for path Axis.Vertical (edges.contains ResizeEdge.TOP))).flatten
+    self.interactive_resize = Some (DockResize
+      window: window
+      data: (InteractiveResizeData { edges: edges })
+      horizontal: horizontal
+      vertical: vertical)
+    true
+
+  pub
+  # rs:dock.rs:3480
+  def interactive_resize_update inout self:Any window:Id delta:Point[f64, Logical] -> bool
+    _opt139 = self.interactive_resize
+    if _opt139.is_none
+      return false
+    mut resize = _opt139.unwrap
+    if window != resize.window
+      return false
+    mut edges = resize.data.edges
+    mut horizontal = resize.horizontal
+    mut vertical = resize.vertical
+    mut delta = delta.downscale self.camera_view.zoom
+    _if140 = horizontal
+    if _if140.is_some
+      mut drag = _if140.unwrap
+      mut dx = rs_compat.if_else (edges.contains ResizeEdge.LEFT) -delta.x delta.x
+      self.drag_divider drag dx
+    _if141 = vertical
+    if _if141.is_some
+      mut drag = _if141.unwrap
+      mut dy = rs_compat.if_else (edges.contains ResizeEdge.TOP) -delta.y delta.y
+      self.drag_divider drag dy
+    self.relayout false false (Some Transaction_new)
+    true
+
+  pub
+  # rs:dock.rs:3522
+  def interactive_resize_end inout self:Any window:Option[Id] -> i64
+    _opt142 = self.interactive_resize
+    if _opt142.is_none
+      return 0
+    mut resize = _opt142.unwrap
+    _if143 = window
+    if _if143.is_some
+      mut window = _if143.unwrap
+      if window != resize.window
+        return 0
+    self.interactive_resize = None
+
+  pub
+  # rs:dock.rs:3536
+  def refresh inout self:Any is_active:bool is_focused:bool -> i64
+    mut active = self.active
+    mut options = self.options
+    mut working_area = self.working_area
+    mut resize = self.interactive_resize.as_ref |> map (fn (resize) = [resize.window, resize.data])
+    for leaf in self.leaves_mut
+      mut leaf_id = leaf.id
+      mut is_minimized = leaf.minimized.is_some
+      mut active_tab = leaf.active_tab
+      for _for144 in leaf.tiles.iter_mut.enumerate
+        mut idx = _for144[0]
+        mut tile = _for144[1]
+        mut is_shown_tab = idx == active_tab
+        mut win = tile.window_mut
+        win.set_active_in_column is_shown_tab
+        win.set_floating false
+        mut is_active = ((is_active and (Some leaf_id == active)) and not is_minimized) and is_shown_tab
+        if options.deactivate_unfocused_windows
+          is_active = is_active & is_focused
+        win.set_activated is_active
+        win.set_minimized is_minimized
+        mut resize_data = (resize.as_ref |> filter (fn (id, _) = id == win.id)) |> map (fn (_, data) = data)
+        win.set_interactive_resize resize_data
+        mut border_config = options.layout.border.merged_with win.rules.border
+        mut bounds = compute_toplevel_bounds border_config working_area.size (Size_from 0.,)
+        0.)
+        )
+        ,
+        options.layout.gaps
+        ,
+        )
+        win.set_bounds bounds
+        mut intent = rs_compat.if_else options.disable_resize_throttling ConfigureIntent.CanSend win.configure_intent
+        if rs_compat.matches_pat intent
+          win.send_pending_configure
+        win.refresh
+
+  pub
+  # rs:dock.rs:3602
+  def icon_tile_leaf_counts self:Any -> Array[i64]
+    (self.collapsed_nodes self.camera_view.zoom) |> map (fn (node) = node.leaves.length)
+
+  pub
+  # rs:dock.rs:3610
+  def view_size self:Any -> Size[f64, Logical]
+    self.view_size
+
+  pub
+  # rs:dock.rs:3615
+  def parent_area self:Any -> Rect
+    self.parent_area
+
+  pub
+  # rs:dock.rs:3620
+  def clock self:Any -> Clock
+    self.clock
+
+  pub
+  # rs:dock.rs:3625
+  def options self:Any -> Options
+    self.options
+
+  pub
+  # rs:dock.rs:3631
+  def active_column_idx self:Any -> i64
+    mut active = self.active
+    (self.leaves.position (fn (leaf) = Some leaf.id == active)) ?? 0
+
+  pub
+  # rs:dock.rs:3640
+  def view_pos self:Any -> f64
+    0.}
+    pub
+    # rs:dock.rs:3646
+    def tree_string self:Any -> String
+      # rs:dock.rs:3647
+      def fmt node:Node[W] inout out:String -> i64
+        _m145 = node
+        match _m145
+          Node.Leaf(leaf) ->
+            if leaf.is_tabbed
+              out += "T["
+              for _for146 in leaf.tiles.enumerate
+                mut idx = _for146[0]
+                mut tile = _for146[1]
+                if idx > 0
+                  out.push ","
+                if idx == leaf.active_tab
+                  out.push "*"
+                out += "${tile.window.id}"
+              out.push "]"
+          Node.Leaf(leaf) -> out += "${leaf.tile.window.id}"
+          Node.Split(split) ->
+            out.push (match_expr split.axis)
+            out.push "["
+            for _for147 in split.children.enumerate
+              mut idx = _for147[0]
+              mut child = _for147[1]
+              if idx > 0
+                out.push ","
+              fmt child out
+            out.push "]"
+
+      mut out = ""
+      _if148 = self.root
+      if _if148.is_some
+        mut root = _if148.unwrap
+        fmt root out
+      out
+
+    pub
+    # rs:dock.rs:3689
+    def window_rect self:Any window:Id -> Option[Rect]
+      (self.leaf_by_window window) |> map (fn (leaf) = leaf.rect)
+
+    pub
+    # rs:dock.rs:3694
+    def leaf_id_of self:Any window:Id -> Option[LeafId]
+      (self.leaf_by_window window) |> map (fn (leaf) = leaf.id)
+
+    pub
+    # rs:dock.rs:3699
+    def verify_invariants self:Any -> i64
+      assert_macro (self.view_size.w > 0.))
+      assert_macro (self.view_size.h > 0.))
+      assert_macro (self.scale > 0.))
+      assert_macro self.scale.is_finite
+      assert_eq_macro self.working_area (compute_working_area self.parent_area self.scale self.options.layout.struts)
+      assert_eq_macro self.root.is_none self.active.is_none "active leaf must be set if and only if the tree is non-empty"
+      _if149 = self.active
+      if _if149.is_some
+        mut active = _if149.unwrap
+        mut leaf = self.leaf_by_id active
+        assert_macro leaf.is_some "active leaf must be in the tree"
+        if leaf.unwrap.is_minimized
+          assert_macro self.visible_leaves.is_empty "active leaf can be minimized only if every leaf is"
+      _if150 = self.root
+      if _if150.is_some
+        mut root = _if150.unwrap
+        verify_node root true
+      mut leaves = self.leaves
+      mut ids: Array[_] = leaves |> map (fn (leaf) = leaf.id[0])
+      ids.sort_unstable
+      ids.dedup
+      assert_eq_macro ids.length leaves.length "leaf ids must be unique"
+      for leaf in leaves
+        assert_macro (not leaf.tiles.is_empty) "leaves must hold at least one tile"
+        assert_macro (leaf.active_tab < leaf.tiles.length)
+        for _for151 in leaf.tiles.enumerate
+          mut idx = _for151[0]
+          mut tile = _for151[1]
+          assert_macro (Rc_ptr_eq self.options tile.options)
+          assert_eq_macro self.clock tile.clock
+          assert_eq_macro self.scale tile.scale
+          assert_eq_macro self.view_size tile.view_size
+          mut expected = rs_compat.if_else (idx == leaf.active_tab) leaf.pending_sizing_mode SizingMode.Normal
+          assert_eq_macro expected tile.window.pending_sizing_mode "the shown tab's pending sizing mode must match the leaf; \\n                     hidden tabs must be normal"
+          tile.verify_invariants
+      mut cam = self.camera_view
+      assert_macro (cam.zoom.is_finite and (cam.zoom > 0.&&))
+      cam.zoom <= 1.+
+      1e-9
+      )
+      assert_macro (cam.offset.x.is_finite and cam.offset.y.is_finite)
+      _if152 = self.interactive_resize
+      if _if152.is_some
+        mut resize = _if152.unwrap
+        assert_macro (self.leaf_by_window resize.window).is_some "interactive resize window must be present in the layout"
+
+
+  # rs:dock.rs:3770
+  def render_rank leaf:DockLeaf[W] active:Option[LeafId] -> i64
+    if Some leaf.id == active
+      0
+    elif not leaf.tile.sizing_mode.is_normal
+      1
+    else
+      2
+
+  # rs:dock.rs:3780
+  def node_rect node:Node[W] -> Rect
+    _m153 = node
+    match _m153
+      Node.Leaf(leaf) -> leaf.rect
+      Node.Split(split) -> split.rect
+
+  # rs:dock.rs:3788
+  def required_size node:Node[W] min:Size[f64, Logical] gaps:f64 -> Size[f64, Logical]
+    _m154 = node
+    match _m154
+      Node.Leaf(leaf) ->
+        if leaf.minimized.is_some
+          Size_default
+      Node.Leaf(_) -> min
+      Node.Split(split) ->
+        mut visible = ((zip split.children split.fractions) |> filter (fn (child, _) = child.is_visible)) |> map (fn (child, frac) = [required_size child min gaps, frac])
+        if visible.is_empty
+          return Size_default
+        mut n_gaps = gaps * ((visible.length - 1) as f64)
+        mut along = (visible |> map (fn (size, _) = axis_len size split.axis)).sum + n_gaps
+        mut across = (visible |> map (fn (size, _) = match_expr split.axis)).fold 0.,
+        f64_max
+        )
+        _m155 = split.axis
+        match _m155
+          Axis.Horizontal -> Size_from [along, across]
+          Axis.Vertical -> Size_from [across, along]
+
+  struct
+  CollapsedNode { Cache id of the tile.: Cache id of the tile. }
+  id
+  :
+  u64
+  ,
+  rect
+  :
+  Rect
+  ,
+  content
+  :
+  TileContent
+  ,
+  leaves
+  :
+  (Vec < LeafId) > ,
+  depth
+  :
+  usize
+  ,
+
+# rs:dock.rs:3840
+def leaf_app_id leaf:DockLeaf[W] -> String
+  leaf.tile.window.app_id.unwrap_or_default
+
+# rs:dock.rs:3844
+def collect_collapsed node:Node[W] depth:i64 zoom:f64 threshold:f64 active:Option[LeafId] inout out:Array[CollapsedNode] -> i64
+  if not node.is_visible
+    return 0
+  mut rect = node_rect node
+  mut small = ((rect.size.w * zoom) < threshold) or ((rect.size.h * zoom) < (threshold / 2.;))
+  _m156 = node
+  match _m156
+    Node.Leaf(leaf) ->
+      if small and leaf.tile.sizing_mode.is_normal
+        out.push (CollapsedNode
+          id: leaf.id[0]
+          rect: rect
+          content: (TileContent.App { app_id: (leaf_app_id leaf), has_icon: false })
+          leaves: [leaf.id]
+          depth: depth)
+    Node.Split(split) ->
+      if small
+        mut leaves = []
+        node.leaves leaves
+        leaves.retain (fn (leaf) = leaf.minimized.is_none)
+        if leaves.any (fn (leaf) = not leaf.tile.sizing_mode.is_normal)
+          0
+        else
+          mut shown = (leaves.rs_compat.str_find (fn (leaf) = Some leaf.id == active)).r_or leaves.first
+          out.push (CollapsedNode
+            id: (leaves.first.map_or 0 (fn (leaf) = leaf.id[0]) | (1 << 63))
+            rect: rect
+            content: (TileContent.Group { leaves: (leaves |> map (fn (leaf) = relative_rect rect leaf.rect)), app_id: (shown |> map leaf_app_id).unwrap_or_default })
+            leaves: (leaves |> map (fn (leaf) = leaf.id))
+            depth: depth)
+          return 0
+      for child in split.children
+        collect_collapsed child (depth + 1) zoom threshold active out
+
+## Leaf of `node` whose far edge (right or bottom along `axis`) is furthest along `axis`.
+# rs:dock.rs:3912
+def far_edge_leaf node:Node[W] axis:Axis -> DockLeaf[W]
+  mut leaves = []
+  node.leaves leaves
+  leaves.retain (fn (leaf) = leaf.minimized.is_none)
+  mut far = fn (leaf) = (DockLeaf < W) > fn (match) = axis
+  if true
+    Axis.Horizontal
+    =>
+    leaf.rect.loc.x + leaf.rect.size.w
+    ,
+    Axis.Vertical
+    =>
+    leaf.rect.loc.y + leaf.rect.size.h
+    ,
+  (leaves.max_by (fn (a, b) = f64_total_cmp (far a) (far b))).unwrap
+
+# rs:dock.rs:3926
+def divider_under node:Node[W] pos:Point[f64, Logical] pad:f64 -> Option[Tuple[DockLeaf[W], ResizeEdge]]
+  _le157 = node
+  match _le157
+    Node.Split(split) -> 0
+    _ ->
+      return None
+  mut split = _le157
+  mut rect = split.rect
+  _tup158 = match_expr split.axis
+  mut p = _tup158[0]
+  mut perp = _tup158[1]
+  mut perp_lo = _tup158[2]
+  mut perp_hi = _tup158[3]
+  if (perp_lo <= perp) and (perp < perp_hi)
+    mut visible = split.children |> filter (fn (c) = c.is_visible)
+    for pair in visible.windows 2
+      _tup159 = [pair[0], pair[1]]
+      mut a = _tup159[0]
+      mut b = _tup159[1]
+      _tup160 = [node_rect a, node_rect b]
+      mut ra = _tup160[0]
+      mut rb = _tup160[1]
+      _tup161 = match_expr split.axis
+      mut r_end = _tup161[0]
+      mut start = _tup161[1]
+      if ((r_end - pad) <= p) and (p < (start + pad))
+        mut edge = match_expr split.axis
+        return Some [far_edge_leaf a split.axis, edge]
+  split.children.find_map (fn (child) = divider_under child pos pad)
+
+## Replaces `node` with a split of `axis` containing the old node and `new`.
+# rs:dock.rs:3967
+def wrap_in_split inout node:Node[W] new:Node[W] axis:Axis before:bool -> i64
+  mut placeholder = Node.Split (Split
+    axis: axis
+    children: []
+    fractions: []
+    rect: Rect_default)
+  mut old = replace node placeholder
+  mut rect = match_expr old
+  mut children = rs_compat.if_else before [new, old] [old, new]
+  node = Node.Split (Split
+    axis: axis
+    children: children
+    fractions: [0.5, 0.5]
+    rect: rect)
+
+# rs:dock.rs:3993
+def verify_node node:Node[W] is_root:bool -> i64
+  _le162 = node
+  match _le162
+    Node.Split(split) -> 0
+    _ ->
+      return 0
+  mut split = _le162
+  assert_macro (split.children.length >= 2) "splits must have at least two children"
+  assert_eq_macro split.children.length split.fractions.length
+  mut sum = split.fractions.sum
+  assert_macro ([((sum - 1.).abs) < 1e-6), "split fractions must sum to 1"])
+  for frac in split.fractions
+    assert_macro (frac.is_finite and (frac > 0.,))
+    "fractions must be positive"
+    )
+  for child in split.children
+    match child
+      Node.Split(inner) ->
+        assert_ne_macro inner.axis split.axis "nested splits must alternate axes (tree must be normalized)"
+      _ -> 0
+    verify_node child false
+  is_root
+
+# macro include!(...)

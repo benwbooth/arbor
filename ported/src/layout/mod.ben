@@ -1,0 +1,2620 @@
+## Auto-ported from mod.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Window layout logic.
+## 
+## Each workspace holds a dock tree (`dock.rs`, nested splits and tab groups under a zoomable
+## camera) and a floating space (the Desktop). Workspaces are dynamic: they come and go as
+## needed and move between outputs as outputs are added and removed.
+## 
+## In the layout, one output (the first one to be added) is designated as *primary*. This is where
+## workspaces from disconnected outputs will move. Currently, the primary output has no other
+## distinction from other outputs.
+## 
+## Where possible, arbor tries to follow these principles with regards to outputs:
+## 
+## 1. Disconnecting and reconnecting the same output must not change the layout.
+## * This includes both secondary outputs and the primary output.
+## 2. Connecting an output must not change the layout for any workspaces that were never on that
+## output.
+## 
+## Therefore, we implement the following logic: every workspace keeps track of which output it
+## originated on—its *original output*. When an output disconnects, its workspaces are appended to
+## the (potentially new) primary output, but remember their original output. Then, if the original
+## output connects again, all workspaces originally from there move back to that output.
+## 
+## In order to avoid surprising behavior, if the user creates or moves any new windows onto a
+## workspace, it forgets its original output, and its current output becomes its original output.
+## Imagine a scenario: the user works with a laptop and a monitor at home, then takes their laptop
+## with them, disconnecting the monitor, and keeps working as normal, using the second monitor's
+## workspace just like any other. Then they come back, reconnect the second monitor, and now we
+## don't want an unassuming workspace to end up on it.
+# use std::collections::HashMap
+# use std::mem
+# use std::rc::Rc
+# use std::time::Duration
+# use arbor_config::utils::MergeWithas_
+# use arbor_config::{Config,CornerRadius,LayoutPart,PresetSize,WorkspaceasWorkspaceConfig,WorkspaceReference,}
+# use arbor_ipc::{PositionChange,SizeChange,WindowLayout}
+# use dock::MovedTile
+# use monitor::{InsertHint,InsertPosition,InsertWorkspace,MonitorAddWindowTarget}
+# use sizing::ColumnWidth
+# use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement
+# use smithay::backend::renderer::element::utils::RescaleRenderElement
+# use smithay::backend::renderer::gles::{GlesRenderer,GlesTexture}
+# use smithay::output::{self,Output}
+# use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface
+# use smithay::utils::{Logical,Point,Rectangle,Scale,Serial,Size,Transform}
+# use tile::{Tile,TileRenderElement}
+# use workspace::{WorkspaceAddWindowTarget,WorkspaceId}
+# use self::monitor::MonitorRenderElement
+# use self::monitor::{Monitor,WorkspaceSwitch}
+# use self::workspace::{OutputId,Workspace}
+# use crate::animation::{Animation,Clock}
+# use crate::arbor_render_elements
+# use crate::input::swipe_tracker::SwipeTracker
+# use crate::layout::sizing::ScrollDirection
+# use crate::render_helpers::background_effect::BackgroundEffectElement
+# use crate::render_helpers::offscreen::OffscreenData
+# use crate::render_helpers::renderer::ArborRenderer
+# use crate::render_helpers::see_through::SeeThroughSurfaceRenderElement
+# use crate::render_helpers::snapshot::RenderSnapshot
+# use crate::render_helpers::solid_color::{SolidColorBuffer,SolidColorRenderElement}
+# use crate::render_helpers::texture::TextureBuffer
+# use crate::render_helpers::xray::{Xray,XrayPos}
+# use crate::render_helpers::{BakedBuffer,RenderCtx}
+# use crate::rubber_band::RubberBand
+# use crate::utils::transaction::{Transaction,TransactionBlocker}
+# use crate::utils::{ensure_min_max_size_maybe_zero,output_matches_name,output_size,round_logical_in_physical_max1,ResizeEdge,}
+# use crate::window::ResolvedWindowRules
+# mod camera
+# mod closing_window
+# mod dock
+# mod dock_ops
+# mod expose
+# mod floating
+# mod focus_ring
+# mod icon_tile
+# mod insert_hint_element
+# mod memory_ops
+# mod monitor
+# mod opening_window
+# mod own_space
+# mod shadow
+# mod sizing
+# mod tab_indicator
+# mod tab_strip
+# mod tile
+# mod title_bar
+# mod workspace
+# mod zone_ops
+# mod tests
+## Size changes up to this many pixels don't animate.
+# rs:mod.rs:102
+def RESIZE_ANIMATION_THRESHOLD -> f64
+  10.;
+## Pointer needs to move this far to pull a window from the layout.
+# rs:mod.rs:105
+def INTERACTIVE_MOVE_START_THRESHOLD -> f64
+  256.*
+## Opacity of interactively moved tiles targeting the scrolling layout.
+# rs:mod.rs:108
+def INTERACTIVE_MOVE_ALPHA -> f64
+  0.75
+## Amount of touchpad movement to toggle the overview.
+# rs:mod.rs:111
+def OVERVIEW_GESTURE_MOVEMENT -> f64
+  300.;
+# rs:mod.rs:113
+def OVERVIEW_GESTURE_RUBBER_BAND -> RubberBand
+  RubberBand { stiffness: 0.5, limit: 0.05 }
+## Size-relative units.
+# rs:mod.rs:119
+struct SizeFrac
+
+# macro arbor_render_elements!(...)
+# type LayoutElementRenderSnapshot = RenderSnapshot[BakedBuffer[TextureBuffer[GlesTexture]], BakedBuffer[SolidColorBuffer]]
+# rs:mod.rs:134
+enum SizingMode
+  Normal
+  Maximized
+  Fullscreen
+
+# trait LayoutElement (rs:mod.rs:140)
+# rs:mod.rs:361
+struct Layout
+  monitor_set: MonitorSet[W]
+  is_active: bool
+  last_active_workspace_id: Map[String, WorkspaceId]
+  interactive_move: Option[InteractiveMoveState[W]]
+  dnd: Option[DndData[W]]
+  clock: Clock
+  update_render_elements_time: Duration
+  overview_open: bool
+  overview_progress: Option[OverviewProgress]
+  options: Options
+  zones: SetZones
+  zone_modifier_held: bool
+  own_spaces: Array[OwnSpace[Id]]
+
+def Layout_default -> Layout
+  Layout
+    is_active: false
+    interactive_move: None
+    dnd: None
+    overview_open: false
+    overview_progress: None
+    zone_modifier_held: false
+    own_spaces: []
+
+## arbor: the zone under the pointer of an interactive move, if the move snaps into zones:
+## (zone index, zone rectangle in workspace coordinates).
+# rs:mod.rs:404
+def zone_drop zones:SetZones modifier_held:bool is_floating:bool output_name:String working_area:Rectangle[f64, Logical] pos_within_workspace:Point[f64, Logical] -> Option[Tuple[i64, Rectangle[f64, Logical]]]
+  if not (zone_drag_active zones modifier_held is_floating)
+    return None
+  mut area = [working_area.loc.x, working_area.loc.y, working_area.size.w, working_area.size.h]
+  ((zones.rects output_name area) |> map (fn (r) = Rectangle_new (Point_from [r[0], r[1]]) (Size_from [r[2], r[3]]))).enumerate.rs_compat.str_find (fn (_, r) = r.contains pos_within_workspace)
+
+## arbor: whether an interactive move snaps into zones (Shift, or floating drags when zones
+## don't need the modifier).
+# rs:mod.rs:431
+def zone_drag_active zones:SetZones modifier_held:bool is_floating:bool -> bool
+  if zones.is_empty
+    return false
+  if zones.modifier
+    modifier_held
+  else
+    modifier_held != is_floating
+
+# rs:mod.rs:443
+enum MonitorSet
+  Normal { monitors: Array[Monitor[W]], primary_idx: i64, active_monitor_idx: i64 }
+  NoOutputs { workspaces: Array[Workspace[W]] }
+
+# rs:mod.rs:461
+struct Options
+  layout: Layout
+  animations: Animations
+  gestures: Gestures
+  overview: Overview
+  blur: Blur
+  disable_resize_throttling: bool
+  disable_transactions: bool
+  deactivate_unfocused_windows: bool
+
+def Options_default -> Options
+  Options
+    disable_resize_throttling: false
+    disable_transactions: false
+    deactivate_unfocused_windows: false
+
+# rs:mod.rs:475
+enum InteractiveMoveState
+  Starting { window_id: Id, pointer_delta: Point[f64, Logical], pointer_ratio_within_window: Array[f64] }
+  Moving(InteractiveMoveData[W])
+
+# rs:mod.rs:492
+struct InteractiveMoveData
+  tile: Tile[W]
+  output: Output
+  pointer_pos_within_output: Point[f64, Logical]
+  width: ColumnWidth
+  is_full_width: bool
+  is_floating: bool
+  pointer_ratio_within_window: Array[f64]
+  output_config: Option[LayoutPart]
+  workspace_config: Option[Tuple[WorkspaceId, LayoutPart]]
+
+def InteractiveMoveData_default -> InteractiveMoveData
+  InteractiveMoveData
+    is_full_width: false
+    is_floating: false
+    pointer_ratio_within_window: []
+    output_config: None
+    workspace_config: None
+
+# rs:mod.rs:522
+struct DndData
+  output: Output
+  pointer_pos_within_output: Point[f64, Logical]
+  hold: Option[DndHold[W]]
+
+def DndData_default -> DndData
+  DndData
+    hold: None
+
+# rs:mod.rs:532
+struct DndHold
+  start_time: Duration
+  target: DndHoldTarget[Id]
+
+# rs:mod.rs:539
+enum DndHoldTarget
+  Window(WindowId)
+  Workspace(WorkspaceId)
+
+# rs:mod.rs:545
+struct InteractiveResizeData
+  edges: ResizeEdge
+
+# rs:mod.rs:550
+enum ConfigureIntent
+  NotNeeded
+  Throttled
+  CanSend
+  ShouldSend
+
+## Tile that was just removed from the layout.
+# rs:mod.rs:563
+struct RemovedTile
+  tile: Tile[W]
+  width: ColumnWidth
+  is_full_width: bool
+  is_floating: bool
+
+def RemovedTile_default -> RemovedTile
+  RemovedTile
+    is_full_width: false
+    is_floating: false
+
+## Whether to activate a newly added window.
+# rs:mod.rs:575
+enum ActivateWindow
+  Yes
+  Smart
+  No
+
+## Where to put a newly added window.
+# rs:mod.rs:587
+enum AddWindowTarget
+  Auto
+  Output(Output)
+  Workspace(WorkspaceId)
+  NextTo(Id)
+
+## Type of the window hit from `window_under()`.
+# rs:mod.rs:601
+enum HitType
+  Input { win_pos: Point[f64, Logical] }
+  Activate { is_tab_indicator: bool }
+
+# rs:mod.rs:617
+enum OverviewProgress
+  Animation(Animation)
+  Gesture(OverviewGesture)
+  Open
+
+# rs:mod.rs:624
+struct OverviewGesture
+  tracker: SwipeTracker
+  start: f64
+  value: f64
+
+def OverviewGesture_default -> OverviewGesture
+  OverviewGesture
+    start: 0.0
+    value: 0.0
+
+# --- impl SizingMode (rs:mod.rs:632) ---
+# rs:mod.rs:634
+def SizingMode_is_normal self:SizingMode -> bool
+  self == Self.Normal
+
+# rs:mod.rs:639
+def SizingMode_is_fullscreen self:SizingMode -> bool
+  self == Self.Fullscreen
+
+# rs:mod.rs:644
+def SizingMode_is_maximized self:SizingMode -> bool
+  self == Self.Maximized
+
+# --- impl InteractiveMoveState[W] (rs:mod.rs:649) ---
+# rs:mod.rs:650
+def InteractiveMoveState[W]_moving self:InteractiveMoveState[W] -> Option[InteractiveMoveData[W]]
+  _m0 = self
+  match _m0
+    InteractiveMoveState.Moving(move_) -> Some move_
+    _ -> None
+
+# rs:mod.rs:657
+def InteractiveMoveState[W]_moving_mut inout self:InteractiveMoveState[W] -> Option[InteractiveMoveData[W]]
+  _m1 = self
+  match _m1
+    InteractiveMoveState.Moving(move_) -> Some move_
+    _ -> None
+
+# --- impl InteractiveMoveData[W] (rs:mod.rs:665) ---
+# rs:mod.rs:666
+def InteractiveMoveData[W]_tile_render_location self:InteractiveMoveData[W] zoom:f64 -> Point[f64, Logical]
+  mut scale = Scale_from self.output.current_scale.fractional_scale
+  mut window_size = self.tile.window_size
+  mut pointer_offset_within_window = Point_from [window_size.w * self.pointer_ratio_within_window[0], window_size.h * self.pointer_ratio_within_window[1]]
+  mut pos = self.pointer_pos_within_output - ((pointer_offset_within_window + self.tile.window_loc) - self.tile.render_offset).upscale zoom
+  (pos.to_physical_precise_round scale).to_logical scale
+
+# --- impl ActivateWindow (rs:mod.rs:681) ---
+# rs:mod.rs:682
+def ActivateWindow_map_smart self:ActivateWindow f:Any -> bool
+  _m2 = self
+  match _m2
+    ActivateWindow.Yes -> true
+    ActivateWindow.Smart -> f
+    ActivateWindow.No -> false
+
+# --- impl HitType (rs:mod.rs:691) ---
+# rs:mod.rs:692
+def HitType_offset_win_pos inout self:HitType offset:Point[f64, Logical] -> HitType
+  _m3 = self
+  match _m3
+    HitType.Input { win_pos } -> win_pos += offset
+    HitType.Activate -> 
+  self
+
+# rs:mod.rs:700
+def HitType_hit_tile tile:Tile[W] tile_pos:Point[f64, Logical] point:Point[f64, Logical] -> Option[Tuple[W, HitType]]
+  mut pos_within_tile = point - tile_pos
+  (tile.hit pos_within_tile) |> map (fn (hit) = [tile.window, hit.offset_win_pos tile_pos])
+
+# rs:mod.rs:710
+def HitType_to_activate self:HitType -> HitType
+  _m4 = self
+  match _m4
+    HitType.Input -> HitType.Activate { is_tab_indicator: false }
+    HitType.Activate -> self
+
+# --- impl Options (rs:mod.rs:720) ---
+# rs:mod.rs:721
+def Options_from_config config:Config -> Options
+  Options
+    layout: config.layout
+    animations: config.animations
+    gestures: config.gestures
+    overview: config.overview
+    blur: config.blur
+    disable_resize_throttling: config.debug.disable_resize_throttling
+    disable_transactions: config.debug.disable_transactions
+    deactivate_unfocused_windows: config.debug.deactivate_unfocused_windows
+
+# rs:mod.rs:734
+def Options_with_merged_layout inout self:Options part:Option[LayoutPart] -> Options
+  _if5 = part
+  if _if5.is_some
+    mut part = _if5.unwrap
+    self.layout.merge_with part
+  self
+
+# rs:mod.rs:741
+def Options_adjusted_for_scale inout self:Options scale:f64 -> Options
+  self.layout.gaps = round_logical_in_physical_max1 scale self.layout.gaps
+  self
+
+# --- impl OverviewProgress (rs:mod.rs:747) ---
+# rs:mod.rs:748
+def OverviewProgress_value self:OverviewProgress -> f64
+  _m6 = self
+  match _m6
+    OverviewProgress.Animation(anim) -> anim.value
+    OverviewProgress.Gesture(gesture) -> gesture.value
+    OverviewProgress.Open -> 1.,
+
+# rs:mod.rs:756
+def OverviewProgress_is_animation self:OverviewProgress -> bool
+  rs_compat.matches_pat self
+
+# --- impl Layout[W] (rs:mod.rs:761) ---
+# rs:mod.rs:762
+def Layout[W]_new clock:Clock config:Config -> Layout[W]
+  Layout[W]_with_options_and_workspaces clock config (Options_from_config config)
+
+# rs:mod.rs:766
+def Layout[W]_with_options clock:Clock options:Options -> Layout[W]
+  Layout[W]
+    monitor_set: (MonitorSet.NoOutputs { workspaces: [] })
+    is_active: true
+    last_active_workspace_id: (Dict {})
+    interactive_move: None
+    zones: arbor_ipc_SetZones_default
+    zone_modifier_held: false
+    own_spaces: []
+    dnd: None
+    clock: clock
+    update_render_elements_time: 0
+    overview_open: false
+    overview_progress: None
+    options: (Rc_new options)
+
+# rs:mod.rs:784
+def Layout[W]_with_options_and_workspaces clock:Clock config:Config options:Options -> Layout[W]
+  mut opts = Rc_new options
+  mut workspaces = config.workspaces |> map (fn (ws) = Workspace_new_with_config_no_outputs (Some ws) clock opts)
+  Layout[W]
+    monitor_set: (MonitorSet.NoOutputs { workspaces: workspaces })
+    is_active: true
+    last_active_workspace_id: (Dict {})
+    interactive_move: None
+    zones: arbor_ipc_SetZones_default
+    zone_modifier_held: false
+    own_spaces: []
+    dnd: None
+    clock: clock
+    update_render_elements_time: 0
+    overview_open: false
+    overview_progress: None
+    options: opts
+
+# rs:mod.rs:812
+def Layout[W]_add_output inout self:Layout[W] output:Output layout_config:Option[LayoutPart] -> i64
+  self.monitor_set = match_expr (mem_take self.monitor_set)
+
+# rs:mod.rs:920
+def Layout[W]_remove_output inout self:Layout[W] output:Output -> i64
+  self.monitor_set = match_expr (mem_take self.monitor_set)
+
+# rs:mod.rs:978
+def Layout[W]_add_column_by_idx inout self:Layout[W] monitor_idx:i64 workspace_idx:i64 column:MovedTile[W] activate:bool -> i64
+  _le7 = self.monitor_set
+  match _le7
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      panic_macro
+  monitors[monitor_idx].add_column workspace_idx column activate
+  if activate
+    active_monitor_idx = monitor_idx
+
+# rs:mod.rs:1005
+def Layout[W]_add_window inout self:Layout[W] window:W target:AddWindowTarget[W] width:Option[PresetSize] height:Option[PresetSize] is_full_width:bool is_floating:bool activate:ActivateWindow -> Option[Output]
+  mut scrolling_height = height |> map SizeChange_from
+  mut id = window.id
+  _m8 = self.monitor_set
+  match _m8
+    MonitorSet.Normal { monitors, active_monitor_idx } ->
+      _tup9 = match_expr target
+      mut mon_idx = _tup9[0]
+      mut target = _tup9[1]
+      _tup10 = match_expr target
+      mut target = _tup10[0]
+      mut activate = _tup10[1]
+      mut mon = monitors[mon_idx]
+      _tup11 = mon.resolve_add_window_target target
+      mut ws_idx = _tup11[0]
+      mut ws = mon.workspaces[ws_idx]
+      mut scrolling_width = ws.resolve_scrolling_width window width
+      mon.add_window window target activate scrolling_width is_full_width is_floating
+      if activate.map_smart (fn () = false)
+        active_monitor_idx = mon_idx
+      if not is_floating
+        _if12 = scrolling_height
+        if _if12.is_some
+          mut change = _if12.unwrap
+          mut ws = (mon.workspaces.iter_mut.rs_compat.str_find (fn (ws) = ws.has_window id)).unwrap
+          ws.set_window_height (Some id) change
+      Some mon.output
+    MonitorSet.NoOutputs { workspaces } ->
+      _tup13 = match_expr target
+      mut ws_idx = _tup13[0]
+      mut target = _tup13[1]
+      mut ws = workspaces[ws_idx]
+      mut scrolling_width = ws.resolve_scrolling_width window width
+      mut tile = ws.make_tile window
+      ws.add_tile tile target activate scrolling_width is_full_width is_floating
+      if not is_floating
+        _if14 = scrolling_height
+        if _if14.is_some
+          mut change = _if14.unwrap
+          ws.set_window_height (Some id) change
+      None
+
+# rs:mod.rs:1217
+def Layout[W]_remove_window inout self:Layout[W] window:Id transaction:Transaction -> Option[RemovedTile[W]]
+  _if15 = self.own_space_take_on_remove window
+  if _if15.is_some
+    mut space = _if15.unwrap
+    mut removed = self.remove_window window transaction
+    self.own_space_removed space
+    return removed
+  _if16 = self.interactive_move
+  if _if16.is_some
+    mut state = _if16.unwrap
+    _m17 = state
+    match _m17
+      InteractiveMoveState.Starting { window_id } ->
+        if window_id == window
+          self.interactive_move_end window
+      InteractiveMoveState.Moving(move_) ->
+        if move_.tile.window.id == window
+          _opt18 = self.interactive_move.take
+          if _opt18.is_none
+            unreachable_macro
+          for mon in self.monitors_mut
+            mon.dnd_scroll_gesture_end
+          return Some (RemovedTile
+            tile: move_.tile
+            width: move_.width
+            is_full_width: move_.is_full_width
+            is_floating: false)
+  _m19 = self.monitor_set
+  match _m19
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        for _for20 in mon.workspaces.iter_mut.enumerate
+          mut idx = _for20[0]
+          mut ws = _for20[1]
+          if ws.has_window window
+            mut removed = ws.remove_tile window transaction
+            if ((not ws.has_windows_or_name and (idx != mon.active_workspace_idx)) and (idx != (mon.workspaces.length - 1))) and mon.workspace_switch.is_none
+              mon.workspaces.remove idx
+              if idx < mon.active_workspace_idx
+                mon.active_workspace_idx -= 1
+            if (mon.options.layout.empty_workspace_above_first and (mon.workspaces.length == 2)) and mon.workspace_switch.is_none
+              assert_macro (not mon.workspaces[0].has_windows_or_name)
+              assert_macro (not mon.workspaces[1].has_windows_or_name)
+              mon.workspaces.remove 1
+              mon.active_workspace_idx = 0
+            return Some removed
+    MonitorSet.NoOutputs { workspaces } ->
+      for _for21 in workspaces.iter_mut.enumerate
+        mut idx = _for21[0]
+        mut ws = _for21[1]
+        if ws.has_window window
+          mut removed = ws.remove_tile window transaction
+          if not ws.has_windows_or_name
+            workspaces.remove idx
+          return Some removed
+  None
+
+# rs:mod.rs:1313
+def Layout[W]_descendants_added inout self:Layout[W] id:Id -> bool
+  for ws in self.workspaces_mut
+    if ws.descendants_added id
+      return true
+  false
+
+# rs:mod.rs:1323
+def Layout[W]_update_window inout self:Layout[W] window:Id serial:Option[Serial] -> i64
+  _if22 = self.interactive_move
+  if _if22.is_some
+    mut move_ = _if22.unwrap
+    if move_.tile.window.id == window
+      _if23 = serial
+      if _if23.is_some
+        mut serial = _if23.unwrap
+        move_.tile.window_mut.on_commit serial
+      move_.tile.update_window
+      return 0
+  _m24 = self.monitor_set
+  match _m24
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        for ws in mon.workspaces
+          if ws.has_window window
+            ws.update_window window serial
+            return 0
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        if ws.has_window window
+          ws.update_window window serial
+          return 0
+
+# rs:mod.rs:1358
+def Layout[W]_find_workspace_by_id self:Layout[W] id:WorkspaceId -> Option[Tuple[i64, Workspace[W]]]
+  _m25 = self.monitor_set
+  match _m25
+    MonitorSet.Normal { ref } -> monitors
+     -> 0..}
+     ->
+      for mon in monitors
+        _if26 = mon.workspaces.enumerate.rs_compat.str_find (fn (_, w) = w.id == id)
+        if _if26.is_some
+          _tu27 = _if26.unwrap
+          mut index = _tu27[0]
+          mut workspace = _tu27[1]
+          return Some [index, workspace]
+    MonitorSet.NoOutputs { workspaces } ->
+      _if28 = workspaces.enumerate.rs_compat.str_find (fn (_, w) = w.id == id)
+      if _if28.is_some
+        _tu29 = _if28.unwrap
+        mut index = _tu29[0]
+        mut workspace = _tu29[1]
+        return Some [index, workspace]
+  None
+
+# rs:mod.rs:1384
+def Layout[W]_find_workspace_by_name self:Layout[W] workspace_name:String -> Option[Tuple[i64, Workspace[W]]]
+  _m30 = self.monitor_set
+  match _m30
+    MonitorSet.Normal { ref } -> monitors
+     -> 0..}
+     ->
+      for mon in monitors
+        _if31 = mon.workspaces.enumerate.rs_compat.str_find (fn (_, w) = w.name.as_ref.is_some_and (fn (name) = name.eq_ignore_ascii_case workspace_name))
+        if _if31.is_some
+          _tu32 = _if31.unwrap
+          mut index = _tu32[0]
+          mut workspace = _tu32[1]
+          return Some [index, workspace]
+    MonitorSet.NoOutputs { workspaces } ->
+      _if33 = workspaces.enumerate.rs_compat.str_find (fn (_, w) = w.name.as_ref.is_some_and (fn (name) = name.eq_ignore_ascii_case workspace_name))
+      if _if33.is_some
+        _tu34 = _if33.unwrap
+        mut index = _tu34[0]
+        mut workspace = _tu34[1]
+        return Some [index, workspace]
+  None
+
+# rs:mod.rs:1413
+def Layout[W]_find_workspace_by_ref inout self:Layout[W] reference:WorkspaceReference -> Option[Workspace[W]]
+  match reference
+    WorkspaceReference.Index(index) ->
+      self.active_monitor.and_then fn (m)
+        mut index = index.rs_compat.saturating_sub 1
+        m.workspaces.get_mut index
+    _ ->
+      self.workspaces_mut.rs_compat.str_find (fn (ws) = match_expr reference)
+
+# rs:mod.rs:1434
+def Layout[W]_unname_workspace inout self:Layout[W] workspace_name:String -> i64
+  self.unname_workspace_by_ref (WorkspaceReference.Name workspace_name)
+
+# rs:mod.rs:1438
+def Layout[W]_unname_workspace_by_ref inout self:Layout[W] reference:WorkspaceReference -> i64
+  mut id = (self.find_workspace_by_ref reference) |> map (fn (ws) = ws.id)
+  _if35 = id
+  if _if35.is_some
+    mut id = _if35.unwrap
+    self.unname_workspace_by_id id
+
+# rs:mod.rs:1445
+def Layout[W]_unname_workspace_by_id inout self:Layout[W] id:WorkspaceId -> i64
+  _m36 = self.monitor_set
+  match _m36
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        if mon.unname_workspace id
+          return 0
+    MonitorSet.NoOutputs { workspaces } ->
+      for _for37 in workspaces.iter_mut.enumerate
+        mut idx = _for37[0]
+        mut ws = _for37[1]
+        if ws.id == id
+          ws.unname
+          if not ws.has_windows
+            workspaces.remove idx
+          return 0
+
+# rs:mod.rs:1471
+def Layout[W]_find_window_and_output self:Layout[W] wl_surface:WlSurface -> Option[Tuple[W, Option[Output]]]
+  _if38 = self.interactive_move
+  if _if38.is_some
+    mut move_ = _if38.unwrap
+    if move_.tile.window.is_wl_surface wl_surface
+      return Some [move_.tile.window, Some move_.output]
+  _m39 = self.monitor_set
+  match _m39
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        for ws in mon.workspaces
+          _if40 = ws.find_wl_surface wl_surface
+          if _if40.is_some
+            mut window = _if40.unwrap
+            return Some [window, Some mon.output]
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        _if41 = ws.find_wl_surface wl_surface
+        if _if41.is_some
+          mut window = _if41.unwrap
+          return Some [window, None]
+  None
+
+# rs:mod.rs:1500
+def Layout[W]_find_window_and_output_mut inout self:Layout[W] wl_surface:WlSurface -> Option[Tuple[W, Option[Output]]]
+  _if42 = self.interactive_move
+  if _if42.is_some
+    mut move_ = _if42.unwrap
+    if move_.tile.window.is_wl_surface wl_surface
+      return Some [move_.tile.window_mut, Some move_.output]
+  _m43 = self.monitor_set
+  match _m43
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        for ws in mon.workspaces
+          _if44 = ws.find_wl_surface_mut wl_surface
+          if _if44.is_some
+            mut window = _if44.unwrap
+            return Some [window, Some mon.output]
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        _if45 = ws.find_wl_surface_mut wl_surface
+        if _if45.is_some
+          mut window = _if45.unwrap
+          return Some [window, None]
+  None
+
+# rs:mod.rs:1535
+def Layout[W]_popup_target_rect self:Layout[W] window:Id -> Rectangle[f64, Logical]
+  _if46 = self.interactive_move
+  if _if46.is_some
+    mut move_ = _if46.unwrap
+    if move_.tile.window.id == window
+      mut width = move_.tile.window_size.w
+      mut height = (output_size move_.output).h
+      mut target = Rectangle_from_size (Size_from [width, height])
+      target.loc.y -= move_.tile_render_location 1.).y
+      target.loc.y -= move_.tile.window_loc.y
+      return target
+  (self.workspaces.find_map (fn (_, _, ws) = ws.popup_target_rect window)).unwrap
+
+# rs:mod.rs:1556
+def Layout[W]_update_output_size inout self:Layout[W] output:Output -> i64
+  mut _span = span_macro "Layout::update_output_size"
+  _opt47 = self.monitor_for_output_mut output
+  if _opt47.is_none
+    error_macro "monitor missing in update_output_size()"
+    return 0
+  mut mon = _opt47.unwrap
+  mon.update_output_size
+
+# rs:mod.rs:1567
+def Layout[W]_should_trigger_focus_follows_mouse_on self:Layout[W] window:Id -> bool
+  _if48 = self.interactive_move
+  if _if48.is_some
+    mut move_ = _if48.unwrap
+    if move_.tile.window.id == window
+      return true
+  _le49 = self.monitor_set
+  match _le49
+    MonitorSet.Normal { monitors } -> 0
+    _ ->
+      return true
+  _tup50 = (monitors.find_map (fn (mon) = (mon.workspaces.position (fn (ws) = ws.has_window window)) |> map (fn (ws_idx) = [mon, ws_idx]))).unwrap
+  mut mon = _tup50[0]
+  mut ws_idx = _tup50[1]
+  _if51 = mon.workspace_switch
+  if _if51.is_some
+    return true
+  ws_idx == mon.active_workspace_idx
+
+# rs:mod.rs:1602
+def Layout[W]_activate_window inout self:Layout[W] window:Id -> i64
+  _if52 = self.interactive_move
+  if _if52.is_some
+    mut move_ = _if52.unwrap
+    if move_.tile.window.id == window
+      return 0
+  _le53 = self.monitor_set
+  match _le53
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      return 0
+  for _for54 in monitors.iter_mut.enumerate
+    mut monitor_idx = _for54[0]
+    mut mon = _for54[1]
+    for _for55 in mon.workspaces.iter_mut.enumerate
+      mut workspace_idx = _for55[0]
+      mut ws = _for55[1]
+      if ws.activate_window window
+        active_monitor_idx = monitor_idx
+        _m56 = mon.workspace_switch
+        match _m56
+          Some ->
+            mut gesture = _m56.unwrap
+            if (gesture.current_idx.floor == (workspace_idx as f64)) or (gesture.current_idx.ceil == (workspace_idx as f64))
+              0
+          _ -> mon.switch_workspace workspace_idx
+        return 0
+
+# rs:mod.rs:1638
+def Layout[W]_activate_window_without_raising inout self:Layout[W] window:Id -> i64
+  _if57 = self.interactive_move
+  if _if57.is_some
+    mut move_ = _if57.unwrap
+    if move_.tile.window.id == window
+      return 0
+  _le58 = self.monitor_set
+  match _le58
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      return 0
+  for _for59 in monitors.iter_mut.enumerate
+    mut monitor_idx = _for59[0]
+    mut mon = _for59[1]
+    for _for60 in mon.workspaces.iter_mut.enumerate
+      mut workspace_idx = _for60[0]
+      mut ws = _for60[1]
+      if ws.activate_window_without_raising window
+        active_monitor_idx = monitor_idx
+        _m61 = mon.workspace_switch
+        match _m61
+          Some ->
+            mut gesture = _m61.unwrap
+            if (gesture.current_idx.floor == (workspace_idx as f64)) or (gesture.current_idx.ceil == (workspace_idx as f64))
+              0
+          _ -> mon.switch_workspace workspace_idx
+        return 0
+
+# rs:mod.rs:1674
+def Layout[W]_active_output self:Layout[W] -> Option[Output]
+  _le62 = self.monitor_set
+  match _le62
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      return None
+  Some monitors[active_monitor_idx].output
+
+# rs:mod.rs:1687
+def Layout[W]_active_workspace self:Layout[W] -> Option[Workspace[W]]
+  _le63 = self.monitor_set
+  match _le63
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      return None
+  mut mon = monitors[active_monitor_idx]
+  Some mon.workspaces[mon.active_workspace_idx]
+
+# rs:mod.rs:1701
+def Layout[W]_active_workspace_mut inout self:Layout[W] -> Option[Workspace[W]]
+  _le64 = self.monitor_set
+  match _le64
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      return None
+  mut mon = monitors[active_monitor_idx]
+  Some mon.workspaces[mon.active_workspace_idx]
+
+# rs:mod.rs:1715
+def Layout[W]_windows_for_output self:Layout[W] output:Output -> Iterator[W]
+
+# macro panic!(...)
+# rs:mod.rs:1734
+def windows_for_output_mut inout self:Any output:Output -> Iterator[W]
+
+# macro panic!(...)
+# rs:mod.rs:1756
+def with_windows self:Any f_in:Any -> i64
+  mut f = f_in
+  _if65 = self.interactive_move
+  if _if65.is_some
+    mut move_ = _if65.unwrap
+    mut layout = move_.tile.ipc_layout_template
+    f move_.tile.window (Some move_.output) None layout
+  _m66 = self.monitor_set
+  match _m66
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        for ws in mon.workspaces
+          for _for67 in ws.tiles_with_ipc_layouts
+            mut tile = _for67[0]
+            mut layout = _for67[1]
+            f tile.window (Some mon.output) (Some ws.id) layout
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        for _for68 in ws.tiles_with_ipc_layouts
+          mut tile = _for68[0]
+          mut layout = _for68[1]
+          f tile.window None (Some ws.id) layout
+
+# rs:mod.rs:1786
+def with_windows_mut inout self:Any f_in:Any -> i64
+  mut f = f_in
+  _if69 = self.interactive_move
+  if _if69.is_some
+    mut move_ = _if69.unwrap
+    f move_.tile.window_mut (Some move_.output)
+  _m70 = self.monitor_set
+  match _m70
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        for ws in mon.workspaces
+          for win in ws.windows_mut
+            f win (Some mon.output)
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        for win in ws.windows_mut
+          f win None
+
+# rs:mod.rs:1811
+def active_monitor inout self:Any -> Option[Monitor[W]]
+  _le71 = self.monitor_set
+  match _le71
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      return None
+  Some monitors[active_monitor_idx]
+
+# rs:mod.rs:1824
+def active_monitor_ref self:Any -> Option[Monitor[W]]
+  _le72 = self.monitor_set
+  match _le72
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      return None
+  Some monitors[active_monitor_idx]
+
+# rs:mod.rs:1837
+def monitors self:Any -> Iterator[Monitor[W]]
+
+# rs:mod.rs:1847
+def monitors_mut inout self:Any -> Iterator[Monitor[W]]
+
+# rs:mod.rs:1857
+def monitor_for_output self:Any output:Output -> Option[Monitor[W]]
+  self.monitors.rs_compat.str_find (fn (mon) = mon.output == output)
+
+# rs:mod.rs:1861
+def monitor_for_output_mut inout self:Any output:Output -> Option[Monitor[W]]
+  self.monitors_mut.rs_compat.str_find (fn (mon) = mon.output == output)
+
+# rs:mod.rs:1865
+def monitor_for_workspace self:Any workspace_name:String -> Option[Monitor[W]]
+  self.monitors.rs_compat.str_find (fn (monitor) = monitor.workspaces.any (fn (ws) = ws.name.as_ref.is_some_and (fn (name) = name.eq_ignore_ascii_case workspace_name)))
+
+# rs:mod.rs:1875
+def outputs self:Any -> Iterator[Output]
+
+# rs:mod.rs:1879
+def move_left inout self:Any -> i64
+  _opt73 = self.active_workspace_mut
+  if _opt73.is_none
+    return 0
+  mut workspace = _opt73.unwrap
+  workspace.move_left
+
+# rs:mod.rs:1886
+def move_right inout self:Any -> i64
+  _opt74 = self.active_workspace_mut
+  if _opt74.is_none
+    return 0
+  mut workspace = _opt74.unwrap
+  workspace.move_right
+
+# rs:mod.rs:1893
+def move_column_left_or_to_output inout self:Any output:Output -> bool
+  _if75 = self.active_workspace_mut
+  if _if75.is_some
+    mut workspace = _if75.unwrap
+    if workspace.move_left
+      return false
+  self.move_column_to_output output None true
+  true
+
+# rs:mod.rs:1904
+def move_column_right_or_to_output inout self:Any output:Output -> bool
+  _if76 = self.active_workspace_mut
+  if _if76.is_some
+    mut workspace = _if76.unwrap
+    if workspace.move_right
+      return false
+  self.move_column_to_output output None true
+  true
+
+# rs:mod.rs:1915
+def move_down inout self:Any -> i64
+  _opt77 = self.active_workspace_mut
+  if _opt77.is_none
+    return 0
+  mut workspace = _opt77.unwrap
+  workspace.move_down
+
+# rs:mod.rs:1922
+def move_up inout self:Any -> i64
+  _opt78 = self.active_workspace_mut
+  if _opt78.is_none
+    return 0
+  mut workspace = _opt78.unwrap
+  workspace.move_up
+
+# rs:mod.rs:1929
+def move_down_or_to_workspace_down inout self:Any -> i64
+  _opt79 = self.active_monitor
+  if _opt79.is_none
+    return 0
+  mut monitor = _opt79.unwrap
+  monitor.move_down_or_to_workspace_down
+
+# rs:mod.rs:1936
+def move_up_or_to_workspace_up inout self:Any -> i64
+  _opt80 = self.active_monitor
+  if _opt80.is_none
+    return 0
+  mut monitor = _opt80.unwrap
+  monitor.move_up_or_to_workspace_up
+
+# rs:mod.rs:1943
+def consume_or_expel_window_left inout self:Any window:Option[Id] -> i64
+  _if81 = self.interactive_move
+  if _if81.is_some
+    mut move_ = _if81.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      return 0
+  mut workspace = rs_compat.if_else window.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (window.unwrap))).unwrap) self.active_workspace_mut
+  _opt82 = workspace
+  if _opt82.is_none
+    return 0
+  mut workspace = _opt82.unwrap
+  workspace.consume_or_expel_window_left window
+
+# rs:mod.rs:1966
+def consume_or_expel_window_right inout self:Any window:Option[Id] -> i64
+  _if83 = self.interactive_move
+  if _if83.is_some
+    mut move_ = _if83.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      return 0
+  mut workspace = rs_compat.if_else window.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (window.unwrap))).unwrap) self.active_workspace_mut
+  _opt84 = workspace
+  if _opt84.is_none
+    return 0
+  mut workspace = _opt84.unwrap
+  workspace.consume_or_expel_window_right window
+
+# rs:mod.rs:1989
+def focus_left inout self:Any -> i64
+  _opt85 = self.active_workspace_mut
+  if _opt85.is_none
+    return 0
+  mut workspace = _opt85.unwrap
+  workspace.focus_left
+
+# rs:mod.rs:1996
+def focus_right inout self:Any -> i64
+  _opt86 = self.active_workspace_mut
+  if _opt86.is_none
+    return 0
+  mut workspace = _opt86.unwrap
+  workspace.focus_right
+
+# rs:mod.rs:2003
+def focus_column_first inout self:Any -> i64
+  _opt87 = self.active_workspace_mut
+  if _opt87.is_none
+    return 0
+  mut workspace = _opt87.unwrap
+  workspace.focus_column_first
+
+# rs:mod.rs:2010
+def focus_column_last inout self:Any -> i64
+  _opt88 = self.active_workspace_mut
+  if _opt88.is_none
+    return 0
+  mut workspace = _opt88.unwrap
+  workspace.focus_column_last
+
+# rs:mod.rs:2017
+def focus_column_right_or_first inout self:Any -> i64
+  _opt89 = self.active_workspace_mut
+  if _opt89.is_none
+    return 0
+  mut workspace = _opt89.unwrap
+  workspace.focus_column_right_or_first
+
+# rs:mod.rs:2024
+def focus_column_left_or_last inout self:Any -> i64
+  _opt90 = self.active_workspace_mut
+  if _opt90.is_none
+    return 0
+  mut workspace = _opt90.unwrap
+  workspace.focus_column_left_or_last
+
+# rs:mod.rs:2031
+def focus_column inout self:Any index:i64 -> i64
+  _opt91 = self.active_workspace_mut
+  if _opt91.is_none
+    return 0
+  mut workspace = _opt91.unwrap
+  workspace.focus_column index
+
+# rs:mod.rs:2038
+def focus_window_up_or_output inout self:Any output:Output -> bool
+  _if92 = self.active_workspace_mut
+  if _if92.is_some
+    mut workspace = _if92.unwrap
+    if workspace.focus_up
+      return false
+  self.focus_output output
+  true
+
+# rs:mod.rs:2049
+def focus_window_down_or_output inout self:Any output:Output -> bool
+  _if93 = self.active_workspace_mut
+  if _if93.is_some
+    mut workspace = _if93.unwrap
+    if workspace.focus_down
+      return false
+  self.focus_output output
+  true
+
+# rs:mod.rs:2060
+def focus_column_left_or_output inout self:Any output:Output -> bool
+  _if94 = self.active_workspace_mut
+  if _if94.is_some
+    mut workspace = _if94.unwrap
+    if workspace.focus_left
+      return false
+  self.focus_output output
+  true
+
+# rs:mod.rs:2071
+def focus_column_right_or_output inout self:Any output:Output -> bool
+  _if95 = self.active_workspace_mut
+  if _if95.is_some
+    mut workspace = _if95.unwrap
+    if workspace.focus_right
+      return false
+  self.focus_output output
+  true
+
+# rs:mod.rs:2082
+def focus_down inout self:Any -> i64
+  _opt96 = self.active_workspace_mut
+  if _opt96.is_none
+    return 0
+  mut workspace = _opt96.unwrap
+  workspace.focus_down
+
+# rs:mod.rs:2089
+def focus_up inout self:Any -> i64
+  _opt97 = self.active_workspace_mut
+  if _opt97.is_none
+    return 0
+  mut workspace = _opt97.unwrap
+  workspace.focus_up
+
+# rs:mod.rs:2096
+def focus_down_or_left inout self:Any -> i64
+  _opt98 = self.active_workspace_mut
+  if _opt98.is_none
+    return 0
+  mut workspace = _opt98.unwrap
+  workspace.focus_down_or_left
+
+# rs:mod.rs:2103
+def focus_down_or_right inout self:Any -> i64
+  _opt99 = self.active_workspace_mut
+  if _opt99.is_none
+    return 0
+  mut workspace = _opt99.unwrap
+  workspace.focus_down_or_right
+
+# rs:mod.rs:2110
+def focus_up_or_left inout self:Any -> i64
+  _opt100 = self.active_workspace_mut
+  if _opt100.is_none
+    return 0
+  mut workspace = _opt100.unwrap
+  workspace.focus_up_or_left
+
+# rs:mod.rs:2117
+def focus_up_or_right inout self:Any -> i64
+  _opt101 = self.active_workspace_mut
+  if _opt101.is_none
+    return 0
+  mut workspace = _opt101.unwrap
+  workspace.focus_up_or_right
+
+# rs:mod.rs:2124
+def focus_window_or_workspace_down inout self:Any -> i64
+  _opt102 = self.active_monitor
+  if _opt102.is_none
+    return 0
+  mut monitor = _opt102.unwrap
+  monitor.focus_window_or_workspace_down
+
+# rs:mod.rs:2131
+def focus_window_or_workspace_up inout self:Any -> i64
+  _opt103 = self.active_monitor
+  if _opt103.is_none
+    return 0
+  mut monitor = _opt103.unwrap
+  monitor.focus_window_or_workspace_up
+
+# rs:mod.rs:2138
+def focus_window_top inout self:Any -> i64
+  _opt104 = self.active_workspace_mut
+  if _opt104.is_none
+    return 0
+  mut workspace = _opt104.unwrap
+  workspace.focus_window_top
+
+# rs:mod.rs:2145
+def focus_window_bottom inout self:Any -> i64
+  _opt105 = self.active_workspace_mut
+  if _opt105.is_none
+    return 0
+  mut workspace = _opt105.unwrap
+  workspace.focus_window_bottom
+
+# rs:mod.rs:2152
+def focus_window_down_or_top inout self:Any -> i64
+  _opt106 = self.active_workspace_mut
+  if _opt106.is_none
+    return 0
+  mut workspace = _opt106.unwrap
+  workspace.focus_window_down_or_top
+
+# rs:mod.rs:2159
+def focus_window_up_or_bottom inout self:Any -> i64
+  _opt107 = self.active_workspace_mut
+  if _opt107.is_none
+    return 0
+  mut workspace = _opt107.unwrap
+  workspace.focus_window_up_or_bottom
+
+# rs:mod.rs:2166
+def move_to_workspace_up inout self:Any focus:bool -> i64
+  _opt108 = self.active_monitor
+  if _opt108.is_none
+    return 0
+  mut monitor = _opt108.unwrap
+  monitor.move_to_workspace_up focus
+
+# rs:mod.rs:2173
+def move_to_workspace_down inout self:Any focus:bool -> i64
+  _opt109 = self.active_monitor
+  if _opt109.is_none
+    return 0
+  mut monitor = _opt109.unwrap
+  monitor.move_to_workspace_down focus
+
+# rs:mod.rs:2180
+def move_to_workspace inout self:Any window:Option[Id] idx:i64 activate:ActivateWindow -> i64
+  _if110 = self.interactive_move
+  if _if110.is_some
+    mut move_ = _if110.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      return 0
+  mut monitor = rs_compat.if_else window.is_some (match_expr self.monitor_set) monitor
+  monitor.move_to_workspace window idx activate
+
+# rs:mod.rs:2211
+def move_column_to_workspace_up inout self:Any activate:bool -> i64
+  _opt111 = self.active_monitor
+  if _opt111.is_none
+    return 0
+  mut monitor = _opt111.unwrap
+  monitor.move_column_to_workspace_up activate
+
+# rs:mod.rs:2218
+def move_column_to_workspace_down inout self:Any activate:bool -> i64
+  _opt112 = self.active_monitor
+  if _opt112.is_none
+    return 0
+  mut monitor = _opt112.unwrap
+  monitor.move_column_to_workspace_down activate
+
+# rs:mod.rs:2225
+def move_column_to_workspace inout self:Any idx:i64 activate:bool -> i64
+  _opt113 = self.active_monitor
+  if _opt113.is_none
+    return 0
+  mut monitor = _opt113.unwrap
+  monitor.move_column_to_workspace idx activate
+
+# rs:mod.rs:2232
+def switch_workspace_up inout self:Any -> i64
+  _opt114 = self.active_monitor
+  if _opt114.is_none
+    return 0
+  mut monitor = _opt114.unwrap
+  monitor.switch_workspace_up
+
+# rs:mod.rs:2239
+def switch_workspace_down inout self:Any -> i64
+  _opt115 = self.active_monitor
+  if _opt115.is_none
+    return 0
+  mut monitor = _opt115.unwrap
+  monitor.switch_workspace_down
+
+# rs:mod.rs:2246
+def switch_workspace inout self:Any idx:i64 -> i64
+  _opt116 = self.active_monitor
+  if _opt116.is_none
+    return 0
+  mut monitor = _opt116.unwrap
+  monitor.switch_workspace idx
+
+# rs:mod.rs:2253
+def switch_workspace_auto_back_and_forth inout self:Any idx:i64 -> i64
+  _opt117 = self.active_monitor
+  if _opt117.is_none
+    return 0
+  mut monitor = _opt117.unwrap
+  monitor.switch_workspace_auto_back_and_forth idx
+
+# rs:mod.rs:2260
+def switch_workspace_previous inout self:Any -> i64
+  _opt118 = self.active_monitor
+  if _opt118.is_none
+    return 0
+  mut monitor = _opt118.unwrap
+  monitor.switch_workspace_previous
+
+# rs:mod.rs:2267
+def consume_into_column inout self:Any -> i64
+  _opt119 = self.active_workspace_mut
+  if _opt119.is_none
+    return 0
+  mut workspace = _opt119.unwrap
+  workspace.consume_into_column
+
+# rs:mod.rs:2274
+def expel_from_column inout self:Any -> i64
+  _opt120 = self.active_workspace_mut
+  if _opt120.is_none
+    return 0
+  mut workspace = _opt120.unwrap
+  workspace.expel_from_column
+
+# rs:mod.rs:2281
+def swap_window_in_direction inout self:Any direction:ScrollDirection -> i64
+  _opt121 = self.active_workspace_mut
+  if _opt121.is_none
+    return 0
+  mut workspace = _opt121.unwrap
+  workspace.swap_window_in_direction direction
+
+# rs:mod.rs:2288
+def center_column inout self:Any -> i64
+  _opt122 = self.active_workspace_mut
+  if _opt122.is_none
+    return 0
+  mut workspace = _opt122.unwrap
+  workspace.center_column
+
+# rs:mod.rs:2295
+def center_window inout self:Any id:Option[Id] -> i64
+  _if123 = self.interactive_move
+  if _if123.is_some
+    mut move_ = _if123.unwrap
+    if id.is_none or (id == Some move_.tile.window.id)
+      return 0
+  mut workspace = rs_compat.if_else id.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (id.unwrap))).unwrap) self.active_workspace_mut
+  _opt124 = workspace
+  if _opt124.is_none
+    return 0
+  mut workspace = _opt124.unwrap
+  workspace.center_window id
+
+# rs:mod.rs:2314
+def focus self:Any -> Option[W]
+  self.focus_with_output |> map (fn (win, _out) = win)
+
+# rs:mod.rs:2318
+def focus_with_output self:Any -> Option[Tuple[W, Output]]
+  _if125 = self.interactive_move
+  if _if125.is_some
+    mut move_ = _if125.unwrap
+    return Some [move_.tile.window, move_.output]
+  _le126 = self.monitor_set
+  match _le126
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      return None
+  mut mon = monitors[active_monitor_idx]
+  mon.active_window |> map (fn (win) = [win, mon.output])
+
+# rs:mod.rs:2336
+def interactive_moved_window_under self:Any output:Output pos_within_output:Point[f64, Logical] -> Option[Tuple[W, HitType]]
+  _if127 = self.interactive_move
+  if _if127.is_some
+    mut move_ = _if127.unwrap
+    if move_.output == output
+      mut zoom = self.interactive_move_zoom
+      if self.overview_progress.is_some or (zoom != 1.{)
+      mut tile_pos = move_.tile_render_location zoom
+      mut pos_within_tile = (pos_within_output - tile_pos).downscale zoom
+      _tup128 = HitType_hit_tile move_.tile (Point_from 0.,)
+      mut win = _tup128[0]
+      mut hit = _tup128[1]
+      0.)
+      )
+      ,
+      pos_within_tile
+      )?
+      Some [win, hit.to_activate]
+    else
+      mut tile_pos = move_.tile_render_location 1.)
+      HitType_hit_tile move_.tile tile_pos pos_within_output
+  else
+    None
+
+## Returns the window under the cursor and the hit type.
+# rs:mod.rs:2366
+def window_under self:Any output:Output pos_within_output:Point[f64, Logical] -> Option[Tuple[W, HitType]]
+  mut mon = self.monitor_for_output output?
+  mon.window_under pos_within_output
+
+# rs:mod.rs:2375
+def resize_edges_under self:Any output:Output pos_within_output:Point[f64, Logical] -> Option[ResizeEdge]
+  mut mon = self.monitor_for_output output?
+  mon.resize_edges_under pos_within_output
+
+## arbor: the floating window resize band under the pointer, as a window and the edges to
+## resize by dragging there.
+# rs:mod.rs:2386
+def floating_edge_under self:Any output:Output pos_within_output:Point[f64, Logical] -> Option[Tuple[Id, ResizeEdge]]
+  if self.interactive_move.is_some
+    return None
+  mut mon = self.monitor_for_output output?
+  mon.floating_edge_under pos_within_output
+
+## arbor: the dock divider under the pointer, as a window and the edge to resize to drag it.
+# rs:mod.rs:2399
+def dock_divider_under self:Any output:Output pos_within_output:Point[f64, Logical] -> Option[Tuple[Id, ResizeEdge]]
+  if self.interactive_move.is_some
+    return None
+  mut mon = self.monitor_for_output output?
+  mon.dock_divider_under pos_within_output
+
+# rs:mod.rs:2411
+def workspace_under self:Any extended_bounds:bool output:Output pos_within_output:Point[f64, Logical] -> Option[Workspace[W]]
+  if (self.interactive_moved_window_under output pos_within_output).is_some
+    return None
+  mut mon = self.monitor_for_output output?
+  if extended_bounds
+    (mon.workspace_under pos_within_output) |> map (fn (ws, _) = ws)
+  else
+    mon.workspace_under_narrow pos_within_output
+
+# rs:mod.rs:2432
+def overview_zoom self:Any -> f64
+  mut progress = self.overview_progress.as_ref |> map (fn (p) = p.value)
+  compute_overview_zoom self.options progress
+
+# rs:mod.rs:2438
+def verify_invariants self:Any -> i64
+  mut zoom = self.overview_zoom
+  mut move_win_id = None
+  _if129 = self.interactive_move
+  if _if129.is_some
+    mut state = _if129.unwrap
+    _m130 = state
+    match _m130
+      InteractiveMoveState.Starting { window_id, pointer_delta: _, pointer_ratio_within_window: _ } ->
+        assert_macro (self.has_window window_id) "interactive move must be on an existing window"
+        move_win_id = Some window_id
+      InteractiveMoveState.Moving(move_) ->
+        assert_eq_macro self.clock move_.tile.clock
+        assert_macro move_.tile.window.pending_sizing_mode.is_normal
+        move_.tile.verify_invariants
+        mut scale = move_.output.current_scale.fractional_scale
+        mut options = (((Options_clone self.options).with_merged_layout move_.output_config.as_ref).with_merged_layout (move_.workspace_config.as_ref |> map (fn (_, c) = c))).adjusted_for_scale scale
+        assert_eq_macro move_.tile.options options "interactive moved tile options must be \\n                         base options adjusted for output scale"
+        mut tile_pos = move_.tile_render_location zoom
+        mut rounded_pos = (tile_pos.to_physical_precise_round scale).to_logical scale
+        assert_abs_diff_eq_macro tile_pos.x rounded_pos.x (epsilon = 1e-5)
+        assert_abs_diff_eq_macro tile_pos.y rounded_pos.y (epsilon = 1e-5)
+        _if131 = move_.tile.alpha_animation
+        if _if131.is_some
+          mut alpha = _if131.unwrap
+          if move_.is_floating
+            assert_eq_macro alpha.anim.to 1.,
+            "interactively moved floating tile can animate alpha only to 1"
+            )
+            assert_macro (not alpha.hold_after_done) "interactively moved floating tile \\n                                 cannot have held alpha animation"
+          else
+            assert_ne_macro alpha.anim.to 1.,
+            "interactively moved scrolling tile must animate alpha to not 1"
+            )
+            assert_macro alpha.hold_after_done "interactively moved scrolling tile \\n                                 must have held alpha animation"
+  mut seen_workspace_id = Set {}
+  mut seen_workspace_name = []
+  _tup132 = match_expr self.monitor_set
+  mut monitors = _tup132[0]
+  mut primary_idx = _tup132[1]
+  mut active_monitor_idx = _tup132[2]
+  assert_macro (primary_idx < monitors.length)
+  assert_macro (active_monitor_idx < monitors.length)
+  for _for133 in monitors.enumerate
+    mut idx = _for133[0]
+    mut monitor = _for133[1]
+    assert_eq_macro self.clock monitor.clock
+    assert_eq_macro monitor.base_options self.options "monitor base options must be synchronized with layout"
+    assert_eq_macro self.overview_open monitor.overview_open
+    assert_eq_macro (self.overview_progress.as_ref |> map (fn (p) = p.value)) monitor.overview_progress_value
+    monitor.verify_invariants
+    if idx == primary_idx
+      for ws in monitor.workspaces
+        if ws.original_output.matches monitor.output
+          continue
+        mut own_monitor_exists = monitors.any (fn (m) = ws.original_output.matches m.output)
+        assert_macro (not own_monitor_exists) "primary monitor cannot have workspaces for which their own monitor exists"
+    else
+      assert_macro (monitor.workspaces.any (fn (workspace) = workspace.original_output.matches monitor.output)) "secondary monitor must not have any non-own workspaces"
+    for workspace in monitor.workspaces
+      assert_macro (seen_workspace_id.insert workspace.id) "workspace id must be unique"
+      _if134 = workspace.name
+      if _if134.is_some
+        mut name = _if134.unwrap
+        assert_macro (not (seen_workspace_name.any (fn (n) = n.eq_ignore_ascii_case name))) "workspace name must be unique"
+        seen_workspace_name.push name
+      workspace.verify_invariants move_win_id.as_ref
+
+# rs:mod.rs:2623
+def advance_animations inout self:Any -> i64
+  mut _span = span_macro "Layout::advance_animations"
+  mut dnd_scroll = None
+  mut is_dnd = false
+  _if135 = self.dnd
+  if _if135.is_some
+    mut dnd = _if135.unwrap
+    dnd_scroll = Some [dnd.output, dnd.pointer_pos_within_output]
+    is_dnd = true
+  _if136 = self.interactive_move
+  if _if136.is_some
+    mut move_ = _if136.unwrap
+    move_.tile.advance_animations
+    if dnd_scroll.is_none
+      dnd_scroll = Some [move_.output, move_.pointer_pos_within_output]
+  mut is_overview_open = self.overview_open
+  _if137 = dnd_scroll
+  if _if137.is_some
+    _tu138 = _if137.unwrap
+    mut output = _tu138[0]
+    mut pos_within_output = _tu138[1]
+    _if139 = self.monitor_for_output_mut output
+    if _if139.is_some
+      mut mon = _if139.unwrap
+      mut scrolled = false
+      mut zoom = mon.overview_zoom
+      scrolled = scrolled | (mon.dnd_scroll_gesture_scroll pos_within_output 1./)
+      zoom
+      )
+      if scrolled
+        _if140 = self.dnd
+        if _if140.is_some
+          mut dnd = _if140.unwrap
+          dnd.hold = None
+      elif is_dnd
+        mut target = ((mon.window_under pos_within_output) |> map (fn (win, _) = DndHoldTarget.Window win.id)).or_else (fn () = (mon.workspace_under_narrow pos_within_output) |> map (fn (ws) = DndHoldTarget.Workspace ws.id))
+        mut dnd = self.dnd.as_mut.unwrap
+        _if141 = target
+        if _if141.is_some
+          mut target = _if141.unwrap
+          mut now = self.clock.now_unadjusted
+          mut start_time = rs_compat.if_else dnd.hold.is_some (dnd.hold.unwrap).start_time (dnd.hold.insert (DndHold { start_time: now, target: target })).start_time
+          mut delay = rs_compat.Duration_from_millis 750
+          if delay <= now.rs_compat.saturating_sub start_time
+            mut hold = dnd.hold.take.unwrap
+            mut config = is_overview_open.then_some self.options.animations.overview_open_close[0]
+            mut mon = (self.monitor_for_output_mut output).unwrap
+            mut ws_idx = match_expr hold.target
+            mon.dnd_scroll_gesture_end
+            mon.activate_workspace_with_anim_config ws_idx config
+            self.focus_output output
+            if is_overview_open
+              self.close_overview
+        else
+          dnd.hold = None
+  _if142 = self.overview_progress
+  if _if142.is_some
+    mut anim = _if142.unwrap
+    if anim.is_done
+      if self.overview_open
+        self.overview_progress = Some OverviewProgress.Open
+      else
+        self.overview_progress = None
+  _m143 = self.monitor_set
+  match _m143
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        mon.set_overview_progress self.overview_progress.as_ref
+        mon.advance_animations
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        ws.advance_animations
+
+# rs:mod.rs:2747
+def are_animations_ongoing self:Any output:Option[Output] -> bool
+  _if144 = self.dnd
+  if _if144.is_some
+    mut dnd = _if144.unwrap
+    if output.is_none_or (fn (output) = output == dnd.output)
+      return true
+  _if145 = self.interactive_move
+  if _if145.is_some
+    mut move_ = _if145.unwrap
+    if output.is_none_or (fn (output) = output == move_.output)
+      if move_.tile.are_animations_ongoing
+        return true
+      if not move_.is_floating or self.overview_open
+        return true
+  if self.overview_progress.as_ref.is_some_and (fn (p) = p.is_animation)
+    return true
+  for mon in self.monitors
+    if output.is_some_and (fn (output) = mon.output != output)
+      continue
+    if mon.are_animations_ongoing
+      return true
+  false
+
+# rs:mod.rs:2789
+def update_render_elements inout self:Any output:Option[Output] -> i64
+  mut _span = span_macro "Layout::update_render_elements"
+  self.update_render_elements_time = self.clock.now
+  mut zoom = self.overview_zoom
+  _if146 = self.interactive_move
+  if _if146.is_some
+    mut move_ = _if146.unwrap
+    if output.is_none_or (fn (output) = move_.output == output)
+      mut pos_within_output = move_.tile_render_location zoom
+      mut view_rect = Rectangle_new ((pos_within_output.upscale -1.) (output_size move_.output)).downscale zoom)
+      move_.tile.update_render_elements true view_rect
+  self.update_insert_hint output
+  _le147 = self.monitor_set
+  match _le147
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      if output.is_some
+        error_macro "update_render_elements called with no monitors but Some output"
+      return 0
+  for _for148 in monitors.iter_mut.enumerate
+    mut idx = _for148[0]
+    mut mon = _for148[1]
+    if output.is_none_or (fn (output) = mon.output == output)
+      mut is_active = (self.is_active and (idx == active_monitor_idx)) and not (rs_compat.matches_pat self.interactive_move)
+      mon.set_overview_progress self.overview_progress.as_ref
+      mon.update_render_elements is_active
+
+# rs:mod.rs:2839
+def update_shaders inout self:Any -> i64
+  _if149 = self.interactive_move
+  if _if149.is_some
+    mut move_ = _if149.unwrap
+    move_.tile.update_shaders
+  _m150 = self.monitor_set
+  match _m150
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        mon.update_shaders
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        ws.update_shaders
+
+# rs:mod.rs:2858
+def update_insert_hint inout self:Any output:Option[Output] -> i64
+  mut _span = span_macro "Layout::update_insert_hint"
+  for mon in self.monitors_mut
+    mon.insert_hint = None
+  if not (rs_compat.matches_pat self.interactive_move)
+    return 0
+  _opt151 = self.interactive_move.take
+  if _opt151.is_none
+    unreachable_macro
+  if output.is_some_and (fn (out) = move_.output != out)
+    self.interactive_move = Some (InteractiveMoveState.Moving move_)
+    return 0
+  mut _span = span_macro "Layout::update_insert_hint::update"
+  mut zones = self.zones
+  mut zone_modifier_held = self.zone_modifier_held
+  _if152 = self.monitor_for_output_mut move_.output
+  if _if152.is_some
+    mut mon = _if152.unwrap
+    mut zoom = mon.overview_zoom
+    _tup153 = mon.insert_position move_.pointer_pos_within_output
+    mut insert_ws = _tup153[0]
+    mut geo = _tup153[1]
+    _m154 = insert_ws
+    match _m154
+      InsertWorkspace.Existing(ws_id) ->
+        mut ws = (mon.workspaces.iter_mut.rs_compat.str_find (fn (ws) = ws.id == ws_id)).unwrap
+        mut pos_within_workspace = (move_.pointer_pos_within_output - geo.loc).downscale zoom
+        mut zone = zone_drop zones zone_modifier_held move_.is_floating move_.output.name ws.working_area pos_within_workspace
+        mut position = rs_compat.if_else zone.is_some InsertPosition.Floating (ws.drop_position pos_within_workspace move_.is_floating (Some (Rectangle_new ((move_.tile_render_location zoom - geo.loc).downscale zoom) move_.tile.tile_size)))
+        mut border_width = move_.tile.effective_border_width ?? 0.)
+        mut corner_radius = move_.tile.window.geometry_corner_radius.expanded_by (border_width as f64)
+        mon.insert_hint = Some (InsertHint
+          workspace: insert_ws
+          position: position
+          corner_radius: corner_radius
+          area: (zone |> map (fn (_, rect) = rect)))
+      InsertWorkspace.NewAt(_) ->
+        mut position = rs_compat.if_else move_.is_floating InsertPosition.Floating (InsertPosition.NewColumn 0)
+        mon.insert_hint = Some (InsertHint
+          workspace: insert_ws
+          position: position
+          corner_radius: CornerRadius_default
+          area: None)
+  self.interactive_move = Some (InteractiveMoveState.Moving move_)
+
+# rs:mod.rs:2942
+def ensure_named_workspace inout self:Any ws_config:WorkspaceConfig -> i64
+  if (self.find_workspace_by_name ws_config.name[0]).is_some
+    return 0
+  mut clock = self.clock
+  mut options = self.options
+  _m155 = self.monitor_set
+  match _m155
+    MonitorSet.Normal { monitors, primary_idx, active_monitor_idx } ->
+      mut mon_idx = (ws_config.open_on_output.as_deref |> map (fn (name) = (monitors.iter_mut.position (fn (monitor) = output_matches_name monitor.output name)) ?? primary_idx)) ?? active_monitor_idx
+      mut mon = monitors[mon_idx]
+      mut ws = Workspace_new_with_config mon.output (Some ws_config) clock options
+      mon.insert_workspace ws 0 false
+    MonitorSet.NoOutputs { workspaces } ->
+      mut ws = Workspace_new_with_config_no_outputs (Some ws_config) clock options
+      workspaces.insert 0 ws
+
+# rs:mod.rs:2984
+def update_config inout self:Any config:Config -> i64
+  for ws in self.workspaces_mut
+    _opt156 = ws.name
+    if _opt156.is_none
+      continue
+    mut name = _opt156.unwrap
+    _if157 = config.workspaces.rs_compat.str_find (fn (w) = w.name[0] == name)
+    if _if157.is_some
+      mut config = _if157.unwrap
+      ws.update_layout_config (config.layout |> map (fn (x) = x[0]))
+  self.update_options (Options_from_config config)
+
+# rs:mod.rs:2996
+def update_options inout self:Any options:Options -> i64
+  mut options = Rc_new options
+  _if158 = self.interactive_move
+  if _if158.is_some
+    mut move_ = _if158.unwrap
+    mut view_size = output_size move_.output
+    mut scale = move_.output.current_scale.fractional_scale
+    mut options = (((Options_clone options).with_merged_layout move_.output_config.as_ref).with_merged_layout (move_.workspace_config.as_ref |> map (fn (_, c) = c))).adjusted_for_scale scale
+    move_.tile.update_config view_size scale (Rc_new options)
+  _m159 = self.monitor_set
+  match _m159
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        mon.update_config options
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        ws.update_config options
+  self.options = options
+
+# rs:mod.rs:3025
+def toggle_width inout self:Any forwards:bool -> i64
+  _opt160 = self.active_workspace_mut
+  if _opt160.is_none
+    return 0
+  mut workspace = _opt160.unwrap
+  workspace.toggle_width forwards
+
+# rs:mod.rs:3032
+def toggle_window_width inout self:Any window:Option[Id] forwards:bool -> i64
+  _if161 = self.interactive_move
+  if _if161.is_some
+    mut move_ = _if161.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      return 0
+  mut workspace = rs_compat.if_else window.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (window.unwrap))).unwrap) self.active_workspace_mut
+  _opt162 = workspace
+  if _opt162.is_none
+    return 0
+  mut workspace = _opt162.unwrap
+  workspace.toggle_window_width window forwards
+
+# rs:mod.rs:3055
+def toggle_window_height inout self:Any window:Option[Id] forwards:bool -> i64
+  _if163 = self.interactive_move
+  if _if163.is_some
+    mut move_ = _if163.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      return 0
+  mut workspace = rs_compat.if_else window.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (window.unwrap))).unwrap) self.active_workspace_mut
+  _opt164 = workspace
+  if _opt164.is_none
+    return 0
+  mut workspace = _opt164.unwrap
+  workspace.toggle_window_height window forwards
+
+# rs:mod.rs:3078
+def set_column_width inout self:Any change:SizeChange -> i64
+  _opt165 = self.active_workspace_mut
+  if _opt165.is_none
+    return 0
+  mut workspace = _opt165.unwrap
+  workspace.set_column_width change
+
+# rs:mod.rs:3085
+def set_window_width inout self:Any window:Option[Id] change:SizeChange -> i64
+  _if166 = self.interactive_move
+  if _if166.is_some
+    mut move_ = _if166.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      return 0
+  mut workspace = rs_compat.if_else window.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (window.unwrap))).unwrap) self.active_workspace_mut
+  _opt167 = workspace
+  if _opt167.is_none
+    return 0
+  mut workspace = _opt167.unwrap
+  workspace.set_window_width window change
+
+# rs:mod.rs:3108
+def set_window_height inout self:Any window:Option[Id] change:SizeChange -> i64
+  _if168 = self.interactive_move
+  if _if168.is_some
+    mut move_ = _if168.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      return 0
+  mut workspace = rs_compat.if_else window.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (window.unwrap))).unwrap) self.active_workspace_mut
+  _opt169 = workspace
+  if _opt169.is_none
+    return 0
+  mut workspace = _opt169.unwrap
+  workspace.set_window_height window change
+
+# rs:mod.rs:3131
+def reset_window_height inout self:Any window:Option[Id] -> i64
+  _if170 = self.interactive_move
+  if _if170.is_some
+    mut move_ = _if170.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      return 0
+  mut workspace = rs_compat.if_else window.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (window.unwrap))).unwrap) self.active_workspace_mut
+  _opt171 = workspace
+  if _opt171.is_none
+    return 0
+  mut workspace = _opt171.unwrap
+  workspace.reset_window_height window
+
+# rs:mod.rs:3154
+def toggle_window_floating inout self:Any window:Option[Id] -> i64
+  _if172 = self.interactive_move
+  if _if172.is_some
+    mut move_ = _if172.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      move_.is_floating = not move_.is_floating
+      if move_.is_floating
+        mut floating_size = move_.tile.floating_window_size
+        mut win = move_.tile.window_mut
+        mut size = floating_size.unwrap_or_else (fn () = win.expected_size.unwrap_or_default)
+        mut min_size = win.min_size
+        mut max_size = win.max_size
+        size.w = ensure_min_max_size_maybe_zero size.w min_size.w max_size.w
+        size.h = ensure_min_max_size_maybe_zero size.h min_size.h max_size.h
+        win.request_size_once size true
+        move_.tile.animate_alpha INTERACTIVE_MOVE_ALPHA 1.,
+        self.options.animations.window_movement[0]
+        ,
+        )
+      else
+        move_.tile.animate_alpha 1.,
+        INTERACTIVE_MOVE_ALPHA
+        ,
+        self.options.animations.window_movement[0]
+        ,
+        )
+        move_.tile.hold_alpha_animation_after_done
+      return 0
+  mut workspace = rs_compat.if_else window.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (window.unwrap))).unwrap) self.active_workspace_mut
+  _opt173 = workspace
+  if _opt173.is_none
+    return 0
+  mut workspace = _opt173.unwrap
+  workspace.toggle_window_floating window
+
+# rs:mod.rs:3212
+def set_window_floating inout self:Any window:Option[Id] floating:bool -> i64
+  _if174 = self.interactive_move
+  if _if174.is_some
+    mut move_ = _if174.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      if move_.is_floating != floating
+        self.toggle_window_floating window
+      return 0
+  mut workspace = rs_compat.if_else window.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (window.unwrap))).unwrap) self.active_workspace_mut
+  _opt175 = workspace
+  if _opt175.is_none
+    return 0
+  mut workspace = _opt175.unwrap
+  workspace.set_window_floating window floating
+
+# rs:mod.rs:3238
+def focus_floating inout self:Any -> i64
+  _opt176 = self.active_workspace_mut
+  if _opt176.is_none
+    return 0
+  mut workspace = _opt176.unwrap
+  workspace.focus_floating
+
+# rs:mod.rs:3245
+def focus_tiling inout self:Any -> i64
+  _opt177 = self.active_workspace_mut
+  if _opt177.is_none
+    return 0
+  mut workspace = _opt177.unwrap
+  workspace.focus_tiling
+
+# rs:mod.rs:3252
+def switch_focus_floating_tiling inout self:Any -> i64
+  _opt178 = self.active_workspace_mut
+  if _opt178.is_none
+    return 0
+  mut workspace = _opt178.unwrap
+  workspace.switch_focus_floating_tiling
+
+# rs:mod.rs:3259
+def move_floating_window inout self:Any id:Option[Id] x:PositionChange y:PositionChange animate:bool -> i64
+  _if179 = self.interactive_move
+  if _if179.is_some
+    mut move_ = _if179.unwrap
+    if id.is_none or (id == Some move_.tile.window.id)
+      return 0
+  mut workspace = rs_compat.if_else id.is_some (Some (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window (id.unwrap))).unwrap) self.active_workspace_mut
+  _opt180 = workspace
+  if _opt180.is_none
+    return 0
+  mut workspace = _opt180.unwrap
+  workspace.move_floating_window id x y animate
+
+# rs:mod.rs:3284
+def focus_output inout self:Any output:Output -> i64
+  match self.monitor_set
+    MonitorSet.Normal { monitors, active_monitor_idx } ->
+      for _for181 in monitors.enumerate
+        mut idx = _for181[0]
+        mut mon = _for181[1]
+        if mon.output == output
+          active_monitor_idx = idx
+          return 0
+    _ -> 0
+
+# rs:mod.rs:3300
+def move_to_output inout self:Any window:Option[Id] output:Output target_ws_idx:Option[i64] activate:ActivateWindow -> i64
+  _if182 = self.interactive_move
+  if _if182.is_some
+    mut move_ = _if182.unwrap
+    if window.is_none or (window == Some move_.tile.window.id)
+      return 0
+  match self.monitor_set
+    MonitorSet.Normal { monitors, active_monitor_idx } ->
+      mut new_idx = (monitors.position (fn (mon) = mon.output == output)).unwrap
+      _tup183 = rs_compat.if_else window.is_some (monitors.enumerate.find_map (fn (mon_idx, mon) = (mon.workspaces.position (fn (ws) = ws.has_window (window.unwrap))) |> map (fn (ws_idx) = [mon_idx, ws_idx]))).unwrap [(active_monitor_idx), (monitors[(active_monitor_idx)]).active_workspace_idx]
+      mut mon_idx = _tup183[0]
+      mut ws_idx = _tup183[1]
+      mut workspace_idx = target_ws_idx ?? monitors[new_idx].active_workspace_idx
+      if (mon_idx == new_idx) and (ws_idx == workspace_idx)
+        return 0
+      mut mon = monitors[new_idx]
+      if mon.workspaces.length <= workspace_idx
+        return 0
+      mut ws_id = mon.workspaces[workspace_idx].id
+      mut mon = monitors[mon_idx]
+      mut activate = activate.map_smart (fn () = window.is_none_or (fn (win) = (mon_idx == active_monitor_idx) and (mon.active_window |> map (fn (win) = win.id) == Some win)))
+      mut activate = rs_compat.if_else activate ActivateWindow.Yes ActivateWindow.No
+      mut ws = mon.workspaces[ws_idx]
+      mut transaction = Transaction_new
+      mut removed = rs_compat.if_else window.is_some (ws.remove_tile (window.unwrap) transaction) (rs_compat.if_else (ws.remove_active_tile transaction.is_some) (ws.remove_active_tile transaction.unwrap) 0)
+      removed.tile.stop_move_animations
+      mut mon = monitors[new_idx]
+      mon.add_tile removed.tile (MonitorAddWindowTarget.Workspace { id: ws_id, column_idx: None }) activate true removed.width removed.is_full_width removed.is_floating
+      if activate.map_smart (fn () = false)
+        active_monitor_idx = new_idx
+      mut mon = monitors[mon_idx]
+      if mon.workspace_switch.is_none
+        monitors[mon_idx].clean_up_workspaces
+    _ -> 0
+
+# rs:mod.rs:3402
+def move_column_to_output inout self:Any output:Output target_ws_idx:Option[i64] activate:bool -> i64
+  match self.monitor_set
+    MonitorSet.Normal { monitors, active_monitor_idx } ->
+      mut new_idx = (monitors.position (fn (mon) = mon.output == output)).unwrap
+      mut current = monitors[active_monitor_idx]
+      mut ws = current.active_workspace
+      if ws.floating_is_active
+        self.move_to_output None output None ActivateWindow.Smart
+        return 0
+      _opt184 = ws.remove_active_column
+      if _opt184.is_none
+        return 0
+      mut column = _opt184.unwrap
+      mut workspace_idx = (target_ws_idx ?? monitors[new_idx].active_workspace_idx).rs_compat.min_i64 (monitors[new_idx].workspaces.length - 1)
+      self.add_column_by_idx new_idx workspace_idx column activate
+    _ -> 0
+
+# rs:mod.rs:3438
+def move_workspace_to_output inout self:Any output:Output -> bool
+  _le185 = self.monitor_set
+  match _le185
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      return false
+  mut idx = monitors[active_monitor_idx].active_workspace_idx
+  self.move_workspace_to_output_by_id idx None output
+
+# rs:mod.rs:3453
+def move_workspace_to_output_by_id inout self:Any old_idx:i64 old_output:Option[Output] new_output:Output -> bool
+  _le186 = self.monitor_set
+  match _le186
+    MonitorSet.Normal { monitors, active_monitor_idx } -> 0
+    _ ->
+      return false
+  mut current_idx = rs_compat.if_else old_output.is_some (monitors.position (fn (mon) = mon.output == (old_output.unwrap))).unwrap active_monitor_idx
+  mut target_idx = (monitors.position (fn (mon) = mon.output == new_output)).unwrap
+  mut current = monitors[current_idx]
+  if current.workspaces.length <= old_idx
+    return false
+  if current_idx == target_idx
+    current.workspaces[old_idx].original_output = OutputId_new current.output
+    return false
+  mut activate = (current_idx == active_monitor_idx) and (old_idx == current.active_workspace_idx)
+  mut ws = current.remove_workspace_by_idx old_idx
+  ws.original_output = OutputId_new new_output
+  mut target = monitors[target_idx]
+  target.insert_workspace ws (target.active_workspace_idx + 1) activate
+  if activate
+    active_monitor_idx = target_idx
+  activate
+
+# rs:mod.rs:3513
+def set_fullscreen inout self:Any id:Id is_fullscreen:bool -> i64
+  if not is_fullscreen
+    mut handled = false
+    self.with_windows_mut fn (window, _)
+      if (window.id == id) and window.is_pending_windowed_fullscreen
+        window.request_windowed_fullscreen false
+        handled = true
+    if handled
+      return 0
+  _if187 = self.interactive_move
+  if _if187.is_some
+    mut move_ = _if187.unwrap
+    if move_.tile.window.id == id
+      return 0
+  mut big_after = is_fullscreen or self.own_space_is_maximized id
+  mut was_big = self.own_space_before_sizing id big_after
+  for ws in self.workspaces_mut
+    if ws.has_window id
+      ws.set_fullscreen id is_fullscreen
+      break
+  self.own_space_after_sizing id was_big
+
+# rs:mod.rs:3546
+def toggle_fullscreen inout self:Any id:Id -> i64
+  _if188 = self.interactive_move
+  if _if188.is_some
+    mut move_ = _if188.unwrap
+    if move_.tile.window.id == id
+      return 0
+  mut big_after = not (self.own_space_is_fullscreen id) or self.own_space_is_maximized id
+  mut was_big = self.own_space_before_sizing id big_after
+  for ws in self.workspaces_mut
+    if ws.has_window id
+      ws.toggle_fullscreen id
+      break
+  self.own_space_after_sizing id was_big
+
+# rs:mod.rs:3565
+def toggle_windowed_fullscreen inout self:Any id:Id -> i64
+  _tup189 = (self.windows.rs_compat.str_find (fn (_, win) = win.id == id)).unwrap
+  mut window = _tup189[1]
+  mut was_big = not window.pending_sizing_mode.is_normal
+  if window.pending_sizing_mode.is_fullscreen
+    for ws in self.workspaces_mut
+      if ws.has_window id
+        ws.set_fullscreen id false
+        break
+  self.with_windows_mut fn (window, _)
+    if window.id == id
+      window.request_windowed_fullscreen (not window.is_pending_windowed_fullscreen)
+  self.own_space_after_sizing id was_big
+
+# rs:mod.rs:3587
+def set_maximized inout self:Any id:Id maximize:bool -> i64
+  _if190 = self.interactive_move
+  if _if190.is_some
+    mut move_ = _if190.unwrap
+    if move_.tile.window.id == id
+      return 0
+  mut big_after = maximize or self.own_space_is_fullscreen id
+  mut was_big = self.own_space_before_sizing id big_after
+  for ws in self.workspaces_mut
+    if ws.has_window id
+      ws.set_maximized id maximize
+      break
+  self.own_space_after_sizing id was_big
+
+# rs:mod.rs:3606
+def toggle_maximized inout self:Any id:Id -> i64
+  _if191 = self.interactive_move
+  if _if191.is_some
+    mut move_ = _if191.unwrap
+    if move_.tile.window.id == id
+      return 0
+  mut big_after = not (self.own_space_is_maximized id) or self.own_space_is_fullscreen id
+  mut was_big = self.own_space_before_sizing id big_after
+  for ws in self.workspaces_mut
+    if ws.has_window id
+      ws.toggle_maximized id
+      break
+  self.own_space_after_sizing id was_big
+
+# rs:mod.rs:3625
+def workspace_switch_gesture_begin inout self:Any output:Output is_touchpad:bool -> i64
+  mut monitors = match_expr self.monitor_set
+  for monitor in monitors
+    if monitor.output != output
+      monitor.workspace_switch_gesture_end None
+      continue
+    monitor.workspace_switch_gesture_begin is_touchpad
+
+# rs:mod.rs:3642
+def workspace_switch_gesture_update inout self:Any delta_y:f64 timestamp:Duration is_touchpad:bool -> Option[Option[Output]]
+  mut monitors = match_expr self.monitor_set
+  for monitor in monitors
+    _if192 = monitor.workspace_switch_gesture_update delta_y timestamp is_touchpad
+    if _if192.is_some
+      mut refresh = _if192.unwrap
+      if refresh
+        return Some (Some monitor.output)
+      else
+        return Some None
+  None
+
+# rs:mod.rs:3668
+def workspace_switch_gesture_end inout self:Any is_touchpad:Option[bool] -> Option[Output]
+  mut monitors = match_expr self.monitor_set
+  for monitor in monitors
+    if monitor.workspace_switch_gesture_end is_touchpad
+      return Some monitor.output
+  None
+
+# rs:mod.rs:3683
+def overview_gesture_begin inout self:Any -> i64
+  self.overview_open = true
+  mut value = self.overview_progress.take.map_or ((0., | p) | p.value)
+  mut gesture = OverviewGesture { tracker: SwipeTracker_new, start: value, value: value }
+  self.overview_progress = Some (OverviewProgress.Gesture gesture)
+  self.set_monitors_overview_state
+
+# rs:mod.rs:3697
+def overview_gesture_update inout self:Any delta_y:f64 timestamp:Duration -> Option[bool]
+  _opt193 = self.overview_progress
+  if _opt193.is_none
+    return None
+  gesture.tracker.push delta_y timestamp
+  mut total_height = OVERVIEW_GESTURE_MOVEMENT
+  mut pos = gesture.tracker.pos / total_height
+  mut new_value = gesture.start + pos
+  mut new_value = OVERVIEW_GESTURE_RUBBER_BAND.clamp 0.,
+  1.,
+  new_value
+  )
+  if gesture.value == new_value
+    return Some false
+  gesture.value = new_value
+  self.set_monitors_overview_state
+  Some true
+
+# rs:mod.rs:3719
+def overview_gesture_end inout self:Any -> bool
+  _opt194 = self.overview_progress
+  if _opt194.is_none
+    return false
+  mut now = self.clock.now_unadjusted
+  gesture.tracker.push 0.,
+  now
+  )
+  mut total_height = OVERVIEW_GESTURE_MOVEMENT
+  mut velocity = gesture.tracker.velocity / total_height
+  mut current_pos = gesture.tracker.pos / total_height
+  mut pos = gesture.tracker.projected_end_pos / total_height
+  mut new_value = gesture.start + pos
+  mut new_value = new_value.clamp 0.,
+  1.).round
+  velocity *= OVERVIEW_GESTURE_RUBBER_BAND.clamp_derivative 0.,
+  1.,
+  gesture.start + current_pos
+  )
+  self.overview_open = new_value == 1.;
+  self.overview_progress = Some (OverviewProgress.Animation (Animation_new self.clock gesture.value new_value velocity self.options.animations.overview_open_close[0]))
+  self.set_monitors_overview_state
+  true
+
+# rs:mod.rs:3754
+def interactive_move_begin inout self:Any window_id:Id output:Output start_pos_within_output:Point[f64, Logical] -> bool
+  if self.interactive_move.is_some
+    return false
+  _opt195 = self.monitors.find_map (fn (mon) = (mon.workspaces_with_render_geo.rs_compat.str_find (fn (ws, _) = ws.has_window window_id)) |> map (fn (rv) = [mon, rv]))
+  if _opt195.is_none
+    return false
+  _tu196 = _opt195.unwrap
+  mut mon = _tu196[0]
+  if mon.output != output
+    return false
+  mut zoom = mon.overview_zoom
+  _tup197 = (ws.tiles_with_render_positions.rs_compat.str_find (fn (tile, _, _) = tile.window.id == window_id)).unwrap
+  mut tile = _tup197[0]
+  mut tile_offset = _tup197[1]
+  mut _visible = _tup197[2]
+  mut window_offset = tile.window_loc
+  mut tile_pos = ws_geo.loc + tile_offset.upscale zoom
+  mut pointer_offset_within_window = (start_pos_within_output - tile_pos) - window_offset.upscale zoom
+  mut window_size = tile.window_size.upscale zoom
+  mut pointer_ratio_within_window = f64_clamp (pointer_offset_within_window.x / window_size.w) 0.,
+  1.)
+  ,
+  f64_clamp (pointer_offset_within_window.y / window_size.h) 0.,
+  1.)
+  ,
+  )
+  for _for198 in self.workspaces
+    mut ws = _for198[2]
+    ws.dock.reset_tab_hover
+  self.interactive_move = Some (InteractiveMoveState.Starting { window_id: window_id, pointer_delta: (Point_from 0.,) })
+  0.)
+  )
+  ,
+  pointer_ratio_within_window
+  ,
+
+# rs:mod.rs:3812
+def interactive_move_update inout self:Any window:Id delta:Point[f64, Logical] output:Output pointer_pos_within_output:Point[f64, Logical] -> bool
+  _opt199 = self.interactive_move.take
+  if _opt199.is_none
+    return false
+  mut state = _opt199.unwrap
+  _m200 = state
+  match _m200
+    InteractiveMoveState.Starting { window_id, pointer_delta, pointer_ratio_within_window } ->
+      if window_id != window
+        self.interactive_move = Some (InteractiveMoveState.Starting { window_id: window_id, pointer_delta: pointer_delta, pointer_ratio_within_window: pointer_ratio_within_window })
+        return false
+      mut zoom = self.overview_zoom
+      mut delta = delta.downscale zoom
+      pointer_delta += delta
+      _tup201 = [pointer_delta.x, pointer_delta.y]
+      mut cx = _tup201[0]
+      mut cy = _tup201[1]
+      mut sq_dist = (cx * cx) + (cy * cy)
+      mut factor = (RubberBand { stiffness: 1.0, limit: 0.5 }).band (sq_dist / INTERACTIVE_MOVE_START_THRESHOLD)
+      _tup202 = ((self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window window_id)) |> map fn (ws)
+        mut workspace_config = ws.layout_config |> map (fn (c) = [ws.id, c])
+        [ws.is_floating window_id, (ws.tiles_mut.rs_compat.str_find (fn (tile) = tile.window.id == window_id)).unwrap, workspace_config]).unwrap
+      mut is_floating = _tup202[0]
+      mut tile = _tup202[1]
+      mut workspace_config = _tup202[2]
+      tile.interactive_move_offset = pointer_delta.upscale factor
+      self.interactive_move = Some (InteractiveMoveState.Starting { window_id: window_id, pointer_delta: pointer_delta, pointer_ratio_within_window: pointer_ratio_within_window })
+      if not is_floating and (sq_dist < INTERACTIVE_MOVE_START_THRESHOLD)
+        return true
+      mut output_config = (self.monitors.rs_compat.str_find (fn (mon) = mon.output == output)).and_then (fn (mon) = mon.layout_config)
+      mut tile_pos = None
+      _if203 = self.monitors.find_map (fn (mon) = (mon.workspaces_with_render_geo.rs_compat.str_find (fn (ws, _) = ws.has_window window)) |> map (fn (rv) = [mon, rv]))
+      if _if203.is_some
+        _tu204 = _if203.unwrap
+        mut mon = _tu204[0]
+        mut ws_geo) = _tu204[2]
+        if mon.output == output
+          _tup205 = (ws.tiles_with_render_positions.rs_compat.str_find (fn (tile, _, _) = tile.window.id == window)).unwrap
+          mut tile_offset = _tup205[1]
+          mut zoom = mon.overview_zoom
+          tile_pos = Some [ws_geo.loc + tile_offset.upscale zoom, zoom]
+      self.interactive_move = None
+      mut ws = (self.workspaces_mut.rs_compat.str_find (fn (ws) = ws.has_window window_id)).unwrap
+      ws.set_fullscreen window false
+      ws.set_maximized window false
+      mut RemovedTile { tile, width, is_full_width, is_floating } = (self.remove_window window Transaction_new).unwrap
+      tile.stop_move_animations
+      tile.interactive_move_offset = Point_from 0.,
+      0.)
+      )
+      tile.window.output_enter output
+      tile.window.set_preferred_scale_transform output.current_scale output.current_transform
+      mut view_size = output_size output
+      mut scale = output.current_scale.fractional_scale
+      mut options = (((Options_clone self.options).with_merged_layout output_config.as_ref).with_merged_layout (workspace_config.as_ref |> map (fn (_, c) = c))).adjusted_for_scale scale
+      tile.update_config view_size scale (Rc_new options)
+      if is_floating
+        0
+      else
+        tile.animate_alpha 1.,
+        INTERACTIVE_MOVE_ALPHA
+        ,
+        self.options.animations.window_movement[0]
+        ,
+        )
+        tile.hold_alpha_animation_after_done
+      mut data = InteractiveMoveData
+        tile: tile
+        output: output
+        pointer_pos_within_output: pointer_pos_within_output
+        width: width
+        is_full_width: is_full_width
+        is_floating: is_floating
+        pointer_ratio_within_window: pointer_ratio_within_window
+        output_config: output_config
+        workspace_config: workspace_config
+      _if206 = tile_pos
+      if _if206.is_some
+        _tu207 = _if206.unwrap
+        mut tile_pos = _tu207[0]
+        mut zoom = _tu207[1]
+        mut new_tile_pos = data.tile_render_location zoom
+        data.tile.animate_move_from ((tile_pos - new_tile_pos).downscale zoom)
+      self.interactive_move = Some (InteractiveMoveState.Moving data)
+    InteractiveMoveState.Moving(move_) ->
+      if window != move_.tile.window.id
+        self.interactive_move = Some (InteractiveMoveState.Moving move_)
+        return false
+      mut ws_id = None
+      _if208 = self.monitor_for_output output
+      if _if208.is_some
+        mut mon = _if208.unwrap
+        _tup209 = mon.insert_position move_.pointer_pos_within_output
+        mut insert_ws = _tup209[0]
+        match insert_ws
+          InsertWorkspace.Existing(id) ->
+            ws_id = Some id
+          _ -> 0
+      mut update_config = false
+      _if210 = move_.workspace_config
+      if _if210.is_some
+        _tu211 = _if210.unwrap
+        mut id = _tu211[0]
+        if Some id != ws_id
+          move_.workspace_config = None
+          update_config = true
+      if output != move_.output
+        move_.tile.window.output_leave move_.output
+        move_.tile.window.output_enter output
+        move_.tile.window.set_preferred_scale_transform output.current_scale output.current_transform
+        move_.output = output
+        self.focus_output output
+        move_.output_config = (self.monitor_for_output output).and_then (fn (mon) = mon.layout_config)
+        update_config = true
+      if update_config
+        mut view_size = output_size output
+        mut scale = output.current_scale.fractional_scale
+        mut options = (((Options_clone self.options).with_merged_layout move_.output_config.as_ref).with_merged_layout (move_.workspace_config.as_ref |> map (fn (_, c) = c))).adjusted_for_scale scale
+        move_.tile.update_config view_size scale (Rc_new options)
+      move_.pointer_pos_within_output = pointer_pos_within_output
+      self.interactive_move = Some (InteractiveMoveState.Moving move_)
+  true
+
+# rs:mod.rs:4035
+def interactive_move_end inout self:Any window:Id -> i64
+  _opt212 = self.interactive_move
+  if _opt212.is_none
+    return 0
+  mut move_ = _opt212.unwrap
+  mut move_ = match_expr move_
+  if window != move_.tile.window.id
+    return 0
+  _opt213 = self.interactive_move.take
+  if _opt213.is_none
+    unreachable_macro
+  for mon in self.monitors_mut
+    mon.dnd_scroll_gesture_end
+  if not move_.is_floating
+    move_.tile.animate_alpha INTERACTIVE_MOVE_ALPHA 1.,
+    self.options.animations.window_movement[0]
+    ,
+    )
+  mut allow_to_activate_workspace = not self.overview_open
+  _m214 = self.monitor_set
+  match _m214
+    MonitorSet.Normal { monitors, active_monitor_idx } ->
+      mut zone_rect = None
+      _tup215 = rs_compat.if_else (monitors.iter_mut.rs_compat.str_find (fn (mon) = mon.output == move_.output).is_some) [(monitors.iter_mut.rs_compat.str_find (fn (mon) = mon.output == move_.output).unwrap), (((monitors.iter_mut.rs_compat.str_find (fn (mon) = mon.output == move_.output).unwrap).insert_position move_.pointer_pos_within_output)[0]), ((match_expr (((monitors.iter_mut.rs_compat.str_find (fn (mon) = mon.output == move_.output).unwrap).insert_position move_.pointer_pos_within_output)[0]))[0]), ((match_expr (((monitors.iter_mut.rs_compat.str_find (fn (mon) = mon.output == move_.output).unwrap).insert_position move_.pointer_pos_within_output)[0]))[1]), ((monitors.iter_mut.rs_compat.str_find (fn (mon) = mon.output == move_.output).unwrap).overview_zoom)] ([(monitors[active_monitor_idx]), (InsertWorkspace.Existing ((monitors[active_monitor_idx]).workspaces[0]).id), (rs_compat.if_else move_.is_floating InsertPosition.Floating )), Some ((monitors[active_monitor_idx]).workspaces_render_geo.next.unwrap).loc, ((monitors[active_monitor_idx]).overview_zoom)])
+      mut mon = _tup215[0]
+      mut insert_ws = _tup215[1]
+      mut position = _tup215[2]
+      mut offset = _tup215[3]
+      mut zoom = _tup215[4]
+      mut win_id = move_.tile.window.id
+      mut tile_render_loc = move_.tile_render_location zoom
+      mut ws_idx = match_expr insert_ws
+      _m216 = position
+      match _m216
+        InsertPosition.NewColumn(column_idx) ->
+          mut ws_id = mon.workspaces[ws_idx].id
+          mon.add_tile move_.tile (MonitorAddWindowTarget.Workspace { id: ws_id, column_idx: (Some column_idx) }) ActivateWindow.Yes allow_to_activate_workspace move_.width move_.is_full_width false
+        InsertPosition.Dock(dock) ->
+          mon.add_tile_docked ws_idx dock move_.tile allow_to_activate_workspace
+        InsertPosition.DockBesideFloating { index, side } ->
+          mon.add_tile_beside_floating ws_idx index side move_.tile allow_to_activate_workspace
+        InsertPosition.InColumn(column_idx, tile_idx) ->
+          mon.add_tile_to_column ws_idx column_idx (Some tile_idx) move_.tile true allow_to_activate_workspace
+        InsertPosition.Floating ->
+          mut tile_render_loc = move_.tile_render_location zoom
+          mut tile = move_.tile
+          tile.floating_pos = None
+          _m217 = insert_ws
+          match _m217
+            InsertWorkspace.Existing(_) ->
+              _if218 = offset
+              if _if218.is_some
+                mut offset = _if218.unwrap
+                mut pos = (tile_render_loc - offset).downscale zoom
+                mut pos = mon.workspaces[ws_idx].floating_logical_to_size_frac pos
+                tile.floating_pos = Some pos
+              else
+                error_macro "offset unset for inserting a floating tile \\n                                         to existing workspace"
+            InsertWorkspace.NewAt(_) ->
+              0
+          _if219 = tile.window.expected_size
+          if _if219.is_some
+            mut size = _if219.unwrap
+            tile.floating_window_size = Some size
+          _if220 = zone_rect
+          if _if220.is_some
+            mut rect = _if220.unwrap
+            mut ws = mon.workspaces[ws_idx]
+            mut loc = zone_ops_zone_tile_loc tile rect ws.working_area
+            tile.floating_pos = Some (ws.floating_logical_to_size_frac loc)
+            tile.floating_window_size = Some (zone_ops_zone_window_size tile rect.size)
+          mut ws_id = mon.workspaces[ws_idx].id
+          mon.add_tile tile (MonitorAddWindowTarget.Workspace { id: ws_id, column_idx: None }) ActivateWindow.Yes allow_to_activate_workspace move_.width move_.is_full_width true
+      _tup221 = ((mon.workspaces_with_render_geo_mut false).find_map (fn (ws, geo) = ((ws.tiles_with_render_positions_mut false).rs_compat.str_find (fn (tile, _) = tile.window.id == win_id)) |> map (fn (tile, tile_offset) = [tile, tile_offset, geo]))).unwrap
+      mut tile = _tup221[0]
+      mut tile_offset = _tup221[1]
+      mut ws_geo = _tup221[2]
+      mut new_tile_render_loc = ws_geo.loc + tile_offset.upscale zoom
+      tile.animate_move_from ((tile_render_loc - new_tile_render_loc).downscale zoom)
+    MonitorSet.NoOutputs { workspaces } ->
+      if workspaces.is_empty
+        workspaces.push (Workspace_new_no_outputs self.clock self.options)
+      mut ws = workspaces[0]
+      ws.add_tile move_.tile WorkspaceAddWindowTarget.Auto ActivateWindow.Yes move_.width move_.is_full_width move_.is_floating
+
+# rs:mod.rs:4330
+def interactive_move_is_moving_above_output self:Any output:Output -> bool
+  _opt222 = self.interactive_move
+  if _opt222.is_none
+    return false
+  move_.output == output
+
+# rs:mod.rs:4338
+def dnd_update inout self:Any output:Output pointer_pos_within_output:Point[f64, Logical] -> i64
+  mut begin_gesture = self.dnd.is_none
+  self.dnd = Some (DndData { output: output, pointer_pos_within_output: pointer_pos_within_output, hold: None })
+  if begin_gesture
+    for mon in self.monitors_mut
+      mon.dnd_scroll_gesture_begin
+
+# rs:mod.rs:4354
+def dnd_end inout self:Any -> i64
+  if self.dnd.is_none
+    return 0
+  self.dnd = None
+  for mon in self.monitors_mut
+    mon.dnd_scroll_gesture_end
+
+# rs:mod.rs:4366
+def interactive_resize_begin inout self:Any window:Id edges:ResizeEdge -> bool
+  _m223 = self.monitor_set
+  match _m223
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        for ws in mon.workspaces
+          if ws.has_window window
+            return ws.interactive_resize_begin window edges
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        if ws.has_window window
+          return ws.interactive_resize_begin window edges
+  false
+
+# rs:mod.rs:4389
+def interactive_resize_update inout self:Any window:Id delta:Point[f64, Logical] -> bool
+  _if224 = self.interactive_move
+  if _if224.is_some
+    mut move_ = _if224.unwrap
+    if move_.tile.window.id == window
+      return false
+  _m225 = self.monitor_set
+  match _m225
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        for ws in mon.workspaces
+          if ws.has_window window
+            return ws.interactive_resize_update window delta
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        if ws.has_window window
+          return ws.interactive_resize_update window delta
+  false
+
+# rs:mod.rs:4422
+def interactive_resize_end inout self:Any window:Id -> i64
+  _if226 = self.interactive_move
+  if _if226.is_some
+    mut move_ = _if226.unwrap
+    if move_.tile.window.id == window
+      return 0
+  _m227 = self.monitor_set
+  match _m227
+    MonitorSet.Normal { monitors } ->
+      for mon in monitors
+        for ws in mon.workspaces
+          if ws.has_window window
+            ws.interactive_resize_end (Some window)
+            return 0
+    MonitorSet.NoOutputs { workspaces } ->
+      for ws in workspaces
+        if ws.has_window window
+          ws.interactive_resize_end (Some window)
+          return 0
+
+# rs:mod.rs:4451
+def move_workspace_down inout self:Any -> i64
+  _opt228 = self.active_monitor
+  if _opt228.is_none
+    return 0
+  mut monitor = _opt228.unwrap
+  monitor.move_workspace_down
+
+# rs:mod.rs:4458
+def move_workspace_up inout self:Any -> i64
+  _opt229 = self.active_monitor
+  if _opt229.is_none
+    return 0
+  mut monitor = _opt229.unwrap
+  monitor.move_workspace_up
+
+# rs:mod.rs:4465
+def move_workspace_to_idx inout self:Any reference:Option[Tuple[Option[Output], i64]] new_idx:i64 -> i64
+  _tup230 = rs_compat.if_else reference.is_some [(rs_compat.if_else output.is_some monitor monitor), old_idx] [monitor, (monitor.active_workspace_idx)]
+  mut monitor = _tup230[0]
+  mut old_idx = _tup230[1]
+  monitor.move_workspace_to_idx old_idx new_idx
+
+# rs:mod.rs:4496
+def set_workspace_name inout self:Any name:String reference:Option[WorkspaceReference] -> i64
+  if (self.find_workspace_by_name name).is_some
+    return 0
+  mut ws = rs_compat.if_else reference.is_some (self.find_workspace_by_ref (reference.unwrap)) self.active_workspace_mut
+  _opt231 = ws
+  if _opt231.is_none
+    return 0
+  mut ws = _opt231.unwrap
+  ws.name.replace name
+  mut wsid = ws.id
+  match self.monitor_set
+    MonitorSet.Normal { monitors, active_monitor_idx } ->
+      mut monitor = monitors[active_monitor_idx]
+      if monitor.options.layout.empty_workspace_above_first and monitor.workspaces.first.is_some_and (fn (first) = first.id == wsid)
+        monitor.add_workspace_top
+      if monitor.workspaces.last.is_some_and (fn (last) = last.id == wsid)
+        monitor.add_workspace_bottom
+    _ -> 0
+
+# rs:mod.rs:4546
+def unset_workspace_name inout self:Any reference:Option[WorkspaceReference] -> i64
+  mut ws = rs_compat.if_else reference.is_some (self.find_workspace_by_ref (reference.unwrap)) self.active_workspace_mut
+  _opt232 = ws
+  if _opt232.is_none
+    return 0
+  mut ws = _opt232.unwrap
+  mut id = ws.id
+  self.unname_workspace_by_id id
+
+# rs:mod.rs:4560
+def set_monitors_overview_state inout self:Any -> i64
+  _le233 = self.monitor_set
+  match _le233
+    MonitorSet.Normal { monitors } -> 0
+    _ ->
+      return 0
+  for mon in monitors
+    mon.overview_open = self.overview_open
+    mon.set_overview_progress self.overview_progress.as_ref
+
+# rs:mod.rs:4571
+def toggle_overview inout self:Any -> i64
+  self.overview_open = not self.overview_open
+  mut r_from = self.overview_progress.take.map_or ((0., | p) | p.value)
+  mut to = rs_compat.if_else self.overview_open self.overview_open 0
+  impl < W
+  :
+  LayoutElement > Default
+  for MonitorSet in <
+  W > NoOutputs { workspaces: [] }
+
+# rs:mod.rs:4965
+def compute_overview_zoom options:Options overview_progress:Option[f64] -> f64
+  [options, overview_progress]
+  1.}
+

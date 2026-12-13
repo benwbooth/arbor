@@ -1,0 +1,342 @@
+## Pure-BenLang Linux evdev Input Backend (`src/input_backend.ben`)
+## Non-blocking reads of /dev/input/event0..15 (struct input_event = 24 bytes:
+## tv_sec(8), tv_usec(8), type(2), code(2), value(4)) for EV_KEY, EV_REL, EV_ABS.
+## Works directly in bare-metal TTY & QEMU (virtio-keyboard/virtio-tablet/PS2) without seatd/logind.
+import ffi
+import string
+import layout
+import wl_server
+
+struct InputDevice
+  fd: i64
+  path: String
+  has_abs: bool
+  abs_min_x: i64
+  abs_max_x: i64
+  abs_min_y: i64
+  abs_max_y: i64
+
+struct InputBackend
+  active: bool
+  devices: Array[InputDevice]
+  ptr_x: i64
+  ptr_y: i64
+  out_w: i64
+  out_h: i64
+  mod_shift: bool
+  mod_ctrl: bool
+  mod_alt: bool
+  mod_super: bool
+  fn_open: i64
+  fn_read: i64
+  fn_close: i64
+  fn_ioctl: i64
+
+def _inp_i32_sext v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+def _inp_read_u16 ptr:i64 off:i64 -> i64
+  unsafe
+    lo = ffi.read_u8 ptr off
+    hi = ffi.read_u8 ptr (off + 1)
+    lo | (hi << 8)
+
+def _inp_clamp v:i64 lo:i64 hi:i64 -> i64
+  if v < lo
+    return lo
+  if v > hi
+    return hi
+  v
+
+def input_empty out_w:i64 out_h:i64 -> InputBackend
+  InputBackend {
+    active: false,
+    devices: [],
+    ptr_x: (out_w / 2),
+    ptr_y: (out_h / 2),
+    out_w,
+    out_h,
+    mod_shift: false,
+    mod_ctrl: false,
+    mod_alt: false,
+    mod_super: false,
+    fn_open: 0,
+    fn_read: 0,
+    fn_close: 0,
+    fn_ioctl: 0
+  }
+
+def input_init out_w:i64 out_h:i64 -> InputBackend
+  mut inp = input_empty out_w out_h
+  unsafe
+    h_libc = ffi.dlopen "libc.so.6"
+    inp.fn_open = ffi.dlsym h_libc "open"
+    inp.fn_read = ffi.dlsym h_libc "read"
+    inp.fn_close = ffi.dlsym h_libc "close"
+    inp.fn_ioctl = ffi.dlsym h_libc "ioctl"
+    if inp.fn_open == 0 or inp.fn_read == 0
+      return inp
+
+    ## Scan /dev/input/event0 .. /dev/input/event15
+    abs_buf = ffi.alloc 24
+    mut idx: i64 = 0
+    while idx < 16
+      path = "/dev/input/event${idx}"
+      ## O_RDONLY(0) | O_NONBLOCK(2048) | O_CLOEXEC(524288) = 526336
+      fd = _inp_i32_sext (ffi.call3 inp.fn_open (ffi.cstr path) 526336 0)
+      if fd >= 0
+        mut has_abs = false
+        mut min_x: i64 = 0
+        mut max_x: i64 = 32767
+        mut min_y: i64 = 0
+        mut max_y: i64 = 32767
+        if inp.fn_ioctl != 0
+          ffi.memset abs_buf 0 24
+          ## EVIOCGABS(0) = 0x80184540 = 2149074240
+          rx = _inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2149074240 abs_buf)
+          if rx == 0
+            ax_min = ffi.read_i32 abs_buf 4
+            ax_max = ffi.read_i32 abs_buf 8
+            if ax_max > ax_min
+              min_x = ax_min
+              max_x = ax_max
+              ffi.memset abs_buf 0 24
+              ## EVIOCGABS(1) = 0x80184541 = 2149074241
+              ry = _inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2149074241 abs_buf)
+              if ry == 0
+                ay_min = ffi.read_i32 abs_buf 4
+                ay_max = ffi.read_i32 abs_buf 8
+                if ay_max > ay_min
+                  min_y = ay_min
+                  max_y = ay_max
+                  has_abs = true
+        inp.devices.push (InputDevice {
+          fd,
+          path,
+          has_abs,
+          abs_min_x: min_x,
+          abs_max_x: max_x,
+          abs_min_y: min_y,
+          abs_max_y: max_y
+        })
+      idx += 1
+    ffi.free abs_buf
+
+  if inp.devices.length > 0
+    inp.active = true
+    print "INFO arbor-ben/input: opened ${inp.devices.length} evdev input device(s)"
+  inp
+
+def input_collect_fds inp:InputBackend -> Array[i64]
+  mut fds: Array[i64] = []
+  for d in inp.devices
+    if d.fd >= 0
+      fds.push d.fd
+  fds
+
+## Find topmost mapped surface containing (px, py): Top/Overlay layers -> xdg_toplevels -> Bottom/Bg layers
+def _inp_hit_surface srv:WlServer px:i64 py:i64 -> i64
+  ## 1. Top / Overlay layer surfaces
+  mut i: i64 = srv.surfaces.length - 1
+  while i >= 0
+    sf = srv.surfaces[i]
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and (sf.layer == 2 or sf.layer == 3)
+      if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
+        return i
+    i -= 1
+  ## 2. XDG toplevel windows
+  i = srv.surfaces.length - 1
+  while i >= 0
+    sf = srv.surfaces[i]
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized)
+      if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
+        return i
+    i -= 1
+  ## 3. Bottom / Background layer surfaces
+  i = srv.surfaces.length - 1
+  while i >= 0
+    sf = srv.surfaces[i]
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and (sf.layer == 0 or sf.layer == 1)
+      if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
+        return i
+    i -= 1
+  -1
+
+def _inp_find_client_idx srv:WlServer client_id:i64 -> i64
+  mut i: i64 = 0
+  while i < srv.clients.length
+    if srv.clients[i].id == client_id
+      return i
+    i += 1
+  -1
+
+def _inp_update_pointer_pos inout inp:InputBackend inout srv:WlServer -> ()
+  si = _inp_hit_surface srv inp.ptr_x inp.ptr_y
+  if si >= 0
+    sf = srv.surfaces[si]
+    sx = inp.ptr_x - sf.layout_x
+    sy = inp.ptr_y - sf.layout_y
+    ci = _inp_find_client_idx srv sf.client_id
+    if ci >= 0
+      if srv.pointer_surface_gid != sf.global_id
+        srv.pointer_surface_gid = sf.global_id
+        wl_server.wl_send_pointer_enter srv ci sf.obj_id sx sy
+      else
+        wl_server.wl_send_pointer_motion srv ci sx sy
+  else
+    srv.pointer_surface_gid = 0
+  srv.needs_composite = true
+
+def _inp_mod_mask inp:InputBackend -> i64
+  mut m: i64 = 0
+  if inp.mod_shift
+    m = m | 1
+  if inp.mod_ctrl
+    m = m | 4
+  if inp.mod_alt
+    m = m | 8
+  if inp.mod_super
+    m = m | 64
+  m
+
+def _inp_handle_key inout inp:InputBackend inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool code:i64 value:i64 -> ()
+  ## Mouse buttons: BTN_MOUSE (272) .. BTN_TASK (279)
+  if code >= 272 and code <= 279
+    si = _inp_hit_surface srv inp.ptr_x inp.ptr_y
+    if si >= 0
+      sf = srv.surfaces[si]
+      ci = _inp_find_client_idx srv sf.client_id
+      if value == 1 and sf.role == "xdg_toplevel" and srv.focused_surface_gid != sf.global_id
+        srv.focused_surface_gid = sf.global_id
+        if ci >= 0
+          wl_server.wl_send_keyboard_enter srv ci sf.obj_id
+        srv.needs_composite = true
+      if ci >= 0
+        mut btn_state: i64 = 0
+        if value != 0
+          btn_state = 1
+        wl_server.wl_send_pointer_button srv ci code btn_state
+    return ()
+
+  ## Keyboard modifier tracking (evdev keycodes)
+  pressed = value != 0
+  mut mod_changed = false
+  if code == 42 or code == 54
+    inp.mod_shift = pressed
+    mod_changed = true
+  elif code == 29 or code == 97
+    inp.mod_ctrl = pressed
+    mod_changed = true
+  elif code == 56 or code == 100
+    inp.mod_alt = pressed
+    mod_changed = true
+  elif code == 125 or code == 126
+    inp.mod_super = pressed
+    mod_changed = true
+
+  ## Compositor shortcuts (Super + key on key press)
+  if inp.mod_super and value == 1
+    if code == 16
+      ## Super+Q: close focused window
+      if srv.focused_surface_gid > 0
+        wl_server.wl_close_surface srv srv.focused_surface_gid
+      return ()
+    elif code == 15
+      ## Super+Tab: toggle overview
+      overview_open = not overview_open
+      srv.needs_composite = true
+      return ()
+    elif code >= 2 and code <= 10
+      ## Super+1..9: switch workspace
+      widx = code - 2
+      if widx >= 0 and widx < workspaces.length
+        active_ws_idx = widx
+        srv.needs_composite = true
+      return ()
+    elif code == 1 and inp.mod_shift
+      ## Super+Shift+Esc: quit compositor
+      should_quit = true
+      return ()
+
+  ## Forward key & modifier state to focused surface's client
+  if srv.focused_surface_gid > 0
+    si = wl_server.wl_find_surface_by_gid srv srv.focused_surface_gid
+    if si >= 0
+      sf = srv.surfaces[si]
+      ci = _inp_find_client_idx srv sf.client_id
+      if ci >= 0
+        if mod_changed
+          wl_server.wl_send_keyboard_modifiers srv ci (_inp_mod_mask inp) 0 0 0
+        if value == 0 or value == 1
+          wl_server.wl_send_keyboard_key srv ci code value
+
+## Poll & dispatch pending evdev events from all opened input devices
+def input_dispatch inout inp:InputBackend inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool -> ()
+  if (not inp.active) or inp.devices.is_empty
+    return ()
+  ## 64 * 24 bytes = 1536 bytes per read
+  ev_buf = unsafe
+    ffi.alloc 1536
+  mut di: i64 = 0
+  while di < inp.devices.length
+    dev = inp.devices[di]
+    if dev.fd >= 0
+      n = unsafe
+        ffi.call3 inp.fn_read dev.fd ev_buf 1536
+      if n >= 24
+        count = n / 24
+        mut ptr_moved = false
+        mut ei: i64 = 0
+        while ei < count
+          base = ev_buf + (ei * 24)
+          ev_type = _inp_read_u16 base 16
+          ev_code = _inp_read_u16 base 18
+          ev_val = unsafe
+            ffi.read_i32 base 20
+          if ev_type == 1
+            ## EV_KEY
+            _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit ev_code ev_val
+          elif ev_type == 2
+            ## EV_REL
+            if ev_code == 0
+              inp.ptr_x = _inp_clamp (inp.ptr_x + ev_val) 0 (inp.out_w - 1)
+              ptr_moved = true
+            elif ev_code == 1
+              inp.ptr_y = _inp_clamp (inp.ptr_y + ev_val) 0 (inp.out_h - 1)
+              ptr_moved = true
+            elif ev_code == 8
+              ## REL_WHEEL -> vertical scroll axis (0)
+              si = _inp_hit_surface srv inp.ptr_x inp.ptr_y
+              if si >= 0
+                sf = srv.surfaces[si]
+                ci = _inp_find_client_idx srv sf.client_id
+                if ci >= 0
+                  wl_server.wl_send_pointer_axis srv ci 0 (0 - (ev_val * 15))
+          elif ev_type == 3
+            ## EV_ABS
+            if ev_code == 0 and dev.has_abs and dev.abs_max_x > dev.abs_min_x
+              span = dev.abs_max_x - dev.abs_min_x
+              inp.ptr_x = _inp_clamp (((ev_val - dev.abs_min_x) * (inp.out_w - 1)) / span) 0 (inp.out_w - 1)
+              ptr_moved = true
+            elif ev_code == 1 and dev.has_abs and dev.abs_max_y > dev.abs_min_y
+              span = dev.abs_max_y - dev.abs_min_y
+              inp.ptr_y = _inp_clamp (((ev_val - dev.abs_min_y) * (inp.out_h - 1)) / span) 0 (inp.out_h - 1)
+              ptr_moved = true
+          ei += 1
+        if ptr_moved
+          _inp_update_pointer_pos inp srv
+    di += 1
+  unsafe
+    ffi.free ev_buf
+
+def input_shutdown inout inp:InputBackend -> ()
+  if inp.fn_close != 0
+    for d in inp.devices
+      if d.fd >= 0
+        unsafe
+          _ = ffi.call1 inp.fn_close d.fd
+  inp.devices = []
+  inp.active = false

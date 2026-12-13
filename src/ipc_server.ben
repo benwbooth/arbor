@@ -1,0 +1,287 @@
+## Pure-BenLang ARBOR_SOCKET Unix IPC Server (`src/ipc_server.ben`)
+## Ported from ported/src/ipc/server.ben & ported/arbor-ipc/src/lib.ben
+## Handles real JSON IPC over $ARBOR_SOCKET in the compositor's non-blocking poll() loop.
+import ffi
+import env
+import json
+import string
+import config
+import layout
+import glass
+import wl_server
+
+struct IpcServerState
+  listen_fd: i64
+  socket_path: String
+  glass_reg: GlassRegistry
+
+def _ipc_i32_sext v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+def ipc_server_start libc:WlLibc display_name:String -> IpcServerState
+  mut sp = env.get_env_or "ARBOR_SOCKET" ""
+  if sp.is_empty
+    rt = env.get_env_or "XDG_RUNTIME_DIR" "/tmp"
+    sp = "${rt}/arbor.${display_name}.sock"
+    env.set_env "ARBOR_SOCKET" sp
+  env.set_env "NIRI_SOCKET" sp
+  lfd = wl_server.wl_unix_listen libc sp
+  IpcServerState {
+    listen_fd: lfd,
+    socket_path: sp,
+    glass_reg: glass.glass_registry_new
+  }
+
+def _json_str_or_null s:String -> String
+  if s.is_empty
+    return "null"
+  json.quote s
+
+def _format_window_json sf:WlSurface ws_id:i64 is_focused:bool is_floating:bool -> String
+  title_v = _json_str_or_null sf.title
+  app_v = _json_str_or_null sf.app_id
+  layout_obj = json.obj [
+    "\"window_size\":[${sf.layout_w},${sf.layout_h}]",
+    "\"tile_size\":[${sf.layout_w},${sf.layout_h}]",
+    "\"tile_pos_in_workspace_view\":[${sf.layout_x},${sf.layout_y}]"
+  ]
+  json.obj [
+    json.kv_int "id" sf.global_id,
+    "\"title\":${title_v}",
+    "\"app_id\":${app_v}",
+    "\"pid\":null",
+    json.kv_int "workspace_id" ws_id,
+    json.kv_bool "is_focused" is_focused,
+    json.kv_bool "is_floating" is_floating,
+    json.kv_bool "is_minimized" sf.minimized,
+    json.kv_bool "is_urgent" false,
+    "\"layout\":${layout_obj}"
+  ]
+
+def _format_windows_reply srv:WlServer active_ws_id:i64 -> String
+  mut items: Array[String] = []
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.role == "xdg_toplevel" and (sf.mapped or sf.configured_sent)
+      is_foc = srv.focused_surface_gid == sf.global_id
+      items.push (_format_window_json sf active_ws_id is_foc false)
+  "{\"Ok\":{\"Windows\":${json.arr items}}}"
+
+def _format_focused_window_reply srv:WlServer active_ws_id:i64 -> String
+  if srv.focused_surface_gid > 0
+    si = wl_server.wl_find_surface_by_gid srv srv.focused_surface_gid
+    if si >= 0
+      sf = srv.surfaces[si]
+      if (not sf.closed) and sf.role == "xdg_toplevel"
+        return "{\"Ok\":{\"FocusedWindow\":${_format_window_json sf active_ws_id true false}}}"
+  "{\"Ok\":{\"FocusedWindow\":null}}"
+
+def _format_workspaces_reply srv:WlServer workspaces:Array[WorkspaceState] active_ws_idx:i64 -> String
+  mut items: Array[String] = []
+  mut idx: i64 = 0
+  while idx < workspaces.length
+    ws = workspaces[idx]
+    is_act = idx == active_ws_idx
+    mut active_win = "null"
+    if is_act and srv.focused_surface_gid > 0
+      active_win = "${srv.focused_surface_gid}"
+    items.push (json.obj [
+      json.kv_int "id" ws.id,
+      json.kv_int "idx" (idx + 1),
+      "\"name\":${_json_str_or_null ws.name}",
+      "\"output\":${_json_str_or_null ws.output_name}",
+      json.kv_bool "is_urgent" false,
+      json.kv_bool "is_active" is_act,
+      json.kv_bool "is_focused" is_act,
+      "\"active_window_id\":${active_win}"
+    ])
+    idx += 1
+  "{\"Ok\":{\"Workspaces\":${json.arr items}}}"
+
+def _format_outputs_reply srv:WlServer cfg:ArborConfig -> String
+  mut items: Array[String] = []
+  out_name = "headless-1"
+  logical_obj = json.obj [
+    json.kv_int "x" 0,
+    json.kv_int "y" 0,
+    json.kv_int "width" srv.output_w,
+    json.kv_int "height" srv.output_h,
+    json.kv_int "scale" 1,
+    json.kv "transform" "Normal"
+  ]
+  mode_obj = json.obj [
+    json.kv_int "width" srv.output_w,
+    json.kv_int "height" srv.output_h,
+    json.kv_int "refresh_rate" 60000,
+    json.kv_bool "is_preferred" true
+  ]
+  out_obj = json.obj [
+    json.kv "name" out_name,
+    json.kv "make" "Arbor",
+    json.kv "model" "Arbor-Virtual-1",
+    "\"modes\":[${mode_obj}]",
+    json.kv_int "current_mode" 0,
+    "\"logical\":${logical_obj}"
+  ]
+  items.push "\"${out_name}\":${out_obj}"
+  "{\"Ok\":{\"Outputs\":{${items[0]}}}}"
+
+def _format_layers_reply srv:WlServer -> String
+  mut items: Array[String] = []
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.role == "layer_surface"
+      mut lname = "Top"
+      if sf.layer == 0
+        lname = "Background"
+      elif sf.layer == 1
+        lname = "Bottom"
+      elif sf.layer == 3
+        lname = "Overlay"
+      items.push (json.obj [
+        json.kv "namespace" sf.namespace_str,
+        json.kv "output" "headless-1",
+        json.kv "layer" lname,
+        json.kv_int "exclusive_zone" sf.exclusive_zone,
+        json.kv_int "width" sf.layout_w,
+        json.kv_int "height" sf.layout_h
+      ])
+  "{\"Ok\":{\"Layers\":${json.arr items}}}"
+
+def _extract_int_after text:String key:String -> i64
+  pos = str_index_of text key
+  if pos < 0
+    return -1
+  mut i = pos + key.length
+  while i < text.length
+    b = str_byte_at text i
+    if b >= 48 and b <= 57
+      break
+    i += 1
+  if i >= text.length
+    return -1
+  mut val: i64 = 0
+  while i < text.length
+    b = str_byte_at text i
+    if b < 48 or b > 57
+      break
+    val = (val * 10) + (b - 48)
+    i += 1
+  val
+
+def ipc_handle_request inout ipc_st:IpcServerState inout srv:WlServer cfg:ArborConfig inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool req_raw:String -> String
+  req = req_raw.trim
+  active_ws_id = workspaces[active_ws_idx].id
+
+  if req == "\"Version\"" or req == "\"version\""
+    return "{\"Ok\":{\"Version\":\"26.04 (arbor-ben)\"}}"
+  elif req == "\"Workspaces\"" or req == "\"workspaces\""
+    return _format_workspaces_reply srv workspaces active_ws_idx
+  elif req == "\"Windows\"" or req == "\"windows\""
+    return _format_windows_reply srv active_ws_id
+  elif req == "\"FocusedWindow\"" or req == "\"focused-window\""
+    return _format_focused_window_reply srv active_ws_id
+  elif req == "\"Outputs\"" or req == "\"outputs\""
+    return _format_outputs_reply srv cfg
+  elif req == "\"FocusedOutput\"" or req == "\"focused-output\""
+    return "{\"Ok\":{\"FocusedOutput\":{\"name\":\"headless-1\",\"make\":\"Arbor\",\"model\":\"Arbor-Virtual-1\"}}}"
+  elif req == "\"Layers\"" or req == "\"layers\""
+    return _format_layers_reply srv
+  elif req == "\"OverviewState\"" or req == "\"overview-state\""
+    return "{\"Ok\":{\"OverviewState\":{\"is_open\":${overview_open}}}}"
+  elif req == "\"Docking\"" or req == "\"docking\""
+    ws = workspaces[active_ws_idx]
+    return "{\"Ok\":{\"Docking\":{\"enabled\":${cfg.docking_enabled},\"camera_mode\":${json.quote ws.camera.mode},\"zoom_pct\":${ws.camera.zoom_pct},\"focused_tile\":${srv.focused_surface_gid}}}}"
+  elif req == "\"ReturnError\""
+    return "{\"Err\":\"Requested error from arbor-ben\"}"
+  elif req.contains "SetGlass"
+    tgt = GlassTarget { namespace: "hearth", output: "headless-1", popup: false, key: "default" }
+    glass.glass_registry_set ipc_st.glass_reg tgt srv.output_w srv.output_h []
+    return "{\"Ok\":\"Handled\"}"
+  elif req.contains "Action"
+    if req.contains "CloseWindow" or req.contains "close-window"
+      mut tid = _extract_int_after req "\"id\""
+      if tid <= 0
+        tid = srv.focused_surface_gid
+      if tid > 0
+        wl_server.wl_close_surface srv tid
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "FocusWindow" or req.contains "focus-window"
+      tid = _extract_int_after req "\"id\""
+      if tid > 0
+        si = wl_server.wl_find_surface_by_gid srv tid
+        if si >= 0
+          srv.focused_surface_gid = tid
+          srv.needs_composite = true
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "FocusWorkspaceDown" or req.contains "focus-workspace-down"
+      if active_ws_idx + 1 < workspaces.length
+        active_ws_idx += 1
+        srv.needs_composite = true
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "FocusWorkspaceUp" or req.contains "focus-workspace-up"
+      if active_ws_idx > 0
+        active_ws_idx -= 1
+        srv.needs_composite = true
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "FocusWorkspace" or req.contains "focus-workspace"
+      widx = _extract_int_after req "reference"
+      if widx >= 1 and widx <= workspaces.length
+        active_ws_idx = widx - 1
+        srv.needs_composite = true
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "ToggleOverview" or req.contains "toggle-overview"
+      overview_open = not overview_open
+      srv.needs_composite = true
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "Quit" or req.contains "quit"
+      should_quit = true
+      return "{\"Ok\":\"Handled\"}"
+    return "{\"Ok\":\"Handled\"}"
+
+  "{\"Err\":\"Unknown IPC request\"}"
+
+## Accept & serve any pending IPC client requests (non-blocking)
+def ipc_server_dispatch inout ipc_st:IpcServerState inout srv:WlServer cfg:ArborConfig inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool -> ()
+  if ipc_st.listen_fd < 0
+    return ()
+  while true
+    cfd = unsafe
+      _ipc_i32_sext (ffi.call3 srv.libc.fn_accept ipc_st.listen_fd 0 0)
+    if cfd < 0
+      break
+    ## Read single-line JSON request (short wait up to 50ms via poll)
+    mut req_str = ""
+    unsafe
+      pfd = ffi.alloc 8
+      ffi.write_i32 pfd 0 cfd
+      ffi.write_u8 pfd 4 1
+      ffi.write_u8 pfd 5 0
+      ffi.write_u8 pfd 6 0
+      ffi.write_u8 pfd 7 0
+      pr = _ipc_i32_sext (ffi.call3 srv.libc.fn_poll pfd 1 50)
+      ffi.free pfd
+      if pr > 0
+        buf = ffi.alloc 16384
+        fn_read = ffi.dlsym (ffi.dlopen "libc.so.6") "read"
+        n = ffi.call3 fn_read cfd buf 16383
+        if n > 0
+          ffi.write_u8 buf n 0
+          req_str = ffi.read_cstr buf
+        ffi.free buf
+    if not req_str.trim.is_empty
+      reply = ipc_handle_request ipc_st srv cfg workspaces active_ws_idx overview_open should_quit req_str
+      out_line = "${reply}\n"
+      unsafe
+        _ = ffi.call4 srv.libc.fn_send cfd (ffi.cstr out_line) out_line.length 16384
+    unsafe
+      _ = ffi.call1 srv.libc.fn_close cfd
+
+def ipc_server_shutdown inout ipc_st:IpcServerState libc:WlLibc -> ()
+  if ipc_st.listen_fd >= 0
+    unsafe
+      _ = ffi.call1 libc.fn_close ipc_st.listen_fd
+      if not ipc_st.socket_path.is_empty
+        _ = ffi.call1 libc.fn_unlink (ffi.cstr ipc_st.socket_path)
+    ipc_st.listen_fd = -1

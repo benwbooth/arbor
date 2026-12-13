@@ -1,0 +1,942 @@
+## Pure-BenLang Arbor Compositor Shell UI (Top Bar, Sidebar, Nested DockTree, Overview, Overlays)
+import env
+import fs
+import string
+import ui
+import config
+import layout
+import session
+import ipc
+import ui_overlays
+
+def arbor_init_state cfg_res:ConfigLoadResult -> ArborAppState
+  mut wss = layout.dock_default_workspaces
+  mut tiles = layout.dock_default_tiles
+  mut notif_open = false
+  mut notif_is_error = false
+  mut notif_text = ""
+  if not cfg_res.ok
+    notif_open = true
+    notif_is_error = true
+    notif_text = "Config error: ${cfg_res.error} (using defaults)"
+  elif not cfg_res.config.source_path.is_empty
+    notif_open = true
+    notif_is_error = false
+    notif_text = "Loaded config from ${cfg_res.config.source_path}"
+
+  ArborAppState {
+    cfg: cfg_res.config,
+    workspaces: wss,
+    tiles,
+    active_ws_idx: 0,
+    next_tile_id: 8,
+    sidebar_open: true,
+    overview_open: false,
+    menu_open: false,
+    mru_open: false,
+    mru_scope: "all",
+    mru_idx: 0,
+    hotkey_open: false,
+    exit_confirm_open: false,
+    screenshot_open: false,
+    screenshot_show_pointer: true,
+    portal_open: false,
+    portal_remember: false,
+    portal_choice: 0,
+    notif_open,
+    notif_is_error,
+    notif_text,
+    status_msg: "HeadlessBackend · wayland-1 · ARBOR_SOCKET ready",
+    should_quit: false
+  }
+
+def _find_tile_idx tiles:Array[WindowTile] tile_id:i64 -> i64
+  mut i: i64 = 0
+  while i < tiles.length
+    if tiles[i].id == tile_id
+      return i
+    i += 1
+  -1
+
+def _elide_utf8 txt:String px:i64 bold:bool max_w:i64 mono:bool -> String
+  if max_w <= 0 or txt.is_empty
+    return txt
+  mut tw: i64 = 0
+  if mono
+    if bold
+      tw = ui.ui_measure_text_mono_bold txt px
+    else
+      tw = ui.ui_measure_text_mono txt px
+  else
+    if bold
+      tw = ui.ui_measure_text_bold txt px
+    else
+      tw = ui.ui_measure_text txt px
+  if tw <= max_w
+    return txt
+  n = txt.length
+  mut lo: i64 = 1
+  mut hi: i64 = n
+  mut best: i64 = 1
+  while lo <= hi
+    raw_mid = (lo + hi) / 2
+    mut mid = raw_mid
+    while mid > 0 and mid < n and ((str_byte_at txt mid) & 192) == 128
+      mid -= 1
+    if mid <= 0
+      mid = 1
+    cand = "${txt[0:mid]}..."
+    mut cw: i64 = 0
+    if mono
+      if bold
+        cw = ui.ui_measure_text_mono_bold cand px
+      else
+        cw = ui.ui_measure_text_mono cand px
+    else
+      if bold
+        cw = ui.ui_measure_text_bold cand px
+      else
+        cw = ui.ui_measure_text cand px
+    if cw <= max_w
+      if mid > best
+        best = mid
+      lo = raw_mid + 1
+    else
+      hi = mid - 1
+  while best > 0 and best < n and ((str_byte_at txt best) & 192) == 128
+    best -= 1
+  "${txt[0:best]}..."
+
+def _tile_preview_lines wt:WindowTile cfg:ArborConfig max_w:i64 -> Array[El]
+  fg = Color { r: 212, g: 216, b: 226, a: 255 }
+  dim = Color { r: 138, g: 144, b: 158, a: 255 }
+  green = Color { r: 72, g: 218, b: 112, a: 255 }
+  blue = Color { r: 112, g: 186, b: 255, a: 255 }
+  amber = Color { r: 255, g: 178, b: 64, a: 255 }
+  purple = Color { r: 206, g: 132, b: 255, a: 255 }
+
+  mut l1 = "app-id: ${wt.app_id}"
+  mut l2 = "xdg_toplevel · surface #${wt.id}"
+  mut l3 = "glass: ${wt.glass_variant} · floating: ${wt.floating}"
+  mut l4 = "output: ${wt.output_name} · workspace #${wt.workspace_id}"
+  mut l5 = "geometry: ${wt.w}x${wt.h} logical px"
+  mut c1 = blue
+  mut c2 = fg
+  mut c3 = dim
+  mut c4 = dim
+  mut c5 = dim
+
+  if wt.app_id.contains "wezterm"
+    l1 = "ben@benos:~/src/arbor-ben $ ben lang check src/main.ben"
+    l2 = "ok: /home/ben/src/arbor-ben/src/main.ben (0 errors)"
+    l3 = "ben@benos:~/src/arbor-ben $ arbor msg --json docking"
+    l4 = "{\"enabled\":true,\"camera\":\"follow\",\"zoom\":100,\"focused\":1}"
+    l5 = "ben@benos:~/src/arbor-ben $ _"
+    c1 = green
+    c2 = fg
+    c3 = green
+    c4 = blue
+    c5 = amber
+  elif wt.app_id.contains "Zed"
+    l1 = "def dock_layout_node inout tree:DockTree node_id:i64"
+    l2 = "  if nd.kind == \"split_h\""
+    l3 = "    lw = ((w - gap) * nd.ratio_pct) / 100"
+    l4 = "    dock_layout_node tree tiles nd.left_id x y lw h gap"
+    l5 = "    dock_layout_node tree tiles nd.right_id (x+lw+gap) y rw h gap"
+    c1 = blue
+    c2 = purple
+    c3 = fg
+    c4 = amber
+    c5 = amber
+  elif wt.app_id.contains "firefox"
+    l1 = "https://wayland.app/protocols/xdg-shell"
+    l2 = "xdg_toplevel.configure(width, height, states=[tiled])"
+    l3 = "Server-side Breeze titlebar + Liquid Glass active"
+    l4 = "wl_surface.commit -> damage + frame callback"
+    l5 = "csd=false (prefer-no-csd enabled)"
+    c1 = amber
+    c2 = fg
+    c3 = blue
+    c4 = dim
+    c5 = green
+  elif wt.app_id.contains "Hearth"
+    l1 = "Liquid Glass Shader Pipeline · blur=${cfg.glass.blur_radius}px"
+    l2 = "refraction=0.${cfg.glass.refraction_pct} · rim=0.${cfg.glass.rim_pct}"
+    l3 = "ipc: SetGlass(regular) -> active compositor layer"
+    l4 = "tint: rgba(255,255,255,0.05) · saturation=1.6"
+    l5 = "frame time: 1.4ms (60.0 Hz · damage tracked)"
+    c1 = purple
+    c2 = fg
+    c3 = green
+    c4 = blue
+    c5 = dim
+  elif wt.app_id.contains "okular"
+    l1 = "# Arbor Compositor Specification (ARBOR.md)"
+    l2 = "Nested Dock Tree + Zoomable Camera + Mission Control"
+    l3 = "Niri-compatible IPC · Session Restore · Portals"
+    l4 = "Section 4.2: Per-workspace camera modes (follow/framed)"
+    l5 = "Section 6.1: Liquid glass refraction & backdrop blur"
+    c1 = blue
+    c2 = fg
+    c3 = amber
+    c4 = dim
+    c5 = dim
+
+  mut m1 = true
+  mut m2 = false
+  mut m3 = true
+  mut m4 = false
+  mut m5 = true
+  if wt.app_id.contains "Zed" or wt.app_id.contains "wezterm"
+    m2 = true
+    m4 = true
+
+  mw = max_w - 24
+  [
+    ui.Label text=(_elide_utf8 l1 12 false mw m1) size=12 bold=false mono=m1 width=0 height=18 fg=c1,
+    ui.Label text=(_elide_utf8 l2 12 false mw m2) size=12 bold=false mono=m2 width=0 height=18 fg=c2,
+    ui.Label text=(_elide_utf8 l3 11 false mw m3) size=11 bold=false mono=m3 width=0 height=17 fg=c3,
+    ui.Label text=(_elide_utf8 l4 11 false mw m4) size=11 bold=false mono=m4 width=0 height=17 fg=c4,
+    ui.Label text=(_elide_utf8 l5 11 false mw m5) size=11 bold=false mono=m5 width=0 height=17 fg=c5
+  ]
+
+def _render_tile_card wt:WindowTile tab_tiles:Array[WindowTile] focused_id:i64 cfg:ArborConfig -> El
+  is_focused = wt.id == focused_id
+  mut bd = Color { r: 62, g: 66, b: 76, a: 255 }
+  mut bg = Color { r: 34, g: 37, b: 43, a: 248 }
+  if wt.has_glass and cfg.glass.enabled
+    bg = Color { r: 34, g: 38, b: 46, a: 228 }
+  if is_focused
+    bd = Color { r: 127, g: 200, b: 255, a: 255 }
+    if wt.has_glass and cfg.glass.enabled
+      bg = Color { r: 38, g: 43, b: 54, a: 232 }
+
+  fg = Color { r: 240, g: 242, b: 248, a: 255 }
+  muted = Color { r: 152, g: 158, b: 170, a: 255 }
+
+  mut title_max = wt.w - 130
+  if title_max < 60
+    title_max = 60
+  title_txt = _elide_utf8 wt.title 13 true title_max false
+
+  dot = ui.Button text="" width=10 height=10 pad=0 radius=5 primary=false enabled=true has_bg=true bg=(Color { r: wt.accent_r, g: wt.accent_g, b: wt.accent_b, a: 255 }) action="tile:focus:${wt.id}"
+
+  min_b = ui.Button text="–" width=20 height=20 pad=0 radius=10 size=12 primary=false enabled=true has_bg=true bg=(Color { r: 58, g: 62, b: 72, a: 220 }) has_fg=true fg=fg action="tile:min:${wt.id}"
+  max_b = ui.Button text="□" width=20 height=20 pad=0 radius=10 size=11 primary=false enabled=true has_bg=true bg=(Color { r: 58, g: 62, b: 72, a: 220 }) has_fg=true fg=fg action="tile:max:${wt.id}"
+  cls_b = ui.Button text="×" width=20 height=20 pad=0 radius=10 size=12 primary=false enabled=true has_bg=true bg=(Color { r: 196, g: 64, b: 78, a: 220 }) has_fg=true fg=fg action="tile:close:${wt.id}"
+
+  titlebar = ui.Row spacing=6 pad=4 height=28 has_bg=true bg=(Color { r: 44, g: 47, b: 56, a: 210 }) radius=8 action="tile:focus:${wt.id}" children=[
+    dot,
+    ui.Label text=title_txt size=12 bold=true width=0 height=18 flex=1 fg=fg action="tile:focus:${wt.id}",
+    min_b,
+    max_b,
+    cls_b
+  ]
+
+  mut kids: Array[El] = [titlebar]
+
+  ## Render Tab Group strip when this leaf is inside a multi-tab group
+  if tab_tiles.length > 1
+    mut t_btns: Array[El] = []
+    for tt in tab_tiles
+      active_tab = tt.id == wt.id
+      mut tname = tt.app_id
+      parts = tt.app_id.split "."
+      if parts.length > 0
+        tname = parts[parts.length - 1]
+      t_btns.push (ui.Button text=tname width=84 height=22 pad=8 radius=11 size=11 primary=active_tab enabled=true action="tile:tab:${tt.id}")
+    kids.push (ui.Row spacing=6 pad=0 height=24 children=t_btns)
+
+  prev_lines = _tile_preview_lines wt cfg wt.w
+  for pl in prev_lines
+    kids.push pl
+
+  kids.push (ui.Spacer flex=1)
+
+  mut badge_txt = "TILED · ${wt.w}×${wt.h}"
+  if wt.floating
+    badge_txt = "FLOATING · ${wt.w}×${wt.h}"
+  elif wt.maximized
+    badge_txt = "MAXIMIZED · ${wt.w}×${wt.h}"
+  if wt.has_glass and cfg.glass.enabled
+    badge_txt = "${badge_txt} · GLASS"
+
+  foot = ui.Row spacing=6 pad=0 height=20 children=[
+    ui.Label text=badge_txt size=10 bold=false width=0 height=16 flex=1 fg=muted action="tile:focus:${wt.id}",
+    ui.Button text="Glass" width=48 height=18 pad=6 radius=9 size=10 primary=(wt.has_glass) enabled=true action="tile:glass:${wt.id}"
+  ]
+  kids.push foot
+
+  ui.Card pad=10 spacing=6 width=wt.w height=wt.h radius=12 bg=bg border=bd action="tile:focus:${wt.id}" children=kids
+
+def _render_dock_node ws:WorkspaceState tiles:Array[WindowTile] node_id:i64 cfg:ArborConfig gap:i64 -> El
+  if node_id < 0 or node_id >= ws.dock_tree.nodes.length
+    return ui.Spacer flex=1
+  nd = ws.dock_tree.nodes[node_id]
+  if nd.kind == "leaf"
+    idx = _find_tile_idx tiles nd.tile_id
+    if idx < 0 or tiles[idx].minimized or tiles[idx].floating
+      return ui.Card pad=12 spacing=6 width=nd.w height=nd.h radius=12 bg=(Color { r: 28, g: 30, b: 36, a: 180 }) border=(Color { r: 54, g: 58, b: 68, a: 180 }) children=[
+        ui.Label text="Empty / Minimized Slot" size=12 bold=false width=180 height=18 fg=(Color { r: 132, g: 138, b: 150, a: 255 })
+      ]
+    return _render_tile_card tiles[idx] [] ws.dock_tree.focused_tile_id cfg
+  elif nd.kind == "tab_group"
+    mut tlist: Array[WindowTile] = []
+    for tid in nd.tab_tile_ids
+      ti = _find_tile_idx tiles tid
+      if ti >= 0 and (not tiles[ti].minimized) and (not tiles[ti].floating)
+        tlist.push tiles[ti]
+    if tlist.length == 0
+      return ui.Card pad=12 spacing=6 width=nd.w height=nd.h radius=12 bg=(Color { r: 28, g: 30, b: 36, a: 180 }) border=(Color { r: 54, g: 58, b: 68, a: 180 }) children=[
+        ui.Label text="Empty Tab Group" size=12 bold=false width=160 height=18 fg=(Color { r: 132, g: 138, b: 150, a: 255 })
+      ]
+    mut aidx = nd.active_tab
+    if aidx < 0 or aidx >= tlist.length
+      aidx = 0
+    return _render_tile_card tlist[aidx] tlist ws.dock_tree.focused_tile_id cfg
+  elif nd.kind == "split_h"
+    l_el = _render_dock_node ws tiles nd.left_id cfg gap
+    r_el = _render_dock_node ws tiles nd.right_id cfg gap
+    return ui.Row spacing=gap pad=0 height=nd.h width=nd.w children=[l_el, r_el]
+  elif nd.kind == "split_v"
+    t_el = _render_dock_node ws tiles nd.left_id cfg gap
+    b_el = _render_dock_node ws tiles nd.right_id cfg gap
+    return ui.Column spacing=gap pad=0 width=nd.w height=nd.h children=[t_el, b_el]
+  ui.Spacer flex=1
+
+def _render_overview_view st:ArborAppState vp_w:i64 vp_h:i64 -> El
+  fg = Color { r: 242, g: 244, b: 250, a: 255 }
+  muted = Color { r: 156, g: 162, b: 176, a: 255 }
+
+  ## Top Workspace Thumbnails strip (Mission Control MonitorExpose)
+  mut ws_thumbs: Array[El] = []
+  mut wi: i64 = 0
+  while wi < st.workspaces.length
+    witem = st.workspaces[wi]
+    is_cur = wi == st.active_ws_idx
+    mut bd = Color { r: 66, g: 70, b: 80, a: 255 }
+    mut bg = Color { r: 36, g: 39, b: 46, a: 240 }
+    if is_cur
+      bd = Color { r: 127, g: 200, b: 255, a: 255 }
+      bg = Color { r: 42, g: 52, b: 70, a: 250 }
+    mut cnt: i64 = 0
+    for wt in st.tiles
+      if wt.workspace_id == witem.id
+        cnt += 1
+    tc = ui.Card pad=10 spacing=4 width=210 height=66 radius=12 bg=bg border=bd action="ws:select:${wi}" children=[
+      ui.Label text=witem.name size=13 bold=true width=186 height=18 fg=fg action="ws:select:${wi}",
+      ui.Label text="${cnt} windows · ${witem.camera.zoom_pct}% (${witem.output_name})" size=11 bold=false width=186 height=16 fg=muted action="ws:select:${wi}"
+    ]
+    ws_thumbs.push tc
+    wi += 1
+
+  ws_strip = ui.Row spacing=12 pad=0 height=70 children=ws_thumbs
+
+  ## Scaled window cards in Expose flow grid
+  ws_cur = st.workspaces[st.active_ws_idx]
+  mut cards: Array[El] = []
+  for wt in st.tiles
+    if wt.workspace_id == ws_cur.id
+      is_f = wt.id == ws_cur.dock_tree.focused_tile_id
+      mut bd = Color { r: 64, g: 68, b: 78, a: 255 }
+      if is_f
+        bd = Color { r: 127, g: 200, b: 255, a: 255 }
+      mut geo_txt = "${wt.w}×${wt.h}"
+      if wt.minimized
+        geo_txt = "Minimized"
+      elif wt.w <= 0 or wt.h <= 0
+        geo_txt = "Tabbed"
+      wcard = ui.Card pad=12 spacing=6 width=278 height=144 radius=12 bg=(Color { r: 36, g: 39, b: 46, a: 236 }) border=bd action="overview:pick:${wt.id}" children=[
+        ui.Row spacing=6 pad=0 height=22 children=[
+          ui.Button text="" width=10 height=10 pad=0 radius=5 primary=false enabled=true has_bg=true bg=(Color { r: wt.accent_r, g: wt.accent_g, b: wt.accent_b, a: 255 }) action="overview:pick:${wt.id}",
+          ui.Label text=(ui.ui_elide_text wt.title 12 true 200 false) size=12 bold=true width=0 height=18 flex=1 fg=fg action="overview:pick:${wt.id}",
+          ui.Button text="×" width=20 height=20 pad=0 radius=10 size=11 primary=false enabled=true has_bg=true bg=(Color { r: 196, g: 64, b: 78, a: 220 }) has_fg=true fg=fg action="tile:close:${wt.id}"
+        ],
+        ui.Label text=wt.app_id size=11 bold=false width=248 height=16 fg=muted,
+        ui.Label text="Output: ${wt.output_name} · ${geo_txt}" size=11 bold=false width=248 height=16 fg=muted,
+        ui.Spacer flex=1,
+        ui.Row spacing=8 pad=0 height=26 children=[
+          ui.Button text="Focus & Exit Overview" width=156 height=24 pad=8 radius=12 size=11 primary=true enabled=true action="overview:pick:${wt.id}",
+          ui.Spacer flex=1
+        ]
+      ]
+      cards.push wcard
+
+  ui.Column spacing=12 pad=6 width=vp_w height=vp_h children=[
+    ui.Label text="Mission Control Overview (MonitorExpose)" size=15 bold=true width=360 height=22 fg=fg,
+    ws_strip,
+    ui.Divider,
+    ui.Flow spacing=12 pad=4 children=cards
+  ]
+
+def _render_sidebar st:ArborAppState -> El
+  fg = Color { r: 238, g: 240, b: 246, a: 255 }
+  muted = Color { r: 150, g: 156, b: 170, a: 255 }
+  sb_bg = Color { r: 36, g: 38, b: 43, a: 255 }
+
+  mut ws_items: Array[El] = []
+  mut wi: i64 = 0
+  while wi < st.workspaces.length
+    w = st.workspaces[wi]
+    act = wi == st.active_ws_idx
+    ws_items.push (ui.Button text=w.name width=208 height=28 pad=10 radius=8 size=12 primary=act enabled=true action="ws:select:${wi}")
+    wi += 1
+
+  mut out_items: Array[El] = []
+  for o in st.cfg.outputs
+    out_items.push (ui.Row spacing=6 pad=2 height=20 children=[
+      ui.Button text="" width=8 height=8 pad=0 radius=4 primary=false enabled=true has_bg=true bg=(Color { r: 48, g: 209, b: 88, a: 255 }) action="overlay:close",
+      ui.Label text="${o.name} · ${o.mode}" size=11 bold=false width=190 height=16 fg=fg
+    ])
+
+  ws_cur = st.workspaces[st.active_ws_idx]
+  mut tree_items: Array[El] = []
+  for wt in st.tiles
+    if wt.workspace_id == ws_cur.id
+      is_f = wt.id == ws_cur.dock_tree.focused_tile_id
+      mut prefix = "  "
+      if is_f
+        prefix = "▸ "
+      mut tag = ""
+      if wt.minimized
+        tag = " [min]"
+      elif wt.floating
+        tag = " [flt]"
+      lbl = _elide_utf8 "${prefix}#${wt.id} ${wt.title}${tag}" 11 is_f 192 false
+      tree_items.push (ui.Button text=lbl width=208 height=24 pad=8 radius=7 size=11 primary=is_f enabled=true action="tile:focus:${wt.id}")
+
+  mut sb_children: Array[El] = [
+    ui.Label text="WORKSPACES" size=10 bold=true width=200 height=16 fg=muted
+  ]
+  for x in ws_items
+    sb_children.push x
+  sb_children.push ui.Divider
+  sb_children.push (ui.Label text="OUTPUTS (${st.cfg.outputs.length})" size=10 bold=true width=200 height=16 fg=muted)
+  for x in out_items
+    sb_children.push x
+  sb_children.push ui.Divider
+  sb_children.push (ui.Label text="DOCK TREE (${ws_cur.dock_tree.nodes.length} nodes)" size=10 bold=true width=200 height=16 fg=muted)
+  for x in tree_items
+    sb_children.push x
+  sb_children.push (ui.Spacer flex=1)
+  sb_children.push ui.Divider
+  sb_children.push (ui.Label text="IPC & SESSION" size=10 bold=true width=200 height=16 fg=muted)
+  sb_children.push (ui.Label text="ARBOR_SOCKET · wayland-1" size=11 bold=false width=200 height=16 fg=muted)
+  sb_children.push (ui.Row spacing=6 pad=0 height=28 children=[
+    ui.Button text="Save Session" width=102 height=26 pad=8 radius=13 size=11 primary=false enabled=true action="menu:save_session",
+    ui.Button text="Portal UI" width=98 height=26 pad=8 radius=13 size=11 primary=false enabled=true action="overlay:portal"
+  ])
+
+  ui.Column spacing=6 pad=12 width=232 height=0 flex=0 has_bg=true bg=sb_bg children=sb_children
+
+def arbor_build_ui inout st:ArborAppState win_w:i64 win_h:i64 -> UiTree
+  bg = Color { r: 24, g: 25, b: 30, a: 255 }
+  hdr_bg = Color { r: 34, g: 35, b: 40, a: 255 }
+  sub_bg = Color { r: 30, g: 32, b: 37, a: 255 }
+  div_c = Color { r: 54, g: 56, b: 64, a: 255 }
+  fg = Color { r: 242, g: 244, b: 248, a: 255 }
+  muted = Color { r: 154, g: 160, b: 174, a: 255 }
+
+  ws_idx = st.active_ws_idx
+  mut ws_cur = st.workspaces[ws_idx]
+
+  ## Compute viewport bounds for DockTree layout
+  mut side_w: i64 = 0
+  if st.sidebar_open
+    side_w = 233
+  mut notif_h: i64 = 0
+  if st.notif_open
+    notif_h = 42
+  mut vp_w = win_w - side_w - 28
+  mut vp_h = win_h - 48 - 38 - notif_h - 32
+  if vp_w < 320
+    vp_w = 320
+  if vp_h < 220
+    vp_h = 220
+
+  ## Check if active workspace has a maximized or floating window
+  mut has_floating = false
+  mut minimized_count: i64 = 0
+  for wt in st.tiles
+    if wt.workspace_id == ws_cur.id
+      if wt.floating and (not wt.minimized)
+        has_floating = true
+      if wt.minimized
+        minimized_count += 1
+  mut main_vp_h = vp_h
+  if has_floating or minimized_count > 0
+    main_vp_h = vp_h - 42
+  if main_vp_h < 180
+    main_vp_h = 180
+
+  layout.dock_compute_layout ws_cur st.tiles 0 0 vp_w main_vp_h st.cfg.gaps
+  st.workspaces.set ws_idx ws_cur
+
+  ## 1. Top Header Bar (48px)
+  sb_btn = ui.Button text="@icon:sidebar" width=32 height=28 pad=4 radius=8 size=12 primary=st.sidebar_open enabled=true action="sidebar:toggle"
+  title_lbl = ui.Label text="Arbor" size=15 bold=true width=52 height=22 fg=fg action="window:drag"
+
+  mut ws_pills: Array[El] = []
+  mut wi: i64 = 0
+  while wi < st.workspaces.length
+    ws_pills.push (ui.Button text="WS ${wi + 1}" width=48 height=26 pad=6 radius=13 size=11 primary=(wi == ws_idx) enabled=true action="ws:select:${wi}")
+    wi += 1
+
+  cam_follow = ui.Button text="Follow" width=58 height=26 pad=6 radius=13 size=11 primary=(ws_cur.camera.mode == "follow" and (not st.overview_open)) enabled=true action="cam:mode:follow"
+  cam_framed = ui.Button text="Framed" width=62 height=26 pad=6 radius=13 size=11 primary=(ws_cur.camera.mode == "framed" and (not st.overview_open)) enabled=true action="cam:mode:framed"
+  cam_all = ui.Button text="All" width=40 height=26 pad=6 radius=13 size=11 primary=(ws_cur.camera.mode == "show-all" and (not st.overview_open)) enabled=true action="cam:mode:show-all"
+  ov_btn = ui.Button text="Overview" width=74 height=26 pad=6 radius=13 size=11 primary=st.overview_open enabled=true action="view:overview"
+
+  z_out = ui.Button text="−" width=24 height=24 pad=0 radius=12 size=13 primary=false enabled=true action="cam:zoom_out"
+  z_lbl = ui.Button text="${ws_cur.camera.zoom_pct}%" width=48 height=24 pad=4 radius=12 size=11 primary=false enabled=true action="cam:zoom_reset"
+  z_in = ui.Button text="+" width=24 height=24 pad=0 radius=12 size=13 primary=false enabled=true action="cam:zoom_in"
+
+  mru_btn = ui.Button text="Alt+Tab" width=66 height=26 pad=6 radius=13 size=11 primary=st.mru_open enabled=true action="overlay:mru"
+  key_btn = ui.Button text="Hotkeys" width=64 height=26 pad=6 radius=13 size=11 primary=st.hotkey_open enabled=true action="overlay:hotkey"
+  shot_btn = ui.Button text="Capture" width=62 height=26 pad=6 radius=13 size=11 primary=st.screenshot_open enabled=true action="overlay:screenshot"
+  menu_btn = ui.Button text="Menu ▾" width=68 height=26 pad=8 radius=13 size=11 primary=st.menu_open enabled=true action="menu:toggle"
+
+  mut hdr_children: Array[El] = [sb_btn, title_lbl]
+  for wp in ws_pills
+    hdr_children.push wp
+  hdr_children.push (ui.Spacer flex=1)
+  hdr_children.push cam_follow
+  hdr_children.push cam_framed
+  hdr_children.push cam_all
+  hdr_children.push ov_btn
+  hdr_children.push z_out
+  hdr_children.push z_lbl
+  hdr_children.push z_in
+  hdr_children.push (ui.Spacer flex=1)
+  hdr_children.push mru_btn
+  hdr_children.push key_btn
+  hdr_children.push shot_btn
+  hdr_children.push menu_btn
+  hdr_children.push ui.ChromeButtons
+
+  hdr = ui.Row spacing=6 pad=10 height=48 has_bg=true bg=hdr_bg children=hdr_children
+
+  ## 2. Secondary Dock & Glass Operations Bar (38px)
+  dock_bar = ui.Row spacing=8 pad=10 height=38 has_bg=true bg=sub_bg children=[
+    ui.Button text="+ Split H" width=76 height=26 pad=8 radius=13 size=11 primary=false enabled=true action="dock:split_h",
+    ui.Button text="+ Split V" width=76 height=26 pad=8 radius=13 size=11 primary=false enabled=true action="dock:split_v",
+    ui.Button text="+ Tab" width=60 height=26 pad=8 radius=13 size=11 primary=false enabled=true action="dock:tab",
+    ui.Button text="Float" width=58 height=26 pad=8 radius=13 size=11 primary=false enabled=true action="dock:float",
+    ui.Button text="Split −" width=62 height=26 pad=8 radius=13 size=11 primary=false enabled=true action="dock:resize_dec",
+    ui.Button text="Split +" width=62 height=26 pad=8 radius=13 size=11 primary=false enabled=true action="dock:resize_inc",
+    ui.Button text="Liquid Glass" width=94 height=26 pad=8 radius=13 size=11 primary=st.cfg.glass.enabled enabled=true action="glass:toggle_global",
+    ui.Spacer flex=1,
+    ui.Label text=st.status_msg size=11 bold=false width=0 height=16 fg=muted,
+    ui.Button text="Quit" width=54 height=26 pad=8 radius=13 size=11 primary=false enabled=true has_bg=true bg=(Color { r: 165, g: 52, b: 64, a: 215 }) has_fg=true fg=fg action="overlay:exit"
+  ]
+
+  ## 3. Main Viewport Content (DockTree or Mission Control Overview)
+  mut vp_children: Array[El] = []
+
+  if st.notif_open
+    mut n_bd = Color { r: 100, g: 235, b: 120, a: 230 }
+    if st.notif_is_error
+      n_bd = Color { r: 255, g: 82, b: 82, a: 235 }
+    n_banner = ui.Row spacing=10 pad=8 height=34 has_bg=true bg=(Color { r: 28, g: 31, b: 38, a: 240 }) radius=10 action="notif:dismiss" children=[
+      ui.Button text="" width=8 height=8 pad=0 radius=4 primary=false enabled=true has_bg=true bg=n_bd action="notif:dismiss",
+      ui.Label text=st.notif_text size=12 bold=false width=0 height=18 flex=1 fg=fg action="notif:dismiss",
+      ui.Button text="Dismiss" width=68 height=22 pad=8 radius=11 size=11 primary=false enabled=true action="notif:dismiss"
+    ]
+    vp_children.push n_banner
+
+  if st.overview_open
+    vp_children.push (_render_overview_view st vp_w vp_h)
+  else
+    dock_el = _render_dock_node ws_cur st.tiles ws_cur.dock_tree.root_id st.cfg st.cfg.gaps
+    vp_children.push dock_el
+
+    ## Floating / Minimized Window Tray strip if any tile is floating or minimized
+    if has_floating or minimized_count > 0
+      mut tray_els: Array[El] = [
+        ui.Label text="Floating / Minimized:" size=11 bold=true width=132 height=18 fg=muted
+      ]
+      for wt in st.tiles
+        if wt.workspace_id == ws_cur.id and (wt.floating or wt.minimized)
+          mut lbl = wt.title
+          if wt.minimized
+            lbl = "Restore: ${ui.ui_elide_text wt.title 11 false 120 false}"
+          else
+            lbl = "Float: ${ui.ui_elide_text wt.title 11 false 120 false}"
+          tray_els.push (ui.Button text=lbl width=168 height=26 pad=8 radius=13 size=11 primary=(wt.id == ws_cur.dock_tree.focused_tile_id) enabled=true action="tile:restore:${wt.id}")
+      tray_els.push (ui.Spacer flex=1)
+      vp_children.push (ui.Row spacing=8 pad=6 height=34 has_bg=true bg=(Color { r: 34, g: 37, b: 44, a: 225 }) radius=10 children=tray_els)
+
+  viewport = ui.Column spacing=10 pad=14 width=0 height=0 flex=1 has_bg=true bg=bg children=vp_children
+
+  mut body_children: Array[El] = []
+  if st.sidebar_open
+    body_children.push (_render_sidebar st)
+    body_children.push (ui.Column spacing=0 pad=0 width=1 height=0 has_bg=true bg=div_c children=[])
+  body_children.push viewport
+
+  body = ui.Row spacing=0 pad=0 height=0 width=0 flex=1 children=body_children
+
+  mut root_children: Array[El] = [
+    hdr,
+    ui.Divider,
+    dock_bar,
+    ui.Divider,
+    body
+  ]
+
+  ## Overlays (highest z-order, rendered last)
+  if st.menu_open
+    root_children.push (ui_overlays.overlay_liquid_glass_menu win_w st)
+  if st.mru_open
+    root_children.push (ui_overlays.overlay_mru_switcher st)
+  if st.hotkey_open
+    root_children.push (ui_overlays.overlay_hotkey_dialog st)
+  if st.screenshot_open
+    root_children.push (ui_overlays.overlay_screenshot_ui st)
+  if st.portal_open
+    root_children.push (ui_overlays.overlay_portal_dialog st)
+  if st.exit_confirm_open
+    root_children.push (ui_overlays.overlay_exit_confirm st)
+
+  root = ui.Column spacing=0 pad=0 width=0 height=0 flex=1 has_bg=true bg=bg children=root_children
+  ui.ui_build_themed root ui.hearth_dark win_w win_h
+
+def _close_all_overlays inout st:ArborAppState -> ()
+  st.menu_open = false
+  st.mru_open = false
+  st.hotkey_open = false
+  st.exit_confirm_open = false
+  st.screenshot_open = false
+  st.portal_open = false
+
+def arbor_dispatch_action inout st:ArborAppState act:String -> ()
+  if act.is_empty
+    return ()
+  if act == "window:drag"
+    ui.ui_window_start_move
+    return ()
+  if act == "window:minimize"
+    ui.ui_window_minimize
+    return ()
+  if act == "window:maximize"
+    ui.ui_window_toggle_maximize
+    return ()
+  if act == "window:close"
+    st.should_quit = true
+    return ()
+
+  if act == "menu:close"
+    st.menu_open = false
+    return ()
+  if act == "menu:toggle"
+    st.menu_open = not st.menu_open
+    return ()
+  if act == "overlay:close"
+    _close_all_overlays st
+    return ()
+  if act == "notif:dismiss"
+    st.notif_open = false
+    return ()
+
+  if act == "sidebar:toggle"
+    st.sidebar_open = not st.sidebar_open
+    return ()
+  if act == "view:overview"
+    _close_all_overlays st
+    st.overview_open = not st.overview_open
+    st.status_msg = "Overview=${st.overview_open} · Workspaces=${st.workspaces.length}"
+    return ()
+
+  if act.starts_with "ws:select:"
+    idx = string.parse_i64 act[10:] 0
+    if idx >= 0 and idx < st.workspaces.length
+      st.active_ws_idx = idx
+      st.status_msg = "Switched to ${st.workspaces[idx].name}"
+    return ()
+
+  if act.starts_with "cam:mode:"
+    mode = act[9:]
+    st.overview_open = false
+    mut ws = st.workspaces[st.active_ws_idx]
+    layout.camera_set_mode ws.camera mode
+    st.workspaces.set st.active_ws_idx ws
+    st.status_msg = "Camera mode=${mode} zoom=${ws.camera.zoom_pct}%"
+    return ()
+  if act == "cam:zoom_in"
+    mut ws = st.workspaces[st.active_ws_idx]
+    layout.camera_zoom_in ws.camera
+    st.workspaces.set st.active_ws_idx ws
+    st.status_msg = "Camera zoom=${ws.camera.zoom_pct}%"
+    return ()
+  if act == "cam:zoom_out"
+    mut ws = st.workspaces[st.active_ws_idx]
+    layout.camera_zoom_out ws.camera
+    st.workspaces.set st.active_ws_idx ws
+    st.status_msg = "Camera zoom=${ws.camera.zoom_pct}%"
+    return ()
+  if act == "cam:zoom_reset"
+    mut ws = st.workspaces[st.active_ws_idx]
+    layout.camera_zoom_reset ws.camera
+    st.workspaces.set st.active_ws_idx ws
+    st.status_msg = "Camera reset to follow 100%"
+    return ()
+
+  if act == "dock:split_h" or act == "dock:split_v" or act == "dock:tab"
+    mut dir = "h"
+    if act == "dock:split_v"
+      dir = "v"
+    elif act == "dock:tab"
+      dir = "tab"
+    mut ws = st.workspaces[st.active_ws_idx]
+    nid = st.next_tile_id
+    _ = layout.dock_split_focused ws st.tiles st.next_tile_id dir "org.wezfurlong.wezterm" "Terminal #${nid}"
+    st.workspaces.set st.active_ws_idx ws
+    st.status_msg = "Docked new tile #${nid} (${dir})"
+    return ()
+
+  if act == "dock:resize_inc"
+    mut ws = st.workspaces[st.active_ws_idx]
+    layout.dock_resize_focused ws 6
+    st.workspaces.set st.active_ws_idx ws
+    return ()
+  if act == "dock:resize_dec"
+    mut ws = st.workspaces[st.active_ws_idx]
+    layout.dock_resize_focused ws -6
+    st.workspaces.set st.active_ws_idx ws
+    return ()
+
+  if act == "dock:float"
+    ws = st.workspaces[st.active_ws_idx]
+    ti = _find_tile_idx st.tiles ws.dock_tree.focused_tile_id
+    if ti >= 0
+      mut wt = st.tiles[ti]
+      wt.floating = not wt.floating
+      st.tiles.set ti wt
+      st.status_msg = "Tile #${wt.id} floating=${wt.floating}"
+    return ()
+
+  if act == "dock:toggle_enable"
+    st.cfg.docking_enabled = not st.cfg.docking_enabled
+    st.menu_open = false
+    return ()
+  if act == "glass:toggle_global"
+    st.cfg.glass.enabled = not st.cfg.glass.enabled
+    st.menu_open = false
+    st.status_msg = "Liquid Glass shaders=${st.cfg.glass.enabled}"
+    return ()
+
+  if act.starts_with "tile:focus:"
+    tid = string.parse_i64 act[11:] -1
+    mut ws = st.workspaces[st.active_ws_idx]
+    ws.dock_tree.focused_tile_id = tid
+    st.workspaces.set st.active_ws_idx ws
+    return ()
+  if act.starts_with "tile:tab:"
+    tid = string.parse_i64 act[9:] -1
+    mut ws = st.workspaces[st.active_ws_idx]
+    layout.dock_select_tab ws tid
+    st.workspaces.set st.active_ws_idx ws
+    return ()
+  if act.starts_with "tile:glass:"
+    tid = string.parse_i64 act[11:] -1
+    ti = _find_tile_idx st.tiles tid
+    if ti >= 0
+      mut wt = st.tiles[ti]
+      wt.has_glass = not wt.has_glass
+      st.tiles.set ti wt
+    return ()
+  if act.starts_with "tile:min:"
+    tid = string.parse_i64 act[9:] -1
+    ti = _find_tile_idx st.tiles tid
+    if ti >= 0
+      mut wt = st.tiles[ti]
+      wt.minimized = true
+      wt.maximized = false
+      st.tiles.set ti wt
+      st.status_msg = "Minimized #${tid}"
+    return ()
+  if act.starts_with "tile:max:"
+    tid = string.parse_i64 act[9:] -1
+    ti = _find_tile_idx st.tiles tid
+    if ti >= 0
+      mut wt = st.tiles[ti]
+      wt.maximized = not wt.maximized
+      st.tiles.set ti wt
+    return ()
+  if act.starts_with "tile:restore:"
+    tid = string.parse_i64 act[13:] -1
+    ti = _find_tile_idx st.tiles tid
+    if ti >= 0
+      mut wt = st.tiles[ti]
+      wt.minimized = false
+      wt.floating = false
+      st.tiles.set ti wt
+      mut ws = st.workspaces[st.active_ws_idx]
+      ws.dock_tree.focused_tile_id = tid
+      st.workspaces.set st.active_ws_idx ws
+    return ()
+  if act.starts_with "tile:close:"
+    tid = string.parse_i64 act[11:] -1
+    ti = _find_tile_idx st.tiles tid
+    if ti >= 0 and st.tiles.length > 1
+      mut wt = st.tiles[ti]
+      wt.minimized = true
+      st.tiles.set ti wt
+      st.status_msg = "Closed tile #${tid}"
+    return ()
+  if act.starts_with "overview:pick:"
+    tid = string.parse_i64 act[14:] -1
+    mut ws = st.workspaces[st.active_ws_idx]
+    layout.dock_select_tab ws tid
+    st.workspaces.set st.active_ws_idx ws
+    st.overview_open = false
+    return ()
+
+  if act == "overlay:mru"
+    was = st.mru_open
+    _close_all_overlays st
+    st.mru_open = not was
+    return ()
+  if act == "overlay:hotkey"
+    was = st.hotkey_open
+    _close_all_overlays st
+    st.hotkey_open = not was
+    return ()
+  if act == "overlay:screenshot"
+    was = st.screenshot_open
+    _close_all_overlays st
+    st.screenshot_open = not was
+    return ()
+  if act == "overlay:portal"
+    was = st.portal_open
+    _close_all_overlays st
+    st.portal_open = not was
+    return ()
+  if act == "overlay:exit"
+    _close_all_overlays st
+    st.exit_confirm_open = true
+    return ()
+  if act == "exit:confirm"
+    st.should_quit = true
+    return ()
+
+  if act == "mru:next"
+    st.mru_idx += 1
+    return ()
+  if act == "mru:prev"
+    if st.mru_idx > 0
+      st.mru_idx -= 1
+    return ()
+  if act.starts_with "mru:scope:"
+    st.mru_scope = act[10:]
+    st.mru_idx = 0
+    return ()
+  if act.starts_with "mru:pick:"
+    tid = string.parse_i64 act[9:] -1
+    ti = _find_tile_idx st.tiles tid
+    if ti >= 0
+      wid = st.tiles[ti].workspace_id
+      mut wi: i64 = 0
+      while wi < st.workspaces.length
+        if st.workspaces[wi].id == wid
+          st.active_ws_idx = wi
+          mut ws = st.workspaces[wi]
+          layout.dock_select_tab ws tid
+          st.workspaces.set wi ws
+          break
+        wi += 1
+    st.mru_open = false
+    return ()
+  if act == "mru:confirm"
+    ws_cur = st.workspaces[st.active_ws_idx]
+    mut filtered: Array[WindowTile] = []
+    for wt in st.tiles
+      if st.mru_scope == "workspace" and wt.workspace_id != ws_cur.id
+        continue
+      if st.mru_scope == "output" and wt.output_name != ws_cur.output_name
+        continue
+      filtered.push wt
+    if filtered.length > 0
+      idx = st.mru_idx % filtered.length
+      tid = filtered[idx].id
+      arbor_dispatch_action st "mru:pick:${tid}"
+    return ()
+
+  if act == "screenshot:toggle_ptr"
+    st.screenshot_show_pointer = not st.screenshot_show_pointer
+    return ()
+  if act == "screenshot:save"
+    st.screenshot_open = false
+    st.notif_open = true
+    st.notif_is_error = false
+    st.notif_text = "Screenshot saved (${st.cfg.screenshot_path})"
+    return ()
+
+  if act.starts_with "portal:choice:"
+    st.portal_choice = string.parse_i64 act[14:] 0
+    return ()
+  if act == "portal:remember"
+    st.portal_remember = not st.portal_remember
+    return ()
+  if act == "portal:allow"
+    st.portal_open = false
+    st.notif_open = true
+    st.notif_is_error = false
+    st.notif_text = "Portal ScreenCast permission granted (choice #${st.portal_choice + 1})"
+    return ()
+
+  if act == "menu:reload_cfg"
+    res = config.arbor_load_active_config st.cfg.source_path
+    st.cfg = res.config
+    st.menu_open = false
+    st.notif_open = true
+    st.notif_is_error = not res.ok
+    if res.ok
+      st.notif_text = "Reloaded ${res.config.source_path}"
+    else
+      st.notif_text = "Reload failed: ${res.error}"
+    return ()
+
+  if act == "menu:save_session"
+    ok = session.session_save_to_disk st.workspaces st.tiles
+    st.menu_open = false
+    st.notif_open = true
+    st.notif_is_error = not ok
+    if ok
+      st.notif_text = "Saved session to ${session.session_file_path}"
+    else
+      st.notif_text = "Failed to save session.json"
+    return ()
+
+def arbor_handle_key inout st:ArborAppState kc:i64 ch:String -> ()
+  if kc == 1
+    ## KEY_ESC
+    if st.menu_open or st.mru_open or st.hotkey_open or st.exit_confirm_open or st.screenshot_open or st.portal_open
+      _close_all_overlays st
+    elif st.overview_open
+      st.overview_open = false
+    return ()
+  if kc == 15 and st.mru_open
+    ## KEY_TAB cycles MRU switcher
+    arbor_dispatch_action st "mru:next"
+    return ()
+  if kc == 28
+    ## KEY_ENTER
+    if st.exit_confirm_open
+      st.should_quit = true
+    elif st.mru_open
+      arbor_dispatch_action st "mru:confirm"
+    elif st.portal_open
+      arbor_dispatch_action st "portal:allow"
+    return ()
+  if ch == "p" or ch == "P"
+    if st.screenshot_open
+      st.screenshot_show_pointer = not st.screenshot_show_pointer
+    return ()
+  if ch == " "
+    if st.screenshot_open
+      arbor_dispatch_action st "screenshot:save"
+    return ()
+  if ch == "?"
+    arbor_dispatch_action st "overlay:hotkey"
+    return ()

@@ -1,0 +1,487 @@
+## Pure-BenLang DRM/KMS Scanout Backend (`src/drm_backend.ben`)
+## Uses libdrm.so.2 + libc.so.6 via ffi.dlopen/ffi.dlsym for real double-buffered
+## dumb-buffer KMS modesetting (drmModeSetCrtc + drmModeDirtyFB for virtio-gpu/bochs/bare-metal).
+import ffi
+import env
+import string
+
+struct DrmDumbBuf
+  handle: i64
+  fb_id: i64
+  pitch: i64
+  size: i64
+  map_ptr: i64
+
+struct DrmLib
+  h_drm: i64
+  h_libc: i64
+  fn_open: i64
+  fn_close: i64
+  fn_mmap: i64
+  fn_munmap: i64
+  fn_ioctl: i64
+  fn_access: i64
+  fn_drm_ioctl: i64
+  fn_get_resources: i64
+  fn_free_resources: i64
+  fn_get_connector: i64
+  fn_free_connector: i64
+  fn_get_encoder: i64
+  fn_free_encoder: i64
+  fn_add_fb: i64
+  fn_rm_fb: i64
+  fn_set_crtc: i64
+  fn_dirty_fb: i64
+
+struct DrmBackend
+  active: bool
+  fd: i64
+  device_path: String
+  connector_id: i64
+  connector_name: String
+  crtc_id: i64
+  width: i64
+  height: i64
+  vrefresh: i64
+  mode_name: String
+  mode_ptr: i64
+  conn_id_ptr: i64
+  clip_ptr: i64
+  buf0: DrmDumbBuf
+  buf1: DrmDumbBuf
+  front_idx: i64
+  lib: DrmLib
+
+def _drm_i32_sext v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+def _drm_read_u16 ptr:i64 off:i64 -> i64
+  unsafe
+    lo = ffi.read_u8 ptr off
+    hi = ffi.read_u8 ptr (off + 1)
+    lo | (hi << 8)
+
+def _drm_write_u16 ptr:i64 off:i64 val:i64 -> ()
+  unsafe
+    ffi.write_u8 ptr off (val & 255)
+    ffi.write_u8 ptr (off + 1) ((val >> 8) & 255)
+
+def _drm_empty_buf -> DrmDumbBuf
+  DrmDumbBuf { handle: 0, fb_id: 0, pitch: 0, size: 0, map_ptr: 0 }
+
+def _drm_load_lib -> DrmLib
+  unsafe
+    h_libc = ffi.dlopen "libc.so.6"
+    mut lib_name = env.get_env_or "ARBOR_LIBDRM_PATH" "libdrm.so.2"
+    mut h_drm = ffi.dlopen lib_name
+    if h_drm == 0 and lib_name != "libdrm.so.2"
+      h_drm = ffi.dlopen "libdrm.so.2"
+    DrmLib {
+      h_drm,
+      h_libc,
+      fn_open: (ffi.dlsym h_libc "open"),
+      fn_close: (ffi.dlsym h_libc "close"),
+      fn_mmap: (ffi.dlsym h_libc "mmap"),
+      fn_munmap: (ffi.dlsym h_libc "munmap"),
+      fn_ioctl: (ffi.dlsym h_libc "ioctl"),
+      fn_access: (ffi.dlsym h_libc "access"),
+      fn_drm_ioctl: (ffi.dlsym h_drm "drmIoctl"),
+      fn_get_resources: (ffi.dlsym h_drm "drmModeGetResources"),
+      fn_free_resources: (ffi.dlsym h_drm "drmModeFreeResources"),
+      fn_get_connector: (ffi.dlsym h_drm "drmModeGetConnector"),
+      fn_free_connector: (ffi.dlsym h_drm "drmModeFreeConnector"),
+      fn_get_encoder: (ffi.dlsym h_drm "drmModeGetEncoder"),
+      fn_free_encoder: (ffi.dlsym h_drm "drmModeFreeEncoder"),
+      fn_add_fb: (ffi.dlsym h_drm "drmModeAddFB"),
+      fn_rm_fb: (ffi.dlsym h_drm "drmModeRmFB"),
+      fn_set_crtc: (ffi.dlsym h_drm "drmModeSetCrtc"),
+      fn_dirty_fb: (ffi.dlsym h_drm "drmModeDirtyFB")
+    }
+
+def _drm_empty_backend -> DrmBackend
+  DrmBackend {
+    active: false,
+    fd: -1,
+    device_path: "",
+    connector_id: 0,
+    connector_name: "DRM-1",
+    crtc_id: 0,
+    width: 0,
+    height: 0,
+    vrefresh: 60,
+    mode_name: "",
+    mode_ptr: 0,
+    conn_id_ptr: 0,
+    clip_ptr: 0,
+    buf0: _drm_empty_buf,
+    buf1: _drm_empty_buf,
+    front_idx: 0,
+    lib: DrmLib {
+      h_drm: 0, h_libc: 0, fn_open: 0, fn_close: 0, fn_mmap: 0, fn_munmap: 0,
+      fn_ioctl: 0, fn_access: 0, fn_drm_ioctl: 0, fn_get_resources: 0,
+      fn_free_resources: 0, fn_get_connector: 0, fn_free_connector: 0,
+      fn_get_encoder: 0, fn_free_encoder: 0, fn_add_fb: 0, fn_rm_fb: 0,
+      fn_set_crtc: 0, fn_dirty_fb: 0
+    }
+  }
+
+def _drm_connector_type_name ctype:i64 -> String
+  if ctype == 1
+    return "VGA"
+  elif ctype == 2
+    return "DVI-I"
+  elif ctype == 3
+    return "DVI-D"
+  elif ctype == 4
+    return "DVI-A"
+  elif ctype == 10
+    return "DP"
+  elif ctype == 11
+    return "HDMI-A"
+  elif ctype == 12
+    return "HDMI-B"
+  elif ctype == 14
+    return "eDP"
+  elif ctype == 15
+    return "Virtual"
+  elif ctype == 16
+    return "DSI"
+  "DRM"
+
+def drm_default_device -> String
+  d = env.get_env_or "ARBOR_DRM_DEVICE" ""
+  if not d.is_empty
+    return d
+  "/dev/dri/card0"
+
+## Check if a DRM device node is accessible (R_OK|W_OK)
+def drm_is_available -> bool
+  path = drm_default_device
+  mut ok = false
+  unsafe
+    h_libc = ffi.dlopen "libc.so.6"
+    fn_access = ffi.dlsym h_libc "access"
+    if fn_access != 0
+      ## R_OK(4) | W_OK(2) = 6
+      rc = _drm_i32_sext (ffi.call2 fn_access (ffi.cstr path) 6)
+      ok = (rc == 0)
+  ok
+
+def _drm_do_ioctl lib:DrmLib fd:i64 req:i64 arg:i64 -> i64
+  unsafe
+    if lib.fn_drm_ioctl != 0
+      return _drm_i32_sext (ffi.call3 lib.fn_drm_ioctl fd req arg)
+    if lib.fn_ioctl != 0
+      return _drm_i32_sext (ffi.call3 lib.fn_ioctl fd req arg)
+  -1
+
+def _drm_create_dumb_buf lib:DrmLib fd:i64 w:i64 h:i64 -> DrmDumbBuf
+  mut res = _drm_empty_buf
+  unsafe
+    ## struct drm_mode_create_dumb (32 bytes): height(0), width(4), bpp(8), flags(12), handle(16), pitch(20), size(24)
+    creq = ffi.alloc 32
+    ffi.memset creq 0 32
+    ffi.write_i32 creq 0 h
+    ffi.write_i32 creq 4 w
+    ffi.write_i32 creq 8 32
+    ffi.write_i32 creq 12 0
+    ## DRM_IOCTL_MODE_CREATE_DUMB = 0xc02064b2 = 3223348402
+    rc1 = _drm_do_ioctl lib fd 3223348402 creq
+    if rc1 != 0
+      ffi.free creq
+      return res
+    handle = ffi.read_u32 creq 16
+    pitch = ffi.read_u32 creq 20
+    size = ffi.read_i64 creq 24
+    ffi.free creq
+
+    ## drmModeAddFB(fd, w, h, depth=24, bpp=32, pitch, handle, &fb_id)
+    fb_ptr = ffi.alloc 8
+    ffi.memset fb_ptr 0 8
+    rc2 = _drm_i32_sext (ffi.call8 lib.fn_add_fb fd w h 24 32 pitch handle fb_ptr)
+    fb_id = ffi.read_u32 fb_ptr 0
+    ffi.free fb_ptr
+    if rc2 != 0 or fb_id == 0
+      return res
+
+    ## struct drm_mode_map_dumb (16 bytes): handle(0), pad(4), offset(8)
+    mreq = ffi.alloc 16
+    ffi.memset mreq 0 16
+    ffi.write_i32 mreq 0 handle
+    ## DRM_IOCTL_MODE_MAP_DUMB = 0xc01064b3 = 3222299827
+    rc3 = _drm_do_ioctl lib fd 3222299827 mreq
+    map_off = ffi.read_i64 mreq 8
+    ffi.free mreq
+    if rc3 != 0
+      _ = ffi.call2 lib.fn_rm_fb fd fb_id
+      return res
+
+    ## mmap(NULL, size, PROT_READ|PROT_WRITE=3, MAP_SHARED=1, fd, map_off)
+    mptr = ffi.call6 lib.fn_mmap 0 size 3 1 fd map_off
+    if mptr == 0 or mptr == -1
+      _ = ffi.call2 lib.fn_rm_fb fd fb_id
+      return res
+
+    ffi.memset mptr 0 size
+    res = DrmDumbBuf { handle, fb_id, pitch, size, map_ptr: mptr }
+  res
+
+def _drm_destroy_dumb_buf lib:DrmLib fd:i64 inout b:DrmDumbBuf -> ()
+  unsafe
+    if b.map_ptr != 0 and b.map_ptr != -1 and b.size > 0
+      _ = ffi.call2 lib.fn_munmap b.map_ptr b.size
+    if b.fb_id != 0 and lib.fn_rm_fb != 0
+      _ = ffi.call2 lib.fn_rm_fb fd b.fb_id
+    if b.handle != 0
+      dreq = ffi.alloc 8
+      ffi.write_i32 dreq 0 b.handle
+      ## DRM_IOCTL_MODE_DESTROY_DUMB = 0xc00464b4 = 3221513396
+      _ = _drm_do_ioctl lib fd 3221513396 dreq
+      ffi.free dreq
+  b = _drm_empty_buf
+
+def _drm_find_crtc lib:DrmLib fd:i64 res_ptr:i64 conn_ptr:i64 -> i64
+  unsafe
+    count_crtcs = ffi.read_i32 res_ptr 16
+    crtcs_ptr = ffi.read_ptr res_ptr 24
+    if count_crtcs <= 0 or crtcs_ptr == 0
+      return 0
+
+    ## 1. Try connector's currently attached encoder
+    cur_enc_id = ffi.read_u32 conn_ptr 4
+    if cur_enc_id != 0
+      enc = ffi.call2 lib.fn_get_encoder fd cur_enc_id
+      if enc != 0
+        cid = ffi.read_u32 enc 8
+        _ = ffi.call1 lib.fn_free_encoder enc
+        if cid != 0
+          return cid
+
+    ## 2. Try connector's possible encoders -> possible_crtcs bitmask
+    count_encs = ffi.read_i32 conn_ptr 72
+    encs_ptr = ffi.read_ptr conn_ptr 80
+    if count_encs > 0 and encs_ptr != 0
+      mut ei: i64 = 0
+      while ei < count_encs
+        eid = ffi.read_u32 encs_ptr (ei * 4)
+        enc = ffi.call2 lib.fn_get_encoder fd eid
+        if enc != 0
+          poss = ffi.read_u32 enc 12
+          _ = ffi.call1 lib.fn_free_encoder enc
+          mut ci: i64 = 0
+          while ci < count_crtcs
+            if (poss & (1 << ci)) != 0
+              return ffi.read_u32 crtcs_ptr (ci * 4)
+            ci += 1
+        ei += 1
+
+    ## 3. Fallback to first CRTC
+    return ffi.read_u32 crtcs_ptr 0
+
+## Initialize DRM/KMS backend, find first connected connector & preferred mode,
+## create double-buffered dumb buffers, and perform initial modeset.
+def drm_init dev_path_opt:String -> DrmBackend
+  mut out = _drm_empty_backend
+  mut path = dev_path_opt
+  if path.is_empty
+    path = drm_default_device
+  lib = _drm_load_lib
+  if lib.h_drm == 0 or lib.fn_get_resources == 0 or lib.fn_set_crtc == 0
+    print "ERROR arbor-ben/drm: failed to load libdrm.so.2"
+    return out
+
+  ## O_RDWR(2) | O_CLOEXEC(524288) = 524290
+  fd = unsafe
+    _drm_i32_sext (ffi.call3 lib.fn_open (ffi.cstr path) 524290 0)
+  if fd < 0
+    print "ERROR arbor-ben/drm: failed to open ${path}"
+    return out
+
+  res_ptr = unsafe
+    ffi.call1 lib.fn_get_resources fd
+  if res_ptr == 0
+    print "ERROR arbor-ben/drm: drmModeGetResources failed on ${path}"
+    unsafe
+      _ = ffi.call1 lib.fn_close fd
+    return out
+
+  mut conn_id: i64 = 0
+  mut crtc_id: i64 = 0
+  mut mode_w: i64 = 0
+  mut mode_h: i64 = 0
+  mut mode_vr: i64 = 60
+  mut mode_name = ""
+  mut conn_name = "DRM-1"
+  mut mode_ptr: i64 = 0
+
+  unsafe
+    count_conns = ffi.read_i32 res_ptr 32
+    conns_ptr = ffi.read_ptr res_ptr 40
+    mut i: i64 = 0
+    while i < count_conns and conn_id == 0
+      cid = ffi.read_u32 conns_ptr (i * 4)
+      conn = ffi.call2 lib.fn_get_connector fd cid
+      if conn != 0
+        ## connection == DRM_MODE_CONNECTED (1) and count_modes > 0
+        status = ffi.read_u32 conn 16
+        nmodes = ffi.read_i32 conn 32
+        modes_ptr = ffi.read_ptr conn 40
+        if status == 1 and nmodes > 0 and modes_ptr != 0
+          ## Pick preferred mode (DRM_MODE_TYPE_PREFERRED = 8 at offset 32)
+          mut best_idx: i64 = 0
+          mut mi: i64 = 0
+          while mi < nmodes
+            mbase = modes_ptr + (mi * 68)
+            mtype = ffi.read_u32 mbase 32
+            if (mtype & 8) != 0
+              best_idx = mi
+              break
+            mi += 1
+          best_src = modes_ptr + (best_idx * 68)
+          mode_ptr = ffi.alloc 68
+          ffi.memcpy mode_ptr best_src 68
+          mode_w = _drm_read_u16 mode_ptr 4
+          mode_h = _drm_read_u16 mode_ptr 14
+          mode_vr = ffi.read_u32 mode_ptr 24
+          if mode_vr <= 0
+            mode_vr = 60
+          mode_name = ffi.read_cstr (mode_ptr + 36)
+          ctype = ffi.read_u32 conn 8
+          ctype_id = ffi.read_u32 conn 12
+          conn_name = "${_drm_connector_type_name ctype}-${ctype_id}"
+          conn_id = cid
+          crtc_id = _drm_find_crtc lib fd res_ptr conn
+        _ = ffi.call1 lib.fn_free_connector conn
+      i += 1
+    _ = ffi.call1 lib.fn_free_resources res_ptr
+
+  if conn_id == 0 or crtc_id == 0 or mode_ptr == 0 or mode_w <= 0 or mode_h <= 0
+    print "ERROR arbor-ben/drm: no connected KMS connector/CRTC found on ${path}"
+    unsafe
+      if mode_ptr != 0
+        ffi.free mode_ptr
+      _ = ffi.call1 lib.fn_close fd
+    return out
+
+  mut b0 = _drm_create_dumb_buf lib fd mode_w mode_h
+  mut b1 = _drm_create_dumb_buf lib fd mode_w mode_h
+  if b0.fb_id == 0 or b1.fb_id == 0
+    print "ERROR arbor-ben/drm: failed to allocate double-buffered dumb buffers (${mode_w}x${mode_h})"
+    _drm_destroy_dumb_buf lib fd b0
+    _drm_destroy_dumb_buf lib fd b1
+    unsafe
+      ffi.free mode_ptr
+      _ = ffi.call1 lib.fn_close fd
+    return out
+
+  conn_id_ptr = unsafe
+    p = ffi.alloc 8
+    ffi.write_i32 p 0 conn_id
+    p
+  clip_ptr = unsafe
+    ## struct drm_clip_rect (8 bytes): x1(u16), y1(u16), x2(u16), y2(u16)
+    p = ffi.alloc 8
+    _drm_write_u16 p 0 0
+    _drm_write_u16 p 2 0
+    _drm_write_u16 p 4 mode_w
+    _drm_write_u16 p 6 mode_h
+    p
+
+  rc_set = unsafe
+    _drm_i32_sext (ffi.call8 lib.fn_set_crtc fd crtc_id b0.fb_id 0 0 conn_id_ptr 1 mode_ptr)
+  if rc_set != 0
+    print "ERROR arbor-ben/drm: drmModeSetCrtc failed (rc=${rc_set}) on ${conn_name} crtc=${crtc_id}"
+    _drm_destroy_dumb_buf lib fd b0
+    _drm_destroy_dumb_buf lib fd b1
+    unsafe
+      ffi.free mode_ptr
+      ffi.free conn_id_ptr
+      ffi.free clip_ptr
+      _ = ffi.call1 lib.fn_close fd
+    return out
+
+  if lib.fn_dirty_fb != 0
+    unsafe
+      _ = ffi.call4 lib.fn_dirty_fb fd b0.fb_id clip_ptr 1
+
+  print "INFO arbor-ben/drm: KMS active on ${path} (${conn_name}, crtc=${crtc_id}, mode=${mode_name} ${mode_w}x${mode_h}@${mode_vr}Hz, double-buffered pitch=${b0.pitch})"
+
+  DrmBackend {
+    active: true,
+    fd,
+    device_path: path,
+    connector_id: conn_id,
+    connector_name: conn_name,
+    crtc_id,
+    width: mode_w,
+    height: mode_h,
+    vrefresh: mode_vr,
+    mode_name,
+    mode_ptr,
+    conn_id_ptr,
+    clip_ptr,
+    buf0: b0,
+    buf1: b1,
+    front_idx: 0,
+    lib
+  }
+
+## Blit composited ARGB/XRGB framebuffer into the back dumb buffer and scan out via KMS
+def drm_present inout drm:DrmBackend src_pixels:i64 src_w:i64 src_h:i64 -> bool
+  if (not drm.active) or src_pixels == 0 or src_w <= 0 or src_h <= 0
+    return false
+  next_idx = 1 - drm.front_idx
+  mut dst = drm.buf0
+  if next_idx == 1
+    dst = drm.buf1
+  if dst.map_ptr == 0 or dst.fb_id == 0
+    return false
+
+  unsafe
+    if src_w == drm.width and src_h == drm.height and dst.pitch == (drm.width * 4)
+      ffi.memcpy dst.map_ptr src_pixels (drm.height * dst.pitch)
+    else
+      mut copy_w = src_w
+      if copy_w > drm.width
+        copy_w = drm.width
+      mut copy_h = src_h
+      if copy_h > drm.height
+        copy_h = drm.height
+      row_bytes = copy_w * 4
+      src_stride = src_w * 4
+      mut y: i64 = 0
+      while y < copy_h
+        ffi.memcpy (dst.map_ptr + (y * dst.pitch)) (src_pixels + (y * src_stride)) row_bytes
+        y += 1
+
+    rc = _drm_i32_sext (ffi.call8 drm.lib.fn_set_crtc drm.fd drm.crtc_id dst.fb_id 0 0 drm.conn_id_ptr 1 drm.mode_ptr)
+    if drm.lib.fn_dirty_fb != 0
+      _ = ffi.call4 drm.lib.fn_dirty_fb drm.fd dst.fb_id drm.clip_ptr 1
+    if rc == 0
+      drm.front_idx = next_idx
+      return true
+  false
+
+## Cleanly tear down DRM/KMS buffers and close device fd
+def drm_shutdown inout drm:DrmBackend -> ()
+  if not drm.active
+    return ()
+  _drm_destroy_dumb_buf drm.lib drm.fd drm.buf0
+  _drm_destroy_dumb_buf drm.lib drm.fd drm.buf1
+  unsafe
+    if drm.mode_ptr != 0
+      ffi.free drm.mode_ptr
+    if drm.conn_id_ptr != 0
+      ffi.free drm.conn_id_ptr
+    if drm.clip_ptr != 0
+      ffi.free drm.clip_ptr
+    if drm.fd >= 0
+      _ = ffi.call1 drm.lib.fn_close drm.fd
+  drm.active = false
+  drm.fd = -1
+  drm.mode_ptr = 0
+  drm.conn_id_ptr = 0
+  drm.clip_ptr = 0

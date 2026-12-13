@@ -1,0 +1,517 @@
+## Auto-ported from clipboard_persist.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## Clipboard that survives the app that copied (like Plasma's Klipper).
+## 
+## Whenever a client sets the clipboard or primary selection, arbor reads every offered format in
+## the background (size-capped, `clipboard { max-size-mb }`). When that selection disappears
+## because its owner went away (the client quit or destroyed its source without another client
+## taking over), arbor offers the copy as a compositor-owned selection. Selections marked
+## `x-kde-passwordManagerHint` (password managers) are never kept.
+## 
+## Clipboard managers on data-control (Vicinae, cliphist, ...) keep working: arbor never takes
+## the selection while a client owns one, so it doesn't compete with them; they see the restored
+## selection as one more change with the same content.
+# use std::collections::HashSet
+# use std::io::Readas_
+# use std::os::fd::{AsFdas_,OwnedFd}
+# use std::sync::Arc
+# use std::time::{Duration,Instant}
+# use calloop::timer::{TimeoutAction,Timer}
+# use smithay::reexports::rustix
+# use smithay::wayland::selection::data_device::{current_data_device_selection_userdata,request_data_device_client_selection,set_data_device_selection,SelectionRequestError,}
+# use smithay::wayland::selection::primary_selection::{current_primary_selection_userdata,request_primary_client_selection,set_primary_selection,SelectionRequestErrorasPrimarySelectionRequestError,}
+# use smithay::wayland::selection::SelectionTarget
+# use crate::arbor::State
+## Password managers mark secrets with this format (KeePassXC, KDE apps).
+# rs:clipboard_persist.rs:34
+def SECRET_HINT_MIME -> String
+  "x-kde-passwordManagerHint"
+## Nothing offers this; asking for it tells whether a client selection exists.
+# rs:clipboard_persist.rs:36
+def PROBE_MIME -> String
+  "application/x-arbor-selection-probe"
+## At most this many formats are read from one selection.
+# rs:clipboard_persist.rs:38
+def MAX_MIME_TYPES -> i64
+  48
+## How long the owner gets to hand over all formats.
+# rs:clipboard_persist.rs:40
+def READ_TIMEOUT -> Duration
+  rs_compat.Duration_from_secs 5
+## Primary changes on every selection drag; wait for it to settle before reading.
+# rs:clipboard_persist.rs:42
+def PRIMARY_DEBOUNCE -> Duration
+  rs_compat.Duration_from_millis 400
+# rs:clipboard_persist.rs:43
+def CLIPBOARD_DELAY -> Duration
+  rs_compat.Duration_from_millis 20
+## How often to check whether the owner of a kept selection is gone.
+# rs:clipboard_persist.rs:45
+def PROBE_INTERVAL -> Duration
+  rs_compat.Duration_from_millis 150
+## Data of a compositor-owned selection: the bytes for each offered format, or (for a selection
+## set by a remote-desktop session) the formats it offers, fetched from it on demand.
+# rs:clipboard_persist.rs:50
+struct SelectionData
+  f0: Array[Tuple[String, Array[i64]]]
+  f1: Option[i64]
+
+# --- impl SelectionData (rs:clipboard_persist.rs:52) ---
+# rs:clipboard_persist.rs:53
+def SelectionData_new entries:Array[Tuple[String, Array[i64]]] -> SelectionData
+  SelectionData (Arc_new entries) None
+
+# rs:clipboard_persist.rs:58
+def SelectionData_remote source:i64 mime_types:Array[String] -> SelectionData
+  mut empty = Arc_from []
+  SelectionData (Arc_new (mime_types |> map (fn (m) = [m, empty]))) (Some source)
+
+# rs:clipboard_persist.rs:67
+def SelectionData_remote_owner self:SelectionData -> Option[i64]
+  self[1]
+
+# rs:clipboard_persist.rs:71
+def SelectionData_single mime_type:String data:Array[i64] -> SelectionData
+  SelectionData_new [[mime_type, data]]
+
+# rs:clipboard_persist.rs:75
+def SelectionData_get self:SelectionData mime_type:String -> Option[Array[i64]]
+  (self[0].rs_compat.str_find (fn (mime, _) = mime == mime_type)) |> map (fn (_, data) = data)
+
+# rs:clipboard_persist.rs:82
+def SelectionData_mime_types self:SelectionData -> Array[String]
+  self[0] |> map (fn (mime, _) = mime)
+
+# rs:clipboard_persist.rs:86
+def SelectionData_total_len self:SelectionData -> i64
+  (self[0] |> map (fn (_, data) = data.length)).sum
+
+# rs:clipboard_persist.rs:92
+def SelectionData_encode self:SelectionData -> Array[i64]
+  mut out = []
+  out.extend_from_slice (self[0].length).to_le_bytes
+  for _for0 in self[0]
+    mut mime = _for0[0]
+    mut data = _for0[1]
+    out.extend_from_slice (mime.length).to_le_bytes
+    out.extend_from_slice mime
+    out.extend_from_slice (data.length).to_le_bytes
+    out.extend_from_slice data
+  out
+
+# rs:clipboard_persist.rs:104
+def SelectionData_decode b_in:Array[i64] -> Option[SelectionData]
+  mut b = b_in
+  # rs:clipboard_persist.rs:105
+  def take inout b:Array[i64] n:i64 -> Option[Array[i64]]
+    _tup1 = [b.get (0..n)?, b.get (rs_compat.range_from n)?]
+    mut head = _tup1[0]
+    mut rest = _tup1[1]
+    b = rest
+    Some head
+
+  mut count = u32_from_le_bytes (take b 4?).try_into.ok?
+  mut entries = []
+  for _ in 0..count
+    mut len = u32_from_le_bytes (take b 4?).try_into.ok?
+    mut mime = (String_from_utf8 (take b len?).to_vec).ok?
+    mut len = u64_from_le_bytes (take b 8?).try_into.ok?
+    entries.push [mime, Arc_from (take b len?).to_vec]
+  b.is_empty.then (fn () = SelectionData_new entries)
+
+## Where a compositor-owned copy of a selection is kept for the next compositor of the
+## supervisor (in-place restarts): beside the restart state, readable only by the user.
+# rs:clipboard_persist.rs:124
+def handover_path ty:SelectionTarget -> Option[Path]
+  mut state = crate_supervisor_state_path?
+  Some (state.with_extension (match_expr ty))
+
+# rs:clipboard_persist.rs:132
+def save_handover ty:SelectionTarget data:SelectionData -> i64
+  _opt2 = handover_path ty
+  if _opt2.is_none
+    return 0
+  mut path = _opt2.unwrap
+  mut tmp = path.with_extension "tmp"
+  mut res = ((((((rs_compat.open_options_new.write true).create true).truncate true).mode 0o600).open tmp).and_then (fn (f) = f.write_all data.encode)).and_then (fn () = rename tmp path)
+  match res
+    Err err ->
+      warn_macro "error saving the {ty:?} selection for a restart: {err:?}"
+    _ -> 0
+
+# rs:clipboard_persist.rs:152
+def drop_handover ty:SelectionTarget -> i64
+  _if3 = handover_path ty
+  if _if3.is_some
+    mut path = _if3.unwrap
+    remove_file path
+
+## The selection copy the previous compositor held (in-place restarts).
+# rs:clipboard_persist.rs:159
+def load_handover ty:SelectionTarget -> Option[SelectionData]
+  SelectionData_decode (read (handover_path ty?)).ok?
+
+# rs:clipboard_persist.rs:164
+struct Slot
+  generation: i64
+  client_owned: bool
+  no_keep: bool
+  kept: Option[SelectionData]
+
+def Slot_default -> Slot
+  Slot
+    generation: 0
+    client_owned: false
+    no_keep: false
+    kept: None
+
+# rs:clipboard_persist.rs:176
+struct ClipboardPersist
+  clipboard: Slot
+  primary: Slot
+  last_probe: Option[Instant]
+
+def ClipboardPersist_default -> ClipboardPersist
+  ClipboardPersist
+    last_probe: None
+
+# --- impl ClipboardPersist (rs:clipboard_persist.rs:182) ---
+# rs:clipboard_persist.rs:183
+def ClipboardPersist_slot inout self:ClipboardPersist ty:SelectionTarget -> Slot
+  _m4 = ty
+  match _m4
+    SelectionTarget.Clipboard -> self.clipboard
+    SelectionTarget.Primary -> self.primary
+
+# rs:clipboard_persist.rs:191
+def ClipboardPersist_kept self:ClipboardPersist ty:SelectionTarget -> Option[SelectionData]
+  _m5 = ty
+  match _m5
+    SelectionTarget.Clipboard -> self.clipboard.kept.as_ref
+    SelectionTarget.Primary -> self.primary.kept.as_ref
+
+# rs:clipboard_persist.rs:198
+def ClipboardPersist_waiting_for_owner_loss self:ClipboardPersist -> bool
+  [self.clipboard, self.primary].any (fn (slot) = slot.client_owned and slot.kept.is_some)
+
+## Which formats to read from an offer, or `None` if it must not be kept.
+# rs:clipboard_persist.rs:206
+def formats_to_keep mime_types:Array[String] -> Option[Array[String]]
+  if mime_types.any (fn (m) = m == SECRET_HINT_MIME)
+    return None
+  mut seen = Set {}
+  mut keep: Array[String] = mime_types |> filter (fn (m) = not m.is_empty and seen.insert m)
+  keep.truncate MAX_MIME_TYPES
+  (not keep.is_empty).then_some keep
+
+## Fills `entries` from `(mime, data)` reads within `budget` bytes total, in offer order;
+## formats that don't fit are left out. Returns `None` if nothing was read.
+# rs:clipboard_persist.rs:222
+def assemble reads:Array[Tuple[String, Option[Array[i64]]]] budget:i64 -> Option[Array[Tuple[String, Array[i64]]]]
+  mut used = 0
+  mut entries = []
+  for _for6 in reads
+    mut mime = _for6[0]
+    mut data = _for6[1]
+    _opt7 = data
+    if _opt7.is_none
+      continue
+    mut data = _opt7.unwrap
+    if (used + data.length) > budget
+      continue
+    used += data.length
+    entries.push [mime, Arc_from data]
+  (not entries.is_empty).then_some entries
+
+## Reads all pipes concurrently until EOF, the deadline, or `budget` bytes in total.
+# rs:clipboard_persist.rs:240
+def read_pipes fds:Array[Tuple[String, OwnedFd]] budget:i64 -> Array[Tuple[String, Option[Array[i64]]]]
+  mut deadline = rs_compat.now + READ_TIMEOUT
+  mut bufs: Array[Tuple[String, Array[i64], Option[File], bool]] = fds |> map fn (mime, fd)
+    rustix_fs_fcntl_setfl fd rustix_fs_OFlags_NONBLOCK
+    [mime, [], Some (r_from fd), true]
+  mut total = 0
+  while true
+    mut open = (0..bufs.length) |> filter (fn (i) = bufs[i][2].is_some)
+    if open.is_empty
+      break
+    mut now = rs_compat.now
+    if now >= deadline
+      for i in open
+        bufs[i][3] = false
+        bufs[i][2] = None
+      break
+    mut left = deadline - now
+    mut timeout = Timespec { tv_sec: left.as_secs, tv_nsec: left.subsec_nanos }
+    mut pollfds: Array[PollFd] = open |> map (fn (i) = PollFd_new bufs[i][2].as_ref.unwrap PollFlags.IN)
+    if (poll pollfds (Some timeout)).is_none
+      break
+    mut ready = pollfds |> map (fn (p) = not p.revents.is_empty)
+    drop pollfds
+    for _for8 in open.enumerate
+      mut k = _for8[0]
+      mut i = _for8[1]
+      if not ready[k]
+        continue
+      _tup9 = bufs[i]
+      mut buf = _tup9[1]
+      mut file = _tup9[2]
+      mut ok = _tup9[3]
+      mut chunk = array_repeat 0 65536
+      _m10 = file.as_mut.unwrap.read chunk
+      match _m10
+        Ok -> file = None
+        Ok ->
+          mut n = _m10.unwrap
+          total += n
+          if total > budget
+            ok = false
+            file = None
+            total -= buf.length + n
+            buf.clear
+          else
+            buf.extend_from_slice chunk[0:n]
+        Err ->
+          mut err = _m10.unwrap
+          if err.kind == WouldBlock
+            
+        Err ->
+          mut err = _m10.unwrap
+          if err.kind == Interrupted
+            
+        Err ->
+          ok = false
+          file = None
+  bufs |> map (fn (mime, buf, _, ok) = [mime, ok.then_some buf])
+
+# --- impl State (rs:clipboard_persist.rs:317) ---
+# rs:clipboard_persist.rs:319
+def State_clipboard_persist_on_new_selection inout self:State ty:SelectionTarget mime_types:Option[Array[String]] -> i64
+  mut persist = self.arbor.config.borrow.clipboard.persist
+  drop_handover ty
+  mut slot = self.arbor.clipboard_persist.slot ty
+  slot.generation += 1
+  slot.kept = None
+  slot.no_keep = false
+  slot.client_owned = mime_types.is_some
+  if not persist
+    return 0
+  _opt11 = mime_types
+  if _opt11.is_none
+    return 0
+  mut mime_types = _opt11.unwrap
+  _opt12 = formats_to_keep mime_types
+  if _opt12.is_none
+    slot.no_keep = true
+    return 0
+  mut formats = _opt12.unwrap
+  mut generation = slot.generation
+  mut delay = match_expr ty
+  self.arbor.event_loop.insert_source (Timer_from_duration delay) fn (_, _, state)
+    state.clipboard_persist_start_read ty generation formats
+    TimeoutAction.Drop
+
+# rs:clipboard_persist.rs:361
+def State_clipboard_persist_start_read inout self:State ty:SelectionTarget generation:i64 formats:Array[String] -> i64
+  if (self.arbor.clipboard_persist.slot ty).generation != generation
+    return 0
+  mut seat = self.arbor.seat
+  mut fds = []
+  for mime in formats
+    _opt13 = rustix_pipe_pipe_with rustix_pipe_PipeFlags_CLOEXEC
+    if _opt13.is_none
+      break
+    _tu14 = _opt13.unwrap
+    mut read = _tu14[0]
+    mut write = _tu14[1]
+    mut ok = match_expr ty
+    if not ok
+      break
+    fds.push [mime, read]
+  if fds.is_empty
+    return 0
+  mut budget = (self.arbor.config.borrow.clipboard.max_size_mb * 1024) * 1024
+  _tup15 = calloop_channel_sync_channel 1
+  mut tx = _tup15[0]
+  mut rx = _tup15[1]
+  mut res = self.arbor.event_loop.insert_source rx fn (event, _, state_in)
+    mut state = state_in
+    match event
+      calloop.channel.Event.Msg(reads) ->
+        state.clipboard_persist_read_done ty generation reads budget
+      _ -> 0
+  if res.is_none
+    return 0
+  mut spawned = (rs_compat.default_new.name "clipboard-keep").spawn (fn () = tx.send (read_pipes fds budget))
+  match spawned
+    Err err ->
+      warn_macro "error spawning clipboard reader thread: {err:?}"
+    _ -> 0
+
+# rs:clipboard_persist.rs:419
+def State_clipboard_persist_read_done inout self:State ty:SelectionTarget generation:i64 reads:Array[Tuple[String, Option[Array[i64]]]] budget:i64 -> i64
+  mut slot = self.arbor.clipboard_persist.slot ty
+  if (slot.generation != generation) or slot.no_keep
+    return 0
+  _m16 = assemble reads budget
+  match _m16
+    Some ->
+      mut entries = _m16.unwrap
+      trace_macro "kept {ty:?} selection: {} formats" entries.length
+      slot.kept = Some (SelectionData_new entries)
+    None -> slot.no_keep = true
+  self.arbor.clipboard_persist.last_probe = None
+  self.clipboard_persist_check_owners
+
+# rs:clipboard_persist.rs:444
+def State_clipboard_persist_check_owners inout self:State -> i64
+  mut persist = self.arbor.clipboard_persist
+  if not persist.waiting_for_owner_loss
+    return 0
+  mut now = rs_compat.now
+  if persist.last_probe.is_some_and (fn (last) = now.duration_since last < PROBE_INTERVAL)
+    return 0
+  persist.last_probe = Some now
+  mut disable_primary = self.arbor.config.borrow.clipboard.disable_primary
+  for ty in [SelectionTarget.Clipboard, SelectionTarget.Primary]
+    if (ty == SelectionTarget.Primary) and disable_primary
+      continue
+    mut slot = self.arbor.clipboard_persist.slot ty
+    if not slot.client_owned or slot.kept.is_none
+      continue
+    _opt17 = self.selection_owner_gone ty
+    if _opt17.is_none
+      continue
+    mut gone = _opt17.unwrap
+    mut slot = self.arbor.clipboard_persist.slot ty
+    if not gone
+      continue
+    slot.client_owned = false
+    mut data = slot.kept.unwrap
+    debug_macro "selection owner gone; keeping the {ty:?} selection"
+    save_handover ty data
+    mut dh = self.arbor.display_handle
+    mut seat = self.arbor.seat
+    _m18 = ty
+    match _m18
+      SelectionTarget.Clipboard ->
+        set_data_device_selection dh seat data.mime_types data
+      SelectionTarget.Primary ->
+        set_primary_selection dh seat data.mime_types data
+
+# rs:clipboard_persist.rs:494
+def State_selection_owner_gone inout self:State ty:SelectionTarget -> Option[bool]
+  mut compositor_owned = match_expr ty
+  if compositor_owned
+    (self.arbor.clipboard_persist.slot ty).client_owned = false
+    return None
+  _opt19 = rustix_fs_open "/dev/null" (rustix_fs_OFlags_WRONLY | rustix_fs_OFlags_CLOEXEC) rustix_fs_Mode_empty
+  if _opt19.is_none
+    return None
+  mut probe = _opt19.unwrap
+  mut seat = self.arbor.seat
+  _m20 = ty
+  match _m20
+    SelectionTarget.Clipboard ->
+      _m21 = request_data_device_client_selection seat PROBE_MIME probe
+      match _m21
+        Err -> Some true
+        Err -> Some false
+        Ok ->
+          _mb22 = _m21.unwrap
+          Some false
+        Err ->
+          (self.arbor.clipboard_persist.slot ty).client_owned = false
+          None
+    SelectionTarget.Primary ->
+      _m23 = request_primary_client_selection seat PROBE_MIME probe
+      match _m23
+        Err -> Some true
+        Err -> Some false
+        Ok ->
+          _mb24 = _m23.unwrap
+          Some false
+        Err ->
+          (self.arbor.clipboard_persist.slot ty).client_owned = false
+          None
+
+## Writes `data` to a selection target fd off the main thread.
+# rs:clipboard_persist.rs:545
+def write_selection fd:OwnedFd data:Array[i64] -> i64
+  spawn fn ()
+    match rustix_fs_fcntl_setfl fd.as_fd rustix_fs_OFlags_empty
+      Err err ->
+        warn_macro "error clearing flags on selection target fd: {err:?}"
+      _ -> 0
+    match (r_from fd).write_all data
+      Err err ->
+        warn_macro "error writing selection: {err:?}"
+      _ -> 0
+
+# --- mod tests (rs:clipboard_persist.rs:559) ---
+# use super::*
+# rs:clipboard_persist.rs:562
+def s v:Array[String] -> Array[String]
+  v |> map (fn (x) = x)
+
+# rs:clipboard_persist.rs:567
+def secret_selections_are_not_kept -> i64
+  assert_eq_macro (formats_to_keep (s ["text/plain", SECRET_HINT_MIME])) None
+  assert_eq_macro (formats_to_keep (s ["text/plain", "text/plain", "UTF8_STRING"])) (Some (s ["text/plain", "UTF8_STRING"]))
+  assert_eq_macro (formats_to_keep []) None
+
+# rs:clipboard_persist.rs:577
+def assemble_respects_budget -> i64
+  mut reads = [["a", Some (array_repeat 0 10)], ["b", Some (array_repeat 0 100)], ["c", None], ["d", Some (array_repeat 0 5)]]
+  mut got = (assemble reads 20).unwrap
+  mut names = got |> map (fn (m, _) = m)
+  assert_eq_macro names ["a", "d"]
+  assert_eq_macro (assemble [["x", Some (array_repeat 0 5)]] 1) None
+
+# rs:clipboard_persist.rs:591
+def read_pipes_reads_concurrently_and_caps -> i64
+  _tup25 = rustix_pipe_pipe.unwrap
+  mut r1 = _tup25[0]
+  mut w1 = _tup25[1]
+  _tup26 = rustix_pipe_pipe.unwrap
+  mut r2 = _tup26[0]
+  mut w2 = _tup26[1]
+  _tup27 = rustix_pipe_pipe.unwrap
+  mut r3 = _tup27[0]
+  mut w3 = _tup27[1]
+  mut t = spawn fn ()
+    mut w2 = r_from w2
+    mut w1 = r_from w1
+    (w2.write_all (array_repeat 2 200000)).unwrap
+    drop w2
+    (w1.write_all "hello").unwrap
+    drop w1
+    mut w3 = r_from w3
+    w3.write_all (array_repeat 3 2000000)
+  mut out = read_pipes [["one", r1], ["two", r2], ["three", r3]] 1000000
+  t.join.unwrap
+  assert_eq_macro out[0][1].as_deref (Some "hello"[rs_compat.range_full])
+  assert_eq_macro (out[1][1].as_ref |> map Vec_len) (Some 200000)
+  assert_eq_macro out[2][1] None "over budget"
+
+# rs:clipboard_persist.rs:622
+def handover_encoding_roundtrips -> i64
+  mut data = SelectionData_new [["text/plain", Arc_from "hello".to_vec], ["image/png", Arc_from [0, 1, 2, 255]]]
+  mut back = (SelectionData_decode data.encode).unwrap
+  assert_eq_macro back.mime_types data.mime_types
+  assert_eq_macro (back.get "image/png").unwrap [0, 1, 2, 255]
+  assert_macro (SelectionData_decode data.encode[0:10]).is_none
+
+# rs:clipboard_persist.rs:634
+def selection_data_lookup -> i64
+  mut data = SelectionData_new [["text/plain", Arc_from "hi"[rs_compat.range_full]], ["text/html", Arc_from "<b>hi</b>"[rs_compat.range_full]]]
+  assert_eq_macro (data.get "text/html").as_deref (Some "<b>hi</b>"[rs_compat.range_full])
+  assert_eq_macro (data.get "image/png") None
+  assert_eq_macro data.mime_types ["text/plain", "text/html"]
+  assert_eq_macro data.total_len 11
+

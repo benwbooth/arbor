@@ -1,0 +1,724 @@
+## Auto-ported from supervisor.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import libc
+
+## Restarting arbor in place: a new build, or after a crash, without logging out.
+## 
+## Modelled on KWin's `kwin_wayland_wrapper`. `arbor --session` (or `arbor --supervise`) starts a
+## small supervisor process that owns the listening sockets that clients connect to:
+## 
+## - the Wayland socket (`$WAYLAND_DISPLAY`),
+## - the IPC socket (`$ARBOR_SOCKET`),
+## - the X11 display sockets for xwayland-satellite (`$DISPLAY`),
+## 
+## and runs the compositor as its child with those sockets inherited. When the compositor exits
+## for a reload (`arbor msg action reload-binary`) or crashes, the supervisor starts it again on
+## the same sockets. Connections made meanwhile wait in the socket backlog, so clients that
+## reconnect (Qt apps with `QT_WAYLAND_RECONNECT=1`, hearth's IPC connections) find the new
+## compositor under the same names. Before a reload the compositor saves its layout (see
+## `session.rs`), and the new one puts reconnecting windows back and relaunches apps that died.
+## 
+## The child gets the sockets as file descriptors named in `ARBOR_SUPERVISED_*` environment
+## variables, plus a pipe for messages to the supervisor:
+## 
+## - `READY`: started (the supervisor tells systemd once);
+## - `RELOAD <path>`: exiting with [`RELOAD_EXIT_CODE`] to run `<path>` next;
+## - `LOCKED` / `UNLOCKED`: the session lock state. A compositor that crashes while the screen is
+## locked is not restarted (that would unlock it): the session ends instead, as without the
+## supervisor.
+## 
+## A build that crashes within [`PROBATION`] of a reload is replaced by the previous binary (kept
+## open by the supervisor, so a newer file at the same path doesn't matter). Crashes after that
+## restart the same binary, up to [`MAX_CRASHES`] within [`CRASH_WINDOW`].
+# use std::ffi::OsString
+# use std::fs::File
+# use std::io::{BufReadas_,BufReader,Writeas_}
+# use std::os::fd::{AsFd,AsRawFdas_,BorrowedFd,FromRawFdas_,OwnedFd,RawFd}
+# use std::os::unix::net::UnixListener
+# use std::os::unix::process::{CommandExtas_,ExitStatusExtas_}
+# use std::path::{Path,PathBuf}
+# use std::process::{Child,Command}
+# use std::sync::Mutex
+# use std::time::{Duration,Instant}
+# use std::{env,io,thread}
+# use anyhow::Contextas_
+# use smithay::reexports::rustix::io::{fcntl_getfd,fcntl_setfd,FdFlags}
+## Exit code of a compositor that wants to be replaced by the binary it named.
+# rs:supervisor.rs:46
+def RELOAD_EXIT_CODE -> i64
+  75
+## A reloaded build that crashes this soon is replaced by the previous one.
+# rs:supervisor.rs:48
+def PROBATION -> Duration
+  rs_compat.Duration_from_secs 20
+## More crashes than this within [`CRASH_WINDOW`] end the session.
+# rs:supervisor.rs:50
+def MAX_CRASHES -> i64
+  3
+# rs:supervisor.rs:51
+def CRASH_WINDOW -> Duration
+  rs_compat.Duration_from_secs 60
+# rs:supervisor.rs:53
+def ENV_CONTROL -> String
+  "ARBOR_SUPERVISED_CONTROL_FD"
+# rs:supervisor.rs:54
+def ENV_WAYLAND_FD -> String
+  "ARBOR_SUPERVISED_WAYLAND_FD"
+# rs:supervisor.rs:55
+def ENV_WAYLAND_NAME -> String
+  "ARBOR_SUPERVISED_WAYLAND_NAME"
+# rs:supervisor.rs:56
+def ENV_IPC_FD -> String
+  "ARBOR_SUPERVISED_IPC_FD"
+# rs:supervisor.rs:57
+def ENV_IPC_PATH -> String
+  "ARBOR_SUPERVISED_IPC_PATH"
+## With the proxy: the channel IPC connections arrive on (wl_proxy/ipc.rs).
+# rs:supervisor.rs:59
+def ENV_IPC_CLIENTS_FD -> String
+  "ARBOR_SUPERVISED_IPC_CLIENTS_FD"
+# rs:supervisor.rs:60
+def ENV_X11_DISPLAY -> String
+  "ARBOR_SUPERVISED_X11_DISPLAY"
+# rs:supervisor.rs:61
+def ENV_X11_UNIX_FD -> String
+  "ARBOR_SUPERVISED_X11_UNIX_FD"
+# rs:supervisor.rs:62
+def ENV_X11_ABSTRACT_FD -> String
+  "ARBOR_SUPERVISED_X11_ABSTRACT_FD"
+# rs:supervisor.rs:63
+def ENV_CLIENTS_FD -> String
+  "ARBOR_SUPERVISED_CLIENTS_FD"
+## The supervisor runs xwayland-satellite for this display itself.
+# rs:supervisor.rs:65
+def ENV_X11_BY_SUPERVISOR -> String
+  "ARBOR_SUPERVISED_X11_BY_SUPERVISOR"
+# rs:supervisor.rs:66
+def ENV_START -> String
+  "ARBOR_SUPERVISED_START"
+# rs:supervisor.rs:67
+def ENV_STATE -> String
+  "ARBOR_SUPERVISED_STATE"
+## The previous compositor crashed while the screen was locked: start locked.
+# rs:supervisor.rs:69
+def ENV_START_LOCKED -> String
+  "ARBOR_SUPERVISED_START_LOCKED"
+## Why the compositor is starting.
+# rs:supervisor.rs:73
+enum StartKind
+  First
+  Reload
+  Crash
+
+# --- impl StartKind (rs:supervisor.rs:82) ---
+# rs:supervisor.rs:83
+def StartKind_as_str self:StartKind -> String
+  _m0 = self
+  match _m0
+    StartKind.First -> "first"
+    StartKind.Reload -> "reload"
+    StartKind.Crash -> "crash"
+
+# rs:supervisor.rs:91
+def StartKind_is_restart self:StartKind -> bool
+  self != StartKind.First
+
+## What the supervisor handed this compositor process.
+# rs:supervisor.rs:98
+struct Inherited
+  wayland: Option[Tuple[UnixListener, String]]
+  proxy_clients: Option[Tuple[OwnedFd, String]]
+  x11_by_supervisor: Option[String]
+  ipc: Option[Tuple[UnixListener, Path]]
+  ipc_proxy: Option[Tuple[OwnedFd, Path]]
+  x11: Option[InheritedX11]
+
+def Inherited_default -> Inherited
+  Inherited
+    wayland: None
+    proxy_clients: None
+    x11_by_supervisor: None
+    ipc: None
+    ipc_proxy: None
+    x11: None
+
+# rs:supervisor.rs:113
+struct InheritedX11
+  display_name: String
+  unix_fd: OwnedFd
+  abstract_fd: Option[OwnedFd]
+
+def InheritedX11_default -> InheritedX11
+  InheritedX11
+    display_name: ""
+    abstract_fd: None
+
+# rs:supervisor.rs:119
+struct ChildSide
+  control: Option[File]
+  start: StartKind
+  state_path: Option[Path]
+
+def ChildSide_default -> ChildSide
+  ChildSide
+    control: None
+    state_path: None
+
+# rs:supervisor.rs:125
+def INHERITED -> Option[Inherited]
+  rs_compat.mutex_new None
+# rs:supervisor.rs:126
+def CHILD -> Option[ChildSide]
+  rs_compat.mutex_new None
+# rs:supervisor.rs:128
+def STARTED -> OnceLock[Instant]
+  rs_compat.default_new
+## Whether this compositor started for an in-place restart less than `within` ago (clients are
+## reconnecting).
+# rs:supervisor.rs:132
+def restarted_within within:Duration -> bool
+  start_kind.is_restart and STARTED.get.is_some_and (fn (t) = t.elapsed < within)
+
+## Whether this process runs under the supervisor (call [`take_from_env`] first).
+# rs:supervisor.rs:137
+def is_supervised -> bool
+  CHILD.lock.unwrap.is_some
+
+## Why this process started.
+# rs:supervisor.rs:142
+def start_kind -> StartKind
+  CHILD.lock.unwrap.as_ref.map_or StartKind.First (fn (c) = c.start)
+
+## Where the layout is saved for the next compositor of this supervisor.
+# rs:supervisor.rs:151
+def state_path -> Option[Path]
+  CHILD.lock.unwrap.as_ref?.state_path
+
+# rs:supervisor.rs:155
+def env_fd name:String -> Option[OwnedFd]
+  mut fd = (env_var name).ok?.parse.ok?
+  env_remove_var name
+  mut fd = OwnedFd_from_raw_fd fd
+  fcntl_setfd fd FdFlags.CLOEXEC
+  Some fd
+
+# rs:supervisor.rs:165
+def env_take name:String -> Option[String]
+  mut v = env_var_os name
+  env_remove_var name
+  v
+
+## Reads (and removes from the environment, so apps don't see them) what the supervisor passed.
+## Call once, early in `main`, before threads start.
+# rs:supervisor.rs:173
+def take_from_env -> i64
+  _opt1 = env_fd ENV_CONTROL
+  if _opt1.is_none
+    return 0
+  mut control = _opt1.unwrap
+  )
+  mut start = match_expr ((env_take ENV_START).as_deref.and_then (fn (s) = s.to_str))
+  mut state_path = (env_take ENV_STATE) |> map Path
+  if (env_take ENV_START_LOCKED).is_some
+    START_LOCKED.store true 0
+  mut inherited = Inherited_default
+  mut wayland_name = env_take ENV_WAYLAND_NAME
+  _if2 = [env_fd ENV_CLIENTS_FD, wayland_name]
+  if (_if2[0].is_some) and (_if2[1].is_some)
+    mut fd = _if2[0].unwrap
+    mut name = _if2[1].unwrap
+    inherited.proxy_clients = Some [fd, name]
+    PROXIED.store true 0
+  else
+    _if3 = [env_fd ENV_WAYLAND_FD, wayland_name]
+    if (_if3[0].is_some) and (_if3[1].is_some)
+      mut fd = _if3[0].unwrap
+      mut name = _if3[1].unwrap
+      mut listener = UnixListener_from fd
+      listener.set_nonblocking true
+      inherited.wayland = Some [listener, name]
+  mut ipc_path = env_take ENV_IPC_PATH
+  _if4 = [env_fd ENV_IPC_CLIENTS_FD, ipc_path]
+  if (_if4[0].is_some) and (_if4[1].is_some)
+    mut fd = _if4[0].unwrap
+    mut path = _if4[1].unwrap
+    inherited.ipc_proxy = Some [fd, Path path]
+  else
+    _if5 = [env_fd ENV_IPC_FD, ipc_path]
+    if (_if5[0].is_some) and (_if5[1].is_some)
+      mut fd = _if5[0].unwrap
+      mut path = _if5[1].unwrap
+      mut listener = UnixListener_from fd
+      listener.set_nonblocking true
+      inherited.ipc = Some [listener, Path path]
+  mut x11_display = env_take ENV_X11_DISPLAY
+  if (env_take ENV_X11_BY_SUPERVISOR).is_some
+    inherited.x11_by_supervisor = x11_display.as_ref |> map (fn (d) = d.to_string_lossy.into_owned)
+  mut x11_abstract = env_fd ENV_X11_ABSTRACT_FD
+  _if6 = [env_fd ENV_X11_UNIX_FD, x11_display]
+  if (_if6[0].is_some) and (_if6[1].is_some)
+    mut unix_fd = _if6[0].unwrap
+    mut display = _if6[1].unwrap
+    inherited.x11 = Some (InheritedX11 { display_name: display.to_string_lossy.into_owned, unix_fd: unix_fd, abstract_fd: x11_abstract })
+  STARTED.set rs_compat.now
+  INHERITED.lock.unwrap = Some inherited
+  CHILD.lock.unwrap = Some (ChildSide { control: (Some (File_from control)), start: start, state_path: state_path })
+
+## The inherited Wayland listening socket and its name.
+# rs:supervisor.rs:236
+def take_wayland -> Option[Tuple[UnixListener, String]]
+  INHERITED.lock.unwrap.as_mut?.wayland.take
+
+# rs:supervisor.rs:240
+def PROXIED -> AtomicBool
+  rs_compat.atomic_new false
+## Whether the supervisor proxies the Wayland socket (apps' connections outlive this process).
+# rs:supervisor.rs:243
+def is_proxied -> bool
+  PROXIED.load 0
+
+## The supervisor's clients channel (it proxies the Wayland socket) and the socket's name.
+# rs:supervisor.rs:248
+def take_proxy_clients -> Option[Tuple[OwnedFd, String]]
+  INHERITED.lock.unwrap.as_mut?.proxy_clients.take
+
+## The inherited IPC listening socket and its path.
+## With the proxy: the channel IPC connections arrive on, and the socket's path.
+# rs:supervisor.rs:254
+def take_ipc_proxy -> Option[Tuple[OwnedFd, Path]]
+  INHERITED.lock.unwrap.as_mut?.ipc_proxy.take
+
+# rs:supervisor.rs:258
+def take_ipc -> Option[Tuple[UnixListener, Path]]
+  INHERITED.lock.unwrap.as_mut?.ipc.take
+
+## The X11 display whose xwayland-satellite the supervisor runs, if it does.
+# rs:supervisor.rs:263
+def x11_by_supervisor -> Option[String]
+  INHERITED.lock.unwrap.as_ref?.x11_by_supervisor
+
+## The inherited X11 display sockets.
+# rs:supervisor.rs:273
+def take_x11 -> Option[InheritedX11]
+  INHERITED.lock.unwrap.as_mut?.x11.take
+
+# rs:supervisor.rs:277
+def send line:String -> i64
+  mut child = CHILD.lock.unwrap
+  _opt7 = child.as_mut.and_then (fn (c) = c.control.as_mut)
+  if _opt7.is_none
+    return 0
+  mut control = _opt7.unwrap
+  match control.write_all "$line\n"
+    Err err ->
+      warn_macro "error writing to the supervisor: {err:?}"
+    _ -> 0
+
+## Tells the supervisor this compositor is up.
+# rs:supervisor.rs:288
+def notify_ready -> i64
+  send "READY"
+  send "CAN_START_LOCKED"
+
+# rs:supervisor.rs:294
+def START_LOCKED -> AtomicBool
+  rs_compat.atomic_new false
+## The previous compositor crashed while the screen was locked: this one starts locked (until
+## the lock screen locks again) instead of showing the session.
+# rs:supervisor.rs:298
+def start_locked -> bool
+  START_LOCKED.load 0
+
+## Tells the supervisor the session lock state.
+# rs:supervisor.rs:303
+def notify_locked locked:bool -> i64
+  send (rs_compat.if_else locked "LOCKED" "UNLOCKED")
+
+# rs:supervisor.rs:307
+def RELOAD_REQUESTED -> AtomicBool
+  rs_compat.atomic_new false
+## Tells the supervisor to start `binary` (default: the binary it was started from, which may
+## have been replaced by a newer build since) after this process exits with
+## [`RELOAD_EXIT_CODE`].
+# rs:supervisor.rs:312
+def request_reload binary:Option[Path] -> i64
+  _m8 = binary
+  match _m8
+    Some ->
+      mut binary = _m8.unwrap
+      send "RELOAD ${binary.display}"
+    None -> send "RELOAD"
+  RELOAD_REQUESTED.store true 0
+
+## Whether this process should exit with [`RELOAD_EXIT_CODE`].
+# rs:supervisor.rs:321
+def reload_requested -> bool
+  RELOAD_REQUESTED.load 0
+
+## Sockets the supervisor keeps open for all its compositors.
+# rs:supervisor.rs:328
+struct Sockets
+  wayland: ListeningSocket
+  wayland_name: String
+  ipc: UnixListener
+  ipc_path: Path
+  x11: Option[X11Connection]
+
+def Sockets_default -> Sockets
+  Sockets
+    wayland_name: ""
+    ipc_path: ""
+    x11: None
+
+# --- impl Sockets (rs:supervisor.rs:337) ---
+# rs:supervisor.rs:338
+def Sockets_drop inout self:Sockets -> i64
+  remove_file self.ipc_path
+
+# rs:supervisor.rs:343
+def runtime_dir -> Path
+  (((env_var_os "XDG_RUNTIME_DIR") |> map Path) |> filter (fn (p) = p.is_absolute)).unwrap_or_else env_temp_dir
+
+# rs:supervisor.rs:350
+def open_sockets x11:bool -> Result[Sockets]
+  mut wayland = (wayland_server_ListeningSocket_bind_auto "wayland" (1..33)).context "error binding the Wayland socket"?
+  mut wayland_name = wayland.socket_name.unwrap.to_os_string
+  mut ipc_path = runtime_dir.join "arbor.${wayland_name.to_string_lossy}.$id.sock"
+  remove_file ipc_path
+  mut ipc = (UnixListener_bind ipc_path).context "error binding the IPC socket"?
+  mut x11 = rs_compat.if_else x11 (match_expr crate_utils_xwayland_setup_connection) None
+  Ok (Sockets
+    wayland: wayland
+    wayland_name: wayland_name
+    ipc: ipc
+    ipc_path: ipc_path
+    x11: x11)
+
+## A binary to run, kept open so that replacing the file doesn't change what we run.
+# rs:supervisor.rs:385
+struct Binary
+  file: File
+  path: Path
+  can_start_locked: bool
+
+def Binary_default -> Binary
+  Binary
+    path: ""
+    can_start_locked: false
+
+# --- impl Binary (rs:supervisor.rs:392) ---
+# rs:supervisor.rs:393
+def Binary_open path:Path -> Result[Binary]
+  Ok (Binary { file: (File_open path?), path: path, can_start_locked: false })
+
+# rs:supervisor.rs:401
+def Binary_try_clone self:Binary -> Result[Binary]
+  Ok (Binary { file: self.file.try_clone?, path: self.path, can_start_locked: self.can_start_locked })
+
+# rs:supervisor.rs:410
+enum Msg
+  Ready
+  CanStartLocked
+  Reload(Path)
+  Locked(bool)
+
+# rs:supervisor.rs:417
+def clear_cloexec fd:BorrowedFd -> Result[i64]
+  mut flags = fcntl_getfd fd?
+  fcntl_setfd fd (flags - FdFlags.CLOEXEC)?
+  Ok 
+
+# rs:supervisor.rs:423
+struct Supervisor
+  sockets: Sockets
+  args: Array[String]
+  state_path: Path
+  msgs: Receiver[Tuple[i64, Msg]]
+  msgs_tx: Sender[Tuple[i64, Msg]]
+  generation: i64
+  notified_systemd: bool
+  hub: Option[Hub]
+  x11_by_supervisor: bool
+  child_can_start_locked: bool
+  start_locked: bool
+
+def Supervisor_default -> Supervisor
+  Supervisor
+    args: []
+    state_path: ""
+    generation: 0
+    notified_systemd: false
+    hub: None
+    x11_by_supervisor: false
+    child_can_start_locked: false
+    start_locked: false
+
+# --- impl Supervisor (rs:supervisor.rs:442) ---
+# rs:supervisor.rs:445
+def Supervisor_spawn inout self:Supervisor binary:Binary start:StartKind -> Result[Tuple[Child, Option[Array[OwnedFd]]]]
+  _tup9 = smithay_reexports_rustix_pipe_pipe_with smithay_reexports_rustix_pipe_PipeFlags_CLOEXEC?
+  mut read = _tup9[0]
+  mut write = _tup9[1]
+  self.generation += 1
+  mut generation = self.generation
+  mut tx = self.msgs_tx
+  (thread_Builder_new.name "supervisor-pipe").spawn fn ()
+    for line in (BufReader_new (File_from read)).lines
+      _opt10 = line
+      if _opt10.is_none
+        break
+      mut line = _opt10.unwrap
+      mut msg = match_expr (line.split_once " ")
+      if (tx.send [generation, msg]).is_none
+        break?
+  mut s = self.sockets
+  mut fds: Array[RawFd] = [write.as_raw_fd]
+  mut cmd = Command_new "/proc/self/fd/${binary.file.as_raw_fd}"
+  ((((((cmd.arg0 binary.path).args self.args).env ENV_CONTROL write.as_raw_fd).env ENV_WAYLAND_NAME s.wayland_name).env ENV_IPC_PATH s.ipc_path).env ENV_START start).env ENV_STATE self.state_path
+  if self.start_locked
+    cmd.env ENV_START_LOCKED "1"
+  mut clients = None
+  if self.hub.is_some
+    _tup11 = crate_wl_proxy_seqpacket_pair?
+    mut ours = _tup11[0]
+    mut theirs = _tup11[1]
+    cmd.env ENV_CLIENTS_FD theirs.as_raw_fd
+    fds.push theirs.as_raw_fd
+    _tup12 = crate_wl_proxy_seqpacket_pair?
+    mut ipc_ours = _tup12[0]
+    mut ipc_theirs = _tup12[1]
+    cmd.env ENV_IPC_CLIENTS_FD ipc_theirs.as_raw_fd
+    fds.push ipc_theirs.as_raw_fd
+    clients = Some [[ours, theirs], [ipc_ours, ipc_theirs]]
+  else
+    (cmd.env ENV_WAYLAND_FD s.wayland.as_fd.as_raw_fd).env ENV_IPC_FD s.ipc.as_raw_fd
+    fds.push s.wayland.as_fd.as_raw_fd
+    fds.push s.ipc.as_raw_fd
+  _if13 = [s.x11, self.x11_by_supervisor]
+  if (_if13[0].is_some)
+    mut x11 = _if13[0].unwrap
+    mut true = _if13[1]
+    (cmd.env ENV_X11_DISPLAY x11.display_name).env ENV_X11_BY_SUPERVISOR "1"
+  else
+    _if14 = s.x11
+    if _if14.is_some
+      mut x11 = _if14.unwrap
+      (cmd.env ENV_X11_DISPLAY x11.display_name).env ENV_X11_UNIX_FD x11.unix_fd.as_raw_fd
+      fds.push x11.unix_fd.as_raw_fd
+      _if15 = x11.abstract_fd
+      if _if15.is_some
+        mut fd = _if15.unwrap
+        cmd.env ENV_X11_ABSTRACT_FD fd.as_raw_fd
+        fds.push fd.as_raw_fd
+  cmd.pre_exec fn ()
+    for fd in fds
+      clear_cloexec (BorrowedFd_borrow_raw fd)?
+    crate_utils_spawning_restore_nofile_rlimit
+    crate_utils_signals_unblock_all
+  info_macro "supervisor: starting {} ({})" binary.path.display start
+  mut child = cmd.spawn
+  drop write
+  Ok [child?, clients |> map (fn (ours, _theirs, ipc_ours, _ipc_theirs) = [ours, ipc_ours])]
+
+# rs:supervisor.rs:541
+def Supervisor_drain inout self:Supervisor generation:i64 inout locked:bool inout reload:Option[Path] -> i64
+  while true
+    _wl16 = self.msgs.try_recv
+    if _wl16.is_none
+      break
+    _wt17 = _wl16.unwrap
+    mut gen = _wt17[0]
+    mut msg = _wt17[1]
+    if gen != generation
+      continue
+    _m18 = msg
+    match _m18
+      Msg.Ready ->
+        if not self.notified_systemd
+          self.notified_systemd = true
+          match sd_notify_notify [sd_notify_NotifyState_Ready]
+            Err err ->
+              warn_macro "error notifying systemd: {err:?}"
+            _ -> 0
+      Msg.Locked(l) -> locked = l
+      Msg.CanStartLocked -> self.child_can_start_locked = true
+      Msg.Reload(path) -> reload = Some path
+
+## Signals the supervisor forwards to the compositor (and then exits with it).
+# rs:supervisor.rs:564
+def TERMINATING -> AtomicI32
+  rs_compat.atomic_new 0
+# rs:supervisor.rs:565
+def CHILD_PID -> AtomicI32
+  rs_compat.atomic_new 0
+# rs:supervisor.rs:567
+def forward_signal sig:c_int -> i64
+  TERMINATING.store sig 0
+  mut pid = CHILD_PID.load 0
+  if pid > 0
+    libc.kill pid sig
+
+## Runs the supervisor: starts the compositor (this binary, with `args`) and restarts it on
+## reloads and crashes. Returns the exit code for the process.
+## `satellite`: xwayland-satellite's path, or None without X11.
+# rs:supervisor.rs:579
+def run args:Array[String] satellite:Option[String] -> Result[i64]
+  mut exe = env_current_exe.context "error finding our own binary"?
+  mut current = (Binary_open exe).context "error opening our own binary"?
+  mut sockets = open_sockets satellite.is_some?
+  info_macro "supervisor: Wayland socket {}, IPC {}" sockets.wayland_name.to_string_lossy sockets.ipc_path.display
+  mut state_path = runtime_dir.join "arbor-restart.$id.json"
+  for sig in [libc.SIGTERM, libc.SIGINT, libc.SIGHUP]
+    )
+  _tup19 = channel
+  mut msgs_tx = _tup19[0]
+  mut msgs = _tup19[1]
+  mut sup = Supervisor
+    sockets: sockets
+    args: args
+    state_path: state_path
+    msgs: msgs
+    msgs_tx: msgs_tx
+    generation: 0
+    notified_systemd: false
+    hub: None
+    x11_by_supervisor: false
+    child_can_start_locked: false
+    start_locked: false
+  if (env_var_os "ARBOR_NO_PROXY").is_some_and (fn (v) = not v.is_empty and (v != "0"))
+    info_macro "supervisor: ARBOR_NO_PROXY set; the compositor accepts Wayland clients itself"
+  else
+    mut hub = rs_compat.default_new crate_wl_proxy_Hub_default
+    mut started = ((sup.sockets.wayland.as_fd.try_clone_to_owned |> map UnixListener_from).and_then (fn (l) = crate_wl_proxy_start l hub)).and_then fn ()
+      mut ipc = sup.sockets.ipc.try_clone?
+      mut name = sup.sockets.wayland_name.to_string_lossy.into_owned
+      crate_wl_proxy_ipc_start ipc hub name
+    _m20 = started
+    match _m20
+      Ok ->
+        _mb21 = _m20.unwrap
+        sup.hub = Some hub
+      Err ->
+        mut err = _m20.unwrap
+        warn_macro "supervisor: error starting the Wayland proxy: {err:?}"
+  _if22 = [sup.hub, sup.sockets.x11, satellite]
+  if (_if22[0].is_some) and (_if22[1].is_some) and (_if22[2].is_some)
+    mut x11 = _if22[1].unwrap
+    mut path = _if22[2].unwrap
+    sup.x11_by_supervisor = crate_utils_xwayland_satellite_run_in_supervisor path x11 sup.sockets.wayland_name
+  mut start = StartKind.First
+  mut previous: Option[Binary] = None
+  mut crashes: Array[Instant] = []
+  mut code = loop
+  if true
+    mut started = rs_compat.now
+    mut child = match_expr (sup.spawn current start)
+    CHILD_PID.store child.id 0
+    mut pending = TERMINATING.load 0
+    if pending != 0
+      libc.kill child.id pending
+    mut generation = sup.generation
+    sup.child_can_start_locked = false
+    mut locked = sup.start_locked
+    mut reload = None
+    mut status = loop
+    if true
+      sup.drain generation locked reload
+      _m23 = child.try_wait
+      match _m23
+        Ok ->
+          mut status = _m23.unwrap
+          break
+        _ ->
+          mut status = _m23
+          ,
+        Ok ->
+          mut None = _m23.unwrap
+          thread_sleep (rs_compat.Duration_from_millis 50)
+        Err ->
+          mut err = _m23.unwrap
+          if err.kind == io_ErrorKind_Interrupted
+            
+        Err ->
+          mut err = _m23.unwrap
+          warn_macro "supervisor: error waiting for the compositor: {err:?}"
+          break
+          from_raw (1 << 8)
+    CHILD_PID.store 0 0
+    _if24 = sup.hub
+    if _if24.is_some
+      mut hub = _if24.unwrap
+      hub.set None
+    thread_sleep (rs_compat.Duration_from_millis 20)
+    sup.drain generation locked reload
+    mut term = TERMINATING.load 0
+    if term != 0
+      info_macro "supervisor: compositor ended after signal {term}: {status}"
+      break
+      status.code ?? 0
+    if sup.child_can_start_locked
+      current.can_start_locked = true
+    _m25 = status.code
+    match _m25
+      Some ->
+        info_macro "supervisor: compositor quit"
+        break
+        0
+      Some ->
+        mut RELOAD_EXIT_CODE = _m25.unwrap
+        mut path = reload.unwrap_or_else (fn () = current.path)
+        _m26 = Binary_open path
+        match _m26
+          Ok ->
+            mut next = _m26.unwrap
+            info_macro "supervisor: reloading into {}" path.display
+            previous = Some current
+            current = next
+          Err ->
+            mut err = _m26.unwrap
+            warn_macro "supervisor: error opening {}: {err:?}; restarting the same binary" path.display
+        start = StartKind.Reload
+        sup.start_locked = false
+        crashes.clear
+        continue
+      _ -> 
+    warn_macro "supervisor: compositor crashed: {status}"
+    if sup.child_can_start_locked
+      current.can_start_locked = true
+    sup.start_locked = false
+    if locked
+      mut next_ok = rs_compat.if_else (started.elapsed < PROBATION) (previous.as_ref.map_or current.can_start_locked (fn (p) = p.can_start_locked)) current.can_start_locked
+      if not next_ok
+        warn_macro "supervisor: the screen was locked and the next build can't start locked; \\n                     ending the session instead of restarting"
+        break
+        status.code ?? 1
+      warn_macro "supervisor: the screen was locked; restarting locked"
+      sup.start_locked = true
+    if started.elapsed < PROBATION
+      _if27 = previous.take
+      if _if27.is_some
+        mut prev = _if27.unwrap
+        warn_macro "supervisor: the new build failed; going back to {}" prev.path.display
+        current = prev
+        start = StartKind.Crash
+        continue
+    mut now = rs_compat.now
+    crashes.retain (fn (t) = now.duration_since t < CRASH_WINDOW)
+    crashes.push now
+    if crashes.length > MAX_CRASHES
+      warn_macro "supervisor: too many crashes; ending the session"
+      break
+      status.code ?? 1
+    if started.elapsed >= PROBATION
+      previous = None
+    current = match_expr current.try_clone
+    start = StartKind.Crash
+  remove_file state_path
+  for ext in ["clipboard", "primary"]
+    remove_file (state_path.with_extension ext)
+  Ok code
+

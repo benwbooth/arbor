@@ -1,0 +1,480 @@
+## Pure-BenLang Real Wayland Compositor Loop & Pixel Blitting Engine (`src/compositor_loop.ben`)
+## Integrates wl_server + ipc_server + layout.ben dock tree + spring.ben + glass.ben
+## Composites real client mmap'd wl_shm pixel buffers onto the output canvas,
+## supports --headless / ARBOR_HEADLESS=1 / ARBOR_SCREENSHOT=<path.png> and nested presentation.
+import ffi
+import env
+import string
+import config
+import layout
+import spring
+import glass
+import wl_server
+import ipc_server
+import drm_backend
+import input_backend
+import ui
+import ui_canvas
+
+struct CompositorCanvas
+  w: i64
+  h: i64
+  pixels: i64
+  ui_canvas_id: i64
+
+def comp_canvas_new w:i64 h:i64 nested:bool -> CompositorCanvas
+  if nested
+    cid = ui.ui_canvas_new w h
+    px = ui_canvas.canvas_pixels_ptr cid
+    return CompositorCanvas { w, h, pixels: px, ui_canvas_id: cid }
+  px = unsafe
+    p = ffi.alloc (w * h * 4)
+    ffi.memset p 0 (w * h * 4)
+    p
+  CompositorCanvas { w, h, pixels: px, ui_canvas_id: 0 }
+
+def comp_canvas_free inout cc:CompositorCanvas -> ()
+  if cc.ui_canvas_id == 0 and cc.pixels != 0
+    unsafe
+      ffi.free cc.pixels
+    cc.pixels = 0
+
+## Write ARGB32/XRGB32 pixel buffer to a real PNG file using libcairo.so.2
+def comp_save_png cc:CompositorCanvas path:String -> bool
+  if path.is_empty or cc.pixels == 0 or cc.w <= 0 or cc.h <= 0
+    return false
+  mut ok = false
+  unsafe
+    cairo = ffi.dlopen "libcairo.so.2"
+    if cairo != 0
+      fn_create = ffi.dlsym cairo "cairo_image_surface_create_for_data"
+      fn_write_png = ffi.dlsym cairo "cairo_surface_write_to_png"
+      fn_destroy = ffi.dlsym cairo "cairo_surface_destroy"
+      if fn_create != 0 and fn_write_png != 0 and fn_destroy != 0
+        ## CAIRO_FORMAT_ARGB32 = 0
+        surf = ffi.call5 fn_create cc.pixels 0 cc.w cc.h (cc.w * 4)
+        if surf != 0
+          rc = ffi.call2 fn_write_png surf (ffi.cstr path)
+          _ = ffi.call1 fn_destroy surf
+          ok = (rc == 0)
+  ok
+
+## Fill desktop wallpaper gradient (dark slate blue-indigo Arbor backdrop)
+def comp_draw_wallpaper cc:CompositorCanvas -> ()
+  if cc.pixels == 0
+    return ()
+  w = cc.w
+  h = cc.h
+  px = cc.pixels
+  unsafe
+    mut y: i64 = 0
+    while y < h
+      ## Vertical gradient from #121622 (top) to #1b2234 (bottom)
+      r = 18 + ((y * 9) / h)
+      g = 22 + ((y * 12) / h)
+      b = 34 + ((y * 18) / h)
+      col = (255 << 24) | (r << 16) | (g << 8) | b
+      row_off = y * w * 4
+      mut x: i64 = 0
+      while x < w
+        ffi.write_i32 px (row_off + (x * 4)) col
+        x += 1
+      y += 1
+
+## Draw a solid rectangle (for focus ring / border / shadow)
+def comp_fill_rect cc:CompositorCanvas rx:i64 ry:i64 rw:i64 rh:i64 r:i64 g:i64 b:i64 -> ()
+  if cc.pixels == 0 or rw <= 0 or rh <= 0
+    return ()
+  mut x0 = rx
+  mut y0 = ry
+  mut x1 = rx + rw
+  mut y1 = ry + rh
+  if x0 < 0
+    x0 = 0
+  if y0 < 0
+    y0 = 0
+  if x1 > cc.w
+    x1 = cc.w
+  if y1 > cc.h
+    y1 = cc.h
+  if x0 >= x1 or y0 >= y1
+    return ()
+  col = (255 << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+  px = cc.pixels
+  w = cc.w
+  unsafe
+    mut y = y0
+    while y < y1
+      row_off = y * w * 4
+      mut x = x0
+      while x < x1
+        ffi.write_i32 px (row_off + (x * 4)) col
+        x += 1
+      y += 1
+
+## Blit a client's real mmap'd wl_shm pixel buffer onto the compositor canvas!
+def comp_blit_surface cc:CompositorCanvas sf:WlSurface -> ()
+  if cc.pixels == 0 or sf.committed_pixels == 0 or sf.buf_w <= 0 or sf.buf_h <= 0 or sf.buf_stride <= 0
+    return ()
+  dx = sf.layout_x
+  dy = sf.layout_y
+  mut copy_w = sf.buf_w
+  mut copy_h = sf.buf_h
+  if sf.layout_w > 0 and copy_w > sf.layout_w
+    copy_w = sf.layout_w
+  if sf.layout_h > 0 and copy_h > sf.layout_h
+    copy_h = sf.layout_h
+
+  dst_px = cc.pixels
+  src_px = sf.committed_pixels
+  dst_w = cc.w
+  dst_h = cc.h
+  src_stride = sf.buf_stride
+  is_xrgb = sf.buf_format == 1
+
+  unsafe
+    mut sy: i64 = 0
+    while sy < copy_h
+      ty = dy + sy
+      if ty >= 0 and ty < dst_h
+        srow = sy * src_stride
+        drow = ty * dst_w * 4
+        if is_xrgb
+          mut sx: i64 = 0
+          while sx < copy_w
+            tx = dx + sx
+            if tx >= 0 and tx < dst_w
+              sp = ffi.read_u32 src_px (srow + (sx * 4))
+              ffi.write_i32 dst_px (drow + (tx * 4)) (sp | (-16777216))
+            sx += 1
+        else
+          ## ARGB8888 (premultiplied alpha over)
+          mut sx: i64 = 0
+          while sx < copy_w
+            tx = dx + sx
+            if tx >= 0 and tx < dst_w
+              sp = ffi.read_u32 src_px (srow + (sx * 4))
+              sa = (sp >> 24) & 255
+              if sa == 255
+                ffi.write_i32 dst_px (drow + (tx * 4)) sp
+              elif sa > 0
+                dp = ffi.read_u32 dst_px (drow + (tx * 4))
+                inv = 255 - sa
+                sr = (sp >> 16) & 255
+                sg = (sp >> 8) & 255
+                sb = sp & 255
+                dr = (dp >> 16) & 255
+                dg = (dp >> 8) & 255
+                db = dp & 255
+                mut out_r = sr + ((dr * inv) / 255)
+                mut out_g = sg + ((dg * inv) / 255)
+                mut out_b = sb + ((db * inv) / 255)
+                if out_r > 255
+                  out_r = 255
+                if out_g > 255
+                  out_g = 255
+                if out_b > 255
+                  out_b = 255
+                out_p = (255 << 24) | (out_r << 16) | (out_g << 8) | out_b
+                ffi.write_i32 dst_px (drow + (tx * 4)) out_p
+            sx += 1
+      sy += 1
+
+## Compute layer-shell anchored positions + exclusive zones, then lay out xdg_toplevels via layout.ben
+def comp_update_layout inout srv:WlServer inout workspaces:Array[WorkspaceState] active_ws_idx:i64 gap:i64 -> ()
+  out_w = srv.output_w
+  out_h = srv.output_h
+  mut work_x: i64 = 0
+  mut work_y: i64 = 0
+  mut work_w = out_w
+  mut work_h = out_h
+
+  ## 1. Position layer-shell surfaces and subtract exclusive zones
+  mut si: i64 = 0
+  while si < srv.surfaces.length
+    mut sf = srv.surfaces[si]
+    if (not sf.closed) and sf.role == "layer_surface"
+      mut lw = sf.buf_w
+      mut lh = sf.buf_h
+      if lw <= 0
+        lw = sf.req_w
+      if lh <= 0
+        lh = sf.req_h
+      if lw <= 0
+        lw = out_w
+      if lh <= 0
+        lh = 36
+      mut lx: i64 = 0
+      mut ly: i64 = 0
+      anc = sf.anchor
+      ## Horizontal: LEFT=4, RIGHT=8
+      if (anc & 12) == 12
+        lx = sf.margin_left
+        if sf.req_w == 0
+          lw = out_w - sf.margin_left - sf.margin_right
+      elif (anc & 4) != 0
+        lx = sf.margin_left
+      elif (anc & 8) != 0
+        lx = out_w - lw - sf.margin_right
+      else
+        lx = (out_w - lw) / 2
+      ## Vertical: TOP=1, BOTTOM=2
+      if (anc & 3) == 3
+        ly = sf.margin_top
+        if sf.req_h == 0
+          lh = out_h - sf.margin_top - sf.margin_bottom
+      elif (anc & 1) != 0
+        ly = sf.margin_top
+      elif (anc & 2) != 0
+        ly = out_h - lh - sf.margin_bottom
+      else
+        ly = (out_h - lh) / 2
+      sf.layout_x = lx
+      sf.layout_y = ly
+      sf.layout_w = lw
+      sf.layout_h = lh
+      srv.surfaces.set si sf
+
+      if sf.exclusive_zone > 0
+        if (anc & 1) != 0 and (anc & 2) == 0
+          work_y += sf.exclusive_zone
+          work_h -= sf.exclusive_zone
+        elif (anc & 2) != 0 and (anc & 1) == 0
+          work_h -= sf.exclusive_zone
+        elif (anc & 4) != 0 and (anc & 8) == 0
+          work_x += sf.exclusive_zone
+          work_w -= sf.exclusive_zone
+        elif (anc & 8) != 0 and (anc & 4) == 0
+          work_w -= sf.exclusive_zone
+    si += 1
+
+  if work_w < 200
+    work_w = 200
+  if work_h < 200
+    work_h = 200
+
+  ## 2. Build/sync dock tree tiles for live xdg_toplevel surfaces using layout.ben
+  mut live_gids: Array[i64] = []
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.role == "xdg_toplevel" and (sf.mapped or sf.configured_sent) and (not sf.minimized)
+      live_gids.push sf.global_id
+
+  if live_gids.is_empty
+    return ()
+
+  mut ws = workspaces[active_ws_idx]
+  ws.dock_tree = DockTree { nodes: [], root_id: -1, focused_tile_id: -1 }
+  mut tiles: Array[WindowTile] = []
+  mut next_tid: i64 = 1
+  mut gid_to_tid: Array[i64] = []
+
+  for gid in live_gids
+    idx = wl_server.wl_find_surface_by_gid srv gid
+    sf = srv.surfaces[idx]
+    tid = layout.dock_split_focused ws tiles next_tid "h" sf.app_id sf.title
+    gid_to_tid.push tid
+    if sf.maximized and tiles.length > 0
+      mut last_t = tiles[tiles.length - 1]
+      last_t.maximized = true
+      tiles.set (tiles.length - 1) last_t
+
+  layout.dock_compute_layout ws tiles (work_x + gap) (work_y + gap) (work_w - (gap * 2)) (work_h - (gap * 2)) gap
+  workspaces.set active_ws_idx ws
+
+  ## Apply computed tile geometry back to each xdg_toplevel surface
+  mut k: i64 = 0
+  while k < live_gids.length
+    gid = live_gids[k]
+    tid = gid_to_tid[k]
+    for wt in tiles
+      if wt.id == tid
+        wl_server.wl_configure_surface_size srv gid wt.x wt.y wt.w wt.h
+        break
+    k += 1
+
+## Composite all layers + windows onto the canvas
+def comp_render_frame cc:CompositorCanvas srv:WlServer -> ()
+  comp_draw_wallpaper cc
+
+  ## 1. Layer surfaces: Background (0) and Bottom (1)
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and (sf.layer == 0 or sf.layer == 1)
+      comp_blit_surface cc sf
+
+  ## 2. XDG toplevel windows (with focus border)
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized)
+      is_foc = srv.focused_surface_gid == sf.global_id
+      if is_foc
+        comp_fill_rect cc (sf.layout_x - 2) (sf.layout_y - 2) (sf.layout_w + 4) (sf.layout_h + 4) 10 132 255
+      else
+        comp_fill_rect cc (sf.layout_x - 1) (sf.layout_y - 1) (sf.layout_w + 2) (sf.layout_h + 2) 58 64 82
+      comp_blit_surface cc sf
+
+  ## 3. Layer surfaces: Top (2) and Overlay (3)
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and (sf.layer == 2 or sf.layer == 3)
+      comp_blit_surface cc sf
+
+## Draw a crisp software pointer cursor for DRM/KMS scanout
+def comp_draw_cursor cc:CompositorCanvas cx:i64 cy:i64 -> ()
+  if cc.pixels == 0
+    return ()
+  ## 12px tall triangular arrow: dark outline + bright white interior
+  mut row: i64 = 0
+  while row < 14
+    mut span = row + 1
+    if row >= 10
+      span = 14 - row
+    mut col: i64 = 0
+    while col < span
+      px = cx + col
+      py = cy + row
+      if px >= 0 and px < cc.w and py >= 0 and py < cc.h
+        is_edge = (col == 0) or (col == span - 1) or (row == 0) or (row == 13)
+        mut argb: i64 = -1
+        if is_edge
+          argb = (255 << 24) | (16 << 16) | (20 << 8) | 28
+        unsafe
+          ffi.write_i32 cc.pixels ((py * cc.w + px) * 4) argb
+      col += 1
+    row += 1
+
+## Poll all server + client + input fds together (16ms timeout for smooth 60 Hz compositing)
+def comp_poll_fds srv:WlServer ipc_st:IpcServerState inp:InputBackend timeout_ms:i64 -> ()
+  mut fds: Array[i64] = []
+  if srv.listen_fd >= 0
+    fds.push srv.listen_fd
+  if ipc_st.listen_fd >= 0
+    fds.push ipc_st.listen_fd
+  for c in srv.clients
+    if c.alive and c.fd >= 0
+      fds.push c.fd
+  for ifd in (input_backend.input_collect_fds inp)
+    fds.push ifd
+  if fds.is_empty
+    return ()
+  unsafe
+    n = fds.length
+    pfds = ffi.alloc (n * 8)
+    mut i: i64 = 0
+    while i < n
+      ffi.write_i32 pfds (i * 8) fds[i]
+      ## POLLIN = 1
+      ffi.write_u8 pfds (i * 8 + 4) 1
+      ffi.write_u8 pfds (i * 8 + 5) 0
+      ffi.write_u8 pfds (i * 8 + 6) 0
+      ffi.write_u8 pfds (i * 8 + 7) 0
+      i += 1
+    _ = ffi.call3 srv.libc.fn_poll pfds n timeout_ms
+    ffi.free pfds
+
+## Main real Wayland compositor event loop (DRM/KMS, headless, or nested)
+def compositor_run cfg:ArborConfig headless:bool drm_requested:bool screenshot_path:String out_w_req:i64 out_h_req:i64 -> i64
+  ## Determine backend: DRM/KMS (--drm or auto-detected when WAYLAND_DISPLAY & ARBOR_HEADLESS unset and /dev/dri/card0 accessible)
+  host_wdisp = env.get_env_or "WAYLAND_DISPLAY" ""
+  mut wdisp = env.get_env_or "ARBOR_WAYLAND_DISPLAY" ""
+  mut out_w = out_w_req
+  mut out_h = out_h_req
+  mut nested_host = false
+  mut drm = drm_backend._drm_empty_backend
+  mut inp = input_backend.input_empty out_w out_h
+
+  want_drm = drm_requested or ((not headless) and host_wdisp.is_empty and ((env.get_env_or "ARBOR_HEADLESS" "") != "1") and drm_backend.drm_is_available)
+  if want_drm
+    drm = drm_backend.drm_init ""
+    if drm.active
+      out_w = drm.width
+      out_h = drm.height
+      inp = input_backend.input_init out_w out_h
+      if wdisp.is_empty
+        wdisp = "wayland-0"
+    elif drm_requested
+      print "ERROR arbor-ben: --drm requested but DRM/KMS initialization failed"
+      return 1
+
+  if (not drm.active) and (not headless) and (not host_wdisp.is_empty)
+    ## In nested mode, open host window first before listening on a new child display
+    if ui.ui_window_open_app "Arbor Compositor" "io.github.benwbooth.Arbor" false
+      nested_host = true
+  if wdisp.is_empty or ((not host_wdisp.is_empty) and wdisp == host_wdisp)
+    wdisp = "wayland-arbor-0"
+
+  mut srv = wl_server.wl_server_start wdisp out_w out_h
+  if srv.listen_fd < 0
+    print "ERROR arbor-ben: failed to bind Wayland socket at ${srv.socket_path}"
+    input_backend.input_shutdown inp
+    drm_backend.drm_shutdown drm
+    return 1
+
+  mut ipc_st = ipc_server.ipc_server_start srv.libc srv.display_name
+  mut workspaces = layout.dock_default_workspaces
+  mut active_ws_idx: i64 = 0
+  mut overview_open = false
+  mut should_quit = false
+  mut gap = cfg.gaps
+  if gap < 0 or gap > 48
+    gap = 8
+
+  mut cc = comp_canvas_new out_w out_h nested_host
+  comp_render_frame cc srv
+  if drm.active
+    comp_draw_cursor cc inp.ptr_x inp.ptr_y
+    _ = drm_backend.drm_present drm cc.pixels cc.w cc.h
+  if not screenshot_path.is_empty
+    _ = comp_save_png cc screenshot_path
+
+  mut backend_tag = "headless"
+  if drm.active
+    backend_tag = "drm:${drm.connector_name}"
+  elif nested_host
+    backend_tag = "nested"
+  print "INFO arbor-ben: Wayland compositor ready (backend=${backend_tag}, WAYLAND_DISPLAY=${srv.display_name}, socket=${srv.socket_path}, ARBOR_SOCKET=${ipc_st.socket_path}, ${out_w}x${out_h}, headless=${headless})"
+
+  mut max_ms_str = env.get_env_or "ARBOR_MAX_MS" ""
+  mut max_ms: i64 = 0
+  if not max_ms_str.is_empty
+    mut k: i64 = 0
+    while k < max_ms_str.length
+      b = str_byte_at max_ms_str k
+      if b >= 48 and b <= 57
+        max_ms = (max_ms * 10) + (b - 48)
+      k += 1
+  start_ms = wl_server.wl_now_ms srv.libc
+
+  while not should_quit
+    comp_poll_fds srv ipc_st inp 16
+    if inp.active
+      input_backend.input_dispatch inp srv workspaces active_ws_idx overview_open should_quit
+    wl_server.wl_server_dispatch srv
+    wl_server.wl_server_health_check srv
+    ipc_server.ipc_server_dispatch ipc_st srv cfg workspaces active_ws_idx overview_open should_quit
+
+    if srv.needs_composite
+      srv.needs_composite = false
+      comp_update_layout srv workspaces active_ws_idx gap
+      comp_render_frame cc srv
+      if drm.active
+        comp_draw_cursor cc inp.ptr_x inp.ptr_y
+        _ = drm_backend.drm_present drm cc.pixels cc.w cc.h
+      wl_server.wl_server_finish_frame srv
+      if not screenshot_path.is_empty
+        _ = comp_save_png cc screenshot_path
+      if nested_host and cc.ui_canvas_id > 0
+        _ = ui.ui_window_present cc.ui_canvas_id
+
+    if max_ms > 0
+      now_ms = wl_server.wl_now_ms srv.libc
+      if (now_ms - start_ms) >= max_ms
+        should_quit = true
+
+  if not screenshot_path.is_empty
+    comp_render_frame cc srv
+    _ = comp_save_png cc screenshot_path
+
+  comp_canvas_free cc
+  input_backend.input_shutdown inp
+  drm_backend.drm_shutdown drm
+  ipc_server.ipc_server_shutdown ipc_st srv.libc
+  wl_server.wl_server_shutdown srv
+  0

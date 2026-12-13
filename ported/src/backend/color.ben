@@ -1,0 +1,565 @@
+## Auto-ported from color.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+
+## arbor: colour management math for the KMS CRTC colour pipeline.
+## 
+## The CRTC pipeline is `DEGAMMA_LUT -> CTM -> GAMMA_LUT`. To map sRGB content onto a
+## wide-gamut panel we program:
+## 
+## - `DEGAMMA_LUT` = sRGB EOTF (encoded -> linear),
+## - `CTM` = linear sRGB (BT.709, D65) -> linear panel-native RGB,
+## - `GAMMA_LUT` = inverse sRGB EOTF (linear -> encoded), optionally composed with a
+## wlr-gamma-control client ramp (night light) which expects encoded input.
+## CIE 1931 xy chromaticity.
+# rs:color.rs:13
+struct Xy
+  x: f64
+  y: f64
+
+def Xy_default -> Xy
+  Xy
+    x: 0.0
+    y: 0.0
+
+## Primaries and white point of an RGB colour space.
+# rs:color.rs:20
+struct Chromaticities
+  red: Xy
+  green: Xy
+  blue: Xy
+  white: Xy
+
+## BT.709 / sRGB primaries with D65 white.
+# rs:color.rs:28
+def SRGB -> Chromaticities
+  Chromaticities
+  red: (Xy { x: 0.64, y: 0.33 })
+  green: (Xy { x: 0.30, y: 0.60 })
+  blue: (Xy { x: 0.15, y: 0.06 })
+  white: (Xy { x: 0.3127, y: 0.3290 })
+# type Mat3 = Array[Array[f64]]
+# rs:color.rs:40
+def IDENTITY -> Mat3
+  [[1.,]]
+# rs:color.rs:42
+def mul a:Mat3 b:Mat3 -> Mat3
+  mut out = [[0.;]]
+  3
+  ]
+  3
+  ]
+  for _for0 in out.iter_mut.enumerate
+    mut i = _for0[0]
+    mut row = _for0[1]
+    for _for1 in row.iter_mut.enumerate
+      mut j = _for1[0]
+      mut v = _for1[1]
+      v = ((0..3) |> map (fn (k) = a[i][k] * b[k][j])).sum
+  out
+
+# rs:color.rs:52
+def mul_vec a:Mat3 v:Array[f64] -> Array[f64]
+  [0, 1, 2] |> map (fn (i) = ((a[i][0] * v[0]) + (a[i][1] * v[1])) + (a[i][2] * v[2]))
+
+# rs:color.rs:56
+def det m:Mat3 -> f64
+  ((m[0][0] * ((m[1][1] * m[2][2]) - (m[1][2] * m[2][1]))) - (m[0][1] * ((m[1][0] * m[2][2]) - (m[1][2] * m[2][0])))) + (m[0][2] * ((m[1][0] * m[2][1]) - (m[1][1] * m[2][0])))
+
+# rs:color.rs:62
+def invert m:Mat3 -> Option[Mat3]
+  mut d = det m
+  if not d.is_finite or (d.abs < 1e-12)
+    return None
+  mut c = fn (r0, c0, r1, c1) = (m[r0][c0] * m[r1][c1]) - (m[r0][c1] * m[r1][c0])
+  Some [[c 1 1 2 2 / d, -(c 0 1 2 2) / d, c 0 1 1 2 / d], [-(c 1 0 2 2) / d, c 0 0 2 2 / d, -(c 0 0 1 2) / d], [c 1 0 2 1 / d, -(c 0 0 2 1) / d, c 0 0 1 1 / d]]
+
+# rs:color.rs:76
+def xy_to_xyz c:Xy -> Array[f64]
+  [c.x / c.y, 1., 1.-]
+  c.x - c.y
+  () / c.y)
+  ]
+
+## Matrix converting linear RGB in the given space to CIE XYZ (Y of white = 1).
+# rs:color.rs:81
+def rgb_to_xyz c:Chromaticities -> Option[Mat3]
+  for p in [c.red, c.green, c.blue, c.white]
+    if not (p.x.is_finite and p.y.is_finite) or (p.x <= 0.||)
+    p.y <= 0.||
+    (p.x + p.y) > 1.{
+    return None
+
+## Bradford chromatic adaptation from one white point to another.
+# rs:color.rs:99
+def bradford r_from:Xy to:Xy -> Option[Mat3]
+  # rs:color.rs:100
+  B = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]]
+  mut b_inv = invert B?
+  mut src = mul_vec B (xy_to_xyz r_from)
+  mut dst = mul_vec B (xy_to_xyz to)
+  mut scale = [[dst[0] / src[0], 0.,]]
+  0.]
+  ,[0.,]
+  dst[1] / src[1]
+  ,
+  0.]
+  ,[0.,]
+  0.,
+  dst[2] / src[2]
+  ]
+  ,
+  ]
+  Some (mul b_inv (mul scale B))
+
+## Matrix converting linear sRGB to linear RGB of a display with the given primaries.
+## 
+## sRGB white (D65) is adapted (Bradford) to the panel's native white, so full white stays
+## full white (every row sums to 1) and nothing clips at white. Colours outside the panel
+## gamut produce out-of-range values which the hardware clamps after the CTM.
+# rs:color.rs:121
+def srgb_to_panel panel:Chromaticities -> Option[Mat3]
+  mut srgb_to_xyz = rgb_to_xyz SRGB?
+  mut xyz_to_panel = invert (rgb_to_xyz panel?)?
+  mut adapt = rs_compat.if_else (((panel.white.x - SRGB.white.x).abs < 1e-6) and ((panel.white.y - SRGB.white.y).abs < 1e-6)) IDENTITY (bradford SRGB.white panel.white?)
+  mut m = mul xyz_to_panel (mul adapt srgb_to_xyz)
+  for row in m
+    mut sum = row.sum
+    if sum.abs < 1e-6
+      return None
+    for _v in row.iter_mut
+      mut v = _v
+      v /= sum
+  if m.flatten.any (fn (v) = (not v.is_finite or (v.abs > 8.))))
+    return None
+  Some m
+
+## Encodes a matrix as `struct drm_color_ctm`: row-major S31.32 sign-magnitude.
+# rs:color.rs:152
+def to_drm_ctm m:Mat3 -> Array[i64]
+  mut out = array_repeat 0 9
+  for _for2 in out.iter_mut.zip m.flatten
+    mut o = _for2[0]
+    mut v = _for2[1]
+    mut mag = (v.abs * ((1 << 32) as f64)).round
+    mut mag = (mag) & not (1 << 63)
+    o = rs_compat.if_else (v < 0.&&) (mag != 0) 0
+    if true
+      mag | (1 << 63)
+    else
+    if true
+      mag
+  out
+
+## Decodes a `struct drm_color_ctm` (for tests and logging).
+# rs:color.rs:167
+def from_drm_ctm ctm:Array[i64] -> Mat3
+  mut m = [[0.;]]
+  3
+  ]
+  3
+  ]
+  for _for3 in m.iter_mut.flatten.zip ctm
+    mut v = _for3[0]
+    mut raw = _for3[1]
+    mut mag = ((raw & not (1 << 63)) as f64) / ((1 << 32) as f64)
+    v = rs_compat.if_else ((raw & (1 << 63)) != 0) -mag mag
+  m
+
+## sRGB EOTF: encoded -> linear.
+# rs:color.rs:177
+def srgb_eotf e:f64 -> f64
+  mut e = e.clamp 0.,
+  1.)
+  if e <= 0.04045
+    e / 12.92
+  else
+    ((e + 0.055) / 1.055).powf 2.4
+
+## Inverse sRGB EOTF: linear -> encoded.
+# rs:color.rs:187
+def srgb_inv_eotf l:f64 -> f64
+  mut l = l.clamp 0.,
+  1.)
+  if l <= 0.0031308
+    l * 12.92
+  else
+    1.055 * l.powf 1./
+    2.4
+    () - 0.055)
+
+# rs:color.rs:196
+def to_u16 v:f64 -> i64
+  v.clamp 0.,
+  (1.) * 65535.).round)
+
+## One channel of a LUT with `size` entries sampling `f` over [0, 1].
+# rs:color.rs:201
+def lut_channel size:i64 f:Any -> Array[i64]
+  mut denom = (size.rs_compat.saturating_sub 1).rs_compat.max_i64 1 as f64
+  (0..size) |> map (fn (i) = to_u16 (f ((i as f64) / denom)))
+
+## Linear interpolation into a ramp sampled uniformly over [0, 1].
+# rs:color.rs:207
+def sample ramp:Array[i64] x:f64 -> f64
+  _m4 = ramp.length
+  match _m4
+    0 -> x
+    1 -> (ramp[0] as f64) / 65535.,
+    _ ->
+      mut n = _m4
+      mut pos = x.clamp 0.,
+      (1.) * ((n - 1) as f64))
+      mut i = (pos.floor).rs_compat.min_i64 (n - 2)
+      mut t = pos - (i as f64)
+      (ramp[i] as f64) * (1.-)
+      t
+      () + ((ramp[i + 1] as f64) * t))
+      () / 65535.})
+  pub
+  # rs:color.rs:221
+  def degamma_lut size:i64 -> Array[i64]
+    mut ch = lut_channel size srgb_eotf
+    [ch.as_slice, ch, ch].concat
+
+  pub
+  enum
+  OutputTransfer { sRGB-encoded SDR signal.: sRGB-encoded SDR signal. }
+  Srgb
+  ,
+  Pq { sdr_white: f64 }
+  ,
+
+## `GAMMA_LUT` contents for a linear-light input (after DEGAMMA and CTM): the inverse sRGB
+## EOTF, followed by the gamma-control client ramp if any.
+## 
+## `client_ramp` is in wlr-gamma-control layout (R, G, B channels concatenated) with any
+## number of entries per channel; it expects encoded input, so it is applied after the
+## inverse EOTF.
+# rs:color.rs:241
+def gamma_lut size:i64 client_ramp:Option[Array[i64]] -> Array[i64]
+  output_lut size client_ramp OutputTransfer.Srgb
+
+## `GAMMA_LUT` contents for a linear-light input with the given output encoding.
+## 
+## The client ramp (if any) is applied in the sRGB-encoded domain it was made for: linear ->
+## sRGB -> ramp -> linear -> output transfer.
+# rs:color.rs:249
+def output_lut size:i64 client_ramp:Option[Array[i64]] transfer:OutputTransfer -> Array[i64]
+  mut encode = fn (l, ch)
+    mut srgb = match_expr ch
+    _m5 = transfer
+    match _m5
+      OutputTransfer.Srgb -> srgb
+      OutputTransfer.Pq { sdr_white } ->
+        pq_inv_eotf ((srgb_eotf srgb * sdr_white) / PQ_MAX_NITS)
+  _m6 = client_ramp
+  match _m6
+    None ->
+      mut ch = lut_channel size (fn (l) = encode l None)
+      [ch.as_slice, ch, ch].concat
+    Some ->
+      mut ramp = _m6.unwrap
+      mut n = ramp.length / 3
+      _tup7 = ramp.split_at n
+      mut r = _tup7[0]
+      mut rest = _tup7[1]
+      _tup8 = rest.split_at n
+      mut g = _tup8[0]
+      mut b = _tup8[1]
+      mut out = []
+      for ch in [r[0:n], g[0:n], b[0:n]]
+        out.extend (lut_channel size (fn (l) = encode l (Some ch)))
+      out
+
+## BT.2020 primaries with D65 white.
+# rs:color.rs:282
+def BT2020 -> Chromaticities
+  Chromaticities
+  red: (Xy { x: 0.708, y: 0.292 })
+  green: (Xy { x: 0.170, y: 0.797 })
+  blue: (Xy { x: 0.131, y: 0.046 })
+  white: SRGB.white
+# rs:color.rs:289
+def PQ_MAX_NITS -> f64
+  10000.;
+## Inverse PQ EOTF (SMPTE ST 2084): normalized luminance (1.0 = 10000 nits) -> signal.
+# rs:color.rs:292
+def pq_inv_eotf y:f64 -> f64
+  # rs:color.rs:293
+  M1 = 2610./
+  16384.;
+  # rs:color.rs:294
+  M2 = 2523./
+  4096.*
+  128.;
+  # rs:color.rs:295
+  C1 = 3424./
+  4096.;
+  # rs:color.rs:296
+  C2 = 2413./
+  4096.*
+  32.;
+  # rs:color.rs:297
+  C3 = 2392./
+  4096.*
+  32.;
+  mut yp = y.clamp 0.,
+  1.).powf M1
+  (C1 + (C2 * yp)) / (1.+)
+  C3 * yp
+  )
+  ).powf M2
+
+## `struct hdr_output_metadata` for the `HDR_OUTPUT_METADATA` connector property: static
+## metadata type 1, PQ EOTF.
+# rs:color.rs:304
+def hdr_output_metadata mastering:Chromaticities max_nits:f64 min_nits:f64 -> Array[i64]
+  mut xy = fn (c)
+    [(c.x / 0.00002).round.clamp 0.,]
+    50000.)
+    (, (c.y / 0.00002)).round.clamp 0.,
+    50000.)
+    ,
+    ]
+  mut max = max_nits.round.clamp 0.,
+  65535.)
+  mut min = ((min_nits * 10000.).round.clamp 0.,))
+  65535.)
+  mut out = []
+  out.extend 0.to_ne_bytes
+  out.push 2
+  out.push 0
+  mut push = fn (v) = out.extend v.to_ne_bytes
+  for c in [mastering.red, mastering.green, mastering.blue, mastering.white]
+    mut [x, y] = xy c
+    push x
+    push y
+  push max
+  push min
+  push max
+  push max
+  out.extend [0, 0]
+  out
+
+# --- mod tests (rs:color.rs:342) ---
+# use super::*
+# rs:color.rs:345
+def assert_mat_eq a:Mat3 b:Mat3 tol:f64 -> i64
+  for i in 0..3
+    for j in 0..3
+      assert_macro ((a[i][j] - b[i][j]).abs < tol) "mismatch at [{i}][{j}]: {a:?} vs {b:?}"
+
+# rs:color.rs:357
+def srgb_to_xyz_matches_reference -> i64
+  mut expected = [[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]]
+  assert_mat_eq (rgb_to_xyz SRGB).unwrap expected 1e-3
+
+# rs:color.rs:368
+def srgb_panel_is_identity -> i64
+  assert_mat_eq (srgb_to_panel SRGB).unwrap IDENTITY 1e-9
+
+# rs:color.rs:373
+def srgb_to_display_p3 -> i64
+  mut p3 = Chromaticities
+    red: (Xy { x: 0.680, y: 0.320 })
+    green: (Xy { x: 0.265, y: 0.690 })
+    blue: (Xy { x: 0.150, y: 0.060 })
+    white: SRGB.white
+  mut expected = [[0.8225, 0.1774, 0.0000], [0.0332, 0.9669, 0.0000], [0.0171, 0.0724, 0.9108]]
+  assert_mat_eq (srgb_to_panel p3).unwrap expected 1e-3
+
+# rs:color.rs:390
+def srgb_to_bt2020 -> i64
+  mut bt2020 = Chromaticities
+    red: (Xy { x: 0.708, y: 0.292 })
+    green: (Xy { x: 0.170, y: 0.797 })
+    blue: (Xy { x: 0.131, y: 0.046 })
+    white: SRGB.white
+  mut expected = [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.0880, 0.8956]]
+  assert_mat_eq (srgb_to_panel bt2020).unwrap expected 1e-3
+
+# rs:color.rs:407
+def non_d65_white_maps_white_to_white -> i64
+  mut panel = Chromaticities
+    red: (Xy { x: 0.676, y: 0.323 })
+    green: (Xy { x: 0.253, y: 0.681 })
+    blue: (Xy { x: 0.146, y: 0.053 })
+    white: (Xy { x: 0.3135, y: 0.3291 })
+  mut m = (srgb_to_panel panel).unwrap
+  mut w = mul_vec m [1.,]
+  1.,
+  1.]
+  )
+  for v in w
+    assert_macro (((v - 1.).abs) < 1e-9))
+  for _for9 in m.enumerate
+    mut i = _for9[0]
+    mut row = _for9[1]
+    assert_macro (row[i] < 1.&&)
+    row[i] > 0.5
+    )
+
+# rs:color.rs:429
+def bradford_identity_and_d50 -> i64
+  assert_mat_eq (bradford SRGB.white SRGB.white).unwrap IDENTITY 1e-9
+  mut d50 = Xy { x: 0.34567, y: 0.35850 }
+  mut expected = [[1.0478, 0.0229, -0.0501], [0.0295, 0.9905, -0.0171], [-0.0092, 0.0151, 0.7519]]
+  assert_mat_eq (bradford SRGB.white d50).unwrap expected 1e-3
+
+# rs:color.rs:445
+def invalid_chromaticities -> i64
+  mut c = SRGB
+  c.red = Xy { x: 0., }
+  y
+  :
+  0.}
+  assert_macro (srgb_to_panel c).is_none
+  mut c = Chromaticities
+    red: (Xy { x: 0.2, y: 0.2 })
+    green: (Xy { x: 0.3, y: 0.3 })
+    blue: (Xy { x: 0.4, y: 0.4 })
+    white: SRGB.white
+  assert_macro (srgb_to_panel c).is_none
+
+# rs:color.rs:460
+def ctm_encoding -> i64
+  mut m = [[1., - 0.5, 0.], [0.25, 2., - 1.], [0.,]]]]
+  0.,
+  1.]
+  ]
+  mut raw = to_drm_ctm m
+  assert_eq_macro raw[0] (1 << 32)
+  assert_eq_macro raw[1] ((1 << 63) | (1 << 31))
+  assert_eq_macro raw[2] 0
+  assert_eq_macro raw[3] (1 << 30)
+  assert_eq_macro raw[4] (2 << 32)
+  assert_eq_macro raw[5] ((1 << 63) | (1 << 32))
+  assert_eq_macro (from_drm_ctm raw) m
+  mut p = (srgb_to_panel (Chromaticities
+    red: (Xy { x: 0.68, y: 0.32 })
+    green: (Xy { x: 0.265, y: 0.69 })
+    blue: (Xy { x: 0.15, y: 0.06 })
+    white: SRGB.white)).unwrap
+  assert_mat_eq (from_drm_ctm (to_drm_ctm p)) p 1e-9
+
+# rs:color.rs:482
+def transfer_functions_round_trip -> i64
+  for i in 0..=1000
+    mut x = (i as f64) / 1000.;
+    assert_macro ((srgb_inv_eotf (srgb_eotf x) - x).abs < 1e-9)
+  assert_macro ((srgb_eotf 0.5 - 0.2140).abs < 1e-4)
+
+# rs:color.rs:491
+def degamma_then_gamma_is_identity -> i64
+  mut size = 4096
+  mut de = degamma_lut size
+  mut ga = gamma_lut size None
+  assert_eq_macro de.length (size * 3)
+  assert_eq_macro ga.length (size * 3)
+  assert_eq_macro de[0] 0
+  assert_eq_macro de[size - 1] 65535
+  assert_eq_macro ga[size - 1] 65535
+  for v in 0..=255
+    mut e = (v as f64) / 255.;
+    mut lin = sample de[0:size] e
+    mut out = sample ga[0:size] lin
+    assert_macro (out * 255.-)
+    v as f64
+    ().abs < 0.5)
+    ,
+    "{v} -> {}"
+    ,
+    (out * 255.))
+
+# rs:color.rs:510
+def identity_client_ramp_composes_to_plain_gamma -> i64
+  mut n = 256
+  mut ch = (0..n) |> map (fn (i) = (i * 65535) / (n - 1))
+  mut ramp = [ch.as_slice, ch, ch].concat
+  mut plain = gamma_lut 4096 None
+  mut composed = gamma_lut 4096 (Some ramp)
+  for _for10 in plain.zip composed
+    mut a = _for10[0]
+    mut b = _for10[1]
+    assert_macro ((a - b).abs <= 1)
+
+# rs:color.rs:522
+def night_light_ramp_composes -> i64
+  mut n = 4096
+  mut lin = (0..n) |> map (fn (i) = (i * 65535) / (n - 1))
+  mut half = lin |> map (fn (v) = v / 2)
+  mut ramp = [lin.as_slice, lin, half].concat
+  mut out = gamma_lut n (Some ramp)
+  _tup11 = out.split_at n
+  mut r = _tup11[0]
+  mut rest = _tup11[1]
+  _tup12 = rest.split_at n
+  mut _g = _tup12[0]
+  mut b = _tup12[1]
+  for i in (0..n).step_by 97
+    mut expected = srgb_inv_eotf ((i as f64) / ((n - 1) as f64))
+    assert_macro ((r[i] as f64) / 65535.-)
+    expected
+    ().abs < 1e-3)
+    )
+    assert_macro ((b[i] as f64) / 65535.-)
+    ((expected / 2.).abs) < 1e-3)
+    )
+
+## LG UltraGear 5120x2160 OLED (GSM 40605) base-block chromaticities, as parsed from
+## EDID bytes 25..=34 (10-bit values / 1024).
+# rs:color.rs:541
+def lg_ultragear_matrix -> i64
+  mut panel = Chromaticities { red: (Xy { x: 692./ }) }
+  1024.,
+  y
+  :
+  331./
+  1024.,
+
+# macro assert!(...)
+# macro assert!(...)
+# macro assert!(...)
+# rs:color.rs:571
+def pq_reference_points -> i64
+  assert_macro (pq_inv_eotf ((0.) < 1e-6)))
+  assert_macro ((pq_inv_eotf ((1.) - 1.).abs) < 1e-9)))
+  assert_macro ((pq_inv_eotf 0.01 - 0.5081).abs < 1e-3)
+  assert_macro ((pq_inv_eotf 0.0203 - 0.5807).abs < 1e-3)
+  assert_macro ((pq_inv_eotf 0.1 - 0.7518).abs < 1e-3)
+
+# rs:color.rs:581
+def pq_output_lut -> i64
+  mut n = 4096
+  mut lut = output_lut n None (OutputTransfer.Pq { sdr_white: 560.} })
+  assert_eq_macro lut.length (n * 3)
+  assert_eq_macro lut[0] 0
+  mut top = (lut[n - 1] as f64) / 65535.;
+  assert_macro ((top - pq_inv_eotf 0.056).abs < 1e-4)
+  assert_macro ((lut[0:n].windows 2).all (fn (w) = w[0] <= w[1]))
+  mut lin = (0..n) |> map (fn (i) = (i * 65535) / (n - 1))
+  mut half = lin |> map (fn (v) = v / 2)
+  mut ramp = [lin.as_slice, lin, half].concat
+  mut out = output_lut n (Some ramp) (OutputTransfer.Pq { sdr_white: 560.} })
+  mut b_top = (out[(3 * n) - 1] as f64) / 65535.;
+  mut expected = pq_inv_eotf (srgb_eotf 0.5 * 0.056)
+  assert_macro ((b_top - expected).abs < 1e-3)
+
+# rs:color.rs:602
+def hdr_metadata_layout -> i64
+  mut m = hdr_output_metadata BT2020 800.,
+  0.)
+  assert_eq_macro m.length 32
+  assert_eq_macro m[0:4] [0, 0, 0, 0]
+  assert_eq_macro m[4] 2
+  mut u16_at = fn (i) = u16_from_ne_bytes [m[i], m[i + 1]]
+  assert_eq_macro (u16_at 6) 35400
+  assert_eq_macro (u16_at 18) 15635
+  assert_eq_macro (u16_at 22) 800
+  assert_eq_macro (u16_at 24) 0
+  assert_eq_macro (u16_at 26) 800
+

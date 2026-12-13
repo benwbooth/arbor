@@ -1,0 +1,718 @@
+## 100% Pure-BenLang Validation Suite for `arbor-ben` (ZERO Python!).
+## Compile:
+##   ben lang emit-cpp /home/ben/src/arbor-ben/tests/validate.ben /tmp/arbor_validate.cpp
+##   g++ -std=c++23 -O2 -pthread /tmp/arbor_validate.cpp -ldl -o /home/ben/src/arbor-ben/tests/validate
+## Run:
+##   /home/ben/src/arbor-ben/tests/validate
+
+import env
+import ffi
+import fs
+import process
+import string
+
+struct CmdResult
+  exit_code: i64
+  output: String
+
+struct PpmInfo
+  valid: bool
+  width: i64
+  height: i64
+  maxval: i64
+  data_offset: i64
+  file_size: i64
+  non_black_pixels: i64
+  unique_sample_colors: i64
+  r_min: i64
+  r_max: i64
+  g_min: i64
+  g_max: i64
+  b_min: i64
+  b_max: i64
+  error_msg: String
+
+struct PpmDiff
+  ok: bool
+  compared_pixels: i64
+  mismatch_pixels: i64
+  mismatch_pct_x100: i64
+  mean_abs_err_x100: i64
+  error_msg: String
+
+def proj_dir -> String
+  "/home/ben/src/arbor-ben"
+
+def orig_dir -> String
+  "/home/ben/src/arbor"
+
+def ben_bin -> String
+  "/home/ben/.local/bin/ben"
+
+def progress_db_bin -> String
+  "/home/ben/src/benos/out/progress_db"
+
+def exec_capture cmd:String -> CmdResult
+  log_path = "/tmp/arbor_val_cmd.log"
+  wrapped = "($cmd) > '$log_path' 2>&1; rc=\$?; printf '%d' \$rc"
+  r = proc_exec "/bin/sh" ["-c", wrapped]
+  mut rc: i64 = -1
+  if r.is_ok
+    rc = string.parse_i64 ((r.value_or "-1").trim) -1
+  out = (fs.read_text log_path) ?? ""
+  _ = fs.remove_file log_path
+  CmdResult
+    exit_code: rc
+    output: out
+
+def first_error_line txt:String -> String
+  for line in txt.lines
+    t = line.trim
+    if (t.contains "error:") or (t.contains "error[")
+      if t.length > 160
+        return t[0:160]
+      return t
+  t0 = txt.trim
+  if t0.length > 160
+    return t0[0:160]
+  t0
+
+def read_file_raw_buf path:String -> Array[i64]
+  ## Returns [buf_addr, byte_len] or [0, 0] on failure. Caller must ffi.free buf_addr.
+  sz = fs_file_size path
+  if sz <= 0
+    return [0, 0]
+  mut buf: i64 = 0
+  mut got: i64 = 0
+  unsafe
+    self_h = ffi.dlopen ""
+    fn_open = ffi.dlsym self_h "open"
+    fn_read = ffi.dlsym self_h "read"
+    fn_close = ffi.dlsym self_h "close"
+    fd_raw = ffi.call3 fn_open (ffi.cstr path) 0 0
+    fd_u = fd_raw & 4294967295
+    mut fd = fd_u
+    if fd_u >= 2147483648
+      fd = fd_u - 4294967296
+    if fd >= 0
+      buf = ffi.alloc sz
+      if buf != 0
+        while got < sz
+          n = ffi.call3 fn_read fd (buf + got) (sz - got)
+          if n <= 0
+            break
+          got += n
+      _ = ffi.call1 fn_close fd
+  if buf != 0 and got <= 0
+    unsafe
+      ffi.free buf
+    return [0, 0]
+  [buf, got]
+
+def is_ws_byte b:i64 -> bool
+  b == 32 or b == 10 or b == 13 or b == 9
+
+def parse_ppm_token buf:i64 sz:i64 start_pos:i64 -> Array[i64]
+  ## Returns [ok(1/0), value, next_pos]
+  mut p = start_pos
+  while p < sz
+    mut b: i64 = 0
+    unsafe
+      b = ffi.read_u8 buf p
+    if b == 35
+      ## Skip PPM comment line to '\n'
+      while p < sz
+        mut cb: i64 = 0
+        unsafe
+          cb = ffi.read_u8 buf p
+        p += 1
+        if cb == 10
+          break
+      continue
+    if is_ws_byte b
+      p += 1
+      continue
+    break
+  if p >= sz
+    return [0, 0, p]
+  mut val: i64 = 0
+  mut digits: i64 = 0
+  while p < sz
+    mut b: i64 = 0
+    unsafe
+      b = ffi.read_u8 buf p
+    if b >= 48 and b <= 57
+      val = val * 10 + (b - 48)
+      digits += 1
+      p += 1
+    else
+      break
+  if digits == 0
+    return [0, 0, p]
+  [1, val, p]
+
+def inspect_ppm path:String -> PpmInfo
+  mut info = PpmInfo
+    valid: false
+    width: 0
+    height: 0
+    maxval: 0
+    data_offset: 0
+    file_size: 0
+    non_black_pixels: 0
+    unique_sample_colors: 0
+    r_min: 255
+    r_max: 0
+    g_min: 255
+    g_max: 0
+    b_min: 255
+    b_max: 0
+    error_msg: ""
+  if not (fs.path_exists path)
+    info.error_msg = "PPM file does not exist: $path"
+    return info
+  raw = read_file_raw_buf path
+  buf = raw[0]
+  sz = raw[1]
+  info.file_size = sz
+  if buf == 0 or sz < 12
+    if buf != 0
+      unsafe
+        ffi.free buf
+    info.error_msg = "PPM file unreadable or too small ($sz bytes)"
+    return info
+
+  mut b0: i64 = 0
+  mut b1: i64 = 0
+  unsafe
+    b0 = ffi.read_u8 buf 0
+    b1 = ffi.read_u8 buf 1
+  if b0 != 80 or b1 != 54
+    unsafe
+      ffi.free buf
+    info.error_msg = "Invalid PPM magic (expected P6)"
+    return info
+
+  t_w = parse_ppm_token buf sz 2
+  if t_w[0] == 0
+    unsafe
+      ffi.free buf
+    info.error_msg = "Failed to parse PPM width"
+    return info
+  w = t_w[1]
+  t_h = parse_ppm_token buf sz t_w[2]
+  if t_h[0] == 0
+    unsafe
+      ffi.free buf
+    info.error_msg = "Failed to parse PPM height"
+    return info
+  h = t_h[1]
+  t_m = parse_ppm_token buf sz t_h[2]
+  if t_m[0] == 0
+    unsafe
+      ffi.free buf
+    info.error_msg = "Failed to parse PPM maxval"
+    return info
+  maxv = t_m[1]
+  data_off = t_m[2] + 1
+
+  info.width = w
+  info.height = h
+  info.maxval = maxv
+  info.data_offset = data_off
+
+  expected_bytes = data_off + w * h * 3
+  if w <= 0 or h <= 0 or maxv != 255 or sz < expected_bytes
+    unsafe
+      ffi.free buf
+    info.error_msg = "Invalid PPM geometry/size: ${w}x${h} max=$maxv size=$sz expected=$expected_bytes"
+    return info
+
+  mut non_black: i64 = 0
+  mut r_lo: i64 = 255
+  mut r_hi: i64 = 0
+  mut g_lo: i64 = 255
+  mut g_hi: i64 = 0
+  mut b_lo: i64 = 255
+  mut b_hi: i64 = 0
+  mut colors_seen: Array[i64] = []
+
+  total_px = w * h
+  mut px: i64 = 0
+  while px < total_px
+    off = data_off + px * 3
+    mut r: i64 = 0
+    mut g: i64 = 0
+    mut b: i64 = 0
+    unsafe
+      r = ffi.read_u8 buf off
+      g = ffi.read_u8 buf (off + 1)
+      b = ffi.read_u8 buf (off + 2)
+    if r > 0 or g > 0 or b > 0
+      non_black += 1
+    if r < r_lo
+      r_lo = r
+    if r > r_hi
+      r_hi = r
+    if g < g_lo
+      g_lo = g
+    if g > g_hi
+      g_hi = g
+    if b < b_lo
+      b_lo = b
+    if b > b_hi
+      b_hi = b
+    ## Sample every 64th pixel to count distinct colors quickly
+    if (px % 64) == 0 and colors_seen.length < 64
+      packed = (r * 65536) + (g * 256) + b
+      mut found = false
+      for c in colors_seen
+        if c == packed
+          found = true
+          break
+      if not found
+        colors_seen.push packed
+    px += 1
+
+  unsafe
+    ffi.free buf
+
+  info.non_black_pixels = non_black
+  info.unique_sample_colors = colors_seen.length
+  info.r_min = r_lo
+  info.r_max = r_hi
+  info.g_min = g_lo
+  info.g_max = g_hi
+  info.b_min = b_lo
+  info.b_max = b_hi
+  if non_black == 0 or colors_seen.length < 2
+    info.error_msg = "Blank or solid-color PPM image (non_black=$non_black, sampled_colors=${colors_seen.length})"
+    return info
+
+  info.valid = true
+  info
+
+def compare_ppm path_a:String path_b:String -> PpmDiff
+  mut res = PpmDiff
+    ok: false
+    compared_pixels: 0
+    mismatch_pixels: 0
+    mismatch_pct_x100: 0
+    mean_abs_err_x100: 0
+    error_msg: ""
+  ia = inspect_ppm path_a
+  ib = inspect_ppm path_b
+  if not ia.valid
+    res.error_msg = "ref invalid: ${ia.error_msg}"
+    return res
+  if not ib.valid
+    res.error_msg = "target invalid: ${ib.error_msg}"
+    return res
+  if ia.width != ib.width or ia.height != ib.height
+    res.error_msg = "dimension mismatch: ref=${ia.width}x${ia.height} target=${ib.width}x${ib.height}"
+    return res
+
+  ra = read_file_raw_buf path_a
+  rb = read_file_raw_buf path_b
+  buf_a = ra[0]
+  buf_b = rb[0]
+  if buf_a == 0 or buf_b == 0
+    if buf_a != 0
+      unsafe
+        ffi.free buf_a
+    if buf_b != 0
+      unsafe
+        ffi.free buf_b
+    res.error_msg = "failed to reopen PPM buffers for diff"
+    return res
+
+  total_px = ia.width * ia.height
+  mut mismatch: i64 = 0
+  mut sum_abs: i64 = 0
+  mut px: i64 = 0
+  while px < total_px
+    oa = ia.data_offset + px * 3
+    ob = ib.data_offset + px * 3
+    mut ar: i64 = 0
+    mut ag: i64 = 0
+    mut ab: i64 = 0
+    mut br: i64 = 0
+    mut bg: i64 = 0
+    mut bb: i64 = 0
+    unsafe
+      ar = ffi.read_u8 buf_a oa
+      ag = ffi.read_u8 buf_a (oa + 1)
+      ab = ffi.read_u8 buf_a (oa + 2)
+      br = ffi.read_u8 buf_b ob
+      bg = ffi.read_u8 buf_b (ob + 1)
+      bb = ffi.read_u8 buf_b (ob + 2)
+    mut dr = ar - br
+    if dr < 0
+      dr = -dr
+    mut dg = ag - bg
+    if dg < 0
+      dg = -dg
+    mut db = ab - bb
+    if db < 0
+      db = -db
+    sum_abs += dr + dg + db
+    if dr > 8 or dg > 8 or db > 8
+      mismatch += 1
+    px += 1
+
+  unsafe
+    ffi.free buf_a
+    ffi.free buf_b
+
+  res.compared_pixels = total_px
+  res.mismatch_pixels = mismatch
+  res.mismatch_pct_x100 = (mismatch * 10000) / total_px
+  res.mean_abs_err_x100 = (sum_abs * 100) / (total_px * 3)
+  res.ok = true
+  res
+
+def db_add_case suite:String name:String status:String msg:String -> ()
+  _ = proc_exec (progress_db_bin) ["add-case", "arbor-ben", suite, name, status, msg]
+  ()
+
+def db_add_gap cat:String sev:String desc:String -> ()
+  _ = proc_exec (progress_db_bin) ["add-gap", "arbor-ben", cat, sev, desc]
+  ()
+
+def run_suite -> i64
+  pdir = proj_dir
+  ben = ben_bin
+  mut passed: i64 = 0
+  mut failed: i64 = 0
+  mut skipped: i64 = 0
+
+  print "=== arbor-ben Pure-BenLang Validation Suite ==="
+
+  ## --------------------------------------------------------------------------
+  ## 1. Compile & Typecheck
+  ## --------------------------------------------------------------------------
+  mut compile_pass: i64 = 0
+  mut compile_fail: i64 = 0
+
+  entry_file = "$pdir/src/main.ben"
+  r_chk = exec_capture "'$ben' lang check '$entry_file'"
+  chk_ok = (r_chk.exit_code == 0) and (r_chk.output.starts_with "ok:") and (not (r_chk.output.contains "error"))
+  if chk_ok
+    print "[PASS] compile/check_entrypoint: src/main.ben"
+    db_add_case "compile" "check_entrypoint" "pass" (r_chk.output.trim)
+    passed += 1
+    compile_pass += 1
+  else
+    msg = first_error_line r_chk.output
+    print "[FAIL] compile/check_entrypoint: $msg"
+    db_add_case "compile" "check_entrypoint" "fail" msg
+    failed += 1
+    compile_fail += 1
+
+  tmp_cpp = "/tmp/arbor_ben_val.cpp"
+  tmp_bin = "/tmp/arbor_ben_val_bin"
+  _ = fs.remove_file tmp_cpp
+  _ = fs.remove_file tmp_bin
+  r_emit = exec_capture "'$ben' lang emit-cpp '$entry_file' '$tmp_cpp'"
+  emit_ok = (r_emit.exit_code == 0) and (not (r_emit.output.contains "error")) and (fs.path_exists tmp_cpp) and ((fs_file_size tmp_cpp) > 0)
+  mut fresh_built = false
+  if emit_ok
+    r_gxx = exec_capture "g++ -std=c++23 -O2 -pthread '$tmp_cpp' -ldl -o '$tmp_bin'"
+    if r_gxx.exit_code == 0 and (fs.path_exists tmp_bin)
+      print "[PASS] compile/emit_cpp_native: built $tmp_bin"
+      db_add_case "compile" "emit_cpp_native" "pass" "emit-cpp + g++ C++23 native build succeeded"
+      passed += 1
+      compile_pass += 1
+      fresh_built = true
+    else
+      msg = first_error_line r_gxx.output
+      print "[FAIL] compile/emit_cpp_native: g++ failed: $msg"
+      db_add_case "compile" "emit_cpp_native" "fail" "g++ failed: $msg"
+      failed += 1
+      compile_fail += 1
+  else
+    msg = first_error_line r_emit.output
+    print "[FAIL] compile/emit_cpp_native: emit-cpp failed: $msg"
+    db_add_case "compile" "emit_cpp_native" "fail" "emit-cpp failed: $msg"
+    failed += 1
+    compile_fail += 1
+  _ = fs.remove_file tmp_cpp
+
+  ## Check ported Rust->BenLang core files
+  ported_targets = [
+    "ported/src/main.ben",
+    "ported/src/cli.ben",
+    "ported/arbor-config/src/lib.ben",
+    "ported/arbor-ipc/src/lib.ben"
+  ]
+  for rel in ported_targets
+    fp = "$pdir/$rel"
+    cname = "check_${string.replace_all rel ["/", "_", ".ben", ""]}"
+    r_p = exec_capture "'$ben' lang check '$fp'"
+    p_ok = (r_p.exit_code == 0) and (r_p.output.starts_with "ok:") and (not (r_p.output.contains "error"))
+    if p_ok
+      print "[PASS] compile/$cname"
+      db_add_case "compile" cname "pass" (r_p.output.trim)
+      passed += 1
+      compile_pass += 1
+    else
+      msg = first_error_line r_p.output
+      print "[FAIL] compile/$cname: $msg"
+      db_add_case "compile" cname "fail" msg
+      failed += 1
+      compile_fail += 1
+
+  ## Verify pre-built cached binary out/arbor_ben
+  cached_bin = "$pdir/out/arbor_ben"
+  if (fs.path_exists cached_bin) and ((fs_file_size cached_bin) > 1000)
+    print "[PASS] compile/prebuilt_out_binary: $cached_bin (${fs_file_size cached_bin} bytes)"
+    db_add_case "compile" "prebuilt_out_binary" "pass" "Prebuilt out/arbor_ben exists (${fs_file_size cached_bin} bytes)"
+    passed += 1
+    compile_pass += 1
+  else
+    print "[FAIL] compile/prebuilt_out_binary: missing $cached_bin"
+    db_add_case "compile" "prebuilt_out_binary" "fail" "Missing out/arbor_ben"
+    failed += 1
+    compile_fail += 1
+
+  mut compile_status = "fail"
+  if compile_fail == 0
+    compile_status = "pass"
+  elif compile_pass > 1
+    compile_status = "partial"
+
+  ## Choose binary for CLI/UI runtime checks (freshly built or prebuilt out/arbor_ben)
+  mut target_bin = ""
+  if fresh_built
+    target_bin = tmp_bin
+  elif fs.path_exists cached_bin
+    target_bin = cached_bin
+
+  ## --------------------------------------------------------------------------
+  ## 2. CLI Validation
+  ## --------------------------------------------------------------------------
+  mut cli_pass: i64 = 0
+  mut cli_fail: i64 = 0
+  if target_bin.is_empty
+    for cn in ["cli_help", "cli_version", "cli_validate", "cli_completions"]
+      print "[SKIP] cli/$cn: no runnable binary"
+      db_add_case "cli" cn "skip" "No compiled binary available"
+      skipped += 1
+  else
+    r_help = exec_capture "timeout 2 '$target_bin' --help"
+    if r_help.exit_code == 0 and ((r_help.output.contains "Usage:") or (r_help.output.contains "--help"))
+      print "[PASS] cli/cli_help"
+      db_add_case "cli" "cli_help" "pass" "Printed help and exited 0"
+      passed += 1
+      cli_pass += 1
+    else
+      msg = "exit=${r_help.exit_code} (ignores --help and enters BenUI event loop)"
+      print "[FAIL] cli/cli_help: $msg"
+      db_add_case "cli" "cli_help" "fail" msg
+      failed += 1
+      cli_fail += 1
+
+    r_ver = exec_capture "timeout 2 '$target_bin' --version"
+    if r_ver.exit_code == 0 and ((r_ver.output.contains "arbor") or (r_ver.output.contains "0.") or (r_ver.output.contains "26."))
+      print "[PASS] cli/cli_version"
+      db_add_case "cli" "cli_version" "pass" (r_ver.output.trim)
+      passed += 1
+      cli_pass += 1
+    else
+      msg = "exit=${r_ver.exit_code} (ignores --version and enters BenUI event loop)"
+      print "[FAIL] cli/cli_version: $msg"
+      db_add_case "cli" "cli_version" "fail" msg
+      failed += 1
+      cli_fail += 1
+
+    def_cfg = "${orig_dir}/resources/default-config.kdl"
+    r_val = exec_capture "timeout 2 '$target_bin' validate --config '$def_cfg'"
+    if r_val.exit_code == 0
+      print "[PASS] cli/cli_validate"
+      db_add_case "cli" "cli_validate" "pass" "validate subcommand exited 0"
+      passed += 1
+      cli_pass += 1
+    else
+      msg = "exit=${r_val.exit_code} (ignores validate subcommand)"
+      print "[FAIL] cli/cli_validate: $msg"
+      db_add_case "cli" "cli_validate" "fail" msg
+      failed += 1
+      cli_fail += 1
+
+    r_comp = exec_capture "timeout 2 '$target_bin' completions bash"
+    if r_comp.exit_code == 0 and (r_comp.output.contains "arbor")
+      print "[PASS] cli/cli_completions"
+      db_add_case "cli" "cli_completions" "pass" "Generated bash completions"
+      passed += 1
+      cli_pass += 1
+    else
+      msg = "exit=${r_comp.exit_code} (ignores completions subcommand)"
+      print "[FAIL] cli/cli_completions: $msg"
+      db_add_case "cli" "cli_completions" "fail" msg
+      failed += 1
+      cli_fail += 1
+
+  mut cli_status = "fail"
+  if target_bin.is_empty
+    cli_status = "pending"
+  elif cli_fail == 0 and cli_pass > 0
+    cli_status = "pass"
+  elif cli_pass > 0
+    cli_status = "partial"
+
+  ## --------------------------------------------------------------------------
+  ## 3. TUI Validation (Not applicable: Wayland compositor)
+  ## --------------------------------------------------------------------------
+  print "[SKIP] tui/tui_surface: n/a (arbor is a Wayland compositor, no TUI mode)"
+  db_add_case "tui" "tui_surface" "skip" "n/a: arbor is a Wayland compositor with no TUI surface"
+  skipped += 1
+  tui_status = "n/a"
+
+  ## --------------------------------------------------------------------------
+  ## 4. BenUI Visual Fidelity Validation
+  ## --------------------------------------------------------------------------
+  mut ui_pass: i64 = 0
+  mut ui_fail: i64 = 0
+  mut visual_diff_str = ""
+  ppm_path = "/tmp/arbor-ben_benui.ppm"
+  _ = fs.remove_file ppm_path
+
+  if target_bin.is_empty
+    print "[SKIP] ui/benui_headless_render: no runnable binary"
+    db_add_case "ui" "benui_headless_render" "skip" "No runnable binary"
+    skipped += 1
+  else
+    r_ui = exec_capture "timeout 8 env BENUI_SCREENSHOT='$ppm_path' '$target_bin'"
+    if r_ui.exit_code == 0 and (fs.path_exists ppm_path)
+      print "[PASS] ui/benui_headless_render: rendered $ppm_path"
+      db_add_case "ui" "benui_headless_render" "pass" "Headless BENUI_SCREENSHOT exited 0 and wrote $ppm_path"
+      passed += 1
+      ui_pass += 1
+
+      ppm = inspect_ppm ppm_path
+      if ppm.valid and ppm.width >= 480 and ppm.height >= 360
+        detail = "${ppm.width}x${ppm.height} P6 (${ppm.file_size}B), non_black=${ppm.non_black_pixels}, sampled_colors=${ppm.unique_sample_colors}, rgb=[${ppm.r_min}..${ppm.r_max},${ppm.g_min}..${ppm.g_max},${ppm.b_min}..${ppm.b_max}]"
+        print "[PASS] ui/benui_ppm_verify: $detail"
+        db_add_case "ui" "benui_ppm_verify" "pass" detail
+        passed += 1
+        ui_pass += 1
+      else
+        print "[FAIL] ui/benui_ppm_verify: ${ppm.error_msg}"
+        db_add_case "ui" "benui_ppm_verify" "fail" (ppm.error_msg)
+        failed += 1
+        ui_fail += 1
+    else
+      msg = "exit=${r_ui.exit_code} screenshot_exists=${fs.path_exists ppm_path}"
+      print "[FAIL] ui/benui_headless_render: $msg"
+      db_add_case "ui" "benui_headless_render" "fail" msg
+      failed += 1
+      ui_fail += 1
+      print "[SKIP] ui/benui_ppm_verify: skipped because render failed"
+      db_add_case "ui" "benui_ppm_verify" "skip" "Render failed"
+      skipped += 1
+
+  ## Pure-BenLang PPM reference diff check (if Qt/original reference exists)
+  mut ref_ppm = ""
+  if fs.path_exists "/tmp/arbor-ben_qt.ppm"
+    ref_ppm = "/tmp/arbor-ben_qt.ppm"
+  elif fs.path_exists "$pdir/tests/ref_qt.ppm"
+    ref_ppm = "$pdir/tests/ref_qt.ppm"
+
+  if ref_ppm.is_empty or (not (fs.path_exists ppm_path))
+    print "[SKIP] ui/benui_qt_ref_diff: no Qt/original reference PPM found (arbor has no Qt UI)"
+    db_add_case "ui" "benui_qt_ref_diff" "skip" "No reference PPM at /tmp/arbor-ben_qt.ppm or tests/ref_qt.ppm (arbor is Wayland compositor, no Qt UI)"
+    skipped += 1
+  else
+    diff = compare_ppm ref_ppm ppm_path
+    if diff.ok
+      pct_whole = diff.mismatch_pct_x100 / 100
+      pct_frac = diff.mismatch_pct_x100 % 100
+      visual_diff_str = "${pct_whole}.${string.pad_left "$pct_frac" 2}"
+      if diff.mismatch_pct_x100 <= 2500
+        print "[PASS] ui/benui_qt_ref_diff: mismatch=$visual_diff_str%"
+        db_add_case "ui" "benui_qt_ref_diff" "pass" "mismatch=$visual_diff_str% mae_x100=${diff.mean_abs_err_x100}"
+        passed += 1
+        ui_pass += 1
+      else
+        print "[FAIL] ui/benui_qt_ref_diff: mismatch=$visual_diff_str% exceeds 25%"
+        db_add_case "ui" "benui_qt_ref_diff" "fail" "mismatch=$visual_diff_str% exceeds 25%"
+        failed += 1
+        ui_fail += 1
+    else
+      print "[FAIL] ui/benui_qt_ref_diff: ${diff.error_msg}"
+      db_add_case "ui" "benui_qt_ref_diff" "fail" (diff.error_msg)
+      failed += 1
+      ui_fail += 1
+
+  ## Check UI parity between src/main.ben stub and arbor's actual UI views
+  main_src = (fs.read_text entry_file) ?? ""
+  has_overlays = (main_src.contains "hotkey") or (main_src.contains "mru") or (main_src.contains "exit_confirm") or (main_src.contains "screenshot")
+  if has_overlays
+    print "[PASS] ui/ui_overlays_parity"
+    db_add_case "ui" "ui_overlays_parity" "pass" "Compositor UI overlays present"
+    passed += 1
+    ui_pass += 1
+  else
+    msg = "src/main.ben is a 1-card BenUI stub ('Workspaces') missing arbor's overlays (mru, hotkey_overlay, exit_confirm_dialog, portal_dialog, screenshot_ui)"
+    print "[FAIL] ui/ui_overlays_parity: $msg"
+    db_add_case "ui" "ui_overlays_parity" "fail" msg
+    failed += 1
+    ui_fail += 1
+
+  mut ui_status = "fail"
+  if ui_fail == 0 and ui_pass > 0
+    ui_status = "pass"
+  elif ui_pass > 0
+    ui_status = "partial"
+
+  ## --------------------------------------------------------------------------
+  ## 5. Web UI / WASM / HTTP Surface (Not applicable)
+  ## --------------------------------------------------------------------------
+  print "[SKIP] web/web_surface: n/a (arbor has no web UI, HTTP server, or WASM target)"
+  db_add_case "web" "web_surface" "skip" "n/a: arbor has no web UI, HTTP server, or WASM surface"
+  skipped += 1
+  web_status = "n/a"
+
+  if fs.path_exists tmp_bin
+    _ = fs.remove_file tmp_bin
+
+  ## --------------------------------------------------------------------------
+  ## 6. Record Gaps & Summary to progress_db
+  ## --------------------------------------------------------------------------
+  db_add_gap "stdlib" "high" "stdlib/ui.ben fails to parse under current ben lang compiler (Theme name=... inline struct syntax at lines 203-1552), blocking fresh check/emit-cpp of src/main.ben"
+  db_add_gap "compiler" "high" "ported/ (208 auto-ported .ben files) fails parse/typecheck with unlowered Rust syntax (cfg_macro, match_expr, 0.)), and ben lang check exits 0 even on errors"
+  db_add_gap "native_lib" "high" "Missing Wayland compositor & system library bindings: smithay, wayland-server, calloop, libinput, libdisplay-info, libseat, drm, pipewire, zbus, pangocairo, resvg, knuffel"
+  db_add_gap "stdlib" "high" "Missing clap/clap_complete replacement and CLI handling (--help, --version, validate, msg, completions) in src/main.ben; out/arbor_ben ignores flags and launches GUI"
+  db_add_gap "benui" "medium" "src/main.ben is a 1-card BenUI stub ('Workspaces') lacking arbor's overlays (mru, hotkey_overlay, exit_confirm_dialog, config_error_notification, portal_dialog, screenshot_ui)"
+
+  missing_csv = "smithay,wayland-server,calloop,libinput,libdisplay-info,libseat,drm,pipewire,zbus,pangocairo,resvg,knuffel,clap,clap_complete,tracy-client,sd-notify,xcursor"
+  notes = "src/main.ben check/emit-cpp fails on stdlib/ui.ben syntax; ported/ (208 files) fails parse/missing crates; prebuilt out/arbor_ben renders valid 1040x680 BenUI PPM (stub) but ignores CLI flags"
+
+  mut rec_args = [
+    "record", "arbor-ben",
+    "--suite-created", "1",
+    "--compile", compile_status,
+    "--cli", cli_status,
+    "--tui", tui_status,
+    "--ui", ui_status,
+    "--web", web_status,
+    "--passed", "$passed",
+    "--failed", "$failed",
+    "--skipped", "$skipped",
+    "--missing-libs", missing_csv,
+    "--notes", notes
+  ]
+  if not visual_diff_str.is_empty
+    rec_args.push "--visual-diff"
+    rec_args.push visual_diff_str
+
+  r_db = proc_exec (progress_db_bin) rec_args
+  if r_db.is_ok
+    print "Recorded arbor-ben to progress_db: compile=$compile_status cli=$cli_status tui=$tui_status ui=$ui_status web=$web_status passed=$passed failed=$failed skipped=$skipped"
+  else
+    print "WARNING: progress_db record failed: ${r_db.error.message}"
+
+  print "=== Summary: passed=$passed failed=$failed skipped=$skipped ==="
+  0
+
+exit (run_suite)

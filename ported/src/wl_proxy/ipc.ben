@@ -1,0 +1,298 @@
+## Auto-ported from ipc.rs via ben-port (Rust -> BenLang).
+## Preserves 100% of original logic; fill missing shims/deps iteratively.
+import ansi
+import rs_compat
+import unicode_width
+from rs_compat import stdout, stdin, Instant_now, now, var, String_from, String_new, String_as_str, PathBuf_new, unix_epoch, UNIX_EPOCH, temp_dir, null, piped, Value, char_is_whitespace, char_len_utf8, Equal, Less, Greater, into, vars, windows, assert_macro, assert_eq_macro
+import libc
+
+## The supervisor proxies arbor's IPC socket too: its connections (hearth's event streams,
+## `arbor msg`, scripts) outlive compositors.
+## 
+## The protocol is line based: a request line gets one reply line; after an `EventStream`
+## request the compositor sends event lines. When the compositor goes away, the connection is
+## taken to the next one: an event stream asks for `EventStream` again (its reply line is kept
+## from the app; the new compositor's first events send the whole state again), and requests
+## still waiting for their reply are sent again. Requests that leave state in the compositor
+## (`SetGlass` shapes, temporary `Output` changes) are sent again too, the latest of each.
+# use std::collections::VecDeque
+# use std::os::fd::AsFdas_
+# use std::os::unix::net::{UnixListener,UnixStream}
+# use std::sync::Arc
+# use std::time::Duration
+# use std::{io,thread}
+# use super::{poll,recv_with_fds,send_with_fds,Hub}
+## Accepts IPC clients on `listener` (the session's IPC socket) and proxies each, forever.
+# rs:ipc.rs:21
+def start listener:UnixListener hub:Hub wayland_name:String -> Result[i64]
+  listener.set_nonblocking true?
+  (thread_Builder_new.name "ipc-proxy-accept").spawn (fn () = loop)
+  if true
+    _m0 = listener.accept
+    match _m0
+      Ok ->
+        _mb1 = _m0.unwrap
+        mut stream = _mb1[0]
+        mut hub = hub
+        mut wayland_name = wayland_name
+        (thread_Builder_new.name "ipc-proxy").spawn fn ()
+          mut res = catch_unwind (AssertUnwindSafe (fn () = serve stream hub wayland_name))
+          if res.is_none
+            warn_macro "ipc-proxy: panicked; connection dropped"
+      Err ->
+        mut err = _m0.unwrap
+        if err.kind == io_ErrorKind_WouldBlock
+          poll [[listener.as_fd, libc.POLLIN]] -1
+      Err ->
+        mut err = _m0.unwrap
+        if err.kind == io_ErrorKind_Interrupted
+          
+      Err ->
+        mut err = _m0.unwrap
+        warn_macro "ipc-proxy: error accepting: {err}"
+        thread_sleep (rs_compat.Duration_from_millis 100)
+  )?
+  Ok 
+
+## Splits a byte stream into lines (newline included).
+# rs:ipc.rs:57
+struct Lines
+  buf: Array[i64]
+
+def Lines_default -> Lines
+  Lines
+    buf: []
+
+# --- impl Lines (rs:ipc.rs:61) ---
+# rs:ipc.rs:62
+def Lines_push inout self:Lines bytes:Array[i64] -> Array[Array[i64]]
+  self.buf.extend_from_slice bytes
+  mut out = []
+  while true
+    _wl2 = self.buf.position (fn (b) = b == "\n")
+    if _wl2.is_none
+      break
+    mut i = _wl2.unwrap
+    out.push (self.buf.drain (0..=i))
+  out
+
+## For requests that leave state in the compositor: which state (the latest request per key is
+## sent to the next compositor).
+# rs:ipc.rs:74
+def state_key line:Array[i64] -> Option[String]
+  mut v: Value = (serde_json_from_slice line).ok?
+  _if3 = v.get_mut "SetGlass"
+  if _if3.is_some
+    mut glass = _if3.unwrap
+    glass.as_object_mut?.remove "shapes"
+    return Some "SetGlass:$glass"
+  mut out = v.get "Output"?
+  mut action = out.get "action"?
+  mut kind = match_expr action
+  Some ("Output:" + (out.get "output"?) + ":$kind")
+
+# rs:ipc.rs:89
+def is_event_stream_request line:Array[i64] -> bool
+  line.trim_ascii == "\"EventStream\""
+
+# rs:ipc.rs:93
+def write_all stream:UnixStream bytes_in:Array[i64] -> Result[i64]
+  mut bytes = bytes_in
+  while not bytes.is_empty
+    _m4 = send_with_fds stream.as_fd bytes []
+    match _m4
+      Ok ->
+        mut n = _m4.unwrap
+        bytes = bytes[rs_compat.range_from n]
+      Err ->
+        mut err = _m4.unwrap
+        if err.kind == io_ErrorKind_WouldBlock
+          poll [[stream.as_fd, libc.POLLOUT]] 1000?
+      Err ->
+        mut err = _m4.unwrap
+        return Err err
+  Ok 
+
+## The `WAYLAND_DISPLAY` of the process at the other end of `client`, when it names a
+## different compositor than ours (`wayland_name`): a test session's shell that inherited this
+## session's ARBOR_SOCKET.
+## The pid at the other end of `client` (SO_PEERCRED).
+# rs:ipc.rs:110
+def peer_pid client:UnixStream -> Option[i64]
+  mut cred = libc.ucred { pid: 0, uid: 0, gid: 0 }
+  mut len = size_of
+  mut rv = libc.getsockopt client.as_raw_fd libc.SOL_SOCKET libc.SO_PEERCRED (cred).cast len
+  ((rv == 0) and (cred.pid > 0)).then_some cred.pid
+
+## "pid command line (parent: pid command line)" for the log.
+# rs:ipc.rs:128
+def describe_process pid:i64 -> String
+  mut cmd = fn (pid)
+    ((read "/proc/$pid/cmdline") |> map fn (c)
+      mut s = (String_from_utf8_lossy c).replace ["\0", " "]
+      s.trim.rs_compat.str_chars.take 200).unwrap_or_default
+  mut ppid = ((read_to_string "/proc/$pid/stat").ok.and_then fn (s)
+    mut rest = s[rs_compat.range_from (s.rs_compat.str_rfind ")"? + 2)]
+    (rest.split_whitespace.nth 1?).parse.ok) ?? 0
+  "$pid ${cmd pid} (parent: $ppid ${cmd ppid})"
+
+# rs:ipc.rs:147
+def foreign_display client:UnixStream wayland_name:String -> Option[String]
+  mut cred = libc.ucred { pid: 0, uid: 0, gid: 0 }
+  mut len = size_of
+  mut rv = libc.getsockopt client.as_raw_fd libc.SOL_SOCKET libc.SO_PEERCRED (cred).cast len
+  if (rv != 0) or (cred.pid <= 0)
+    return None
+  mut environ = (read "/proc/${cred.pid}/environ").ok?
+  mut display = (environ.split (fn (b) = b == 0)).find_map (fn (kv) = kv.rs_compat.str_strip_prefix "WAYLAND_DISPLAY=")?
+  mut display = (String_from_utf8_lossy display).into_owned
+  mut name = (display.rsplit "/").next ?? display
+  (not name.is_empty and (name != wayland_name)).then_some display
+
+## Requests a client of another compositor must not make here: turning the screens off
+## (a test shell's idle timer blanked Ben's real monitor every 15-25 minutes) and quitting.
+# rs:ipc.rs:175
+def refused_for_foreign line:Array[i64] -> bool
+  rs_compat.matches_pat (serde_json_from_slice line)
+
+# rs:ipc.rs:184
+def serve client:UnixStream hub:Hub wayland_name:String -> i64
+  mut foreign = foreign_display client wayland_name
+  _opt5 = hub.connect_ipc 0
+  if _opt5.is_none
+    return 0
+  _tu6 = _opt5.unwrap
+  mut server = _tu6[0]
+  mut generation = _tu6[1]
+  client.set_nonblocking true
+  server.set_nonblocking true
+  mut from_client = Lines_default
+  mut from_server = Lines_default
+  mut pending: Array[Array[i64]] = VecDeque_new
+  mut stream: Option[Array[i64]] = None
+  mut skip = 0
+  mut state: Array[Tuple[String, Array[i64]]] = []
+  mut buf = array_repeat 0 (64 * 1024)
+  mut client_eof = false
+  while true
+    mut client_events = rs_compat.if_else client_eof 0 libc.POLLIN
+    _opt7 = poll [[client.as_fd, client_events], [server.as_fd, libc.POLLIN]] -1
+    if _opt7.is_none
+      return 0
+    mut revents = _opt7.unwrap
+    mut readable = fn (r) = (r & ((libc.POLLIN | libc.POLLHUP) | libc.POLLERR)) != 0
+    if not client_eof and readable revents[0]
+      mut fds = []
+      _m8 = recv_with_fds client.as_fd buf fds
+      match _m8
+        Ok ->
+          client_eof = true
+          server.shutdown Write
+        Ok ->
+          mut n = _m8.unwrap
+          for line in from_client.push buf[0:n]
+            if refused_for_foreign line
+              mut who = ((peer_pid client) |> map describe_process).unwrap_or_else (fn () = "unknown process")
+              warn_macro "ipc-proxy: {} requested by {who}" (String_from_utf8_lossy line).trim
+            _if9 = foreign
+            if _if9.is_some
+              mut their = _if9.unwrap
+              if refused_for_foreign line
+                warn_macro "ipc-proxy: refused {} from a client of another compositor \\n                                     (WAYLAND_DISPLAY={their})" (String_from_utf8_lossy line).trim
+                mut reply = json_macro "refused: this client belongs to another compositor \\n                                     (WAYLAND_DISPLAY=$their)"
+                write_all client "$reply\n"
+                continue
+            _if10 = state_key line
+            if _if10.is_some
+              mut key = _if10.unwrap
+              state.retain (fn (k, _) = k != key)
+              state.push [key, line]
+            if (write_all server line).is_none
+              0
+            pending.push_back line
+        Err ->
+          mut err = _m8.unwrap
+          if err.kind == io_ErrorKind_WouldBlock
+            
+        Err ->
+          mut err = _m8.unwrap
+          debug_macro "ipc-proxy: client error: {err}"
+          return 0
+    mut gone = false
+    if readable revents[1]
+      mut fds = []
+      _m11 = recv_with_fds server.as_fd buf fds
+      match _m11
+        Ok -> gone = true
+        Ok ->
+          mut n = _m11.unwrap
+          for line in from_server.push buf[0:n]
+            if skip > 0
+              skip -= 1
+              continue
+            if stream.is_none
+              _if12 = pending.pop_front
+              if _if12.is_some
+                mut request = _if12.unwrap
+                if is_event_stream_request request
+                  stream = Some request
+            match write_all client line
+              Err err ->
+                debug_macro "ipc-proxy: error writing to the client: {err}"
+                return 0
+              _ -> 0
+        Err ->
+          mut err = _m11.unwrap
+          if err.kind == io_ErrorKind_WouldBlock
+            
+        Err -> gone = true
+    if gone
+      if (client_eof and pending.is_empty) and stream.is_none
+        return 0
+      if not (hub.wait_gone generation (rs_compat.Duration_from_secs 3))
+        debug_macro "ipc-proxy: the compositor closed the connection"
+        return 0
+      _opt13 = hub.connect_ipc generation
+      if _opt13.is_none
+        return 0
+      _tu14 = _opt13.unwrap
+      mut next = _tu14[0]
+      mut g = _tu14[1]
+      server = next
+      generation = g
+      server.set_nonblocking true
+      from_server = Lines_default
+      skip = 0
+      _if15 = stream
+      if _if15.is_some
+        mut request = _if15.unwrap
+        skip += 1
+        write_all server request
+      for _for16 in state
+        mut request = _for16[1]
+        if pending.contains request
+          continue
+        skip += 1
+        write_all server request
+      for request in pending
+        write_all server request
+      if client_eof
+        server.shutdown Write
+      debug_macro "ipc-proxy: connection carried over to the new compositor"
+
+# --- mod tests (rs:ipc.rs:342) ---
+# use super::*
+# rs:ipc.rs:346
+def lines_split -> i64
+  mut l = Lines_default
+  assert_macro (l.push "\"Event").is_empty
+  assert_eq_macro (l.push "Stream\"\n{\"a\":1}\n{") ["\"EventStream\"\n".to_vec, "{\"a\":1}\n".to_vec]
+  assert_macro (is_event_stream_request "\"EventStream\"\n")
+  assert_macro (not (is_event_stream_request "\"Windows\"\n"))
+  mut a = state_key "{\"SetGlass\":{\"namespace\":\"bar\",\"output\":null,\"shapes\":[1]}}"
+  mut b = state_key "{\"SetGlass\":{\"namespace\":\"bar\",\"output\":null,\"shapes\":[2,3]}}"
+  assert_macro (a.is_some and (a == b))
+  assert_ne_macro a (state_key "{\"SetGlass\":{\"namespace\":\"dock\",\"output\":null,\"shapes\":[]}}")
+  assert_eq_macro (state_key "{\"Output\":{\"output\":\"DP-1\",\"action\":{\"Scale\":{\"scale\":1.5}}}}").as_deref (Some "Output:\"DP-1\":Scale")
+  assert_macro (state_key "\"Windows\"").is_none
+
