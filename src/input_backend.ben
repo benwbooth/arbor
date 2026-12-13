@@ -1,5 +1,5 @@
 ## Pure-BenLang Linux evdev Input Backend (`src/input_backend.ben`)
-## Non-blocking reads of /dev/input/event0..15 (struct input_event = 24 bytes:
+## Non-blocking reads of /dev/input/event0..63 (struct input_event = 24 bytes:
 ## tv_sec(8), tv_usec(8), type(2), code(2), value(4)) for EV_KEY, EV_REL, EV_ABS.
 ## Works directly in bare-metal TTY & QEMU (virtio-keyboard/virtio-tablet/PS2) without seatd/logind.
 import ffi
@@ -69,6 +69,67 @@ def input_empty out_w:i64 out_h:i64 -> InputBackend
     fn_ioctl: 0
   }
 
+def _inp_has_device inp:InputBackend path:String -> bool
+  for d in inp.devices
+    if d.fd >= 0 and d.path == path
+      return true
+  false
+
+## Scan /dev/input/event0..63 and open any newly-appeared evdev devices without re-opening tracked paths.
+def input_rescan inout inp:InputBackend -> i64
+  if inp.fn_open == 0 or inp.fn_read == 0
+    return 0
+  mut added: i64 = 0
+  unsafe
+    abs_buf = ffi.alloc 24
+    mut idx: i64 = 0
+    while idx < 64
+      path = "/dev/input/event${idx}"
+      if not (_inp_has_device inp path)
+        ## O_RDONLY(0) | O_NONBLOCK(2048) | O_CLOEXEC(524288) = 526336
+        fd = _inp_i32_sext (ffi.call3 inp.fn_open (ffi.cstr path) 526336 0)
+        if fd >= 0
+          mut has_abs = false
+          mut min_x: i64 = 0
+          mut max_x: i64 = 32767
+          mut min_y: i64 = 0
+          mut max_y: i64 = 32767
+          if inp.fn_ioctl != 0
+            ffi.memset abs_buf 0 24
+            ## EVIOCGABS(0) = 0x80184540 = 2149074240
+            rx = _inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2149074240 abs_buf)
+            if rx == 0
+              ax_min = ffi.read_i32 abs_buf 4
+              ax_max = ffi.read_i32 abs_buf 8
+              if ax_max > ax_min
+                min_x = ax_min
+                max_x = ax_max
+                ffi.memset abs_buf 0 24
+                ## EVIOCGABS(1) = 0x80184541 = 2149074241
+                ry = _inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2149074241 abs_buf)
+                if ry == 0
+                  ay_min = ffi.read_i32 abs_buf 4
+                  ay_max = ffi.read_i32 abs_buf 8
+                  if ay_max > ay_min
+                    min_y = ay_min
+                    max_y = ay_max
+                    has_abs = true
+          inp.devices.push (InputDevice {
+            fd,
+            path,
+            has_abs,
+            abs_min_x: min_x,
+            abs_max_x: max_x,
+            abs_min_y: min_y,
+            abs_max_y: max_y
+          })
+          added += 1
+      idx += 1
+    ffi.free abs_buf
+  if inp.devices.length > 0
+    inp.active = true
+  added
+
 def input_init out_w:i64 out_h:i64 -> InputBackend
   mut inp = input_empty out_w out_h
   unsafe
@@ -77,56 +138,10 @@ def input_init out_w:i64 out_h:i64 -> InputBackend
     inp.fn_read = ffi.dlsym h_libc "read"
     inp.fn_close = ffi.dlsym h_libc "close"
     inp.fn_ioctl = ffi.dlsym h_libc "ioctl"
-    if inp.fn_open == 0 or inp.fn_read == 0
-      return inp
-
-    ## Scan /dev/input/event0 .. /dev/input/event15
-    abs_buf = ffi.alloc 24
-    mut idx: i64 = 0
-    while idx < 16
-      path = "/dev/input/event${idx}"
-      ## O_RDONLY(0) | O_NONBLOCK(2048) | O_CLOEXEC(524288) = 526336
-      fd = _inp_i32_sext (ffi.call3 inp.fn_open (ffi.cstr path) 526336 0)
-      if fd >= 0
-        mut has_abs = false
-        mut min_x: i64 = 0
-        mut max_x: i64 = 32767
-        mut min_y: i64 = 0
-        mut max_y: i64 = 32767
-        if inp.fn_ioctl != 0
-          ffi.memset abs_buf 0 24
-          ## EVIOCGABS(0) = 0x80184540 = 2149074240
-          rx = _inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2149074240 abs_buf)
-          if rx == 0
-            ax_min = ffi.read_i32 abs_buf 4
-            ax_max = ffi.read_i32 abs_buf 8
-            if ax_max > ax_min
-              min_x = ax_min
-              max_x = ax_max
-              ffi.memset abs_buf 0 24
-              ## EVIOCGABS(1) = 0x80184541 = 2149074241
-              ry = _inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2149074241 abs_buf)
-              if ry == 0
-                ay_min = ffi.read_i32 abs_buf 4
-                ay_max = ffi.read_i32 abs_buf 8
-                if ay_max > ay_min
-                  min_y = ay_min
-                  max_y = ay_max
-                  has_abs = true
-        inp.devices.push (InputDevice {
-          fd,
-          path,
-          has_abs,
-          abs_min_x: min_x,
-          abs_max_x: max_x,
-          abs_min_y: min_y,
-          abs_max_y: max_y
-        })
-      idx += 1
-    ffi.free abs_buf
-
+  if inp.fn_open == 0 or inp.fn_read == 0
+    return inp
+  _ = input_rescan inp
   if inp.devices.length > 0
-    inp.active = true
     print "INFO arbor-ben/input: opened ${inp.devices.length} evdev input device(s)"
   inp
 
@@ -315,6 +330,14 @@ def input_dispatch inout inp:InputBackend inout srv:WlServer inout workspaces:Ar
                 ci = _inp_find_client_idx srv sf.client_id
                 if ci >= 0
                   wl_server.wl_send_pointer_axis srv ci 0 (0 - (ev_val * 15))
+            elif ev_code == 6
+              ## REL_HWHEEL -> horizontal scroll axis (1)
+              si = _inp_hit_surface srv inp.ptr_x inp.ptr_y
+              if si >= 0
+                sf = srv.surfaces[si]
+                ci = _inp_find_client_idx srv sf.client_id
+                if ci >= 0
+                  wl_server.wl_send_pointer_axis srv ci 1 (ev_val * 15)
           elif ev_type == 3
             ## EV_ABS
             if ev_code == 0 and dev.has_abs and dev.abs_max_x > dev.abs_min_x
