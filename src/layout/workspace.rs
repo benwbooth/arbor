@@ -1280,7 +1280,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating.has_window(window) {
             if maximize {
                 restore_to_floating = true;
-                self.toggle_window_floating(Some(window));
+                self.toggle_window_floating_inner(Some(window), true);
             } else {
                 // Floating windows are never maximized, so this is an unmaximize request for an
                 // already unmaximized window.
