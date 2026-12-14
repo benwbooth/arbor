@@ -5,6 +5,7 @@
 ## and tracks relative finger deltas (never absolute screen warping/recentering).
 import ffi
 import string
+import config
 import layout
 import wl_server
 
@@ -34,8 +35,10 @@ struct InputDevice
 struct InputBackend
   active: bool
   devices: Array[InputDevice]
+  binds: Array[ArborBind]
   ptr_x: i64
   ptr_y: i64
+  cursor_dirty: bool
   out_w: i64
   out_h: i64
   mod_shift: bool
@@ -46,6 +49,9 @@ struct InputBackend
   fn_read: i64
   fn_close: i64
   fn_ioctl: i64
+  fn_fork: i64
+  fn_execl: i64
+  fn_exit: i64
 
 def _inp_i32_sext v:i64 -> i64
   u = v & 4294967295
@@ -102,8 +108,10 @@ def input_empty out_w:i64 out_h:i64 -> InputBackend
   InputBackend {
     active: false,
     devices: [],
+    binds: [],
     ptr_x: (out_w / 2),
     ptr_y: (out_h / 2),
+    cursor_dirty: false,
     out_w,
     out_h,
     mod_shift: false,
@@ -113,8 +121,14 @@ def input_empty out_w:i64 out_h:i64 -> InputBackend
     fn_open: 0,
     fn_read: 0,
     fn_close: 0,
-    fn_ioctl: 0
+    fn_ioctl: 0,
+    fn_fork: 0,
+    fn_execl: 0,
+    fn_exit: 0
   }
+
+def input_set_binds inout inp:InputBackend binds:Array[ArborBind] -> ()
+  inp.binds = binds
 
 def _inp_has_device inp:InputBackend path:String -> bool
   for d in inp.devices
@@ -231,6 +245,9 @@ def input_init out_w:i64 out_h:i64 -> InputBackend
     inp.fn_read = ffi.dlsym h_libc "read"
     inp.fn_close = ffi.dlsym h_libc "close"
     inp.fn_ioctl = ffi.dlsym h_libc "ioctl"
+    inp.fn_fork = ffi.dlsym h_libc "fork"
+    inp.fn_execl = ffi.dlsym h_libc "execl"
+    inp.fn_exit = ffi.dlsym h_libc "_exit"
   if inp.fn_open == 0 or inp.fn_read == 0
     return inp
   _ = input_rescan inp
@@ -250,8 +267,17 @@ def input_collect_fds inp:InputBackend -> Array[i64]
   fds
 
 ## Find topmost mapped surface containing logical (px, py) in exact reverse paint order:
-## Overlay (3) -> Top (2) -> xdg_popup -> focused xdg_toplevel -> other xdg_toplevels -> Bottom (1) -> Background (0)
-def input_hit_surface srv:WlServer px:i64 py:i64 -> i64
+## Lock screen (if locked) OR Overlay (3) -> Top (2) -> xdg_popup -> floating xdg_toplevel -> focused xdg_toplevel -> other xdg_toplevels (active workspace only!) -> Bottom (1) -> Background (0)
+def input_hit_surface_ws srv:WlServer active_ws_id:i64 px:i64 py:i64 -> i64
+  if srv.session_locked
+    mut li: i64 = srv.surfaces.length - 1
+    while li >= 0
+      sf = srv.surfaces[li]
+      if (not sf.closed) and sf.mapped and sf.role == "lock_surface"
+        if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
+          return li
+      li -= 1
+    return -1
   ## 1. Overlay layer (3)
   mut i: i64 = srv.surfaces.length - 1
   while i >= 0
@@ -276,23 +302,31 @@ def input_hit_surface srv:WlServer px:i64 py:i64 -> i64
       if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
         return i
     i -= 1
-  ## 4. Focused xdg_toplevel
+  ## 4. Floating xdg_toplevel windows on active workspace
+  i = srv.surfaces.length - 1
+  while i >= 0
+    sf = srv.surfaces[i]
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and sf.floating and (active_ws_id <= 0 or sf.workspace_id == active_ws_id)
+      if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
+        return i
+    i -= 1
+  ## 5. Focused xdg_toplevel on active workspace
   if srv.focused_surface_gid > 0
     fi = wl_server.wl_find_surface_by_gid srv srv.focused_surface_gid
     if fi >= 0
       sf = srv.surfaces[fi]
-      if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized)
+      if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and (active_ws_id <= 0 or sf.workspace_id == active_ws_id)
         if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
           return fi
-  ## 5. Other xdg_toplevel windows
+  ## 6. Other xdg_toplevel windows on active workspace
   i = srv.surfaces.length - 1
   while i >= 0
     sf = srv.surfaces[i]
-    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and sf.global_id != srv.focused_surface_gid
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and sf.global_id != srv.focused_surface_gid and (active_ws_id <= 0 or sf.workspace_id == active_ws_id)
       if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
         return i
     i -= 1
-  ## 6. Bottom layer (1)
+  ## 7. Bottom layer (1)
   i = srv.surfaces.length - 1
   while i >= 0
     sf = srv.surfaces[i]
@@ -300,7 +334,7 @@ def input_hit_surface srv:WlServer px:i64 py:i64 -> i64
       if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
         return i
     i -= 1
-  ## 7. Background layer (0)
+  ## 8. Background layer (0)
   i = srv.surfaces.length - 1
   while i >= 0
     sf = srv.surfaces[i]
@@ -309,6 +343,9 @@ def input_hit_surface srv:WlServer px:i64 py:i64 -> i64
         return i
     i -= 1
   -1
+
+def input_hit_surface srv:WlServer px:i64 py:i64 -> i64
+  input_hit_surface_ws srv 0 px py
 
 def _inp_find_client_idx srv:WlServer client_id:i64 -> i64
   mut i: i64 = 0
@@ -328,8 +365,8 @@ def _inp_send_leave_current inout srv:WlServer -> ()
         wl_server.wl_send_pointer_leave srv old_ci old_sf.obj_id
     srv.pointer_surface_gid = 0
 
-def _inp_update_pointer_pos inout inp:InputBackend inout srv:WlServer -> ()
-  si = input_hit_surface srv inp.ptr_x inp.ptr_y
+def _inp_update_pointer_pos_ws inout inp:InputBackend inout srv:WlServer active_ws_id:i64 -> ()
+  si = input_hit_surface_ws srv active_ws_id inp.ptr_x inp.ptr_y
   if si >= 0
     sf = srv.surfaces[si]
     sx = inp.ptr_x - sf.layout_x
@@ -344,7 +381,11 @@ def _inp_update_pointer_pos inout inp:InputBackend inout srv:WlServer -> ()
         wl_server.wl_send_pointer_motion srv ci sx sy
   else
     _inp_send_leave_current srv
-  srv.needs_composite = true
+  ## Mark only cursor_dirty so hardware cursor plane moves at 0% CPU cost WITHOUT full-screen redraw!
+  inp.cursor_dirty = true
+
+def _inp_update_pointer_pos inout inp:InputBackend inout srv:WlServer -> ()
+  _inp_update_pointer_pos_ws inp srv 0
 
 def _inp_mod_mask inp:InputBackend -> i64
   mut m: i64 = 0
@@ -358,17 +399,290 @@ def _inp_mod_mask inp:InputBackend -> i64
     m = m | 64
   m
 
+def _inp_keyname_to_evdev raw:String -> i64
+  k = raw.trim
+  if k == "Escape" or k == "Esc"
+    return 1
+  if k == "1"
+    return 2
+  if k == "2"
+    return 3
+  if k == "3"
+    return 4
+  if k == "4"
+    return 5
+  if k == "5"
+    return 6
+  if k == "6"
+    return 7
+  if k == "7"
+    return 8
+  if k == "8"
+    return 9
+  if k == "9"
+    return 10
+  if k == "0"
+    return 11
+  if k == "Minus" or k == "minus" or k == "-"
+    return 12
+  if k == "Equal" or k == "equal" or k == "=" or k == "Plus"
+    return 13
+  if k == "Tab"
+    return 15
+  if k == "Q" or k == "q"
+    return 16
+  if k == "W" or k == "w"
+    return 17
+  if k == "E" or k == "e"
+    return 18
+  if k == "R" or k == "r"
+    return 19
+  if k == "T" or k == "t"
+    return 20
+  if k == "O" or k == "o"
+    return 24
+  if k == "Return" or k == "Enter"
+    return 28
+  if k == "S" or k == "s"
+    return 31
+  if k == "D" or k == "d"
+    return 32
+  if k == "F" or k == "f"
+    return 33
+  if k == "H" or k == "h"
+    return 35
+  if k == "J" or k == "j"
+    return 36
+  if k == "K" or k == "k"
+    return 37
+  if k == "L" or k == "l"
+    return 38
+  if k == "V" or k == "v"
+    return 47
+  if k == "Slash" or k == "slash"
+    return 53
+  if k == "Space" or k == "space"
+    return 57
+  if k == "Print"
+    return 99
+  if k == "Up"
+    return 103
+  if k == "Left"
+    return 105
+  if k == "Right"
+    return 106
+  if k == "Down"
+    return 108
+  -1
+
+def _inp_bind_matches inp:InputBackend bind_key:String code:i64 -> bool
+  if bind_key.is_empty or bind_key.contains "/" or bind_key.contains " "
+    return false
+  parts = bind_key.split "+"
+  if parts.is_empty
+    return false
+  mut req_super = false
+  mut req_shift = false
+  mut req_ctrl = false
+  mut req_alt = false
+  mut key_code: i64 = -1
+  mut i: i64 = 0
+  while i < parts.length
+    p = parts[i].trim
+    if i == parts.length - 1
+      key_code = _inp_keyname_to_evdev p
+    else
+      if p == "Mod" or p == "Super"
+        req_super = true
+      elif p == "Shift"
+        req_shift = true
+      elif p == "Ctrl" or p == "Control"
+        req_ctrl = true
+      elif p == "Alt"
+        req_alt = true
+    i += 1
+  if key_code < 0 or key_code != code
+    return false
+  (inp.mod_super == req_super) and (inp.mod_shift == req_shift) and (inp.mod_ctrl == req_ctrl) and (inp.mod_alt == req_alt)
+
+def _inp_switch_workspace inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 target_idx:i64 -> ()
+  if target_idx < 0 or target_idx >= workspaces.length or target_idx == active_ws_idx
+    return ()
+  active_ws_idx = target_idx
+  ws = workspaces[active_ws_idx]
+  if ws.dock_tree.focused_tile_id > 0
+    wl_server.wl_set_keyboard_focus srv ws.dock_tree.focused_tile_id
+  else
+    mut found_gid: i64 = 0
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and sf.workspace_id == ws.id
+        found_gid = sf.global_id
+        break
+    wl_server.wl_set_keyboard_focus srv found_gid
+  srv.needs_composite = true
+
+def input_toggle_floating inout srv:WlServer inout workspaces:Array[WorkspaceState] active_ws_idx:i64 gid:i64 -> ()
+  if gid <= 0
+    return ()
+  si = wl_server.wl_find_surface_by_gid srv gid
+  if si < 0
+    return ()
+  mut sf = srv.surfaces[si]
+  if sf.closed or sf.role != "xdg_toplevel"
+    return ()
+  sf.floating = not sf.floating
+  if sf.floating
+    if sf.float_w <= 0 or sf.float_h <= 0
+      sf.float_w = (srv.logical_w * 55) / 100
+      sf.float_h = (srv.logical_h * 55) / 100
+      sf.float_x = (srv.logical_w - sf.float_w) / 2
+      sf.float_y = (srv.logical_h - sf.float_h) / 2
+    mut ws = workspaces[active_ws_idx]
+    _ = layout.dock_remove_tile ws gid
+    workspaces.set active_ws_idx ws
+  else
+    mut ws = workspaces[active_ws_idx]
+    _ = layout.dock_insert_tile ws gid ws.next_split_dir
+    workspaces.set active_ws_idx ws
+  srv.surfaces.set si sf
+  srv.needs_composite = true
+
+def _inp_spawn_cmd inp:InputBackend cmd_str:String -> ()
+  if cmd_str.is_empty or inp.fn_fork == 0 or inp.fn_execl == 0 or inp.fn_exit == 0
+    return ()
+  unsafe
+    pid = _inp_i32_sext (ffi.call0 inp.fn_fork)
+    if pid == 0
+      _ = ffi.call5 inp.fn_execl (ffi.cstr "/bin/sh") (ffi.cstr "sh") (ffi.cstr "-c") (ffi.cstr cmd_str) 0
+      _ = ffi.call1 inp.fn_exit 127
+
+def _inp_exec_action inout inp:InputBackend inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool act_raw:String -> bool
+  act = act_raw.trim
+  if act == "close-window"
+    if srv.focused_surface_gid > 0
+      wl_server.wl_close_surface srv srv.focused_surface_gid
+    return true
+  if act == "toggle-overview"
+    overview_open = not overview_open
+    srv.needs_composite = true
+    return true
+  if act == "toggle-window-floating"
+    input_toggle_floating srv workspaces active_ws_idx srv.focused_surface_gid
+    return true
+  if act == "maximize-column" or act == "fullscreen-window"
+    if srv.focused_surface_gid > 0
+      si = wl_server.wl_find_surface_by_gid srv srv.focused_surface_gid
+      if si >= 0
+        mut sf = srv.surfaces[si]
+        sf.maximized = not sf.maximized
+        srv.surfaces.set si sf
+        srv.needs_composite = true
+    return true
+  if act == "focus-column-left" or act == "focus-window-left"
+    mut ws = workspaces[active_ws_idx]
+    ntid = layout.dock_focus_dir ws "left"
+    workspaces.set active_ws_idx ws
+    if ntid > 0
+      wl_server.wl_set_keyboard_focus srv ntid
+    return true
+  if act == "focus-column-right" or act == "focus-window-right"
+    mut ws = workspaces[active_ws_idx]
+    ntid = layout.dock_focus_dir ws "right"
+    workspaces.set active_ws_idx ws
+    if ntid > 0
+      wl_server.wl_set_keyboard_focus srv ntid
+    return true
+  if act == "focus-window-up"
+    mut ws = workspaces[active_ws_idx]
+    ntid = layout.dock_focus_dir ws "up"
+    workspaces.set active_ws_idx ws
+    if ntid > 0
+      wl_server.wl_set_keyboard_focus srv ntid
+    return true
+  if act == "focus-window-down"
+    mut ws = workspaces[active_ws_idx]
+    ntid = layout.dock_focus_dir ws "down"
+    workspaces.set active_ws_idx ws
+    if ntid > 0
+      wl_server.wl_set_keyboard_focus srv ntid
+    return true
+  if act == "next-window"
+    mut ws = workspaces[active_ws_idx]
+    ntid = layout.dock_focus_dir ws "next"
+    workspaces.set active_ws_idx ws
+    if ntid > 0
+      wl_server.wl_set_keyboard_focus srv ntid
+    return true
+  if act == "toggle-split"
+    mut ws = workspaces[active_ws_idx]
+    _ = layout.dock_toggle_split_dir ws
+    workspaces.set active_ws_idx ws
+    srv.needs_composite = true
+    return true
+  if act == "split-vertical"
+    mut ws = workspaces[active_ws_idx]
+    layout.dock_set_split_dir ws "v"
+    workspaces.set active_ws_idx ws
+    return true
+  if act == "split-horizontal"
+    mut ws = workspaces[active_ws_idx]
+    layout.dock_set_split_dir ws "h"
+    workspaces.set active_ws_idx ws
+    return true
+  if act.starts_with "set-column-width -" or act == "resize-shrink"
+    mut ws = workspaces[active_ws_idx]
+    _ = layout.dock_resize_focused_tile ws -5
+    workspaces.set active_ws_idx ws
+    srv.needs_composite = true
+    return true
+  if act.starts_with "set-column-width +" or act == "resize-grow"
+    mut ws = workspaces[active_ws_idx]
+    _ = layout.dock_resize_focused_tile ws 5
+    workspaces.set active_ws_idx ws
+    srv.needs_composite = true
+    return true
+  if act == "focus-workspace-down"
+    if active_ws_idx + 1 < workspaces.length
+      _inp_switch_workspace srv workspaces active_ws_idx (active_ws_idx + 1)
+    return true
+  if act == "focus-workspace-up"
+    if active_ws_idx > 0
+      _inp_switch_workspace srv workspaces active_ws_idx (active_ws_idx - 1)
+    return true
+  if act.starts_with "focus-workspace "
+    num_s = act[16:].trim
+    widx = (string.parse_i64 num_s 1) - 1
+    if widx >= 0 and widx < workspaces.length
+      _inp_switch_workspace srv workspaces active_ws_idx widx
+    return true
+  if act == "quit"
+    should_quit = true
+    return true
+  if act.starts_with "spawn "
+    cmd = act[6:].trim
+    if not cmd.is_empty
+      _inp_spawn_cmd inp cmd
+    return true
+  false
+
 def _inp_handle_key inout inp:InputBackend inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool code:i64 value:i64 -> ()
+  mut cur_ws_id: i64 = 0
+  if active_ws_idx >= 0 and active_ws_idx < workspaces.length
+    cur_ws_id = workspaces[active_ws_idx].id
   ## Mouse buttons: BTN_MOUSE (272) .. BTN_TASK (279)
   if code >= 272 and code <= 279
-    si = input_hit_surface srv inp.ptr_x inp.ptr_y
+    si = input_hit_surface_ws srv cur_ws_id inp.ptr_x inp.ptr_y
     if si >= 0
       sf = srv.surfaces[si]
       ci = _inp_find_client_idx srv sf.client_id
       if value == 1
-        ## Give keyboard focus on click to xdg_toplevel or interactive layer_surface (keyboard_interactivity >= 1)
-        if sf.role == "xdg_toplevel" or (sf.role == "layer_surface" and sf.keyboard_interactivity >= 1)
+        ## Give keyboard focus on click to xdg_toplevel, lock_surface, or interactive layer_surface
+        if sf.role == "xdg_toplevel" or sf.role == "lock_surface" or (sf.role == "layer_surface" and sf.keyboard_interactivity >= 1)
           wl_server.wl_set_keyboard_focus srv sf.global_id
+          if sf.role == "xdg_toplevel" and active_ws_idx >= 0 and active_ws_idx < workspaces.length
+            mut ws = workspaces[active_ws_idx]
+            ws.dock_tree.focused_tile_id = sf.global_id
+            workspaces.set active_ws_idx ws
       if ci >= 0
         mut btn_state: i64 = 0
         if value != 0
@@ -392,8 +706,16 @@ def _inp_handle_key inout inp:InputBackend inout srv:WlServer inout workspaces:A
     inp.mod_super = pressed
     mod_changed = true
 
-  ## Compositor shortcuts (Super + key on key press)
-  if inp.mod_super and value == 1
+  ## 1. Dispatch user-configured config.kdl keybinds (blocked while session locked unless allow_when_locked)
+  if value == 1
+    for b in inp.binds
+      if (not srv.session_locked) or b.allow_when_locked
+        if _inp_bind_matches inp b.key code
+          if _inp_exec_action inp srv workspaces active_ws_idx overview_open should_quit b.action
+            return ()
+
+  ## 2. Built-in compositor shortcuts (Super + key on key press, disabled when locked)
+  if (not srv.session_locked) and inp.mod_super and value == 1
     if code == 16
       ## Super+Q: close focused window
       if srv.focused_surface_gid > 0
@@ -404,12 +726,43 @@ def _inp_handle_key inout inp:InputBackend inout srv:WlServer inout workspaces:A
       overview_open = not overview_open
       srv.needs_composite = true
       return ()
+    elif code == 47
+      ## Super+V: toggle floating
+      input_toggle_floating srv workspaces active_ws_idx srv.focused_surface_gid
+      return ()
+    elif code == 31
+      ## Super+S: toggle split direction (H/V)
+      _ = _inp_exec_action inp srv workspaces active_ws_idx overview_open should_quit "toggle-split"
+      return ()
+    elif code == 35 or code == 105
+      ## Super+H / Super+Left: focus left
+      _ = _inp_exec_action inp srv workspaces active_ws_idx overview_open should_quit "focus-column-left"
+      return ()
+    elif code == 38 or code == 106
+      ## Super+L / Super+Right: focus right
+      _ = _inp_exec_action inp srv workspaces active_ws_idx overview_open should_quit "focus-column-right"
+      return ()
+    elif code == 37 or code == 103
+      ## Super+K / Super+Up: focus up
+      _ = _inp_exec_action inp srv workspaces active_ws_idx overview_open should_quit "focus-window-up"
+      return ()
+    elif code == 36 or code == 108
+      ## Super+J / Super+Down: focus down
+      _ = _inp_exec_action inp srv workspaces active_ws_idx overview_open should_quit "focus-window-down"
+      return ()
+    elif code == 12
+      ## Super+Minus: shrink split ratio
+      _ = _inp_exec_action inp srv workspaces active_ws_idx overview_open should_quit "resize-shrink"
+      return ()
+    elif code == 13
+      ## Super+Equal: grow split ratio
+      _ = _inp_exec_action inp srv workspaces active_ws_idx overview_open should_quit "resize-grow"
+      return ()
     elif code >= 2 and code <= 10
-      ## Super+1..9: switch workspace
+      ## Super+1..9: switch workspace cleanly
       widx = code - 2
       if widx >= 0 and widx < workspaces.length
-        active_ws_idx = widx
-        srv.needs_composite = true
+        _inp_switch_workspace srv workspaces active_ws_idx widx
       return ()
     elif code == 1 and inp.mod_shift
       ## Super+Shift+Esc: quit compositor
@@ -668,7 +1021,10 @@ def input_dispatch inout inp:InputBackend inout srv:WlServer inout workspaces:Ar
             ptr_moved = true
         inp.devices.set di dev
         if ptr_moved
-          _inp_update_pointer_pos inp srv
+          mut cur_ws_id: i64 = 0
+          if active_ws_idx >= 0 and active_ws_idx < workspaces.length
+            cur_ws_id = workspaces[active_ws_idx].id
+          _inp_update_pointer_pos_ws inp srv cur_ws_id
     di += 1
   unsafe
     ffi.free ev_buf

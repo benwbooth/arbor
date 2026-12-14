@@ -35,6 +35,8 @@ struct DrmLib
   fn_set_crtc: i64
   fn_page_flip: i64
   fn_dirty_fb: i64
+  fn_set_cursor: i64
+  fn_move_cursor: i64
 
 struct DrmBackend
   active: bool
@@ -52,6 +54,9 @@ struct DrmBackend
   clip_ptr: i64
   buf0: DrmDumbBuf
   buf1: DrmDumbBuf
+  cursor_buf: DrmDumbBuf
+  hw_cursor_active: bool
+  flip_pending: bool
   front_idx: i64
   lib: DrmLib
 
@@ -104,7 +109,9 @@ def _drm_load_lib -> DrmLib
       fn_rm_fb: (ffi.dlsym h_drm "drmModeRmFB"),
       fn_set_crtc: (ffi.dlsym h_drm "drmModeSetCrtc"),
       fn_page_flip: (ffi.dlsym h_drm "drmModePageFlip"),
-      fn_dirty_fb: (ffi.dlsym h_drm "drmModeDirtyFB")
+      fn_dirty_fb: (ffi.dlsym h_drm "drmModeDirtyFB"),
+      fn_set_cursor: (ffi.dlsym h_drm "drmModeSetCursor"),
+      fn_move_cursor: (ffi.dlsym h_drm "drmModeMoveCursor")
     }
 
 def _drm_empty_backend -> DrmBackend
@@ -124,13 +131,17 @@ def _drm_empty_backend -> DrmBackend
     clip_ptr: 0,
     buf0: _drm_empty_buf,
     buf1: _drm_empty_buf,
+    cursor_buf: _drm_empty_buf,
+    hw_cursor_active: false,
+    flip_pending: false,
     front_idx: 0,
     lib: DrmLib {
       h_drm: 0, h_libc: 0, fn_open: 0, fn_close: 0, fn_mmap: 0, fn_munmap: 0,
       fn_ioctl: 0, fn_access: 0, fn_poll: 0, fn_read: 0, fn_drm_ioctl: 0, fn_get_resources: 0,
       fn_free_resources: 0, fn_get_connector: 0, fn_free_connector: 0,
       fn_get_encoder: 0, fn_free_encoder: 0, fn_add_fb: 0, fn_rm_fb: 0,
-      fn_set_crtc: 0, fn_page_flip: 0, fn_dirty_fb: 0
+      fn_set_crtc: 0, fn_page_flip: 0, fn_dirty_fb: 0,
+      fn_set_cursor: 0, fn_move_cursor: 0
     }
   }
 
@@ -431,9 +442,191 @@ def drm_init dev_path_opt:String -> DrmBackend
     clip_ptr,
     buf0: b0,
     buf1: b1,
+    cursor_buf: _drm_empty_buf,
+    hw_cursor_active: false,
+    flip_pending: false,
     front_idx: 0,
     lib
   }
+
+## Create a 64x64 ARGB8888 dumb buffer for the DRM hardware cursor plane (no AddFB needed)
+def _drm_create_cursor_dumb_buf lib:DrmLib fd:i64 -> DrmDumbBuf
+  mut res = _drm_empty_buf
+  unsafe
+    creq = ffi.alloc 32
+    ffi.memset creq 0 32
+    ffi.write_i32 creq 0 64
+    ffi.write_i32 creq 4 64
+    ffi.write_i32 creq 8 32
+    ffi.write_i32 creq 12 0
+    rc1 = _drm_do_ioctl lib fd 3223348402 creq
+    if rc1 != 0
+      ffi.free creq
+      return res
+    handle = ffi.read_u32 creq 16
+    pitch = ffi.read_u32 creq 20
+    size = ffi.read_i64 creq 24
+    ffi.free creq
+
+    mreq = ffi.alloc 16
+    ffi.memset mreq 0 16
+    ffi.write_i32 mreq 0 handle
+    rc2 = _drm_do_ioctl lib fd 3222299827 mreq
+    map_off = ffi.read_i64 mreq 8
+    ffi.free mreq
+    if rc2 != 0
+      return res
+
+    mptr = ffi.call6 lib.fn_mmap 0 size 3 1 fd map_off
+    if mptr == 0 or mptr == -1
+      return res
+
+    ffi.memset mptr 0 size
+    res = DrmDumbBuf { handle, fb_id: 0, pitch, size, map_ptr: mptr }
+  res
+
+def _drm_cur_dist2_seg px:i64 py:i64 ax:i64 ay:i64 bx:i64 by:i64 -> i64
+  dx = bx - ax
+  dy = by - ay
+  len2 = (dx * dx) + (dy * dy)
+  if len2 == 0
+    ex = px - ax
+    ey = py - ay
+    return (ex * ex) + (ey * ey)
+  mut t = (((px - ax) * dx) + ((py - ay) * dy)) * 1024 / len2
+  if t < 0
+    t = 0
+  if t > 1024
+    t = 1024
+  qx = ax + ((dx * t) / 1024)
+  qy = ay + ((dy * t) / 1024)
+  ex = px - qx
+  ey = py - qy
+  (ex * ex) + (ey * ey)
+
+def _drm_cur_in_poly px:i64 py:i64 vx:Array[i64] vy:Array[i64] -> bool
+  mut inside = false
+  n = vx.length
+  mut i: i64 = 0
+  mut j: i64 = n - 1
+  while i < n
+    yi = vy[i]
+    yj = vy[j]
+    xi = vx[i]
+    xj = vx[j]
+    if ((yi > py) != (yj > py))
+      cross_x = xi + (((py - yi) * (xj - xi)) / (yj - yi))
+      if px < cross_x
+        inside = not inside
+    j = i
+    i += 1
+  inside
+
+## Rasterize crisp HiDPI anti-aliased macOS-style arrow cursor ONCE into 64x64 premultiplied ARGB8888 dumb buffer
+def _drm_paint_hw_cursor_64 cbuf:DrmDumbBuf scale_120:i64 -> ()
+  if cbuf.map_ptr == 0 or cbuf.pitch < 256
+    return ()
+  mut cur_h = (24 * scale_120) / 120
+  if cur_h < 22
+    cur_h = 22
+  if cur_h > 48
+    cur_h = 48
+  cur_w = (cur_h * 76) / 100
+  vx = [40, 40, 255, 400, 515, 370, 620]
+  vy = [40, 800, 610, 935, 880, 560, 560]
+  border_u = 1650 / cur_h
+  border_u2 = border_u * border_u
+  shadow_u2 = ((border_u + (1200 / cur_h)) * (border_u + (1200 / cur_h)))
+
+  unsafe
+    ffi.memset cbuf.map_ptr 0 cbuf.size
+    mut row: i64 = 0
+    while row < 64 and row < (cur_h + 6)
+      mut col: i64 = 0
+      while col < 64 and col < (cur_w + 6)
+        mut sum_r: i64 = 0
+        mut sum_g: i64 = 0
+        mut sum_b: i64 = 0
+        mut sum_a: i64 = 0
+        mut sy: i64 = 0
+        while sy < 2
+          mut sx: i64 = 0
+          while sx < 2
+            ux = (((col * 4) + (sx * 2) + 1) * 1000) / (cur_h * 4)
+            uy = (((row * 4) + (sy * 2) + 1) * 1000) / (cur_h * 4)
+            inside = _drm_cur_in_poly ux uy vx vy
+            mut min_d2: i64 = 999999999
+            mut ei: i64 = 0
+            while ei < 7
+              ej = (ei + 1) % 7
+              d2 = _drm_cur_dist2_seg ux uy vx[ei] vy[ei] vx[ej] vy[ej]
+              if d2 < min_d2
+                min_d2 = d2
+              ei += 1
+            if inside
+              if min_d2 < (border_u2 / 4)
+                sum_r += 245
+                sum_g += 245
+                sum_b += 248
+                sum_a += 255
+              else
+                sum_r += 16
+                sum_g += 16
+                sum_b += 20
+                sum_a += 255
+            elif min_d2 <= border_u2
+              sum_r += 255
+              sum_g += 255
+              sum_b += 255
+              sum_a += 255
+            else
+              sux = ux - (1000 / cur_h)
+              suy = uy - (2000 / cur_h)
+              if (_drm_cur_in_poly sux suy vx vy) or (min_d2 <= shadow_u2 and row > 0 and col > 0)
+                sum_a += 64
+            sx += 1
+          sy += 1
+        if sum_a > 0
+          avg_a = sum_a / 4
+          if avg_a > 0
+            ## Premultiplied ARGB8888 for DRM hardware cursor plane
+            pr = ((sum_r / 4) * avg_a) / 255
+            pg = ((sum_g / 4) * avg_a) / 255
+            pb = ((sum_b / 4) * avg_a) / 255
+            col_argb = ((avg_a & 255) << 24) | ((pr & 255) << 16) | ((pg & 255) << 8) | (pb & 255)
+            ffi.write_i32 cbuf.map_ptr ((row * cbuf.pitch) + (col * 4)) col_argb
+        col += 1
+      row += 1
+
+## Initialize 64x64 DRM hardware cursor plane once at startup (0% CPU cursor motion)
+def drm_init_hw_cursor inout drm:DrmBackend scale_120:i64 phys_x:i64 phys_y:i64 -> bool
+  if (not drm.active) or drm.lib.fn_set_cursor == 0 or drm.lib.fn_move_cursor == 0
+    return false
+  mut cbuf = _drm_create_cursor_dumb_buf drm.lib drm.fd
+  if cbuf.handle == 0 or cbuf.map_ptr == 0
+    return false
+  _drm_paint_hw_cursor_64 cbuf scale_120
+  rc = unsafe
+    _drm_i32_sext (ffi.call5 drm.lib.fn_set_cursor drm.fd drm.crtc_id cbuf.handle 64 64)
+  if rc != 0
+    _drm_destroy_dumb_buf drm.lib drm.fd cbuf
+    drm.hw_cursor_active = false
+    print "WARN arbor-ben/drm: drmModeSetCursor failed (rc=${rc}); falling back to software cursor"
+    return false
+  drm.cursor_buf = cbuf
+  drm.hw_cursor_active = true
+  unsafe
+    _ = ffi.call4 drm.lib.fn_move_cursor drm.fd drm.crtc_id phys_x phys_y
+  print "INFO arbor-ben/drm: hardware cursor plane active (64x64 ARGB8888, 0% CPU motion)"
+  true
+
+## Move hardware cursor plane in physical coordinates (zero CPU redraw, zero page flip!)
+def drm_move_cursor inout drm:DrmBackend phys_x:i64 phys_y:i64 -> bool
+  if (not drm.active) or (not drm.hw_cursor_active) or drm.lib.fn_move_cursor == 0
+    return false
+  rc = unsafe
+    _drm_i32_sext (ffi.call4 drm.lib.fn_move_cursor drm.fd drm.crtc_id phys_x phys_y)
+  rc == 0
 
 ## Blit composited ARGB/XRGB framebuffer into the back dumb buffer and scan out via KMS
 def drm_present inout drm:DrmBackend src_pixels:i64 src_w:i64 src_h:i64 -> bool
@@ -466,26 +659,32 @@ def drm_present inout drm:DrmBackend src_pixels:i64 src_w:i64 src_h:i64 -> bool
     if drm.lib.fn_dirty_fb != 0
       _ = ffi.call4 drm.lib.fn_dirty_fb drm.fd dst.fb_id drm.clip_ptr 1
 
+    ## Drain any previously queued vblank page-flip event without stalling 50ms
+    if drm.flip_pending and drm.lib.fn_poll != 0 and drm.lib.fn_read != 0
+      pfd = ffi.alloc 8
+      ffi.write_i32 pfd 0 drm.fd
+      ffi.write_u8 pfd 4 1
+      ffi.write_u8 pfd 5 0
+      ffi.write_u8 pfd 6 0
+      ffi.write_u8 pfd 7 0
+      pr = _drm_i32_sext (ffi.call3 drm.lib.fn_poll pfd 1 16)
+      ffi.free pfd
+      if pr > 0
+        ev_buf = ffi.alloc 256
+        _ = ffi.call3 drm.lib.fn_read drm.fd ev_buf 256
+        ffi.free ev_buf
+      drm.flip_pending = false
+
     ## Zero-flicker vblank-synced page flip (falls back to drmModeSetCrtc on virtual GPUs without PageFlip)
     mut rc: i64 = -1
     if drm.lib.fn_page_flip != 0
       ## DRM_MODE_PAGE_FLIP_EVENT = 1
       rc = _drm_i32_sext (ffi.call5 drm.lib.fn_page_flip drm.fd drm.crtc_id dst.fb_id 1 0)
-      if rc == 0 and drm.lib.fn_poll != 0 and drm.lib.fn_read != 0
-        pfd = ffi.alloc 8
-        ffi.write_i32 pfd 0 drm.fd
-        ffi.write_u8 pfd 4 1
-        ffi.write_u8 pfd 5 0
-        ffi.write_u8 pfd 6 0
-        ffi.write_u8 pfd 7 0
-        pr = _drm_i32_sext (ffi.call3 drm.lib.fn_poll pfd 1 50)
-        ffi.free pfd
-        if pr > 0
-          ev_buf = ffi.alloc 256
-          _ = ffi.call3 drm.lib.fn_read drm.fd ev_buf 256
-          ffi.free ev_buf
+      if rc == 0
+        drm.flip_pending = true
     if rc != 0
       rc = _drm_i32_sext (ffi.call8 drm.lib.fn_set_crtc drm.fd drm.crtc_id dst.fb_id 0 0 drm.conn_id_ptr 1 drm.mode_ptr)
+      drm.flip_pending = false
     if rc == 0
       drm.front_idx = next_idx
       return true
@@ -495,6 +694,11 @@ def drm_present inout drm:DrmBackend src_pixels:i64 src_w:i64 src_h:i64 -> bool
 def drm_shutdown inout drm:DrmBackend -> ()
   if not drm.active
     return ()
+  if drm.hw_cursor_active and drm.lib.fn_set_cursor != 0
+    unsafe
+      _ = ffi.call5 drm.lib.fn_set_cursor drm.fd drm.crtc_id 0 0 0
+    drm.hw_cursor_active = false
+  _drm_destroy_dumb_buf drm.lib drm.fd drm.cursor_buf
   _drm_destroy_dumb_buf drm.lib drm.fd drm.buf0
   _drm_destroy_dumb_buf drm.lib drm.fd drm.buf1
   unsafe

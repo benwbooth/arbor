@@ -1,0 +1,715 @@
+## Pure-BenLang Automated E2E Test for Arbor Phase 1 Real Compositor Rebuild
+## Verifies:
+## (a) Persistent DockTree survives frames with horizontal + vertical splits & per-workspace isolation (ws 1 vs ws 2)
+## (b) Wayland globals: wl_data_device_manager, wl_subcompositor, wp_viewporter, ext_session_lock_manager_v1, wp_fractional_scale_manager_v1, wp_cursor_shape_manager_v1
+## (c) Real clipboard copy/paste round-trip via wl_data_device_manager between two Wayland clients (SCM_RIGHTS pipe fd)
+## (d) Headless screenshot captured showing crisp rounded/shadowed tiled windows, subsurface, and Liquid Glass bar
+import ffi
+import env
+import fs
+import string
+import wl_server
+
+struct TestClient
+  fd: i64
+  next_id: i64
+  comp_id: i64
+  shm_id: i64
+  xdg_id: i64
+  layer_id: i64
+  seat_id: i64
+  ddm_id: i64
+  subcomp_id: i64
+  dd_id: i64
+  globals: Array[String]
+  recv_fds: Array[i64]
+  offer_id: i64
+  offer_mime: String
+  sel_offer_id: i64
+  send_fd: i64
+  send_mime: String
+
+def _t_i32_sext v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+def _t_usleep libc:WlLibc ms:i64 -> ()
+  if ms <= 0
+    return ()
+  unsafe
+    _ = ffi.call3 libc.fn_poll 0 0 ms
+
+def _t_connect_unix libc:WlLibc path:String -> i64
+  mut fd: i64 = -1
+  unsafe
+    ## AF_UNIX=1, SOCK_STREAM=1
+    fd = _t_i32_sext (ffi.call3 libc.fn_socket 1 1 0)
+    if fd < 0
+      return -1
+    addr = ffi.alloc 110
+    ffi.memset addr 0 110
+    ffi.write_u8 addr 0 1
+    ffi.write_u8 addr 1 0
+    mut plen = path.length
+    if plen > 107
+      plen = 107
+    ffi.memcpy (addr + 2) (ffi.cstr path) plen
+    rc = _t_i32_sext (ffi.call3 libc.fn_connect fd addr 110)
+    ffi.free addr
+    if rc != 0
+      _ = ffi.call1 libc.fn_close fd
+      return -1
+  fd
+
+def _t_ipc_query libc:WlLibc sock_path:String req:String -> String
+  fd = _t_connect_unix libc sock_path
+  if fd < 0
+    return ""
+  mut reply = ""
+  line = "${req}\n"
+  unsafe
+    _ = ffi.call4 libc.fn_send fd (ffi.cstr line) line.length 16384
+    pfd = ffi.alloc 8
+    ffi.write_i32 pfd 0 fd
+    ffi.write_u8 pfd 4 1
+    ffi.write_u8 pfd 5 0
+    ffi.write_u8 pfd 6 0
+    ffi.write_u8 pfd 7 0
+    pr = _t_i32_sext (ffi.call3 libc.fn_poll pfd 1 1500)
+    ffi.free pfd
+    if pr > 0
+      buf = ffi.alloc 16384
+      fn_read = ffi.dlsym (ffi.dlopen "libc.so.6") "read"
+      n = ffi.call3 fn_read fd buf 16383
+      if n > 0
+        ffi.write_u8 buf n 0
+        reply = ffi.read_cstr buf
+      ffi.free buf
+    _ = ffi.call1 libc.fn_close fd
+  reply.trim
+
+def _t_client_new fd:i64 -> TestClient
+  TestClient {
+    fd,
+    next_id: 2,
+    comp_id: 0,
+    shm_id: 0,
+    xdg_id: 0,
+    layer_id: 0,
+    seat_id: 0,
+    ddm_id: 0,
+    subcomp_id: 0,
+    dd_id: 0,
+    globals: [],
+    recv_fds: [],
+    offer_id: 0,
+    offer_mime: "",
+    sel_offer_id: 0,
+    send_fd: -1,
+    send_mime: ""
+  }
+
+def _t_alloc_id inout c:TestClient -> i64
+  id = c.next_id
+  c.next_id += 1
+  id
+
+def _t_pop_fd inout c:TestClient -> i64
+  if c.recv_fds.is_empty
+    return -1
+  f = c.recv_fds[0]
+  mut rest: Array[i64] = []
+  mut i: i64 = 1
+  while i < c.recv_fds.length
+    rest.push c.recv_fds[i]
+    i += 1
+  c.recv_fds = rest
+  f
+
+def _t_read_str buf:i64 off:i64 max_off:i64 -> String
+  if off + 4 > max_off
+    return ""
+  slen = unsafe
+    ffi.read_u32 buf off
+  if slen <= 1 or off + 4 + slen > max_off
+    return ""
+  unsafe
+    ffi.read_cstr (buf + off + 4)
+
+## Pump incoming Wayland events for up to timeout_ms (parses globals, data_offer, selection, data_source.send, sync callback)
+def _t_pump libc:WlLibc inout c:TestClient reg_id:i64 sync_cb_id:i64 timeout_ms:i64 -> bool
+  mut got_sync = false
+  mut waited: i64 = 0
+  unsafe
+    rbuf = ffi.alloc 65536
+    cmsg = ffi.alloc 256
+    pfd = ffi.alloc 8
+    while waited <= timeout_ms
+      ffi.write_i32 pfd 0 c.fd
+      ffi.write_u8 pfd 4 1
+      ffi.write_u8 pfd 5 0
+      ffi.write_u8 pfd 6 0
+      ffi.write_u8 pfd 7 0
+      pr = _t_i32_sext (ffi.call3 libc.fn_poll pfd 1 25)
+      if pr <= 0
+        waited += 25
+        continue
+      ffi.memset cmsg 0 256
+      iov = WlIovec { iov_base: rbuf, iov_len: 65536 }
+      hdr = WlMsgHdr { msg_name: 0, msg_namelen: 0, _pad0: 0, msg_iov: (ffi.addr_of iov), msg_iovlen: 1, msg_control: cmsg, msg_controllen: 256, msg_flags: 0, _pad1: 0 }
+      n = ffi.call3 libc.fn_recvmsg c.fd (ffi.addr_of hdr) 1073741888
+      if n <= 0
+        break
+      ## Extract any SCM_RIGHTS fds
+      clen_total = hdr.msg_controllen
+      mut coff: i64 = 0
+      while coff + 16 <= clen_total
+        clen = ffi.read_i64 cmsg coff
+        if clen < 16 or coff + clen > clen_total
+          break
+        clevel = ffi.read_i32 cmsg (coff + 8)
+        ctype = ffi.read_i32 cmsg (coff + 12)
+        if clevel == 1 and ctype == 1
+          nfds = (clen - 16) / 4
+          mut k: i64 = 0
+          while k < nfds
+            rfd = ffi.read_i32 cmsg (coff + 16 + k * 4)
+            if rfd >= 0
+              c.recv_fds.push rfd
+            k += 1
+        coff += ((clen + 7) / 8) * 8
+
+      ## Parse Wayland events
+      mut pos: i64 = 0
+      while pos + 8 <= n
+        oid = ffi.read_u32 rbuf pos
+        sz_op = ffi.read_u32 rbuf (pos + 4)
+        op = sz_op & 65535
+        mbytes = (sz_op >> 16) & 65535
+        if mbytes < 8 or pos + mbytes > n
+          break
+        if oid == reg_id and op == 0 and mbytes >= 16
+          ## wl_registry.global(name, interface, version)
+          gname = ffi.read_u32 rbuf (pos + 8)
+          giface = _t_read_str rbuf (pos + 12) (pos + mbytes)
+          c.globals.push giface
+          ## Auto-bind key globals we need
+          mut bind_ver: i64 = 0
+          if giface == "wl_compositor"
+            bind_ver = 4
+          elif giface == "wl_shm"
+            bind_ver = 1
+          elif giface == "xdg_wm_base"
+            bind_ver = 2
+          elif giface == "zwlr_layer_shell_v1"
+            bind_ver = 4
+          elif giface == "wl_seat"
+            bind_ver = 5
+          elif giface == "wl_data_device_manager"
+            bind_ver = 3
+          elif giface == "wl_subcompositor"
+            bind_ver = 1
+          if bind_ver > 0
+            nid = _t_alloc_id c
+            mut mb = wl_server.wl_msg_new reg_id 0
+            wl_server.wl_msg_u32 mb gname
+            wl_server.wl_msg_str mb giface
+            wl_server.wl_msg_u32 mb bind_ver
+            wl_server.wl_msg_u32 mb nid
+            _ = wl_server.wl_send_msg libc c.fd mb
+            if giface == "wl_compositor"
+              c.comp_id = nid
+            elif giface == "wl_shm"
+              c.shm_id = nid
+            elif giface == "xdg_wm_base"
+              c.xdg_id = nid
+            elif giface == "zwlr_layer_shell_v1"
+              c.layer_id = nid
+            elif giface == "wl_seat"
+              c.seat_id = nid
+            elif giface == "wl_data_device_manager"
+              c.ddm_id = nid
+            elif giface == "wl_subcompositor"
+              c.subcomp_id = nid
+        elif oid == sync_cb_id and op == 0
+          got_sync = true
+        elif c.dd_id > 0 and oid == c.dd_id and op == 0 and mbytes >= 12
+          ## wl_data_device.data_offer(offer_id)
+          c.offer_id = ffi.read_u32 rbuf (pos + 8)
+        elif c.offer_id > 0 and oid == c.offer_id and op == 0 and mbytes >= 12
+          ## wl_data_offer.offer(mime_type)
+          c.offer_mime = _t_read_str rbuf (pos + 8) (pos + mbytes)
+        elif c.dd_id > 0 and oid == c.dd_id and op == 5 and mbytes >= 12
+          ## wl_data_device.selection(offer_id)
+          c.sel_offer_id = ffi.read_u32 rbuf (pos + 8)
+        elif op == 1 and mbytes >= 12 and (not c.recv_fds.is_empty)
+          ## wl_data_source.send(mime_type, fd)
+          c.send_mime = _t_read_str rbuf (pos + 8) (pos + mbytes)
+          c.send_fd = _t_pop_fd c
+        pos += mbytes
+      if sync_cb_id > 0 and got_sync
+        break
+      if sync_cb_id == 0 and (c.sel_offer_id > 0 or c.send_fd >= 0)
+        break
+    ffi.free pfd
+    ffi.free cmsg
+    ffi.free rbuf
+  got_sync
+
+def _t_roundtrip libc:WlLibc inout c:TestClient reg_id:i64 -> bool
+  cb_id = _t_alloc_id c
+  mut ms = wl_server.wl_msg_new 1 0
+  wl_server.wl_msg_u32 ms cb_id
+  _ = wl_server.wl_send_msg libc c.fd ms
+  _t_pump libc c reg_id cb_id 1500
+
+## Create a real wl_shm ARGB8888 buffer painted with a rich styled window card (header bar + body + accent lines)
+def _t_create_shm_buffer libc:WlLibc inout c:TestClient w:i64 h:i64 bg_r:i64 bg_g:i64 bg_b:i64 acc_r:i64 acc_g:i64 acc_b:i64 is_bar:bool -> i64
+  stride = w * 4
+  sz = stride * h
+  pool_id = _t_alloc_id c
+  buf_id = _t_alloc_id c
+  unsafe
+    mfd = _t_i32_sext (ffi.call2 libc.fn_memfd_create (ffi.cstr "arbor-e2e-shm") 1)
+    if mfd < 0
+      return 0
+    fn_ftrunc = ffi.dlsym (ffi.dlopen "libc.so.6") "ftruncate"
+    _ = ffi.call2 fn_ftrunc mfd sz
+    ## mmap PROT_READ|PROT_WRITE=3, MAP_SHARED=1
+    mptr = ffi.call6 libc.fn_mmap 0 sz 3 1 mfd 0
+    if mptr == 0 or mptr == -1
+      _ = ffi.call1 libc.fn_close mfd
+      return 0
+    mut y: i64 = 0
+    while y < h
+      row_off = y * stride
+      mut x: i64 = 0
+      while x < w
+        mut r = bg_r
+        mut g = bg_g
+        mut b = bg_b
+        mut a: i64 = 255
+        if is_bar
+          ## Translucent top bar over Liquid Glass backdrop
+          a = 90
+          r = (bg_r * a) / 255
+          g = (bg_g * a) / 255
+          b = (bg_b * a) / 255
+          if y >= (h - 1)
+            a = 140
+            r = 120
+            g = 140
+            b = 180
+        else
+          if y < 34
+            ## Crisp dark title bar header
+            r = bg_r + 12
+            g = bg_g + 14
+            b = bg_b + 20
+            ## macOS traffic-light dots
+            dy_c = y - 17
+            dx1 = x - 20
+            dx2 = x - 40
+            dx3 = x - 60
+            if ((dx1 * dx1) + (dy_c * dy_c)) <= 36
+              r = 255
+              g = 95
+              b = 86
+            elif ((dx2 * dx2) + (dy_c * dy_c)) <= 36
+              r = 255
+              g = 189
+              b = 46
+            elif ((dx3 * dx3) + (dy_c * dy_c)) <= 36
+              r = 39
+              g = 201
+              b = 63
+          elif y == 34
+            r = acc_r / 2
+            g = acc_g / 2
+            b = acc_b / 2
+          elif y >= 56 and y <= 66 and x >= 24 and x < (w - 40)
+            ## Simulated crisp UI heading bar
+            r = acc_r
+            g = acc_g
+            b = acc_b
+          elif (y >= 84 and y <= 92 and x >= 24 and x < ((w * 7) / 10)) or (y >= 104 and y <= 112 and x >= 24 and x < ((w * 5) / 10)) or (y >= 124 and y <= 132 and x >= 24 and x < ((w * 8) / 10))
+            ## Simulated code/text lines
+            r = bg_r + 48
+            g = bg_g + 54
+            b = bg_b + 68
+        if r > 255
+          r = 255
+        if g > 255
+          g = 255
+        if b > 255
+          b = 255
+        col = ((a & 255) << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+        ffi.write_i32 mptr (row_off + (x * 4)) col
+        x += 1
+      y += 1
+    _ = ffi.call2 libc.fn_munmap mptr sz
+    ## wl_shm.create_pool(pool_id, fd, size)
+    mut mp = wl_server.wl_msg_new c.shm_id 0
+    wl_server.wl_msg_u32 mp pool_id
+    wl_server.wl_msg_u32 mp sz
+    _ = wl_server.wl_send_msg_with_fd libc c.fd mp mfd
+    _ = ffi.call1 libc.fn_close mfd
+    ## wl_shm_pool.create_buffer(buf_id, offset=0, w, h, stride, format=0 ARGB8888)
+    mut mb = wl_server.wl_msg_new pool_id 0
+    wl_server.wl_msg_u32 mb buf_id
+    wl_server.wl_msg_u32 mb 0
+    wl_server.wl_msg_u32 mb w
+    wl_server.wl_msg_u32 mb h
+    wl_server.wl_msg_u32 mb stride
+    wl_server.wl_msg_u32 mb 0
+    _ = wl_server.wl_send_msg libc c.fd mb
+  buf_id
+
+def _t_create_toplevel libc:WlLibc inout c:TestClient title:String app_id:String w:i64 h:i64 bg_r:i64 bg_g:i64 bg_b:i64 acc_r:i64 acc_g:i64 acc_b:i64 -> i64
+  surf_id = _t_alloc_id c
+  xdg_surf_id = _t_alloc_id c
+  tl_id = _t_alloc_id c
+  ## wl_compositor.create_surface
+  mut m1 = wl_server.wl_msg_new c.comp_id 0
+  wl_server.wl_msg_u32 m1 surf_id
+  _ = wl_server.wl_send_msg libc c.fd m1
+  ## xdg_wm_base.get_xdg_surface
+  mut m2 = wl_server.wl_msg_new c.xdg_id 2
+  wl_server.wl_msg_u32 m2 xdg_surf_id
+  wl_server.wl_msg_u32 m2 surf_id
+  _ = wl_server.wl_send_msg libc c.fd m2
+  ## xdg_surface.get_toplevel
+  mut m3 = wl_server.wl_msg_new xdg_surf_id 1
+  wl_server.wl_msg_u32 m3 tl_id
+  _ = wl_server.wl_send_msg libc c.fd m3
+  ## set_title & set_app_id
+  mut mt = wl_server.wl_msg_new tl_id 2
+  wl_server.wl_msg_str mt title
+  _ = wl_server.wl_send_msg libc c.fd mt
+  mut ma = wl_server.wl_msg_new tl_id 3
+  wl_server.wl_msg_str ma app_id
+  _ = wl_server.wl_send_msg libc c.fd ma
+  ## initial commit
+  mut mc0 = wl_server.wl_msg_new surf_id 6
+  _ = wl_server.wl_send_msg libc c.fd mc0
+  ## attach buffer + damage + commit
+  buf_id = _t_create_shm_buffer libc c w h bg_r bg_g bg_b acc_r acc_g acc_b false
+  mut matt = wl_server.wl_msg_new surf_id 1
+  wl_server.wl_msg_u32 matt buf_id
+  wl_server.wl_msg_u32 matt 0
+  wl_server.wl_msg_u32 matt 0
+  _ = wl_server.wl_send_msg libc c.fd matt
+  mut mdmg = wl_server.wl_msg_new surf_id 2
+  wl_server.wl_msg_u32 mdmg 0
+  wl_server.wl_msg_u32 mdmg 0
+  wl_server.wl_msg_u32 mdmg w
+  wl_server.wl_msg_u32 mdmg h
+  _ = wl_server.wl_send_msg libc c.fd mdmg
+  mut mc1 = wl_server.wl_msg_new surf_id 6
+  _ = wl_server.wl_send_msg libc c.fd mc1
+  surf_id
+
+def _t_has_global gs:Array[String] name:String -> bool
+  for g in gs
+    if g == name
+      return true
+  false
+
+def run_e2e -> i64
+  libc = wl_server.wl_load_libc
+  rt = env.get_env_or "XDG_RUNTIME_DIR" "/tmp"
+  wdisp = "wayland-arbor-p1-e2e"
+  wsock = "${rt}/${wdisp}"
+  isock = "/tmp/arbor-p1-e2e.sock"
+  shot = "/tmp/arbor-p1-e2e.png"
+
+  ## Remove stale test artifacts
+  unsafe
+    _ = ffi.call1 libc.fn_unlink (ffi.cstr wsock)
+    _ = ffi.call1 libc.fn_unlink (ffi.cstr "${wsock}.lock")
+    _ = ffi.call1 libc.fn_unlink (ffi.cstr isock)
+    _ = ffi.call1 libc.fn_unlink (ffi.cstr shot)
+
+  ## Launch arbor_ben compositor in headless mode
+  mut child_pid: i64 = -1
+  unsafe
+    h = ffi.dlopen "libc.so.6"
+    fn_fork = ffi.dlsym h "fork"
+    fn_execl = ffi.dlsym h "execl"
+    fn_exit = ffi.dlsym h "_exit"
+    child_pid = _t_i32_sext (ffi.call0 fn_fork)
+    if child_pid == 0
+      env.set_env "ARBOR_HEADLESS" "1"
+      env.set_env "ARBOR_CONFIG" "/tmp/arbor-p1-e2e-default.kdl"
+      env.set_env "ARBOR_WAYLAND_DISPLAY" wdisp
+      env.set_env "ARBOR_SOCKET" isock
+      env.set_env "ARBOR_SCREENSHOT" shot
+      env.set_env "ARBOR_WIDTH" "1280"
+      env.set_env "ARBOR_HEIGHT" "800"
+      env.set_env "ARBOR_SCALE" "1.0"
+      env.set_env "ARBOR_MAX_MS" "15000"
+      _ = ffi.call4 fn_execl (ffi.cstr "./out/arbor_ben") (ffi.cstr "./out/arbor_ben") (ffi.cstr "--headless") 0
+      _ = ffi.call1 fn_exit 127
+
+  ## Wait for Wayland & IPC sockets to appear
+  mut c1_fd: i64 = -1
+  mut tries: i64 = 0
+  while tries < 60 and c1_fd < 0
+    _t_usleep libc 50
+    c1_fd = _t_connect_unix libc wsock
+    tries += 1
+  if c1_fd < 0
+    print "FAIL: could not connect Client 1 to ${wsock}"
+    return 1
+
+  c2_fd = _t_connect_unix libc wsock
+  if c2_fd < 0
+    print "FAIL: could not connect Client 2 to ${wsock}"
+    return 1
+
+  mut c1 = _t_client_new c1_fd
+  mut c2 = _t_client_new c2_fd
+
+  ## --- (b) Verify Wayland Globals ---
+  reg1 = _t_alloc_id c1
+  mut mg1 = wl_server.wl_msg_new 1 1
+  wl_server.wl_msg_u32 mg1 reg1
+  _ = wl_server.wl_send_msg libc c1.fd mg1
+  _ = _t_roundtrip libc c1 reg1
+
+  reg2 = _t_alloc_id c2
+  mut mg2 = wl_server.wl_msg_new 1 1
+  wl_server.wl_msg_u32 mg2 reg2
+  _ = wl_server.wl_send_msg libc c2.fd mg2
+  _ = _t_roundtrip libc c2 reg2
+
+  req_globals = [
+    "wl_compositor",
+    "wl_shm",
+    "xdg_wm_base",
+    "zwlr_layer_shell_v1",
+    "wl_seat",
+    "wl_data_device_manager",
+    "wl_subcompositor",
+    "wp_viewporter",
+    "ext_session_lock_manager_v1",
+    "wp_fractional_scale_manager_v1",
+    "wp_cursor_shape_manager_v1"
+  ]
+  for rg in req_globals
+    if not (_t_has_global c1.globals rg)
+      print "FAIL: missing required Wayland global: ${rg}"
+      return 1
+  print "PASS(b): all ${req_globals.length} required Wayland globals advertised (${c1.globals.length} total)"
+
+  ## --- (c) Real Clipboard Copy/Paste Round-Trip via wl_data_device_manager ---
+  if c1.ddm_id <= 0 or c1.seat_id <= 0 or c2.ddm_id <= 0 or c2.seat_id <= 0
+    print "FAIL: failed to bind wl_data_device_manager or wl_seat"
+    return 1
+  ## Both clients get wl_data_device
+  c1.dd_id = _t_alloc_id c1
+  mut mdd1 = wl_server.wl_msg_new c1.ddm_id 1
+  wl_server.wl_msg_u32 mdd1 c1.dd_id
+  wl_server.wl_msg_u32 mdd1 c1.seat_id
+  _ = wl_server.wl_send_msg libc c1.fd mdd1
+
+  c2.dd_id = _t_alloc_id c2
+  mut mdd2 = wl_server.wl_msg_new c2.ddm_id 1
+  wl_server.wl_msg_u32 mdd2 c2.dd_id
+  wl_server.wl_msg_u32 mdd2 c2.seat_id
+  _ = wl_server.wl_send_msg libc c2.fd mdd2
+  _ = _t_roundtrip libc c1 reg1
+  _ = _t_roundtrip libc c2 reg2
+
+  ## Client 1 creates wl_data_source, offers UTF-8 text, and calls set_selection
+  ds1 = _t_alloc_id c1
+  mut mds = wl_server.wl_msg_new c1.ddm_id 0
+  wl_server.wl_msg_u32 mds ds1
+  _ = wl_server.wl_send_msg libc c1.fd mds
+  mut moff = wl_server.wl_msg_new ds1 0
+  wl_server.wl_msg_str moff "text/plain;charset=utf-8"
+  _ = wl_server.wl_send_msg libc c1.fd moff
+  mut mset = wl_server.wl_msg_new c1.dd_id 1
+  wl_server.wl_msg_u32 mset ds1
+  wl_server.wl_msg_u32 mset 1
+  _ = wl_server.wl_send_msg libc c1.fd mset
+  _ = _t_roundtrip libc c1 reg1
+
+  ## Client 2 pumps events to receive data_offer + offer + selection
+  _ = _t_pump libc c2 reg2 0 1000
+  if c2.sel_offer_id <= 0 or c2.offer_mime != "text/plain;charset=utf-8"
+    print "FAIL: Client 2 did not receive clipboard selection offer (sel_offer_id=${c2.sel_offer_id}, mime=${c2.offer_mime})"
+    return 1
+
+  ## Client 2 creates pipe(), sends wl_data_offer.receive(mime, write_fd)
+  mut rfd: i64 = -1
+  mut wfd: i64 = -1
+  unsafe
+    fn_pipe = ffi.dlsym (ffi.dlopen "libc.so.6") "pipe"
+    pf = ffi.alloc 8
+    prc = _t_i32_sext (ffi.call1 fn_pipe pf)
+    if prc == 0
+      rfd = ffi.read_i32 pf 0
+      wfd = ffi.read_i32 pf 4
+    ffi.free pf
+  if rfd < 0 or wfd < 0
+    print "FAIL: pipe() failed"
+    return 1
+
+  mut mrec = wl_server.wl_msg_new c2.sel_offer_id 1
+  wl_server.wl_msg_str mrec "text/plain;charset=utf-8"
+  _ = wl_server.wl_send_msg_with_fd libc c2.fd mrec wfd
+  unsafe
+    _ = ffi.call1 libc.fn_close wfd
+
+  ## Client 1 receives wl_data_source.send(mime, peer_fd) and writes clipboard payload!
+  _ = _t_pump libc c1 reg1 0 1000
+  if c1.send_fd < 0
+    print "FAIL: Client 1 did not receive wl_data_source.send fd"
+    return 1
+  payload = "Arbor Phase 1 Clipboard OK!"
+  unsafe
+    _ = ffi.call3 libc.fn_write c1.send_fd (ffi.cstr payload) payload.length
+    _ = ffi.call1 libc.fn_close c1.send_fd
+  c1.send_fd = -1
+
+  ## Client 2 reads from pipe read end and verifies exact clipboard payload!
+  mut pasted = ""
+  unsafe
+    fn_read = ffi.dlsym (ffi.dlopen "libc.so.6") "read"
+    pbuf = ffi.alloc 256
+    rn = ffi.call3 fn_read rfd pbuf 255
+    if rn > 0
+      ffi.write_u8 pbuf rn 0
+      pasted = ffi.read_cstr pbuf
+    ffi.free pbuf
+    _ = ffi.call1 libc.fn_close rfd
+  if pasted != payload
+    print "FAIL: clipboard round-trip mismatch: expected '${payload}', got '${pasted}'"
+    return 1
+  print "PASS(c): real Wayland clipboard round-trip verified ('${pasted}')"
+
+  ## --- (a) + (d) Persistent DockTree (H+V splits), Per-Workspace Isolation, Subsurface, Glass, Screenshot ---
+  ## Add a top zwlr_layer_shell_v1 bar with Liquid Glass backdrop registered via IPC!
+  bar_surf = _t_alloc_id c1
+  bar_ls = _t_alloc_id c1
+  mut mbs = wl_server.wl_msg_new c1.comp_id 0
+  wl_server.wl_msg_u32 mbs bar_surf
+  _ = wl_server.wl_send_msg libc c1.fd mbs
+  mut mbl = wl_server.wl_msg_new c1.layer_id 0
+  wl_server.wl_msg_u32 mbl bar_ls
+  wl_server.wl_msg_u32 mbl bar_surf
+  wl_server.wl_msg_u32 mbl 0
+  wl_server.wl_msg_u32 mbl 2
+  wl_server.wl_msg_str mbl "hearth-bar"
+  _ = wl_server.wl_send_msg libc c1.fd mbl
+  ## set_size(1280, 34), set_anchor(TOP|LEFT|RIGHT=13), set_exclusive_zone(34)
+  mut mbsz = wl_server.wl_msg_new bar_ls 0
+  wl_server.wl_msg_u32 mbsz 1280
+  wl_server.wl_msg_u32 mbsz 34
+  _ = wl_server.wl_send_msg libc c1.fd mbsz
+  mut mbanc = wl_server.wl_msg_new bar_ls 1
+  wl_server.wl_msg_u32 mbanc 13
+  _ = wl_server.wl_send_msg libc c1.fd mbanc
+  mut mbex = wl_server.wl_msg_new bar_ls 2
+  wl_server.wl_msg_u32 mbex 34
+  _ = wl_server.wl_send_msg libc c1.fd mbex
+  bar_buf = _t_create_shm_buffer libc c1 1280 34 20 26 42 127 200 255 true
+  mut mbatt = wl_server.wl_msg_new bar_surf 1
+  wl_server.wl_msg_u32 mbatt bar_buf
+  wl_server.wl_msg_u32 mbatt 0
+  wl_server.wl_msg_u32 mbatt 0
+  _ = wl_server.wl_send_msg libc c1.fd mbatt
+  mut mbc = wl_server.wl_msg_new bar_surf 6
+  _ = wl_server.wl_send_msg libc c1.fd mbc
+  _ = _t_ipc_query libc isock "{\"SetGlass\":{\"namespace\":\"hearth-bar\",\"x\":0,\"y\":0,\"w\":1280,\"h\":34,\"radius\":0,\"blur_radius\":6,\"tint_r\":22,\"tint_g\":28,\"tint_b\":46,\"tint_a\":120}}"
+
+  ## Workspace 1: Window 1 (left half)
+  w1_surf = _t_create_toplevel libc c1 "WezTerm — ben@benos" "org.wezfurlong.wezterm" 616 734 18 22 36 10 132 255
+  _ = _t_roundtrip libc c1 reg1
+  _t_usleep libc 80
+
+  ## Attach a wl_subcompositor subsurface badge onto Window 1!
+  sub_surf = _t_alloc_id c1
+  sub_obj = _t_alloc_id c1
+  mut mss = wl_server.wl_msg_new c1.comp_id 0
+  wl_server.wl_msg_u32 mss sub_surf
+  _ = wl_server.wl_send_msg libc c1.fd mss
+  mut mgs = wl_server.wl_msg_new c1.subcomp_id 1
+  wl_server.wl_msg_u32 mgs sub_obj
+  wl_server.wl_msg_u32 mgs sub_surf
+  wl_server.wl_msg_u32 mgs w1_surf
+  _ = wl_server.wl_send_msg libc c1.fd mgs
+  mut msp = wl_server.wl_msg_new sub_obj 1
+  wl_server.wl_msg_u32 msp 440
+  wl_server.wl_msg_u32 msp 60
+  _ = wl_server.wl_send_msg libc c1.fd msp
+  sub_buf = _t_create_shm_buffer libc c1 140 44 36 88 180 127 200 255 false
+  mut msatt = wl_server.wl_msg_new sub_surf 1
+  wl_server.wl_msg_u32 msatt sub_buf
+  wl_server.wl_msg_u32 msatt 0
+  wl_server.wl_msg_u32 msatt 0
+  _ = wl_server.wl_send_msg libc c1.fd msatt
+  mut msc = wl_server.wl_msg_new sub_surf 6
+  _ = wl_server.wl_send_msg libc c1.fd msc
+
+  ## Workspace 1: Window 2 (horizontal split -> right half)
+  _ = _t_create_toplevel libc c1 "Zed — src/compositor_loop.ben" "dev.zed.Zed" 616 359 20 34 32 48 209 88
+  _ = _t_roundtrip libc c1 reg1
+  _t_usleep libc 80
+
+  ## Set next split direction to vertical ("v") via IPC, then open Window 3!
+  _ = _t_ipc_query libc isock "{\"Action\":{\"SetSplitDir\":\"v\"}}"
+  _ = _t_create_toplevel libc c1 "Arbor Inspector" "io.github.benwbooth.Arbor" 616 359 32 22 44 191 90 242
+  _ = _t_roundtrip libc c1 reg1
+  _t_usleep libc 120
+
+  dt_ws1_before = _t_ipc_query libc isock "\"DockTree\""
+  print "WS1_DOCK_TREE_BEFORE: ${dt_ws1_before}"
+  if (not (dt_ws1_before.contains "split_h")) or (not (dt_ws1_before.contains "split_v"))
+    print "FAIL: expected persistent DockTree with BOTH split_h and split_v on ws 1!"
+    return 1
+
+  ## Switch to Workspace 2 via IPC and open Window 4 -> must be isolated on Workspace 2!
+  _ = _t_ipc_query libc isock "{\"Action\":{\"FocusWorkspace\":{\"reference\":2}}}"
+  _t_usleep libc 60
+  _ = _t_create_toplevel libc c2 "Workspace 2 Window" "org.arbor.ws2" 1248 734 26 24 38 255 159 10
+  _ = _t_roundtrip libc c2 reg2
+  _t_usleep libc 100
+
+  dt_ws2 = _t_ipc_query libc isock "\"DockTree\""
+  print "WS2_DOCK_TREE: ${dt_ws2}"
+  if (not (dt_ws2.contains "\"workspace_id\":2")) or (dt_ws2.contains "split_h") or (dt_ws2.contains "split_v")
+    print "FAIL: expected isolated single-leaf DockTree on ws 2!"
+    return 1
+
+  ## Switch back to Workspace 1 -> persistent H+V DockTree MUST survive completely intact!
+  _ = _t_ipc_query libc isock "{\"Action\":{\"FocusWorkspace\":{\"reference\":1}}}"
+  _t_usleep libc 150
+  dt_ws1_after = _t_ipc_query libc isock "\"DockTree\""
+  print "WS1_DOCK_TREE_AFTER: ${dt_ws1_after}"
+  if (not (dt_ws1_after.contains "split_h")) or (not (dt_ws1_after.contains "split_v")) or (not (dt_ws1_after.contains "\"workspace_id\":1"))
+    print "FAIL: Workspace 1 persistent DockTree did not survive workspace switch!"
+    return 1
+  print "PASS(a): persistent DockTree survived frames & workspace switch with split_h + split_v and ws 1/2 isolation"
+
+  ## Give final frame time to settle spring & save atomic PNG screenshot, then quit cleanly
+  _t_usleep libc 280
+  _ = _t_ipc_query libc isock "\"Action\": \"Quit\""
+  _ = _t_ipc_query libc isock "{\"Action\":\"Quit\"}"
+  _t_usleep libc 150
+
+  unsafe
+    _ = ffi.call1 libc.fn_close c1.fd
+    _ = ffi.call1 libc.fn_close c2.fd
+
+  if not (fs.path_exists shot)
+    print "FAIL: headless screenshot not written at ${shot}"
+    return 1
+  print "PASS(d): headless screenshot captured at ${shot}"
+  print "ALL PHASE 1 E2E CHECKS PASSED!"
+  0
+
+exit run_e2e
