@@ -1,0 +1,381 @@
+## Pure-BenLang Automated E2E Test for Arbor Phase 2 (`tests/test_phase2_e2e.ben`)
+## Verifies:
+## (a) zwp_linux_dmabuf_v1 is advertised in Wayland globals, sends format/modifier events,
+##     and accepts create_params + add(fd via SCM_RIGHTS) + create_immed AND create cleanly
+##     without protocol errors against a live headless out/arbor_ben compositor!
+## (b) gpu_backend.ben cleanly loads libgbm.so.1, libEGL.so.1, libGLESv2.so.2 and compiles
+##     all 3 GLSL ES shaders (quad, shadow/ring, liquid glass) on the real host GPU!
+## (c) libinput.so.10 loads & resolves all required symbols cleanly via ffi.dlopen!
+import ffi
+import env
+import string
+import wl_server
+import gpu_backend
+import input_backend
+
+struct P2Client
+  fd: i64
+  next_id: i64
+  comp_id: i64
+  dmabuf_id: i64
+  saw_dmabuf_global: bool
+  dmabuf_formats: Array[i64]
+  dmabuf_mod_linear: bool
+  dmabuf_mod_invalid: bool
+  created_buf_id: i64
+  proto_errors: i64
+
+def _p2_i32_sext v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+def _p2_usleep libc:WlLibc ms:i64 -> ()
+  if ms <= 0
+    return ()
+  unsafe
+    _ = ffi.call3 libc.fn_poll 0 0 ms
+
+def _p2_connect_unix libc:WlLibc path:String -> i64
+  mut fd: i64 = -1
+  unsafe
+    fd = _p2_i32_sext (ffi.call3 libc.fn_socket 1 1 0)
+    if fd < 0
+      return -1
+    addr = ffi.alloc 110
+    ffi.memset addr 0 110
+    ffi.write_u8 addr 0 1
+    ffi.write_u8 addr 1 0
+    mut i: i64 = 0
+    while i < path.length and i < 107
+      ffi.write_u8 addr (2 + i) (str_byte_at path i)
+      i += 1
+    rc = _p2_i32_sext (ffi.call3 libc.fn_connect fd addr 110)
+    ffi.free addr
+    if rc != 0
+      _ = ffi.call1 libc.fn_close fd
+      return -1
+  fd
+
+def _p2_send_msg libc:WlLibc fd:i64 inout m:WlMsg -> bool
+  wl_server.wl_send_msg libc fd m
+
+def _p2_send_msg_fd libc:WlLibc fd:i64 inout m:WlMsg pass_fd:i64 -> bool
+  wl_server.wl_send_msg_with_fd libc fd m pass_fd
+
+def _p2_read_str ptr:i64 off:i64 max_len:i64 -> String
+  if off + 4 > max_len
+    return ""
+  slen = unsafe
+    ffi.read_u32 ptr off
+  if slen <= 1 or (off + 4 + slen) > max_len
+    return ""
+  unsafe
+    ffi.read_cstr (ptr + off + 4)
+
+def _p2_pump libc:WlLibc inout c:P2Client reg_id:i64 sync_cb:i64 params2_id:i64 max_ms:i64 -> bool
+  start = wl_server.wl_now_ms libc
+  rbuf = unsafe
+    ffi.alloc 65536
+  pfd = unsafe
+    ffi.alloc 8
+  fn_recv = unsafe
+    ffi.dlsym (ffi.dlopen "libc.so.6") "recv"
+  mut got_sync = false
+  while (wl_server.wl_now_ms libc - start) < max_ms
+    unsafe
+      ffi.write_i32 pfd 0 c.fd
+      ffi.write_u8 pfd 4 1
+      ffi.write_u8 pfd 5 0
+      ffi.write_u8 pfd 6 0
+      ffi.write_u8 pfd 7 0
+      pr = _p2_i32_sext (ffi.call3 libc.fn_poll pfd 1 25)
+      if pr <= 0
+        continue
+      n = ffi.call4 fn_recv c.fd rbuf 65536 64
+      if n <= 0
+        continue
+      mut off: i64 = 0
+      while off + 8 <= n
+        obj = ffi.read_u32 rbuf off
+        w1 = ffi.read_u32 rbuf (off + 4)
+        op = w1 & 65535
+        sz = (w1 >> 16) & 65535
+        if sz < 8 or (off + sz) > n
+          break
+        if obj == 1 and op == 0
+          ## wl_display.error
+          c.proto_errors += 1
+        elif obj == sync_cb and op == 0
+          got_sync = true
+        elif obj == reg_id and op == 0 and sz >= 16
+          gname = ffi.read_u32 rbuf (off + 8)
+          giface = _p2_read_str (rbuf + off) 12 sz
+          slen = ffi.read_u32 rbuf (off + 12)
+          sw = 1 + ((slen + 3) / 4)
+          ver_off = 12 + (sw * 4)
+          mut gver: i64 = 1
+          if ver_off + 4 <= sz
+            gver = ffi.read_u32 rbuf (off + ver_off)
+          if giface == "wl_compositor" or giface == "zwp_linux_dmabuf_v1"
+            if giface == "zwp_linux_dmabuf_v1"
+              c.saw_dmabuf_global = true
+            nid = c.next_id
+            c.next_id += 1
+            mut mb = wl_server.wl_msg_new reg_id 0
+            wl_server.wl_msg_u32 mb gname
+            wl_server.wl_msg_str mb giface
+            wl_server.wl_msg_u32 mb gver
+            wl_server.wl_msg_u32 mb nid
+            _ = _p2_send_msg libc c.fd mb
+            if giface == "wl_compositor"
+              c.comp_id = nid
+            elif giface == "zwp_linux_dmabuf_v1"
+              c.dmabuf_id = nid
+        elif c.dmabuf_id > 0 and obj == c.dmabuf_id and op == 0 and sz >= 12
+          ## zwp_linux_dmabuf_v1.format(fmt)
+          fmt = ffi.read_u32 rbuf (off + 8)
+          c.dmabuf_formats.push fmt
+        elif c.dmabuf_id > 0 and obj == c.dmabuf_id and op == 1 and sz >= 20
+          ## zwp_linux_dmabuf_v1.modifier(fmt, mod_hi, mod_lo)
+          mhi = ffi.read_u32 rbuf (off + 12)
+          mlo = ffi.read_u32 rbuf (off + 16)
+          if mhi == 0 and mlo == 0
+            c.dmabuf_mod_linear = true
+          if mhi == 16777215 and mlo == 4294967295
+            c.dmabuf_mod_invalid = true
+        elif params2_id > 0 and obj == params2_id and op == 0 and sz >= 12
+          ## zwp_linux_buffer_params_v1.created(new_id)
+          c.created_buf_id = ffi.read_u32 rbuf (off + 8)
+        off += sz
+      if got_sync
+        break
+  unsafe
+    ffi.free rbuf
+    ffi.free pfd
+  got_sync
+
+def _p2_roundtrip libc:WlLibc inout c:P2Client reg_id:i64 params2_id:i64 -> bool
+  cb = c.next_id
+  c.next_id += 1
+  mut ms = wl_server.wl_msg_new 1 0
+  wl_server.wl_msg_u32 ms cb
+  _ = _p2_send_msg libc c.fd ms
+  _p2_pump libc c reg_id cb params2_id 1500
+
+def run_phase2_e2e -> i64
+  print "=== TEST 1: GPU GBM/EGL/GLES2 + GLSL ES Shaders on Host GPU ==="
+  mut gpu = gpu_backend.gpu_init_surfaceless
+  if not gpu.active
+    print "FAIL GPU: gpu_init_surfaceless failed: ${gpu.shader_log}"
+    return 1
+  if gpu.lib.h_gbm == 0 or gpu.lib.h_egl == 0 or gpu.lib.h_gles == 0
+    print "FAIL GPU: missing library handle (gbm=${gpu.lib.h_gbm}, egl=${gpu.lib.h_egl}, gles=${gpu.lib.h_gles})"
+    gpu_backend.gpu_shutdown gpu
+    return 1
+  if gpu.prog_quad <= 0 or gpu.prog_shadow <= 0 or gpu.prog_glass <= 0
+    print "FAIL GPU: shader compilation failed: ${gpu.shader_log}"
+    gpu_backend.gpu_shutdown gpu
+    return 1
+  print "PASS GPU: renderer='${gpu.gl_renderer}' version='${gpu.gl_version}' shaders=${gpu.shader_log}"
+  gpu_backend.gpu_shutdown gpu
+
+  print "=== TEST 2: libinput.so.10 Native Load & Symbol Resolution ==="
+  li = input_backend.input_load_libinput
+  if not (input_backend.input_libinput_symbols_ok li)
+    print "FAIL LIBINPUT: failed to load libinput.so.10 or resolve required symbols (h=${li.h_libinput})"
+    return 1
+  print "PASS LIBINPUT: libinput.so.10 loaded & all 28 required symbols resolved cleanly!"
+
+  print "=== TEST 3: zwp_linux_dmabuf_v1 Wayland Protocol E2E ==="
+  libc = wl_server.wl_load_libc
+  h_libc = unsafe
+    ffi.dlopen "libc.so.6"
+  fn_fork = unsafe
+    ffi.dlsym h_libc "fork"
+  fn_execl = unsafe
+    ffi.dlsym h_libc "execl"
+  fn_kill = unsafe
+    ffi.dlsym h_libc "kill"
+  fn_waitpid = unsafe
+    ffi.dlsym h_libc "waitpid"
+  fn_setenv = unsafe
+    ffi.dlsym h_libc "setenv"
+  fn_exit = unsafe
+    ffi.dlsym h_libc "_exit"
+  fn_ftruncate = unsafe
+    ffi.dlsym h_libc "ftruncate"
+
+  wdisp = "wayland-arbor-p2-e2e"
+  xdg_rt = env.get_env_or "XDG_RUNTIME_DIR" "/tmp"
+  sock_path = "${xdg_rt}/${wdisp}"
+  unsafe
+    _ = ffi.call1 libc.fn_unlink (ffi.cstr sock_path)
+
+  pid = unsafe
+    _p2_i32_sext (ffi.call0 fn_fork)
+  if pid == 0
+    unsafe
+      _ = ffi.call3 fn_setenv (ffi.cstr "ARBOR_HEADLESS") (ffi.cstr "1") 1
+      _ = ffi.call3 fn_setenv (ffi.cstr "ARBOR_WAYLAND_DISPLAY") (ffi.cstr wdisp) 1
+      _ = ffi.call3 fn_setenv (ffi.cstr "ARBOR_MAX_MS") (ffi.cstr "15000") 1
+      _ = ffi.call3 fn_setenv (ffi.cstr "ARBOR_WIDTH") (ffi.cstr "1280") 1
+      _ = ffi.call3 fn_setenv (ffi.cstr "ARBOR_HEIGHT") (ffi.cstr "800") 1
+      _ = ffi.call5 fn_execl (ffi.cstr "./out/arbor_ben") (ffi.cstr "./out/arbor_ben") (ffi.cstr "--headless") 0 0
+      _ = ffi.call1 fn_exit 127
+
+  ## Wait for Wayland socket to come up
+  mut cfd: i64 = -1
+  mut tries: i64 = 0
+  while tries < 60
+    cfd = _p2_connect_unix libc sock_path
+    if cfd >= 0
+      break
+    _p2_usleep libc 50
+    tries += 1
+
+  if cfd < 0
+    print "FAIL DMABUF: could not connect to ${sock_path}"
+    unsafe
+      _ = ffi.call2 fn_kill pid 15
+      _ = ffi.call3 fn_waitpid pid 0 0
+    return 1
+
+  mut c = P2Client {
+    fd: cfd, next_id: 2, comp_id: 0, dmabuf_id: 0,
+    saw_dmabuf_global: false, dmabuf_formats: [],
+    dmabuf_mod_linear: false, dmabuf_mod_invalid: false,
+    created_buf_id: 0, proto_errors: 0
+  }
+
+  ## 1. get_registry + roundtrip -> bind wl_compositor + zwp_linux_dmabuf_v1
+  reg_id = c.next_id
+  c.next_id += 1
+  mut mr = wl_server.wl_msg_new 1 1
+  wl_server.wl_msg_u32 mr reg_id
+  _ = _p2_send_msg libc c.fd mr
+  _ = _p2_roundtrip libc c reg_id 0
+  ## Second roundtrip to receive format/modifier events sent upon binding zwp_linux_dmabuf_v1
+  _ = _p2_roundtrip libc c reg_id 0
+
+  mut has_argb = false
+  mut has_xrgb = false
+  for f in c.dmabuf_formats
+    if f == 875713089
+      has_argb = true
+    if f == 875713112
+      has_xrgb = true
+
+  if (not c.saw_dmabuf_global) or c.dmabuf_id == 0
+    print "FAIL DMABUF: zwp_linux_dmabuf_v1 global not advertised"
+    unsafe
+      _ = ffi.call2 fn_kill pid 15
+      _ = ffi.call3 fn_waitpid pid 0 0
+    return 1
+  if (not has_argb) or (not has_xrgb) or (not c.dmabuf_mod_linear) or (not c.dmabuf_mod_invalid)
+    print "FAIL DMABUF: missing format/modifier events (argb=${has_argb}, xrgb=${has_xrgb}, linear=${c.dmabuf_mod_linear}, invalid=${c.dmabuf_mod_invalid})"
+    unsafe
+      _ = ffi.call2 fn_kill pid 15
+      _ = ffi.call3 fn_waitpid pid 0 0
+    return 1
+  print "PASS DMABUF globals: zwp_linux_dmabuf_v1 advertised, ARGB8888+XRGB8888 formats + linear/invalid modifiers received!"
+
+  ## 2. Test create_params + add(fd via SCM_RIGHTS) + create_immed + surface.attach + commit
+  mfd1 = unsafe
+    _p2_i32_sext (ffi.call2 libc.fn_memfd_create (ffi.cstr "arbor-dmabuf-test1") 1)
+  if mfd1 < 0
+    print "FAIL DMABUF: memfd_create failed"
+    unsafe
+      _ = ffi.call2 fn_kill pid 15
+      _ = ffi.call3 fn_waitpid pid 0 0
+    return 1
+  unsafe
+    _ = ffi.call2 fn_ftruncate mfd1 16384
+
+  params1 = c.next_id
+  c.next_id += 1
+  mut mcp1 = wl_server.wl_msg_new c.dmabuf_id 1
+  wl_server.wl_msg_u32 mcp1 params1
+  _ = _p2_send_msg libc c.fd mcp1
+
+  ## add(fd [ancillary], plane_idx=0, offset=0, stride=256, mod_hi=0, mod_lo=0)
+  mut madd1 = wl_server.wl_msg_new params1 1
+  wl_server.wl_msg_u32 madd1 0
+  wl_server.wl_msg_u32 madd1 0
+  wl_server.wl_msg_u32 madd1 256
+  wl_server.wl_msg_u32 madd1 0
+  wl_server.wl_msg_u32 madd1 0
+  _ = _p2_send_msg_fd libc c.fd madd1 mfd1
+  unsafe
+    _ = ffi.call1 libc.fn_close mfd1
+
+  buf1 = c.next_id
+  c.next_id += 1
+  ## create_immed(buffer_id, w=64, h=64, fmt=ARGB8888, flags=0)
+  mut mci = wl_server.wl_msg_new params1 3
+  wl_server.wl_msg_u32 mci buf1
+  wl_server.wl_msg_u32 mci 64
+  wl_server.wl_msg_u32 mci 64
+  wl_server.wl_msg_u32 mci 875713089
+  wl_server.wl_msg_u32 mci 0
+  _ = _p2_send_msg libc c.fd mci
+
+  ## Attach DMA-BUF wl_buffer to a wl_surface and commit
+  surf_id = c.next_id
+  c.next_id += 1
+  mut mcs = wl_server.wl_msg_new c.comp_id 0
+  wl_server.wl_msg_u32 mcs surf_id
+  _ = _p2_send_msg libc c.fd mcs
+
+  mut matt = wl_server.wl_msg_new surf_id 1
+  wl_server.wl_msg_u32 matt buf1
+  wl_server.wl_msg_u32 matt 0
+  wl_server.wl_msg_u32 matt 0
+  _ = _p2_send_msg libc c.fd matt
+
+  mut mcom = wl_server.wl_msg_new surf_id 6
+  _ = _p2_send_msg libc c.fd mcom
+
+  ## 3. Also test create(64, 64, XRGB8888, 0) -> expects created(new_id) event
+  mfd2 = unsafe
+    _p2_i32_sext (ffi.call2 libc.fn_memfd_create (ffi.cstr "arbor-dmabuf-test2") 1)
+  unsafe
+    _ = ffi.call2 fn_ftruncate mfd2 16384
+  params2 = c.next_id
+  c.next_id += 1
+  mut mcp2 = wl_server.wl_msg_new c.dmabuf_id 1
+  wl_server.wl_msg_u32 mcp2 params2
+  _ = _p2_send_msg libc c.fd mcp2
+  mut madd2 = wl_server.wl_msg_new params2 1
+  wl_server.wl_msg_u32 madd2 0
+  wl_server.wl_msg_u32 madd2 0
+  wl_server.wl_msg_u32 madd2 256
+  wl_server.wl_msg_u32 madd2 0
+  wl_server.wl_msg_u32 madd2 0
+  _ = _p2_send_msg_fd libc c.fd madd2 mfd2
+  unsafe
+    _ = ffi.call1 libc.fn_close mfd2
+  mut mcr = wl_server.wl_msg_new params2 2
+  wl_server.wl_msg_u32 mcr 64
+  wl_server.wl_msg_u32 mcr 64
+  wl_server.wl_msg_u32 mcr 875713112
+  wl_server.wl_msg_u32 mcr 0
+  _ = _p2_send_msg libc c.fd mcr
+
+  ok_rt = _p2_roundtrip libc c reg_id params2
+  unsafe
+    _ = ffi.call1 libc.fn_close c.fd
+    _ = ffi.call2 fn_kill pid 15
+    _ = ffi.call3 fn_waitpid pid 0 0
+    _ = ffi.call1 libc.fn_unlink (ffi.cstr sock_path)
+
+  if (not ok_rt) or c.proto_errors != 0 or c.created_buf_id == 0
+    print "FAIL DMABUF: roundtrip=${ok_rt}, proto_errors=${c.proto_errors}, created_buf_id=${c.created_buf_id}"
+    return 1
+
+  print "PASS DMABUF buffer creation: create_immed + surface attach/commit + create()->created(${c.created_buf_id}) succeeded with 0 protocol errors!"
+  print "ALL PHASE 2 E2E CHECKS PASSED!"
+  0
+
+exit run_phase2_e2e

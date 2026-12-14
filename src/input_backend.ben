@@ -1,13 +1,57 @@
-## Pure-BenLang Linux evdev Input Backend (`src/input_backend.ben`)
-## Non-blocking reads of /dev/input/event0..63 (struct input_event = 24 bytes:
-## tv_sec(8), tv_usec(8), type(2), code(2), value(4)) for EV_SYN, EV_KEY, EV_REL, EV_ABS.
-## Classifies multitouch touchpads (e.g. Apple Magic Trackpad) via EVIOCGPROP / EVIOCGBIT
-## and tracks relative finger deltas (never absolute screen warping/recentering).
+## Pure-BenLang Input Backend (`src/input_backend.ben`)
+## Primary: Real libinput.so.10 via ffi.dlopen (accelerated pointer motion, tap-to-click,
+## palm rejection, natural 2-finger scroll, XKB keyboard, 3-finger workspace/overview swipe gestures).
+## Automatic fallback: Verified Phase 1 Linux evdev backend (/dev/input/event0..63) when headless
+## or if libinput initialization fails.
+extern "C++"
+  raw """
+  inline double arbor_inp_call1_f64(int64_t fn, int64_t a0) {
+    return fn ? reinterpret_cast<double(*)(int64_t)>(fn)(a0) : 0.0;
+  }
+  inline double arbor_inp_call2_f64(int64_t fn, int64_t a0, int64_t a1) {
+    return fn ? reinterpret_cast<double(*)(int64_t, int64_t)>(fn)(a0, a1) : 0.0;
+  }
+  """
+  def arbor_inp_call1_f64 fn:i64 a0:i64 -> f64
+  def arbor_inp_call2_f64 fn:i64 a0:i64 a1:i64 -> f64
+
 import ffi
+import env
 import string
 import config
 import layout
 import wl_server
+
+struct LibinputLib
+  h_libinput: i64
+  fn_path_create_context: i64
+  fn_path_add_device: i64
+  fn_get_fd: i64
+  fn_dispatch: i64
+  fn_get_event: i64
+  fn_event_destroy: i64
+  fn_event_get_type: i64
+  fn_event_get_device: i64
+  fn_event_get_pointer: i64
+  fn_event_get_keyboard: i64
+  fn_event_get_gesture: i64
+  fn_ptr_get_dx: i64
+  fn_ptr_get_dy: i64
+  fn_ptr_get_button: i64
+  fn_ptr_get_button_state: i64
+  fn_ptr_has_axis: i64
+  fn_ptr_get_axis_value: i64
+  fn_ptr_get_scroll_value: i64
+  fn_kbd_get_key: i64
+  fn_kbd_get_key_state: i64
+  fn_gest_get_finger_count: i64
+  fn_gest_get_dx: i64
+  fn_gest_get_dy: i64
+  fn_gest_get_cancelled: i64
+  fn_cfg_tap_set_enabled: i64
+  fn_cfg_natural_scroll_set: i64
+  fn_cfg_dwt_set_enabled: i64
+  fn_unref: i64
 
 struct InputDevice
   fd: i64
@@ -34,6 +78,18 @@ struct InputDevice
 
 struct InputBackend
   active: bool
+  use_libinput: bool
+  li_lib: LibinputLib
+  li_ctx: i64
+  li_iface_ptr: i64
+  li_fd: i64
+  li_paths: Array[String]
+  li_rem_x: f64
+  li_rem_y: f64
+  swipe_active: bool
+  swipe_fingers: i64
+  swipe_dx: f64
+  swipe_dy: f64
   devices: Array[InputDevice]
   binds: Array[ArborBind]
   ptr_x: i64
@@ -104,9 +160,132 @@ def input_new_device fd:i64 path:String has_abs:bool is_touchpad:bool min_x:i64 
     tp_rem_y: 0
   }
 
+def _inp_empty_libinput -> LibinputLib
+  LibinputLib {
+    h_libinput: 0,
+    fn_path_create_context: 0, fn_path_add_device: 0, fn_get_fd: 0,
+    fn_dispatch: 0, fn_get_event: 0, fn_event_destroy: 0,
+    fn_event_get_type: 0, fn_event_get_device: 0,
+    fn_event_get_pointer: 0, fn_event_get_keyboard: 0, fn_event_get_gesture: 0,
+    fn_ptr_get_dx: 0, fn_ptr_get_dy: 0, fn_ptr_get_button: 0, fn_ptr_get_button_state: 0,
+    fn_ptr_has_axis: 0, fn_ptr_get_axis_value: 0, fn_ptr_get_scroll_value: 0,
+    fn_kbd_get_key: 0, fn_kbd_get_key_state: 0,
+    fn_gest_get_finger_count: 0, fn_gest_get_dx: 0, fn_gest_get_dy: 0, fn_gest_get_cancelled: 0,
+    fn_cfg_tap_set_enabled: 0, fn_cfg_natural_scroll_set: 0, fn_cfg_dwt_set_enabled: 0,
+    fn_unref: 0
+  }
+
+def _inp_dlopen_libinput -> i64
+  unsafe
+    ov = env.get_env_or "ARBOR_LIBINPUT_PATH" ""
+    if not ov.is_empty
+      h = ffi.dlopen ov
+      if h != 0
+        return h
+    h1 = ffi.dlopen "libinput.so.10"
+    if h1 != 0
+      return h1
+    h2 = ffi.dlopen "/run/current-system/sw/lib/libinput.so.10"
+    if h2 != 0
+      return h2
+    h_libc = ffi.dlopen "libc.so.6"
+    if h_libc != 0
+      fn_opendir = ffi.dlsym h_libc "opendir"
+      fn_readdir = ffi.dlsym h_libc "readdir"
+      fn_closedir = ffi.dlsym h_libc "closedir"
+      if fn_opendir != 0 and fn_readdir != 0 and fn_closedir != 0
+        dir = ffi.call1 fn_opendir (ffi.cstr "/nix/store")
+        if dir != 0
+          mut found_h: i64 = 0
+          while found_h == 0
+            ent = ffi.call1 fn_readdir dir
+            if ent == 0
+              break
+            name = ffi.read_cstr (ent + 19)
+            if name.contains "-libinput-"
+              cand = "/nix/store/${name}/lib/libinput.so.10"
+              hc = ffi.dlopen cand
+              if hc != 0
+                found_h = hc
+                break
+          _ = ffi.call1 fn_closedir dir
+          if found_h != 0
+            return found_h
+  0
+
+def input_load_libinput -> LibinputLib
+  mut li = _inp_empty_libinput
+  h = _inp_dlopen_libinput
+  if h == 0
+    return li
+  unsafe
+    li.h_libinput = h
+    li.fn_path_create_context = ffi.dlsym h "libinput_path_create_context"
+    li.fn_path_add_device = ffi.dlsym h "libinput_path_add_device"
+    li.fn_get_fd = ffi.dlsym h "libinput_get_fd"
+    li.fn_dispatch = ffi.dlsym h "libinput_dispatch"
+    li.fn_get_event = ffi.dlsym h "libinput_get_event"
+    li.fn_event_destroy = ffi.dlsym h "libinput_event_destroy"
+    li.fn_event_get_type = ffi.dlsym h "libinput_event_get_type"
+    li.fn_event_get_device = ffi.dlsym h "libinput_event_get_device"
+    li.fn_event_get_pointer = ffi.dlsym h "libinput_event_get_pointer_event"
+    li.fn_event_get_keyboard = ffi.dlsym h "libinput_event_get_keyboard_event"
+    li.fn_event_get_gesture = ffi.dlsym h "libinput_event_get_gesture_event"
+    li.fn_ptr_get_dx = ffi.dlsym h "libinput_event_pointer_get_dx"
+    li.fn_ptr_get_dy = ffi.dlsym h "libinput_event_pointer_get_dy"
+    li.fn_ptr_get_button = ffi.dlsym h "libinput_event_pointer_get_button"
+    li.fn_ptr_get_button_state = ffi.dlsym h "libinput_event_pointer_get_button_state"
+    li.fn_ptr_has_axis = ffi.dlsym h "libinput_event_pointer_has_axis"
+    li.fn_ptr_get_axis_value = ffi.dlsym h "libinput_event_pointer_get_axis_value"
+    li.fn_ptr_get_scroll_value = ffi.dlsym h "libinput_event_pointer_get_scroll_value"
+    li.fn_kbd_get_key = ffi.dlsym h "libinput_event_keyboard_get_key"
+    li.fn_kbd_get_key_state = ffi.dlsym h "libinput_event_keyboard_get_key_state"
+    li.fn_gest_get_finger_count = ffi.dlsym h "libinput_event_gesture_get_finger_count"
+    li.fn_gest_get_dx = ffi.dlsym h "libinput_event_gesture_get_dx"
+    li.fn_gest_get_dy = ffi.dlsym h "libinput_event_gesture_get_dy"
+    li.fn_gest_get_cancelled = ffi.dlsym h "libinput_event_gesture_get_cancelled"
+    li.fn_cfg_tap_set_enabled = ffi.dlsym h "libinput_device_config_tap_set_enabled"
+    li.fn_cfg_natural_scroll_set = ffi.dlsym h "libinput_device_config_scroll_set_natural_scroll_enabled"
+    li.fn_cfg_dwt_set_enabled = ffi.dlsym h "libinput_device_config_dwt_set_enabled"
+    li.fn_unref = ffi.dlsym h "libinput_unref"
+  li
+
+def input_libinput_symbols_ok li:LibinputLib -> bool
+  li.h_libinput != 0 and li.fn_path_create_context != 0 and li.fn_path_add_device != 0 and li.fn_get_fd != 0 and li.fn_dispatch != 0 and li.fn_get_event != 0 and li.fn_event_destroy != 0 and li.fn_event_get_type != 0 and li.fn_event_get_pointer != 0 and li.fn_event_get_keyboard != 0 and li.fn_event_get_gesture != 0 and li.fn_ptr_get_dx != 0 and li.fn_ptr_get_dy != 0 and li.fn_ptr_get_button != 0 and li.fn_ptr_get_button_state != 0 and li.fn_kbd_get_key != 0 and li.fn_kbd_get_key_state != 0 and li.fn_gest_get_finger_count != 0 and li.fn_gest_get_dx != 0 and li.fn_gest_get_dy != 0 and li.fn_unref != 0
+
+def _inp_configure_li_device li:LibinputLib dev:i64 -> ()
+  if dev == 0
+    return ()
+  unsafe
+    ## Enable tap-to-click, natural 2-finger scrolling, and disable-while-typing palm rejection
+    if li.fn_cfg_tap_set_enabled != 0
+      _ = ffi.call2 li.fn_cfg_tap_set_enabled dev 1
+    if li.fn_cfg_natural_scroll_set != 0
+      _ = ffi.call2 li.fn_cfg_natural_scroll_set dev 1
+    if li.fn_cfg_dwt_set_enabled != 0
+      _ = ffi.call2 li.fn_cfg_dwt_set_enabled dev 1
+
+def _inp_has_li_path inp:InputBackend path:String -> bool
+  for p in inp.li_paths
+    if p == path
+      return true
+  false
+
 def input_empty out_w:i64 out_h:i64 -> InputBackend
   InputBackend {
     active: false,
+    use_libinput: false,
+    li_lib: _inp_empty_libinput,
+    li_ctx: 0,
+    li_iface_ptr: 0,
+    li_fd: -1,
+    li_paths: [],
+    li_rem_x: 0.0,
+    li_rem_y: 0.0,
+    swipe_active: false,
+    swipe_fingers: 0,
+    swipe_dx: 0.0,
+    swipe_dy: 0.0,
     devices: [],
     binds: [],
     ptr_x: (out_w / 2),
@@ -136,8 +315,22 @@ def _inp_has_device inp:InputBackend path:String -> bool
       return true
   false
 
-## Scan /dev/input/event0..63 and open any newly-appeared evdev devices without re-opening tracked paths.
+## Scan /dev/input/event0..63 and open any newly-appeared devices (libinput path mode or evdev fallback)
 def input_rescan inout inp:InputBackend -> i64
+  if inp.use_libinput and inp.li_ctx != 0 and inp.li_lib.fn_path_add_device != 0
+    mut li_added: i64 = 0
+    mut idx: i64 = 0
+    while idx < 64
+      path = "/dev/input/event${idx}"
+      if not (_inp_has_li_path inp path)
+        dev = unsafe
+          ffi.call2 inp.li_lib.fn_path_add_device inp.li_ctx (ffi.cstr path)
+        if dev != 0
+          _inp_configure_li_device inp.li_lib dev
+          inp.li_paths.push path
+          li_added += 1
+      idx += 1
+    return li_added
   if inp.fn_open == 0 or inp.fn_read == 0
     return 0
   mut added: i64 = 0
@@ -250,6 +443,44 @@ def input_init out_w:i64 out_h:i64 -> InputBackend
     inp.fn_exit = ffi.dlsym h_libc "_exit"
   if inp.fn_open == 0 or inp.fn_read == 0
     return inp
+
+  ## Primary: Try real libinput.so.10 backend (unless ARBOR_FORCE_EVDEV=1)
+  if (env.get_env_or "ARBOR_FORCE_EVDEV" "") != "1"
+    li = input_load_libinput
+    if input_libinput_symbols_ok li
+      ## struct libinput_interface { int (*open_restricted)(path, flags, userdata); void (*close_restricted)(fd, userdata); }
+      ## libc open(path, flags) & close(fd) match System V x86_64 ABI directly!
+      iface_ptr = unsafe
+        p = ffi.alloc 16
+        ffi.write_ptr p 0 inp.fn_open
+        ffi.write_ptr p 8 inp.fn_close
+        p
+      ctx = unsafe
+        ffi.call2 li.fn_path_create_context iface_ptr 0
+      if ctx != 0
+        lfd = unsafe
+          _inp_i32_sext (ffi.call1 li.fn_get_fd ctx)
+        if lfd >= 0
+          inp.li_lib = li
+          inp.li_ctx = ctx
+          inp.li_iface_ptr = iface_ptr
+          inp.li_fd = lfd
+          inp.use_libinput = true
+          added = input_rescan inp
+          if added > 0
+            inp.active = true
+            print "INFO arbor-ben/input: libinput.so.10 active (${added} device(s), tap-to-click + natural scroll + palm rejection + 3-finger gestures)"
+            return inp
+        unsafe
+          _ = ffi.call1 li.fn_unref ctx
+      unsafe
+        ffi.free iface_ptr
+      inp.li_ctx = 0
+      inp.li_iface_ptr = 0
+      inp.li_fd = -1
+      inp.use_libinput = false
+
+  ## Automatic fallback: Verified Phase 1 evdev backend
   _ = input_rescan inp
   if inp.devices.length > 0
     mut tp_count: i64 = 0
@@ -261,6 +492,9 @@ def input_init out_w:i64 out_h:i64 -> InputBackend
 
 def input_collect_fds inp:InputBackend -> Array[i64]
   mut fds: Array[i64] = []
+  if inp.use_libinput and inp.li_fd >= 0
+    fds.push inp.li_fd
+    return fds
   for d in inp.devices
     if d.fd >= 0
       fds.push d.fd
@@ -990,9 +1224,154 @@ def input_inject_key inout inp:InputBackend inout srv:WlServer inout workspaces:
   _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit keycode 1
   _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit keycode 0
 
-## Poll & dispatch pending evdev events from all opened input devices
+## Dispatch pending events from libinput.so.10 (motion, buttons, scroll, keyboard, 3-finger swipe gestures)
+def _inp_dispatch_libinput inout inp:InputBackend inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool -> ()
+  li = inp.li_lib
+  if inp.li_ctx == 0 or li.fn_dispatch == 0 or li.fn_get_event == 0
+    return ()
+  unsafe
+    _ = ffi.call1 li.fn_dispatch inp.li_ctx
+  mut ptr_moved = false
+  while true
+    ev = unsafe
+      ffi.call1 li.fn_get_event inp.li_ctx
+    if ev == 0
+      break
+    ev_type = unsafe
+      _inp_i32_sext (ffi.call1 li.fn_event_get_type ev)
+    if ev_type == 1
+      ## LIBINPUT_EVENT_DEVICE_ADDED
+      if li.fn_event_get_device != 0
+        dev = unsafe
+          ffi.call1 li.fn_event_get_device ev
+        _inp_configure_li_device li dev
+    elif ev_type == 400
+      ## LIBINPUT_EVENT_POINTER_MOTION (accelerated + palm-rejected)
+      pev = unsafe
+        ffi.call1 li.fn_event_get_pointer ev
+      if pev != 0
+        dx = arbor_inp_call1_f64 li.fn_ptr_get_dx pev
+        dy = arbor_inp_call1_f64 li.fn_ptr_get_dy pev
+        inp.li_rem_x = inp.li_rem_x + dx
+        inp.li_rem_y = inp.li_rem_y + dy
+        ix = (trunc_i32 inp.li_rem_x) as i64
+        iy = (trunc_i32 inp.li_rem_y) as i64
+        if ix != 0 or iy != 0
+          inp.li_rem_x = inp.li_rem_x - (ix as f64)
+          inp.li_rem_y = inp.li_rem_y - (iy as f64)
+          inp.ptr_x = _inp_clamp (inp.ptr_x + ix) 0 (inp.out_w - 1)
+          inp.ptr_y = _inp_clamp (inp.ptr_y + iy) 0 (inp.out_h - 1)
+          ptr_moved = true
+    elif ev_type == 402
+      ## LIBINPUT_EVENT_POINTER_BUTTON (includes tap-to-click!)
+      pev = unsafe
+        ffi.call1 li.fn_event_get_pointer ev
+      if pev != 0
+        btn = unsafe
+          (ffi.call1 li.fn_ptr_get_button pev) & 4294967295
+        bstate = unsafe
+          (ffi.call1 li.fn_ptr_get_button_state pev) & 4294967295
+        _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit btn bstate
+    elif ev_type == 403 or ev_type == 404 or ev_type == 405 or ev_type == 406
+      ## LIBINPUT_EVENT_POINTER_AXIS / SCROLL_WHEEL / SCROLL_FINGER / SCROLL_CONTINUOUS
+      pev = unsafe
+        ffi.call1 li.fn_event_get_pointer ev
+      if pev != 0 and li.fn_ptr_has_axis != 0
+        mut fn_val = li.fn_ptr_get_scroll_value
+        if ev_type == 403 or fn_val == 0
+          fn_val = li.fn_ptr_get_axis_value
+        if fn_val != 0
+          si = input_hit_surface srv inp.ptr_x inp.ptr_y
+          if si >= 0
+            sf = srv.surfaces[si]
+            ci = _inp_find_client_idx srv sf.client_id
+            if ci >= 0
+              has_v = unsafe
+                _inp_i32_sext (ffi.call2 li.fn_ptr_has_axis pev 0)
+              if has_v != 0
+                vv = (trunc_i32 (arbor_inp_call2_f64 fn_val pev 0)) as i64
+                if vv != 0
+                  wl_server.wl_send_pointer_axis srv ci 0 vv
+              has_h = unsafe
+                _inp_i32_sext (ffi.call2 li.fn_ptr_has_axis pev 1)
+              if has_h != 0
+                vh = (trunc_i32 (arbor_inp_call2_f64 fn_val pev 1)) as i64
+                if vh != 0
+                  wl_server.wl_send_pointer_axis srv ci 1 vh
+    elif ev_type == 300
+      ## LIBINPUT_EVENT_KEYBOARD_KEY (with XKB keymap!)
+      kev = unsafe
+        ffi.call1 li.fn_event_get_keyboard ev
+      if kev != 0
+        key = unsafe
+          (ffi.call1 li.fn_kbd_get_key kev) & 4294967295
+        kstate = unsafe
+          (ffi.call1 li.fn_kbd_get_key_state kev) & 4294967295
+        _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit key kstate
+    elif ev_type == 800
+      ## LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN
+      gev = unsafe
+        ffi.call1 li.fn_event_get_gesture ev
+      if gev != 0
+        nf = unsafe
+          _inp_i32_sext (ffi.call1 li.fn_gest_get_finger_count gev)
+        inp.swipe_fingers = nf
+        inp.swipe_dx = 0.0
+        inp.swipe_dy = 0.0
+        inp.swipe_active = (nf >= 3)
+    elif ev_type == 801
+      ## LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE
+      if inp.swipe_active
+        gev = unsafe
+          ffi.call1 li.fn_event_get_gesture ev
+        if gev != 0
+          inp.swipe_dx = inp.swipe_dx + (arbor_inp_call1_f64 li.fn_gest_get_dx gev)
+          inp.swipe_dy = inp.swipe_dy + (arbor_inp_call1_f64 li.fn_gest_get_dy gev)
+    elif ev_type == 802
+      ## LIBINPUT_EVENT_GESTURE_SWIPE_END: 3-finger horizontal switches workspaces; vertical toggles Overview!
+      if inp.swipe_active
+        gev = unsafe
+          ffi.call1 li.fn_event_get_gesture ev
+        mut cancelled: i64 = 0
+        if gev != 0 and li.fn_gest_get_cancelled != 0
+          cancelled = unsafe
+            _inp_i32_sext (ffi.call1 li.fn_gest_get_cancelled gev)
+        if cancelled == 0 and inp.swipe_fingers == 3 and (not srv.session_locked)
+          mut adx = inp.swipe_dx
+          if adx < 0.0
+            adx = 0.0 - adx
+          mut ady = inp.swipe_dy
+          if ady < 0.0
+            ady = 0.0 - ady
+          if adx > ady and adx >= 40.0
+            if inp.swipe_dx < 0.0
+              if (active_ws_idx + 1) < workspaces.length
+                _inp_switch_workspace srv workspaces active_ws_idx (active_ws_idx + 1)
+            else
+              if active_ws_idx > 0
+                _inp_switch_workspace srv workspaces active_ws_idx (active_ws_idx - 1)
+          elif ady >= 40.0
+            overview_open = not overview_open
+            srv.needs_composite = true
+        inp.swipe_active = false
+        inp.swipe_dx = 0.0
+        inp.swipe_dy = 0.0
+    unsafe
+      _ = ffi.call1 li.fn_event_destroy ev
+  if ptr_moved
+    mut cur_ws_id: i64 = 0
+    if active_ws_idx >= 0 and active_ws_idx < workspaces.length
+      cur_ws_id = workspaces[active_ws_idx].id
+    _inp_update_pointer_pos_ws inp srv cur_ws_id
+
+## Poll & dispatch pending input events (libinput.so.10 primary, evdev fallback)
 def input_dispatch inout inp:InputBackend inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool -> ()
-  if (not inp.active) or inp.devices.is_empty
+  if not inp.active
+    return ()
+  if inp.use_libinput
+    _inp_dispatch_libinput inp srv workspaces active_ws_idx overview_open should_quit
+    return ()
+  if inp.devices.is_empty
     return ()
   ## 64 * 24 bytes = 1536 bytes per read
   ev_buf = unsafe
@@ -1030,6 +1409,17 @@ def input_dispatch inout inp:InputBackend inout srv:WlServer inout workspaces:Ar
     ffi.free ev_buf
 
 def input_shutdown inout inp:InputBackend -> ()
+  if inp.li_ctx != 0 and inp.li_lib.fn_unref != 0
+    unsafe
+      _ = ffi.call1 inp.li_lib.fn_unref inp.li_ctx
+    inp.li_ctx = 0
+  if inp.li_iface_ptr != 0
+    unsafe
+      ffi.free inp.li_iface_ptr
+    inp.li_iface_ptr = 0
+  inp.li_fd = -1
+  inp.li_paths = []
+  inp.use_libinput = false
   if inp.fn_close != 0
     for d in inp.devices
       if d.fd >= 0

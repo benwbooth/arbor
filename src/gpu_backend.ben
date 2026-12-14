@@ -1,0 +1,1390 @@
+## Pure-BenLang GPU Compositing Backend (`src/gpu_backend.ben`)
+## Native GBM + EGL + OpenGL ES 2.0 compositing with GLSL ES shaders:
+##   1. Textured rounded-rect quad shader (anti-aliased SDF corners, alpha, UV crop, BGRA swizzle)
+##   2. Analytical drop shadow & glowing focus ring shader (Gaussian erf falloff + rim)
+##   3. Liquid Glass frosted blur + specular rim shader (squircle SDF, multi-tap blur, tint, rim)
+## Supports zero-copy DMA-BUF texture import (eglCreateImageKHR + glEGLImageTargetTexture2DOES),
+## SHM texture upload (glTexImage2D), and GBM front-buffer scanout (drmModeAddFB2/drmModePageFlip).
+import ffi
+import env
+import string
+import config
+import glass
+import wl_server
+
+struct GpuLib
+  h_libc: i64
+  h_gbm: i64
+  h_egl: i64
+  h_gles: i64
+  ## GBM symbols
+  fn_gbm_create_device: i64
+  fn_gbm_device_destroy: i64
+  fn_gbm_surface_create: i64
+  fn_gbm_surface_destroy: i64
+  fn_gbm_surface_lock_front_buffer: i64
+  fn_gbm_surface_release_buffer: i64
+  fn_gbm_bo_get_handle: i64
+  fn_gbm_bo_get_stride: i64
+  fn_gbm_bo_get_format: i64
+  fn_gbm_bo_get_width: i64
+  fn_gbm_bo_get_height: i64
+  ## EGL symbols
+  fn_eglGetDisplay: i64
+  fn_eglGetPlatformDisplay: i64
+  fn_eglGetProcAddress: i64
+  fn_eglInitialize: i64
+  fn_eglTerminate: i64
+  fn_eglBindAPI: i64
+  fn_eglChooseConfig: i64
+  fn_eglCreateContext: i64
+  fn_eglDestroyContext: i64
+  fn_eglCreateWindowSurface: i64
+  fn_eglDestroySurface: i64
+  fn_eglMakeCurrent: i64
+  fn_eglSwapBuffers: i64
+  fn_eglQueryString: i64
+  fn_eglCreateImageKHR: i64
+  fn_eglDestroyImageKHR: i64
+  ## GLES2 symbols
+  fn_glGetString: i64
+  fn_glGetError: i64
+  fn_glViewport: i64
+  fn_glClear: i64
+  fn_glEnable: i64
+  fn_glDisable: i64
+  fn_glBlendFunc: i64
+  fn_glCreateShader: i64
+  fn_glShaderSource: i64
+  fn_glCompileShader: i64
+  fn_glGetShaderiv: i64
+  fn_glGetShaderInfoLog: i64
+  fn_glDeleteShader: i64
+  fn_glCreateProgram: i64
+  fn_glAttachShader: i64
+  fn_glBindAttribLocation: i64
+  fn_glLinkProgram: i64
+  fn_glGetProgramiv: i64
+  fn_glGetProgramInfoLog: i64
+  fn_glUseProgram: i64
+  fn_glDeleteProgram: i64
+  fn_glGetUniformLocation: i64
+  fn_glUniform1i: i64
+  fn_glUniform1fv: i64
+  fn_glUniform2fv: i64
+  fn_glUniform4fv: i64
+  fn_glGenBuffers: i64
+  fn_glBindBuffer: i64
+  fn_glBufferData: i64
+  fn_glDeleteBuffers: i64
+  fn_glEnableVertexAttribArray: i64
+  fn_glVertexAttribPointer: i64
+  fn_glDrawArrays: i64
+  fn_glGenTextures: i64
+  fn_glBindTexture: i64
+  fn_glActiveTexture: i64
+  fn_glTexParameteri: i64
+  fn_glPixelStorei: i64
+  fn_glTexImage2D: i64
+  fn_glCopyTexImage2D: i64
+  fn_glCopyTexSubImage2D: i64
+  fn_glDeleteTextures: i64
+  fn_glEGLImageTargetTexture2DOES: i64
+
+struct GpuSurfaceTex
+  surface_gid: i64
+  tex_id: i64
+  last_buf_id: i64
+  width: i64
+  height: i64
+  is_dmabuf: bool
+  egl_image: i64
+
+struct GpuBoFb
+  bo_ptr: i64
+  fb_id: i64
+
+struct GpuBackend
+  active: bool
+  surfaceless: bool
+  width: i64
+  height: i64
+  gbm_dev: i64
+  gbm_surf: i64
+  egl_dpy: i64
+  egl_ctx: i64
+  egl_surf: i64
+  quad_vbo: i64
+  ## Compiled GLSL ES 1.00 programs
+  prog_quad: i64
+  prog_shadow: i64
+  prog_glass: i64
+  ## Quad shader uniform locations
+  q_u_rect: i64
+  q_u_viewport: i64
+  q_u_uv_rect: i64
+  q_u_size: i64
+  q_u_radius: i64
+  q_u_scale: i64
+  q_u_alpha: i64
+  q_u_is_bgra: i64
+  q_u_use_solid: i64
+  q_u_solid_color: i64
+  q_u_tex: i64
+  ## Shadow & focus ring shader uniform locations
+  s_u_rect: i64
+  s_u_viewport: i64
+  s_u_uv_rect: i64
+  s_u_box_rect: i64
+  s_u_radius: i64
+  s_u_sigma: i64
+  s_u_color: i64
+  s_u_mode: i64
+  s_u_ring_width: i64
+  ## Liquid Glass shader uniform locations
+  g_u_rect: i64
+  g_u_viewport: i64
+  g_u_uv_rect: i64
+  g_u_size: i64
+  g_u_radius: i64
+  g_u_blur_radius: i64
+  g_u_tint: i64
+  g_u_rim: i64
+  g_u_backdrop: i64
+  ## Cached textures & GBM scanout state
+  bg_tex: i64
+  bg_uploaded: bool
+  backdrop_tex: i64
+  backdrop_w: i64
+  backdrop_h: i64
+  surf_textures: Array[GpuSurfaceTex]
+  bo_fbs: Array[GpuBoFb]
+  prev_bo: i64
+  scratch: i64
+  gl_renderer: String
+  gl_version: String
+  shader_log: String
+  lib: GpuLib
+
+def _gpu_i32_sext v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+def _gpu_empty_lib -> GpuLib
+  GpuLib {
+    h_libc: 0, h_gbm: 0, h_egl: 0, h_gles: 0,
+    fn_gbm_create_device: 0, fn_gbm_device_destroy: 0,
+    fn_gbm_surface_create: 0, fn_gbm_surface_destroy: 0,
+    fn_gbm_surface_lock_front_buffer: 0, fn_gbm_surface_release_buffer: 0,
+    fn_gbm_bo_get_handle: 0, fn_gbm_bo_get_stride: 0, fn_gbm_bo_get_format: 0,
+    fn_gbm_bo_get_width: 0, fn_gbm_bo_get_height: 0,
+    fn_eglGetDisplay: 0, fn_eglGetPlatformDisplay: 0, fn_eglGetProcAddress: 0,
+    fn_eglInitialize: 0, fn_eglTerminate: 0, fn_eglBindAPI: 0, fn_eglChooseConfig: 0,
+    fn_eglCreateContext: 0, fn_eglDestroyContext: 0, fn_eglCreateWindowSurface: 0,
+    fn_eglDestroySurface: 0, fn_eglMakeCurrent: 0, fn_eglSwapBuffers: 0,
+    fn_eglQueryString: 0, fn_eglCreateImageKHR: 0, fn_eglDestroyImageKHR: 0,
+    fn_glGetString: 0, fn_glGetError: 0, fn_glViewport: 0, fn_glClear: 0,
+    fn_glEnable: 0, fn_glDisable: 0, fn_glBlendFunc: 0,
+    fn_glCreateShader: 0, fn_glShaderSource: 0, fn_glCompileShader: 0,
+    fn_glGetShaderiv: 0, fn_glGetShaderInfoLog: 0, fn_glDeleteShader: 0,
+    fn_glCreateProgram: 0, fn_glAttachShader: 0, fn_glBindAttribLocation: 0,
+    fn_glLinkProgram: 0, fn_glGetProgramiv: 0, fn_glGetProgramInfoLog: 0,
+    fn_glUseProgram: 0, fn_glDeleteProgram: 0, fn_glGetUniformLocation: 0,
+    fn_glUniform1i: 0, fn_glUniform1fv: 0, fn_glUniform2fv: 0, fn_glUniform4fv: 0,
+    fn_glGenBuffers: 0, fn_glBindBuffer: 0, fn_glBufferData: 0, fn_glDeleteBuffers: 0,
+    fn_glEnableVertexAttribArray: 0, fn_glVertexAttribPointer: 0, fn_glDrawArrays: 0,
+    fn_glGenTextures: 0, fn_glBindTexture: 0, fn_glActiveTexture: 0,
+    fn_glTexParameteri: 0, fn_glPixelStorei: 0, fn_glTexImage2D: 0,
+    fn_glCopyTexImage2D: 0, fn_glCopyTexSubImage2D: 0, fn_glDeleteTextures: 0,
+    fn_glEGLImageTargetTexture2DOES: 0
+  }
+
+def gpu_empty -> GpuBackend
+  GpuBackend {
+    active: false, surfaceless: false, width: 0, height: 0,
+    gbm_dev: 0, gbm_surf: 0, egl_dpy: 0, egl_ctx: 0, egl_surf: 0, quad_vbo: 0,
+    prog_quad: 0, prog_shadow: 0, prog_glass: 0,
+    q_u_rect: -1, q_u_viewport: -1, q_u_uv_rect: -1, q_u_size: -1, q_u_radius: -1,
+    q_u_scale: -1, q_u_alpha: -1, q_u_is_bgra: -1, q_u_use_solid: -1, q_u_solid_color: -1, q_u_tex: -1,
+    s_u_rect: -1, s_u_viewport: -1, s_u_uv_rect: -1, s_u_box_rect: -1,
+    s_u_radius: -1, s_u_sigma: -1, s_u_color: -1, s_u_mode: -1, s_u_ring_width: -1,
+    g_u_rect: -1, g_u_viewport: -1, g_u_uv_rect: -1, g_u_size: -1,
+    g_u_radius: -1, g_u_blur_radius: -1, g_u_tint: -1, g_u_rim: -1, g_u_backdrop: -1,
+    bg_tex: 0, bg_uploaded: false, backdrop_tex: 0, backdrop_w: 0, backdrop_h: 0,
+    surf_textures: [], bo_fbs: [], prev_bo: 0, scratch: 0,
+    gl_renderer: "", gl_version: "", shader_log: "",
+    lib: _gpu_empty_lib
+  }
+
+## Pure-BenLang NixOS-aware shared library loader (env override -> standard soname -> /run/current-system/sw/lib -> /run/opengl-driver/lib -> /nix/store scan)
+def _gpu_dlopen_nix h_libc:i64 env_key:String soname:String nix_substr:String -> i64
+  unsafe
+    ov = env.get_env_or env_key ""
+    if not ov.is_empty
+      h = ffi.dlopen ov
+      if h != 0
+        return h
+    h1 = ffi.dlopen soname
+    if h1 != 0
+      return h1
+    h2 = ffi.dlopen "/run/current-system/sw/lib/${soname}"
+    if h2 != 0
+      return h2
+    h3 = ffi.dlopen "/run/opengl-driver/lib/${soname}"
+    if h3 != 0
+      return h3
+    ## Fallback: scan /nix/store via libc opendir/readdir (zero shell-outs)
+    if h_libc != 0 and (not nix_substr.is_empty)
+      fn_opendir = ffi.dlsym h_libc "opendir"
+      fn_readdir = ffi.dlsym h_libc "readdir"
+      fn_closedir = ffi.dlsym h_libc "closedir"
+      if fn_opendir != 0 and fn_readdir != 0 and fn_closedir != 0
+        dir = ffi.call1 fn_opendir (ffi.cstr "/nix/store")
+        if dir != 0
+          mut found_h: i64 = 0
+          while found_h == 0
+            ent = ffi.call1 fn_readdir dir
+            if ent == 0
+              break
+            ## Linux x86_64 struct dirent: d_name is at offset 19
+            name = ffi.read_cstr (ent + 19)
+            if name.contains nix_substr
+              cand = "/nix/store/${name}/lib/${soname}"
+              h_cand = ffi.dlopen cand
+              if h_cand != 0
+                found_h = h_cand
+                break
+          _ = ffi.call1 fn_closedir dir
+          if found_h != 0
+            return found_h
+  0
+
+def gpu_load_libs -> GpuLib
+  mut lib = _gpu_empty_lib
+  unsafe
+    h_libc = ffi.dlopen "libc.so.6"
+    lib.h_libc = h_libc
+    ## Load EGL & GLESv2 first; loading Mesa EGL also pulls libgbm.so.1 via RUNPATH on NixOS!
+    lib.h_egl = _gpu_dlopen_nix h_libc "ARBOR_LIBEGL_PATH" "libEGL.so.1" "-libglvnd-"
+    lib.h_gles = _gpu_dlopen_nix h_libc "ARBOR_LIBGLES_PATH" "libGLESv2.so.2" "-libglvnd-"
+    ## Pre-load libEGL_mesa.so.0 if present so libgbm.so.1 enters the dynamic link map
+    _ = ffi.dlopen "/run/opengl-driver/lib/libEGL_mesa.so.0"
+    lib.h_gbm = _gpu_dlopen_nix h_libc "ARBOR_LIBGBM_PATH" "libgbm.so.1" "-mesa-libgbm-"
+
+    if lib.h_gbm != 0
+      lib.fn_gbm_create_device = ffi.dlsym lib.h_gbm "gbm_create_device"
+      lib.fn_gbm_device_destroy = ffi.dlsym lib.h_gbm "gbm_device_destroy"
+      lib.fn_gbm_surface_create = ffi.dlsym lib.h_gbm "gbm_surface_create"
+      lib.fn_gbm_surface_destroy = ffi.dlsym lib.h_gbm "gbm_surface_destroy"
+      lib.fn_gbm_surface_lock_front_buffer = ffi.dlsym lib.h_gbm "gbm_surface_lock_front_buffer"
+      lib.fn_gbm_surface_release_buffer = ffi.dlsym lib.h_gbm "gbm_surface_release_buffer"
+      lib.fn_gbm_bo_get_handle = ffi.dlsym lib.h_gbm "gbm_bo_get_handle"
+      lib.fn_gbm_bo_get_stride = ffi.dlsym lib.h_gbm "gbm_bo_get_stride"
+      lib.fn_gbm_bo_get_format = ffi.dlsym lib.h_gbm "gbm_bo_get_format"
+      lib.fn_gbm_bo_get_width = ffi.dlsym lib.h_gbm "gbm_bo_get_width"
+      lib.fn_gbm_bo_get_height = ffi.dlsym lib.h_gbm "gbm_bo_get_height"
+
+    if lib.h_egl != 0
+      lib.fn_eglGetDisplay = ffi.dlsym lib.h_egl "eglGetDisplay"
+      lib.fn_eglGetPlatformDisplay = ffi.dlsym lib.h_egl "eglGetPlatformDisplay"
+      lib.fn_eglGetProcAddress = ffi.dlsym lib.h_egl "eglGetProcAddress"
+      lib.fn_eglInitialize = ffi.dlsym lib.h_egl "eglInitialize"
+      lib.fn_eglTerminate = ffi.dlsym lib.h_egl "eglTerminate"
+      lib.fn_eglBindAPI = ffi.dlsym lib.h_egl "eglBindAPI"
+      lib.fn_eglChooseConfig = ffi.dlsym lib.h_egl "eglChooseConfig"
+      lib.fn_eglCreateContext = ffi.dlsym lib.h_egl "eglCreateContext"
+      lib.fn_eglDestroyContext = ffi.dlsym lib.h_egl "eglDestroyContext"
+      lib.fn_eglCreateWindowSurface = ffi.dlsym lib.h_egl "eglCreateWindowSurface"
+      lib.fn_eglDestroySurface = ffi.dlsym lib.h_egl "eglDestroySurface"
+      lib.fn_eglMakeCurrent = ffi.dlsym lib.h_egl "eglMakeCurrent"
+      lib.fn_eglSwapBuffers = ffi.dlsym lib.h_egl "eglSwapBuffers"
+      lib.fn_eglQueryString = ffi.dlsym lib.h_egl "eglQueryString"
+      if lib.fn_eglGetProcAddress != 0
+        if lib.fn_eglGetPlatformDisplay == 0
+          lib.fn_eglGetPlatformDisplay = ffi.call1 lib.fn_eglGetProcAddress (ffi.cstr "eglGetPlatformDisplayEXT")
+        lib.fn_eglCreateImageKHR = ffi.call1 lib.fn_eglGetProcAddress (ffi.cstr "eglCreateImageKHR")
+        lib.fn_eglDestroyImageKHR = ffi.call1 lib.fn_eglGetProcAddress (ffi.cstr "eglDestroyImageKHR")
+        lib.fn_glEGLImageTargetTexture2DOES = ffi.call1 lib.fn_eglGetProcAddress (ffi.cstr "glEGLImageTargetTexture2DOES")
+
+    if lib.h_gles != 0
+      lib.fn_glGetString = ffi.dlsym lib.h_gles "glGetString"
+      lib.fn_glGetError = ffi.dlsym lib.h_gles "glGetError"
+      lib.fn_glViewport = ffi.dlsym lib.h_gles "glViewport"
+      lib.fn_glClear = ffi.dlsym lib.h_gles "glClear"
+      lib.fn_glEnable = ffi.dlsym lib.h_gles "glEnable"
+      lib.fn_glDisable = ffi.dlsym lib.h_gles "glDisable"
+      lib.fn_glBlendFunc = ffi.dlsym lib.h_gles "glBlendFunc"
+      lib.fn_glCreateShader = ffi.dlsym lib.h_gles "glCreateShader"
+      lib.fn_glShaderSource = ffi.dlsym lib.h_gles "glShaderSource"
+      lib.fn_glCompileShader = ffi.dlsym lib.h_gles "glCompileShader"
+      lib.fn_glGetShaderiv = ffi.dlsym lib.h_gles "glGetShaderiv"
+      lib.fn_glGetShaderInfoLog = ffi.dlsym lib.h_gles "glGetShaderInfoLog"
+      lib.fn_glDeleteShader = ffi.dlsym lib.h_gles "glDeleteShader"
+      lib.fn_glCreateProgram = ffi.dlsym lib.h_gles "glCreateProgram"
+      lib.fn_glAttachShader = ffi.dlsym lib.h_gles "glAttachShader"
+      lib.fn_glBindAttribLocation = ffi.dlsym lib.h_gles "glBindAttribLocation"
+      lib.fn_glLinkProgram = ffi.dlsym lib.h_gles "glLinkProgram"
+      lib.fn_glGetProgramiv = ffi.dlsym lib.h_gles "glGetProgramiv"
+      lib.fn_glGetProgramInfoLog = ffi.dlsym lib.h_gles "glGetProgramInfoLog"
+      lib.fn_glUseProgram = ffi.dlsym lib.h_gles "glUseProgram"
+      lib.fn_glDeleteProgram = ffi.dlsym lib.h_gles "glDeleteProgram"
+      lib.fn_glGetUniformLocation = ffi.dlsym lib.h_gles "glGetUniformLocation"
+      lib.fn_glUniform1i = ffi.dlsym lib.h_gles "glUniform1i"
+      lib.fn_glUniform1fv = ffi.dlsym lib.h_gles "glUniform1fv"
+      lib.fn_glUniform2fv = ffi.dlsym lib.h_gles "glUniform2fv"
+      lib.fn_glUniform4fv = ffi.dlsym lib.h_gles "glUniform4fv"
+      lib.fn_glGenBuffers = ffi.dlsym lib.h_gles "glGenBuffers"
+      lib.fn_glBindBuffer = ffi.dlsym lib.h_gles "glBindBuffer"
+      lib.fn_glBufferData = ffi.dlsym lib.h_gles "glBufferData"
+      lib.fn_glDeleteBuffers = ffi.dlsym lib.h_gles "glDeleteBuffers"
+      lib.fn_glEnableVertexAttribArray = ffi.dlsym lib.h_gles "glEnableVertexAttribArray"
+      lib.fn_glVertexAttribPointer = ffi.dlsym lib.h_gles "glVertexAttribPointer"
+      lib.fn_glDrawArrays = ffi.dlsym lib.h_gles "glDrawArrays"
+      lib.fn_glGenTextures = ffi.dlsym lib.h_gles "glGenTextures"
+      lib.fn_glBindTexture = ffi.dlsym lib.h_gles "glBindTexture"
+      lib.fn_glActiveTexture = ffi.dlsym lib.h_gles "glActiveTexture"
+      lib.fn_glTexParameteri = ffi.dlsym lib.h_gles "glTexParameteri"
+      lib.fn_glPixelStorei = ffi.dlsym lib.h_gles "glPixelStorei"
+      lib.fn_glTexImage2D = ffi.dlsym lib.h_gles "glTexImage2D"
+      lib.fn_glCopyTexImage2D = ffi.dlsym lib.h_gles "glCopyTexImage2D"
+      lib.fn_glCopyTexSubImage2D = ffi.dlsym lib.h_gles "glCopyTexSubImage2D"
+      lib.fn_glDeleteTextures = ffi.dlsym lib.h_gles "glDeleteTextures"
+  lib
+
+## --- GLSL ES 1.00 Shaders (inspired by Arbor's main branch shaders) ---
+
+def _gpu_vert_src -> String
+  """#version 100
+attribute vec2 a_pos;
+uniform vec4 u_rect;
+uniform vec2 u_viewport;
+uniform vec4 u_uv_rect;
+varying vec2 v_uv;
+varying vec2 v_local;
+varying vec2 v_screen;
+void main() {
+  vec2 px = u_rect.xy + a_pos * u_rect.zw;
+  vec2 ndc = vec2((px.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (px.y / u_viewport.y) * 2.0);
+  v_local = a_pos * u_rect.zw;
+  v_screen = px;
+  v_uv = u_uv_rect.xy + a_pos * u_uv_rect.zw;
+  gl_Position = vec4(ndc, 0.0, 1.0);
+}
+"""
+
+## 1. Textured rounded-rect quad shader (anti-aliased SDF rounded corners + alpha + UV crop + BGRA swizzle)
+def _gpu_quad_frag_src -> String
+  """#version 100
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec2 u_size;
+uniform float u_radius;
+uniform float u_scale;
+uniform float u_alpha;
+uniform float u_is_bgra;
+uniform float u_use_solid;
+uniform vec4 u_solid_color;
+varying vec2 v_uv;
+varying vec2 v_local;
+float sd_rounded_box(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + vec2(r);
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+void main() {
+  vec4 col;
+  if (u_use_solid > 0.5) {
+    col = u_solid_color;
+  } else {
+    col = texture2D(u_tex, v_uv);
+    if (u_is_bgra > 0.5) {
+      col = col.bgra;
+    }
+  }
+  float mask = 1.0;
+  if (u_radius > 0.0) {
+    float r = min(u_radius, min(u_size.x, u_size.y) * 0.5);
+    float d = sd_rounded_box(v_local - u_size * 0.5, u_size * 0.5, r);
+    float t = clamp(d * max(u_scale, 1.0) + 0.5, 0.0, 1.0);
+    mask = 1.0 - t * t * (3.0 - 2.0 * t);
+  }
+  float a = col.a * u_alpha * mask;
+  gl_FragColor = vec4(col.rgb * a, a);
+}
+"""
+
+## 2. Analytical Drop Shadow & Glowing Focus Ring Shader (Evan Wallace Gaussian erf + glowing SDF ring)
+def _gpu_shadow_frag_src -> String
+  """#version 100
+precision highp float;
+uniform vec4 u_box_rect;
+uniform float u_radius;
+uniform float u_sigma;
+uniform vec4 u_color;
+uniform float u_mode;
+uniform float u_ring_width;
+varying vec2 v_screen;
+vec2 erf_approx(vec2 x) {
+  vec2 s = sign(x);
+  vec2 a = abs(x);
+  vec2 t = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+  t *= t;
+  return s - s / (t * t);
+}
+float rounded_box_shadow_x(float x, float y, float sigma, float corner, vec2 halfSize) {
+  float delta = min(halfSize.y - corner - abs(y), 0.0);
+  float curved = halfSize.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
+  vec2 integral = 0.5 + 0.5 * erf_approx((x + vec2(-curved, curved)) * (0.70710678 / max(sigma, 0.5)));
+  return integral.y - integral.x;
+}
+float sd_rounded_box(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + vec2(r);
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+void main() {
+  vec2 halfSize = u_box_rect.zw * 0.5;
+  vec2 center = u_box_rect.xy + halfSize;
+  vec2 p = v_screen - center;
+  float r = min(u_radius, min(halfSize.x, halfSize.y));
+  if (u_mode > 0.5) {
+    float d = sd_rounded_box(p, halfSize, r);
+    float outer = 1.0 - smoothstep(u_ring_width - 0.75, u_ring_width + 0.75, d);
+    float inner = smoothstep(-0.75, 0.5, d);
+    float glow = exp(-max(d - u_ring_width, 0.0) * 0.45) * 0.35 * step(0.0, d);
+    float alpha = clamp(outer * inner + glow, 0.0, 1.0) * u_color.a;
+    gl_FragColor = vec4(u_color.rgb * alpha, alpha);
+  } else {
+    float sig = max(u_sigma, 1.0);
+    float low = p.y - halfSize.y;
+    float high = p.y + halfSize.y;
+    float start = clamp(-3.0 * sig, low, high);
+    float end = clamp(3.0 * sig, low, high);
+    float step_y = (end - start) * 0.25;
+    float y = start + step_y * 0.5;
+    float acc = 0.0;
+    for (int i = 0; i < 4; i++) {
+      float g = exp(-(y * y) / (2.0 * sig * sig)) / (2.5066283 * sig);
+      acc += rounded_box_shadow_x(p.x, p.y - y, sig, r, halfSize) * g * step_y;
+      y += step_y;
+    }
+    float a = clamp(acc, 0.0, 1.0) * u_color.a;
+    gl_FragColor = vec4(u_color.rgb * a, a);
+  }
+}
+"""
+
+## 3. Liquid Glass Frosted Blur + Specular Rim Shader (squircle SDF + 9-tap frosted blur + saturation + specular rim)
+def _gpu_glass_frag_src -> String
+  """#version 100
+precision highp float;
+uniform sampler2D u_backdrop;
+uniform vec2 u_viewport;
+uniform vec2 u_size;
+uniform float u_radius;
+uniform float u_blur_radius;
+uniform vec4 u_tint;
+uniform float u_rim;
+varying vec2 v_local;
+varying vec2 v_screen;
+float sd_squircle(vec2 p, vec2 b, float r) {
+  float rr = min(r * 1.15, min(b.x, b.y));
+  vec2 q = abs(p) - b + vec2(rr);
+  vec2 m = max(q, 0.0);
+  float c = rr > 0.0 ? pow(pow(m.x, 2.6) + pow(m.y, 2.6), 1.0 / 2.6) : length(m);
+  return min(max(q.x, q.y), 0.0) + c - rr;
+}
+vec3 sat_color(vec3 col, float s) {
+  float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  return mix(vec3(luma), col, s);
+}
+void main() {
+  vec2 halfSize = u_size * 0.5;
+  vec2 p = v_local - halfSize;
+  float d = sd_squircle(p, halfSize, u_radius);
+  float mask = 1.0 - smoothstep(-0.75, 0.75, d);
+  if (mask <= 0.001) discard;
+  vec2 base_uv = vec2(v_screen.x / u_viewport.x, 1.0 - (v_screen.y / u_viewport.y));
+  vec2 texel = max(u_blur_radius, 2.0) / u_viewport;
+  vec3 blur = texture2D(u_backdrop, base_uv).rgb * 0.22;
+  blur += texture2D(u_backdrop, clamp(base_uv + vec2(texel.x, 0.0), 0.0, 1.0)).rgb * 0.12;
+  blur += texture2D(u_backdrop, clamp(base_uv - vec2(texel.x, 0.0), 0.0, 1.0)).rgb * 0.12;
+  blur += texture2D(u_backdrop, clamp(base_uv + vec2(0.0, texel.y), 0.0, 1.0)).rgb * 0.12;
+  blur += texture2D(u_backdrop, clamp(base_uv - vec2(0.0, texel.y), 0.0, 1.0)).rgb * 0.12;
+  blur += texture2D(u_backdrop, clamp(base_uv + vec2(texel.x, texel.y) * 0.75, 0.0, 1.0)).rgb * 0.075;
+  blur += texture2D(u_backdrop, clamp(base_uv + vec2(-texel.x, texel.y) * 0.75, 0.0, 1.0)).rgb * 0.075;
+  blur += texture2D(u_backdrop, clamp(base_uv + vec2(texel.x, -texel.y) * 0.75, 0.0, 1.0)).rgb * 0.075;
+  blur += texture2D(u_backdrop, clamp(base_uv + vec2(-texel.x, -texel.y) * 0.75, 0.0, 1.0)).rgb * 0.075;
+  vec3 vivid = sat_color(blur, 1.18);
+  vec3 tinted = mix(vivid, u_tint.rgb, u_tint.a);
+  float rim_band = smoothstep(-2.5, -0.2, d) * mask;
+  vec2 n = normalize(p / max(halfSize, vec2(1.0)));
+  float spec_tl = pow(max(0.0, dot(n, normalize(vec2(-0.6, -0.8)))), 2.0);
+  float spec_br = pow(max(0.0, dot(n, normalize(vec2(0.6, 0.8)))), 3.0) * 0.35;
+  float top_edge = smoothstep(2.0, 0.0, v_local.y) * 0.22;
+  vec3 final_rgb = tinted + vec3(1.0) * ((rim_band * (0.25 + 0.55 * spec_tl + spec_br)) + top_edge) * u_rim;
+  gl_FragColor = vec4(final_rgb * mask, mask);
+}
+"""
+
+def _gpu_compile_shader lib:GpuLib stype:i64 src:String inout err_out:String -> i64
+  mut sh: i64 = 0
+  unsafe
+    sh = (ffi.call1 lib.fn_glCreateShader stype) & 4294967295
+    if sh == 0
+      err_out = "glCreateShader returned 0"
+      return 0
+    str_ptr_arr = ffi.alloc 8
+    ffi.write_ptr str_ptr_arr 0 (ffi.cstr src)
+    _ = ffi.call4 lib.fn_glShaderSource sh 1 str_ptr_arr 0
+    ffi.free str_ptr_arr
+    _ = ffi.call1 lib.fn_glCompileShader sh
+    st_buf = ffi.alloc 8
+    ffi.write_i32 st_buf 0 0
+    _ = ffi.call3 lib.fn_glGetShaderiv sh 35713 st_buf
+    ok = ffi.read_i32 st_buf 0
+    ffi.free st_buf
+    if ok == 0
+      log_buf = ffi.alloc 1024
+      ffi.memset log_buf 0 1024
+      _ = ffi.call4 lib.fn_glGetShaderInfoLog sh 1023 0 log_buf
+      err_out = ffi.read_cstr log_buf
+      ffi.free log_buf
+      _ = ffi.call1 lib.fn_glDeleteShader sh
+      return 0
+  sh
+
+def _gpu_link_program lib:GpuLib vs_src:String fs_src:String label:String inout log_out:String -> i64
+  mut err = ""
+  vs = _gpu_compile_shader lib 35633 vs_src err
+  if vs == 0
+    log_out = "${label} vertex shader failed: ${err}"
+    return 0
+  fs = _gpu_compile_shader lib 35632 fs_src err
+  if fs == 0
+    unsafe
+      _ = ffi.call1 lib.fn_glDeleteShader vs
+    log_out = "${label} fragment shader failed: ${err}"
+    return 0
+  mut prog: i64 = 0
+  unsafe
+    prog = (ffi.call0 lib.fn_glCreateProgram) & 4294967295
+    _ = ffi.call2 lib.fn_glAttachShader prog vs
+    _ = ffi.call2 lib.fn_glAttachShader prog fs
+    _ = ffi.call3 lib.fn_glBindAttribLocation prog 0 (ffi.cstr "a_pos")
+    _ = ffi.call1 lib.fn_glLinkProgram prog
+    st_buf = ffi.alloc 8
+    ffi.write_i32 st_buf 0 0
+    _ = ffi.call3 lib.fn_glGetProgramiv prog 35714 st_buf
+    ok = ffi.read_i32 st_buf 0
+    ffi.free st_buf
+    _ = ffi.call1 lib.fn_glDeleteShader vs
+    _ = ffi.call1 lib.fn_glDeleteShader fs
+    if ok == 0
+      log_buf = ffi.alloc 1024
+      ffi.memset log_buf 0 1024
+      _ = ffi.call4 lib.fn_glGetProgramInfoLog prog 1023 0 log_buf
+      log_out = "${label} link failed: ${ffi.read_cstr log_buf}"
+      ffi.free log_buf
+      _ = ffi.call1 lib.fn_glDeleteProgram prog
+      return 0
+  prog
+
+def _gpu_uni lib:GpuLib prog:i64 name:String -> i64
+  unsafe
+    _gpu_i32_sext (ffi.call2 lib.fn_glGetUniformLocation prog (ffi.cstr name))
+
+def _gpu_set_1f gpu:GpuBackend loc:i64 a:f64 -> ()
+  if loc < 0 or gpu.scratch == 0
+    return ()
+  unsafe
+    ffi.write_f32 gpu.scratch 0 a
+    _ = ffi.call3 gpu.lib.fn_glUniform1fv loc 1 gpu.scratch
+
+def _gpu_set_2f gpu:GpuBackend loc:i64 a:f64 b:f64 -> ()
+  if loc < 0 or gpu.scratch == 0
+    return ()
+  unsafe
+    ffi.write_f32 gpu.scratch 0 a
+    ffi.write_f32 gpu.scratch 4 b
+    _ = ffi.call3 gpu.lib.fn_glUniform2fv loc 1 gpu.scratch
+
+def _gpu_set_4f gpu:GpuBackend loc:i64 a:f64 b:f64 c:f64 d:f64 -> ()
+  if loc < 0 or gpu.scratch == 0
+    return ()
+  unsafe
+    ffi.write_f32 gpu.scratch 0 a
+    ffi.write_f32 gpu.scratch 4 b
+    ffi.write_f32 gpu.scratch 8 c
+    ffi.write_f32 gpu.scratch 12 d
+    _ = ffi.call3 gpu.lib.fn_glUniform4fv loc 1 gpu.scratch
+
+def _gpu_init_shaders_and_vbo inout gpu:GpuBackend -> bool
+  lib = gpu.lib
+  vs = _gpu_vert_src
+  mut err = ""
+  gpu.prog_quad = _gpu_link_program lib vs _gpu_quad_frag_src "quad" err
+  if gpu.prog_quad == 0
+    gpu.shader_log = err
+    return false
+  gpu.prog_shadow = _gpu_link_program lib vs _gpu_shadow_frag_src "shadow" err
+  if gpu.prog_shadow == 0
+    gpu.shader_log = err
+    return false
+  gpu.prog_glass = _gpu_link_program lib vs _gpu_glass_frag_src "glass" err
+  if gpu.prog_glass == 0
+    gpu.shader_log = err
+    return false
+
+  gpu.q_u_rect = _gpu_uni lib gpu.prog_quad "u_rect"
+  gpu.q_u_viewport = _gpu_uni lib gpu.prog_quad "u_viewport"
+  gpu.q_u_uv_rect = _gpu_uni lib gpu.prog_quad "u_uv_rect"
+  gpu.q_u_size = _gpu_uni lib gpu.prog_quad "u_size"
+  gpu.q_u_radius = _gpu_uni lib gpu.prog_quad "u_radius"
+  gpu.q_u_scale = _gpu_uni lib gpu.prog_quad "u_scale"
+  gpu.q_u_alpha = _gpu_uni lib gpu.prog_quad "u_alpha"
+  gpu.q_u_is_bgra = _gpu_uni lib gpu.prog_quad "u_is_bgra"
+  gpu.q_u_use_solid = _gpu_uni lib gpu.prog_quad "u_use_solid"
+  gpu.q_u_solid_color = _gpu_uni lib gpu.prog_quad "u_solid_color"
+  gpu.q_u_tex = _gpu_uni lib gpu.prog_quad "u_tex"
+
+  gpu.s_u_rect = _gpu_uni lib gpu.prog_shadow "u_rect"
+  gpu.s_u_viewport = _gpu_uni lib gpu.prog_shadow "u_viewport"
+  gpu.s_u_uv_rect = _gpu_uni lib gpu.prog_shadow "u_uv_rect"
+  gpu.s_u_box_rect = _gpu_uni lib gpu.prog_shadow "u_box_rect"
+  gpu.s_u_radius = _gpu_uni lib gpu.prog_shadow "u_radius"
+  gpu.s_u_sigma = _gpu_uni lib gpu.prog_shadow "u_sigma"
+  gpu.s_u_color = _gpu_uni lib gpu.prog_shadow "u_color"
+  gpu.s_u_mode = _gpu_uni lib gpu.prog_shadow "u_mode"
+  gpu.s_u_ring_width = _gpu_uni lib gpu.prog_shadow "u_ring_width"
+
+  gpu.g_u_rect = _gpu_uni lib gpu.prog_glass "u_rect"
+  gpu.g_u_viewport = _gpu_uni lib gpu.prog_glass "u_viewport"
+  gpu.g_u_uv_rect = _gpu_uni lib gpu.prog_glass "u_uv_rect"
+  gpu.g_u_size = _gpu_uni lib gpu.prog_glass "u_size"
+  gpu.g_u_radius = _gpu_uni lib gpu.prog_glass "u_radius"
+  gpu.g_u_blur_radius = _gpu_uni lib gpu.prog_glass "u_blur_radius"
+  gpu.g_u_tint = _gpu_uni lib gpu.prog_glass "u_tint"
+  gpu.g_u_rim = _gpu_uni lib gpu.prog_glass "u_rim"
+  gpu.g_u_backdrop = _gpu_uni lib gpu.prog_glass "u_backdrop"
+
+  unsafe
+    ## Unit quad triangle strip: (0,0), (1,0), (0,1), (1,1) -> 8 floats = 32 bytes
+    vbo_ptr = ffi.alloc 8
+    ffi.write_i32 vbo_ptr 0 0
+    _ = ffi.call2 lib.fn_glGenBuffers 1 vbo_ptr
+    gpu.quad_vbo = ffi.read_u32 vbo_ptr 0
+    ffi.free vbo_ptr
+    verts = ffi.alloc 32
+    ffi.write_f32 verts 0 0.0
+    ffi.write_f32 verts 4 0.0
+    ffi.write_f32 verts 8 1.0
+    ffi.write_f32 verts 12 0.0
+    ffi.write_f32 verts 16 0.0
+    ffi.write_f32 verts 20 1.0
+    ffi.write_f32 verts 24 1.0
+    ffi.write_f32 verts 28 1.0
+    _ = ffi.call2 lib.fn_glBindBuffer 34962 gpu.quad_vbo
+    _ = ffi.call4 lib.fn_glBufferData 34962 32 verts 35044
+    ffi.free verts
+
+    gpu.scratch = ffi.alloc 64
+    rptr = ffi.call1 lib.fn_glGetString 7937
+    if rptr != 0
+      gpu.gl_renderer = ffi.read_cstr rptr
+    vptr = ffi.call1 lib.fn_glGetString 7938
+    if vptr != 0
+      gpu.gl_version = ffi.read_cstr vptr
+  gpu.shader_log = "ok (prog_quad=${gpu.prog_quad}, prog_shadow=${gpu.prog_shadow}, prog_glass=${gpu.prog_glass})"
+  true
+
+## Initialize full GBM + EGL + GLES2 GPU backend on a live DRM/KMS fd
+def gpu_init_drm drm_fd:i64 width:i64 height:i64 -> GpuBackend
+  mut gpu = gpu_empty
+  if drm_fd < 0 or width <= 0 or height <= 0
+    return gpu
+  lib = gpu_load_libs
+  gpu.lib = lib
+  if lib.h_gbm == 0 or lib.h_egl == 0 or lib.h_gles == 0
+    print "WARN arbor-ben/gpu: missing libgbm/libEGL/libGLESv2; falling back to CPU dumb-buffer path"
+    return gpu
+  if lib.fn_gbm_create_device == 0 or lib.fn_eglInitialize == 0 or lib.fn_glCreateShader == 0
+    print "WARN arbor-ben/gpu: incomplete GBM/EGL/GLES2 symbols; falling back to CPU dumb-buffer path"
+    return gpu
+
+  unsafe
+    gbm_dev = ffi.call1 lib.fn_gbm_create_device drm_fd
+    if gbm_dev == 0
+      print "WARN arbor-ben/gpu: gbm_create_device failed on fd=${drm_fd}; falling back to CPU path"
+      return gpu
+    gpu.gbm_dev = gbm_dev
+
+    ## GBM_FORMAT_XRGB8888 = 0x34325258 (875713112), GBM_BO_USE_SCANOUT|GBM_BO_USE_RENDERING = 5
+    gbm_surf = ffi.call5 lib.fn_gbm_surface_create gbm_dev width height 875713112 5
+    if gbm_surf == 0
+      print "WARN arbor-ben/gpu: gbm_surface_create(${width}x${height}) failed; falling back to CPU path"
+      _ = ffi.call1 lib.fn_gbm_device_destroy gbm_dev
+      gpu.gbm_dev = 0
+      return gpu
+    gpu.gbm_surf = gbm_surf
+
+    mut dpy: i64 = 0
+    if lib.fn_eglGetPlatformDisplay != 0
+      ## EGL_PLATFORM_GBM_KHR = 0x31D7 (12759)
+      dpy = ffi.call3 lib.fn_eglGetPlatformDisplay 12759 gbm_dev 0
+    if dpy == 0 and lib.fn_eglGetDisplay != 0
+      dpy = ffi.call1 lib.fn_eglGetDisplay gbm_dev
+    if dpy == 0
+      print "WARN arbor-ben/gpu: eglGetPlatformDisplay(GBM) failed; falling back to CPU path"
+      gpu_shutdown gpu
+      return gpu
+    gpu.egl_dpy = dpy
+
+    maj = ffi.alloc 8
+    min = ffi.alloc 8
+    ok_init = ffi.call3 lib.fn_eglInitialize dpy maj min
+    ffi.free maj
+    ffi.free min
+    if ok_init == 0
+      print "WARN arbor-ben/gpu: eglInitialize failed; falling back to CPU path"
+      gpu_shutdown gpu
+      return gpu
+
+    ## EGL_OPENGL_ES_API = 0x30A0 (12448)
+    _ = ffi.call1 lib.fn_eglBindAPI 12448
+
+    cfg_attrs = ffi.alloc 56
+    ffi.write_i32 cfg_attrs 0 12339
+    ffi.write_i32 cfg_attrs 4 4
+    ffi.write_i32 cfg_attrs 8 12352
+    ffi.write_i32 cfg_attrs 12 4
+    ffi.write_i32 cfg_attrs 16 12324
+    ffi.write_i32 cfg_attrs 20 8
+    ffi.write_i32 cfg_attrs 24 12323
+    ffi.write_i32 cfg_attrs 28 8
+    ffi.write_i32 cfg_attrs 32 12322
+    ffi.write_i32 cfg_attrs 36 8
+    ffi.write_i32 cfg_attrs 40 12344
+    cfgs = ffi.alloc 8
+    num_cfg = ffi.alloc 8
+    ffi.write_i32 num_cfg 0 0
+    ok_cfg = ffi.call5 lib.fn_eglChooseConfig dpy cfg_attrs cfgs 1 num_cfg
+    egl_cfg = ffi.read_ptr cfgs 0
+    ncfg = ffi.read_i32 num_cfg 0
+    ffi.free cfg_attrs
+    ffi.free cfgs
+    ffi.free num_cfg
+    if ok_cfg == 0 or ncfg <= 0 or egl_cfg == 0
+      print "WARN arbor-ben/gpu: eglChooseConfig failed; falling back to CPU path"
+      gpu_shutdown gpu
+      return gpu
+
+    ctx_attrs = ffi.alloc 16
+    ffi.write_i32 ctx_attrs 0 12440
+    ffi.write_i32 ctx_attrs 4 2
+    ffi.write_i32 ctx_attrs 8 12344
+    egl_ctx = ffi.call4 lib.fn_eglCreateContext dpy egl_cfg 0 ctx_attrs
+    ffi.free ctx_attrs
+    if egl_ctx == 0
+      print "WARN arbor-ben/gpu: eglCreateContext(GLES2) failed; falling back to CPU path"
+      gpu_shutdown gpu
+      return gpu
+    gpu.egl_ctx = egl_ctx
+
+    egl_surf = ffi.call4 lib.fn_eglCreateWindowSurface dpy egl_cfg gbm_surf 0
+    if egl_surf == 0
+      print "WARN arbor-ben/gpu: eglCreateWindowSurface(GBM) failed; falling back to CPU path"
+      gpu_shutdown gpu
+      return gpu
+    gpu.egl_surf = egl_surf
+
+    ok_cur = ffi.call4 lib.fn_eglMakeCurrent dpy egl_surf egl_surf egl_ctx
+    if ok_cur == 0
+      print "WARN arbor-ben/gpu: eglMakeCurrent failed; falling back to CPU path"
+      gpu_shutdown gpu
+      return gpu
+
+  gpu.width = width
+  gpu.height = height
+  if not (_gpu_init_shaders_and_vbo gpu)
+    print "WARN arbor-ben/gpu: GLSL shader compile failed (${gpu.shader_log}); falling back to CPU path"
+    gpu_shutdown gpu
+    return gpu
+
+  gpu.active = true
+  print "INFO arbor-ben/gpu: GBM/EGL/GLES2 active (${width}x${height}, renderer=${gpu.gl_renderer}, version=${gpu.gl_version}, shaders=${gpu.shader_log})"
+  gpu
+
+## Headless/surfaceless GPU initialization (EGL_PLATFORM_SURFACELESS_MESA or /dev/dri/renderD128)
+## Used for automated shader compilation & GPU capability verification without taking DRM master!
+def gpu_init_surfaceless -> GpuBackend
+  mut gpu = gpu_empty
+  lib = gpu_load_libs
+  gpu.lib = lib
+  if lib.h_gbm == 0 or lib.h_egl == 0 or lib.h_gles == 0
+    gpu.shader_log = "failed to load libgbm/libEGL/libGLESv2 (gbm=${lib.h_gbm}, egl=${lib.h_egl}, gles=${lib.h_gles})"
+    return gpu
+  if lib.fn_eglInitialize == 0 or lib.fn_glCreateShader == 0
+    gpu.shader_log = "missing EGL/GLES2 symbols"
+    return gpu
+
+  unsafe
+    mut dpy: i64 = 0
+    ## 1. Try render node (/dev/dri/renderD128) with GBM first to hit the real discrete GPU!
+    fn_open = ffi.dlsym lib.h_libc "open"
+    fn_close = ffi.dlsym lib.h_libc "close"
+    mut rfd: i64 = -1
+    if fn_open != 0 and lib.fn_gbm_create_device != 0 and lib.fn_eglGetPlatformDisplay != 0
+      rfd = _gpu_i32_sext (ffi.call3 fn_open (ffi.cstr "/dev/dri/renderD128") 524290 0)
+      if rfd >= 0
+        gdev = ffi.call1 lib.fn_gbm_create_device rfd
+        if gdev != 0
+          gpu.gbm_dev = gdev
+          dpy = ffi.call3 lib.fn_eglGetPlatformDisplay 12759 gdev 0
+        else
+          _ = ffi.call1 fn_close rfd
+          rfd = -1
+
+    ## 2. Fallback to EGL_PLATFORM_SURFACELESS_MESA (0x31DD = 12765)
+    if dpy == 0 and lib.fn_eglGetPlatformDisplay != 0
+      dpy = ffi.call3 lib.fn_eglGetPlatformDisplay 12765 0 0
+    if dpy == 0 and lib.fn_eglGetDisplay != 0
+      dpy = ffi.call1 lib.fn_eglGetDisplay 0
+    if dpy == 0
+      gpu.shader_log = "eglGetPlatformDisplay failed"
+      return gpu
+    gpu.egl_dpy = dpy
+
+    maj = ffi.alloc 8
+    min = ffi.alloc 8
+    ok_init = ffi.call3 lib.fn_eglInitialize dpy maj min
+    ffi.free maj
+    ffi.free min
+    if ok_init == 0
+      gpu.shader_log = "eglInitialize failed"
+      gpu_shutdown gpu
+      return gpu
+
+    _ = ffi.call1 lib.fn_eglBindAPI 12448
+    cfg_attrs = ffi.alloc 32
+    ffi.write_i32 cfg_attrs 0 12352
+    ffi.write_i32 cfg_attrs 4 4
+    ffi.write_i32 cfg_attrs 8 12344
+    cfgs = ffi.alloc 8
+    num_cfg = ffi.alloc 8
+    ffi.write_i32 num_cfg 0 0
+    ok_cfg = ffi.call5 lib.fn_eglChooseConfig dpy cfg_attrs cfgs 1 num_cfg
+    egl_cfg = ffi.read_ptr cfgs 0
+    ncfg = ffi.read_i32 num_cfg 0
+    ffi.free cfg_attrs
+    ffi.free cfgs
+    ffi.free num_cfg
+    if ok_cfg == 0 or ncfg <= 0
+      gpu.shader_log = "eglChooseConfig failed"
+      gpu_shutdown gpu
+      return gpu
+
+    ctx_attrs = ffi.alloc 16
+    ffi.write_i32 ctx_attrs 0 12440
+    ffi.write_i32 ctx_attrs 4 2
+    ffi.write_i32 ctx_attrs 8 12344
+    egl_ctx = ffi.call4 lib.fn_eglCreateContext dpy egl_cfg 0 ctx_attrs
+    ffi.free ctx_attrs
+    if egl_ctx == 0
+      gpu.shader_log = "eglCreateContext failed"
+      gpu_shutdown gpu
+      return gpu
+    gpu.egl_ctx = egl_ctx
+
+    ## Surfaceless context (EGL_NO_SURFACE = 0)
+    ok_cur = ffi.call4 lib.fn_eglMakeCurrent dpy 0 0 egl_ctx
+    if ok_cur == 0
+      gpu.shader_log = "eglMakeCurrent(surfaceless) failed"
+      gpu_shutdown gpu
+      return gpu
+    if rfd >= 0 and fn_close != 0
+      ## Keep render fd closed only on shutdown; for probe it's fine if gbm_dev owns it
+      _ = rfd
+
+  gpu.surfaceless = true
+  if not (_gpu_init_shaders_and_vbo gpu)
+    gpu_shutdown gpu
+    return gpu
+  gpu.active = true
+  gpu
+
+def _gpu_gen_tex lib:GpuLib -> i64
+  mut tid: i64 = 0
+  unsafe
+    p = ffi.alloc 8
+    ffi.write_i32 p 0 0
+    _ = ffi.call2 lib.fn_glGenTextures 1 p
+    tid = ffi.read_u32 p 0
+    ffi.free p
+    if tid != 0
+      _ = ffi.call2 lib.fn_glBindTexture 3553 tid
+      _ = ffi.call3 lib.fn_glTexParameteri 3553 10241 9729
+      _ = ffi.call3 lib.fn_glTexParameteri 3553 10240 9729
+      _ = ffi.call3 lib.fn_glTexParameteri 3553 10242 33071
+      _ = ffi.call3 lib.fn_glTexParameteri 3553 10243 33071
+  tid
+
+def _gpu_find_surface_tex gpu:GpuBackend gid:i64 -> i64
+  mut i: i64 = 0
+  while i < gpu.surf_textures.length
+    if gpu.surf_textures[i].surface_gid == gid
+      return i
+    i += 1
+  -1
+
+## Upload dirty SHM surface via glTexImage2D or import zero-copy DMA-BUF via eglCreateImageKHR + glEGLImageTargetTexture2DOES
+def _gpu_sync_surface_tex inout gpu:GpuBackend sf:WlSurface -> i64
+  lib = gpu.lib
+  if sf.buf_w <= 0 or sf.buf_h <= 0
+    return 0
+  mut idx = _gpu_find_surface_tex gpu sf.global_id
+  mut tid: i64 = 0
+  mut prev_img: i64 = 0
+  mut need_upload = sf.damaged
+  if idx >= 0
+    st = gpu.surf_textures[idx]
+    tid = st.tex_id
+    prev_img = st.egl_image
+    if st.last_buf_id != sf.committed_buf_id or st.width != sf.buf_w or st.height != sf.buf_h or st.is_dmabuf != sf.buf_is_dmabuf
+      need_upload = true
+  else
+    tid = _gpu_gen_tex lib
+    if tid == 0
+      return 0
+    gpu.surf_textures.push (GpuSurfaceTex {
+      surface_gid: sf.global_id, tex_id: tid, last_buf_id: 0,
+      width: 0, height: 0, is_dmabuf: false, egl_image: 0
+    })
+    idx = gpu.surf_textures.length - 1
+    need_upload = true
+
+  if not need_upload
+    return tid
+
+  mut new_img: i64 = 0
+  mut uploaded = false
+  if sf.buf_is_dmabuf and sf.buf_dmabuf_fd >= 0 and lib.fn_eglCreateImageKHR != 0 and lib.fn_glEGLImageTargetTexture2DOES != 0
+    ## Zero-copy DMA-BUF texture import via EGL_LINUX_DMA_BUF_EXT (0x3270 = 12912)
+    unsafe
+      if prev_img != 0 and lib.fn_eglDestroyImageKHR != 0
+        _ = ffi.call2 lib.fn_eglDestroyImageKHR gpu.egl_dpy prev_img
+      has_mod = not (sf.buf_dmabuf_mod_hi == 16777215 and sf.buf_dmabuf_mod_lo == 4294967295)
+      attrs = ffi.alloc 80
+      ffi.write_i32 attrs 0 12375
+      ffi.write_i32 attrs 4 sf.buf_w
+      ffi.write_i32 attrs 8 12374
+      ffi.write_i32 attrs 12 sf.buf_h
+      ffi.write_i32 attrs 16 12913
+      ffi.write_i32 attrs 20 sf.buf_format
+      ffi.write_i32 attrs 24 12914
+      ffi.write_i32 attrs 28 sf.buf_dmabuf_fd
+      ffi.write_i32 attrs 32 12915
+      ffi.write_i32 attrs 36 sf.buf_dmabuf_offset
+      ffi.write_i32 attrs 40 12916
+      ffi.write_i32 attrs 44 sf.buf_stride
+      if has_mod
+        ffi.write_i32 attrs 48 13379
+        ffi.write_i32 attrs 52 sf.buf_dmabuf_mod_lo
+        ffi.write_i32 attrs 56 13380
+        ffi.write_i32 attrs 60 sf.buf_dmabuf_mod_hi
+        ffi.write_i32 attrs 64 12344
+      else
+        ffi.write_i32 attrs 48 12344
+      new_img = ffi.call5 lib.fn_eglCreateImageKHR gpu.egl_dpy 0 12912 0 attrs
+      ffi.free attrs
+      if new_img != 0
+        _ = ffi.call2 lib.fn_glBindTexture 3553 tid
+        _ = ffi.call2 lib.fn_glEGLImageTargetTexture2DOES 3553 new_img
+        uploaded = true
+  elif sf.committed_pixels != 0
+    ## SHM CPU pixel upload via glTexImage2D (GL_RGBA / GL_UNSIGNED_BYTE, swizzled in shader)
+    unsafe
+      _ = ffi.call2 lib.fn_glBindTexture 3553 tid
+      _ = ffi.call2 lib.fn_glPixelStorei 3317 4
+      ## glTexImage2D(GL_TEXTURE_2D=3553, 0, GL_RGBA=6408, w, h, 0, GL_RGBA=6408, GL_UNSIGNED_BYTE=5121, pixels)
+      _ = ffi.call10 lib.fn_glTexImage2D 3553 0 6408 sf.buf_w sf.buf_h 0 6408 5121 sf.committed_pixels 0
+      uploaded = true
+
+  if uploaded
+    mut st = gpu.surf_textures[idx]
+    st.last_buf_id = sf.committed_buf_id
+    st.width = sf.buf_w
+    st.height = sf.buf_h
+    st.is_dmabuf = sf.buf_is_dmabuf
+    st.egl_image = new_img
+    gpu.surf_textures.set idx st
+  tid
+
+def _gpu_bind_quad_vbo gpu:GpuBackend -> ()
+  unsafe
+    _ = ffi.call2 gpu.lib.fn_glBindBuffer 34962 gpu.quad_vbo
+    _ = ffi.call1 gpu.lib.fn_glEnableVertexAttribArray 0
+    _ = ffi.call6 gpu.lib.fn_glVertexAttribPointer 0 2 5126 0 0 0
+
+def _gpu_draw_quad gpu:GpuBackend tex_id:i64 x:f64 y:f64 w:f64 h:f64 uv_x:f64 uv_y:f64 uv_w:f64 uv_h:f64 radius:f64 scale:f64 alpha:f64 is_bgra:f64 -> ()
+  if tex_id == 0 or w <= 0.0 or h <= 0.0
+    return ()
+  lib = gpu.lib
+  unsafe
+    _ = ffi.call1 lib.fn_glUseProgram gpu.prog_quad
+    _ = ffi.call1 lib.fn_glActiveTexture 33984
+    _ = ffi.call2 lib.fn_glBindTexture 3553 tex_id
+    _ = ffi.call2 lib.fn_glUniform1i gpu.q_u_tex 0
+  _gpu_set_4f gpu gpu.q_u_rect x y w h
+  _gpu_set_2f gpu gpu.q_u_viewport (gpu.width as f64) (gpu.height as f64)
+  _gpu_set_4f gpu gpu.q_u_uv_rect uv_x uv_y uv_w uv_h
+  _gpu_set_2f gpu gpu.q_u_size w h
+  _gpu_set_1f gpu gpu.q_u_radius radius
+  _gpu_set_1f gpu gpu.q_u_scale scale
+  _gpu_set_1f gpu gpu.q_u_alpha alpha
+  _gpu_set_1f gpu gpu.q_u_is_bgra is_bgra
+  _gpu_set_1f gpu gpu.q_u_use_solid 0.0
+  _gpu_bind_quad_vbo gpu
+  unsafe
+    _ = ffi.call3 lib.fn_glDrawArrays 5 0 4
+
+def _gpu_draw_solid gpu:GpuBackend x:f64 y:f64 w:f64 h:f64 r:f64 g:f64 b:f64 a:f64 radius:f64 -> ()
+  if w <= 0.0 or h <= 0.0
+    return ()
+  lib = gpu.lib
+  unsafe
+    _ = ffi.call1 lib.fn_glUseProgram gpu.prog_quad
+  _gpu_set_4f gpu gpu.q_u_rect x y w h
+  _gpu_set_2f gpu gpu.q_u_viewport (gpu.width as f64) (gpu.height as f64)
+  _gpu_set_4f gpu gpu.q_u_uv_rect 0.0 0.0 1.0 1.0
+  _gpu_set_2f gpu gpu.q_u_size w h
+  _gpu_set_1f gpu gpu.q_u_radius radius
+  _gpu_set_1f gpu gpu.q_u_scale 1.0
+  _gpu_set_1f gpu gpu.q_u_alpha 1.0
+  _gpu_set_1f gpu gpu.q_u_is_bgra 0.0
+  _gpu_set_1f gpu gpu.q_u_use_solid 1.0
+  _gpu_set_4f gpu gpu.q_u_solid_color r g b a
+  _gpu_bind_quad_vbo gpu
+  unsafe
+    _ = ffi.call3 lib.fn_glDrawArrays 5 0 4
+
+def _gpu_draw_shadow gpu:GpuBackend bx:f64 by:f64 bw:f64 bh:f64 radius:f64 spread:f64 off_y:f64 alpha:f64 -> ()
+  lib = gpu.lib
+  pad = spread * 2.2
+  unsafe
+    _ = ffi.call1 lib.fn_glUseProgram gpu.prog_shadow
+  _gpu_set_4f gpu gpu.s_u_rect (bx - pad) (by + off_y - pad) (bw + pad * 2.0) (bh + pad * 2.0)
+  _gpu_set_2f gpu gpu.s_u_viewport (gpu.width as f64) (gpu.height as f64)
+  _gpu_set_4f gpu gpu.s_u_uv_rect 0.0 0.0 1.0 1.0
+  _gpu_set_4f gpu gpu.s_u_box_rect bx (by + off_y) bw bh
+  _gpu_set_1f gpu gpu.s_u_radius radius
+  _gpu_set_1f gpu gpu.s_u_sigma (spread * 0.55)
+  _gpu_set_4f gpu gpu.s_u_color 0.01 0.02 0.05 alpha
+  _gpu_set_1f gpu gpu.s_u_mode 0.0
+  _gpu_set_1f gpu gpu.s_u_ring_width 0.0
+  _gpu_bind_quad_vbo gpu
+  unsafe
+    _ = ffi.call3 lib.fn_glDrawArrays 5 0 4
+
+def _gpu_draw_ring gpu:GpuBackend bx:f64 by:f64 bw:f64 bh:f64 radius:f64 rw:f64 r:f64 g:f64 b:f64 a:f64 -> ()
+  lib = gpu.lib
+  pad = rw + 8.0
+  unsafe
+    _ = ffi.call1 lib.fn_glUseProgram gpu.prog_shadow
+  _gpu_set_4f gpu gpu.s_u_rect (bx - pad) (by - pad) (bw + pad * 2.0) (bh + pad * 2.0)
+  _gpu_set_2f gpu gpu.s_u_viewport (gpu.width as f64) (gpu.height as f64)
+  _gpu_set_4f gpu gpu.s_u_uv_rect 0.0 0.0 1.0 1.0
+  _gpu_set_4f gpu gpu.s_u_box_rect bx by bw bh
+  _gpu_set_1f gpu gpu.s_u_radius radius
+  _gpu_set_1f gpu gpu.s_u_sigma 1.0
+  _gpu_set_4f gpu gpu.s_u_color r g b a
+  _gpu_set_1f gpu gpu.s_u_mode 1.0
+  _gpu_set_1f gpu gpu.s_u_ring_width rw
+  _gpu_bind_quad_vbo gpu
+  unsafe
+    _ = ffi.call3 lib.fn_glDrawArrays 5 0 4
+
+def _gpu_draw_glass inout gpu:GpuBackend gx:i64 gy:i64 gw:i64 gh:i64 radius:i64 blur_r:i64 tr:i64 tg:i64 tb:i64 ta:i64 -> ()
+  if gw <= 0 or gh <= 0
+    return ()
+  lib = gpu.lib
+  if gpu.backdrop_tex == 0 or gpu.backdrop_w != gpu.width or gpu.backdrop_h != gpu.height
+    if gpu.backdrop_tex == 0
+      gpu.backdrop_tex = _gpu_gen_tex lib
+    if gpu.backdrop_tex == 0
+      return ()
+    unsafe
+      _ = ffi.call2 lib.fn_glBindTexture 3553 gpu.backdrop_tex
+      _ = ffi.call8 lib.fn_glCopyTexImage2D 3553 0 6408 0 0 gpu.width gpu.height 0
+    gpu.backdrop_w = gpu.width
+    gpu.backdrop_h = gpu.height
+  else
+    ## Capture current framebuffer backdrop for this glass region
+    unsafe
+      _ = ffi.call2 lib.fn_glBindTexture 3553 gpu.backdrop_tex
+      _ = ffi.call8 lib.fn_glCopyTexSubImage2D 3553 0 0 0 0 0 gpu.width gpu.height
+
+  unsafe
+    _ = ffi.call1 lib.fn_glUseProgram gpu.prog_glass
+    _ = ffi.call1 lib.fn_glActiveTexture 33984
+    _ = ffi.call2 lib.fn_glBindTexture 3553 gpu.backdrop_tex
+    _ = ffi.call2 lib.fn_glUniform1i gpu.g_u_backdrop 0
+  _gpu_set_4f gpu gpu.g_u_rect (gx as f64) (gy as f64) (gw as f64) (gh as f64)
+  _gpu_set_2f gpu gpu.g_u_viewport (gpu.width as f64) (gpu.height as f64)
+  _gpu_set_4f gpu gpu.g_u_uv_rect 0.0 0.0 1.0 1.0
+  _gpu_set_2f gpu gpu.g_u_size (gw as f64) (gh as f64)
+  _gpu_set_1f gpu gpu.g_u_radius (radius as f64)
+  _gpu_set_1f gpu gpu.g_u_blur_radius (blur_r as f64)
+  _gpu_set_4f gpu gpu.g_u_tint ((tr as f64) / 255.0) ((tg as f64) / 255.0) ((tb as f64) / 255.0) ((ta as f64) / 255.0)
+  _gpu_set_1f gpu gpu.g_u_rim 0.85
+  _gpu_bind_quad_vbo gpu
+  unsafe
+    _ = ffi.call3 lib.fn_glDrawArrays 5 0 4
+
+def _gpu_draw_surface inout gpu:GpuBackend sf:WlSurface s120:i64 radius:i64 -> ()
+  tid = _gpu_sync_surface_tex gpu sf
+  if tid == 0
+    return ()
+  px = ((sf.layout_x * s120) / 120) as f64
+  py = ((sf.layout_y * s120) / 120) as f64
+  mut pw = (sf.layout_w * s120) / 120
+  mut ph = (sf.layout_h * s120) / 120
+  if pw <= 0
+    pw = sf.buf_w
+  if ph <= 0
+    ph = sf.buf_h
+  mut uv_x = 0.0
+  mut uv_y = 0.0
+  mut uv_w = 1.0
+  mut uv_h = 1.0
+  if sf.vp_src_w > 0 and sf.vp_src_h > 0 and sf.buf_w > 0 and sf.buf_h > 0
+    uv_x = (sf.vp_src_x as f64) / (sf.buf_w as f64)
+    uv_y = (sf.vp_src_y as f64) / (sf.buf_h as f64)
+    uv_w = (sf.vp_src_w as f64) / (sf.buf_w as f64)
+    uv_h = (sf.vp_src_h as f64) / (sf.buf_h as f64)
+  mut is_bgra = 1.0
+  if sf.buf_is_dmabuf
+    is_bgra = 0.0
+  _gpu_draw_quad gpu tid px py (pw as f64) (ph as f64) uv_x uv_y uv_w uv_h (radius as f64) ((s120 as f64) / 120.0) 1.0 is_bgra
+
+def _gpu_draw_layer_with_glass inout gpu:GpuBackend sf:WlSurface s120:i64 glass_reg:GlassRegistry cfg:ArborConfig -> ()
+  if cfg.glass.enabled and (not sf.namespace_str.is_empty)
+    shapes = glass.glass_registry_resolve glass_reg sf.namespace_str "drm-1" false
+    for gs in shapes
+      gx = ((sf.layout_x + gs.x) * s120) / 120
+      gy = ((sf.layout_y + gs.y) * s120) / 120
+      gw = (gs.w * s120) / 120
+      gh = (gs.h * s120) / 120
+      gr = (gs.radius * s120) / 120
+      _gpu_draw_glass gpu gx gy gw gh gr gs.blur_radius gs.tint_r gs.tint_g gs.tint_b gs.tint_a
+  _gpu_draw_surface gpu sf s120 0
+
+def _gpu_draw_subsurfaces inout gpu:GpuBackend srv:WlServer parent_gid:i64 s120:i64 above:bool -> ()
+  for sub in srv.surfaces
+    if (not sub.closed) and sub.mapped and sub.role == "subsurface" and sub.subsurface_parent_gid == parent_gid
+      if (above and sub.subsurface_z >= 0) or ((not above) and sub.subsurface_z < 0)
+        _gpu_draw_surface gpu sub s120 0
+        _gpu_draw_subsurfaces gpu srv sub.global_id s120 true
+
+def _gpu_draw_toplevel inout gpu:GpuBackend srv:WlServer sf:WlSurface s120:i64 is_focused:bool is_floating:bool cfg:ArborConfig ring_alpha:i64 -> ()
+  px = ((sf.layout_x * s120) / 120) as f64
+  py = ((sf.layout_y * s120) / 120) as f64
+  pw = ((sf.layout_w * s120) / 120) as f64
+  ph = ((sf.layout_h * s120) / 120) as f64
+  mut corner_r = (12 * s120) / 120
+  if sf.maximized
+    corner_r = 0
+
+  if cfg.shadow_enabled and (not sf.maximized)
+    mut spread = ((14 * s120) / 120) as f64
+    mut off_y = ((6 * s120) / 120) as f64
+    mut sa = 0.34
+    if is_focused
+      spread = ((20 * s120) / 120) as f64
+      off_y = ((8 * s120) / 120) as f64
+      sa = 0.46
+    if is_floating
+      spread = ((26 * s120) / 120) as f64
+      off_y = ((10 * s120) / 120) as f64
+      sa = 0.56
+    _gpu_draw_shadow gpu px py pw ph (corner_r as f64) spread off_y sa
+
+  if is_focused and cfg.focus_ring_enabled and (not sf.maximized)
+    mut rw = ((2 * s120) / 120) as f64
+    if rw < 2.0
+      rw = 2.0
+    _gpu_draw_ring gpu px py pw ph (corner_r as f64) rw 0.498 0.784 1.0 ((ring_alpha as f64) / 255.0)
+  elif not sf.maximized
+    _gpu_draw_ring gpu px py pw ph (corner_r as f64) 1.0 0.36 0.41 0.53 0.58
+
+  _gpu_draw_subsurfaces gpu srv sf.global_id s120 false
+  _gpu_draw_surface gpu sf s120 corner_r
+  _gpu_draw_subsurfaces gpu srv sf.global_id s120 true
+
+## Render full compositor frame on GPU (wallpaper + layers + windows + shadows + glass + popups)
+## and call eglSwapBuffers. Returns locked front gbm_bo pointer (or 0 on failure).
+def gpu_render_frame inout gpu:GpuBackend srv:WlServer bg_pixels:i64 active_ws_id:i64 glass_reg:GlassRegistry cfg:ArborConfig ring_alpha:i64 -> i64
+  if (not gpu.active) or gpu.surfaceless
+    return 0
+  lib = gpu.lib
+  s120 = srv.scale_120
+  unsafe
+    _ = ffi.call4 lib.fn_eglMakeCurrent gpu.egl_dpy gpu.egl_surf gpu.egl_surf gpu.egl_ctx
+    _ = ffi.call4 lib.fn_glViewport 0 0 gpu.width gpu.height
+    _ = ffi.call1 lib.fn_glClear 16384
+    _ = ffi.call1 lib.fn_glEnable 3042
+    ## Premultiplied alpha blending: GL_ONE, GL_ONE_MINUS_SRC_ALPHA
+    _ = ffi.call2 lib.fn_glBlendFunc 1 771
+
+  ## Session lock isolation (ext_session_lock_v1)
+  if srv.session_locked
+    _gpu_draw_solid gpu 0.0 0.0 (gpu.width as f64) (gpu.height as f64) 0.04 0.055 0.10 1.0 0.0
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "lock_surface"
+        _gpu_draw_surface gpu sf s120 0
+  else
+    ## Upload wallpaper once onto GPU texture
+    if (not gpu.bg_uploaded) and bg_pixels != 0
+      if gpu.bg_tex == 0
+        gpu.bg_tex = _gpu_gen_tex lib
+      if gpu.bg_tex != 0
+        unsafe
+          _ = ffi.call2 lib.fn_glBindTexture 3553 gpu.bg_tex
+          _ = ffi.call2 lib.fn_glPixelStorei 3317 4
+          _ = ffi.call10 lib.fn_glTexImage2D 3553 0 6408 gpu.width gpu.height 0 6408 5121 bg_pixels 0
+        gpu.bg_uploaded = true
+    if gpu.bg_tex != 0
+      _gpu_draw_quad gpu gpu.bg_tex 0.0 0.0 (gpu.width as f64) (gpu.height as f64) 0.0 0.0 1.0 1.0 0.0 1.0 1.0 1.0
+    else
+      _gpu_draw_solid gpu 0.0 0.0 (gpu.width as f64) (gpu.height as f64) 0.06 0.08 0.16 1.0 0.0
+
+    ## 1. Layer surfaces: Background (0), Bottom (1)
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 0
+        _gpu_draw_layer_with_glass gpu sf s120 glass_reg cfg
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 1
+        _gpu_draw_layer_with_glass gpu sf s120 glass_reg cfg
+
+    ## 2. Tiled xdg_toplevel windows on active workspace
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and (not sf.floating) and sf.workspace_id == active_ws_id and sf.global_id != srv.focused_surface_gid
+        _gpu_draw_toplevel gpu srv sf s120 false false cfg ring_alpha
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and (not sf.floating) and sf.workspace_id == active_ws_id and sf.global_id == srv.focused_surface_gid
+        _gpu_draw_toplevel gpu srv sf s120 true false cfg ring_alpha
+
+    ## 3. Floating xdg_toplevel windows
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and sf.floating and sf.workspace_id == active_ws_id and sf.global_id != srv.focused_surface_gid
+        _gpu_draw_toplevel gpu srv sf s120 false true cfg ring_alpha
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and sf.floating and sf.workspace_id == active_ws_id and sf.global_id == srv.focused_surface_gid
+        _gpu_draw_toplevel gpu srv sf s120 true true cfg ring_alpha
+
+    ## 4. XDG popups
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "xdg_popup"
+        px = ((sf.layout_x * s120) / 120) as f64
+        py = ((sf.layout_y * s120) / 120) as f64
+        pw = ((sf.layout_w * s120) / 120) as f64
+        ph = ((sf.layout_h * s120) / 120) as f64
+        pr = (8 * s120) / 120
+        _gpu_draw_shadow gpu px py pw ph (pr as f64) 12.0 4.0 0.38
+        _gpu_draw_surface gpu sf s120 pr
+
+    ## 5. Layer surfaces: Top (2), Overlay (3) with Liquid Glass frosted blur
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 2
+        _gpu_draw_layer_with_glass gpu sf s120 glass_reg cfg
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 3
+        _gpu_draw_layer_with_glass gpu sf s120 glass_reg cfg
+
+  mut bo: i64 = 0
+  unsafe
+    _ = ffi.call2 lib.fn_eglSwapBuffers gpu.egl_dpy gpu.egl_surf
+    bo = ffi.call1 lib.fn_gbm_surface_lock_front_buffer gpu.gbm_surf
+  bo
+
+## Look up or create cached DRM framebuffer ID for a locked gbm_bo (using drmModeAddFB2 or drmModeAddFB)
+def gpu_get_or_create_fb inout gpu:GpuBackend drm_fd:i64 bo:i64 fn_add_fb2:i64 fn_add_fb:i64 -> i64
+  if bo == 0 or drm_fd < 0
+    return 0
+  for entry in gpu.bo_fbs
+    if entry.bo_ptr == bo and entry.fb_id != 0
+      return entry.fb_id
+  lib = gpu.lib
+  mut fb_id: i64 = 0
+  unsafe
+    handle = (ffi.call1 lib.fn_gbm_bo_get_handle bo) & 4294967295
+    stride = (ffi.call1 lib.fn_gbm_bo_get_stride bo) & 4294967295
+    fmt = (ffi.call1 lib.fn_gbm_bo_get_format bo) & 4294967295
+    w = (ffi.call1 lib.fn_gbm_bo_get_width bo) & 4294967295
+    h = (ffi.call1 lib.fn_gbm_bo_get_height bo) & 4294967295
+    fb_ptr = ffi.alloc 8
+    ffi.write_i32 fb_ptr 0 0
+    mut rc: i64 = -1
+    if fn_add_fb2 != 0
+      handles = ffi.alloc 16
+      pitches = ffi.alloc 16
+      offsets = ffi.alloc 16
+      ffi.memset handles 0 16
+      ffi.memset pitches 0 16
+      ffi.memset offsets 0 16
+      ffi.write_i32 handles 0 handle
+      ffi.write_i32 pitches 0 stride
+      ## drmModeAddFB2(fd, w, h, fmt, handles, pitches, offsets, &fb_id, flags=0) -> 9 args
+      rc = _gpu_i32_sext (ffi.call10 fn_add_fb2 drm_fd w h fmt handles pitches offsets fb_ptr 0 0)
+      ffi.free handles
+      ffi.free pitches
+      ffi.free offsets
+    if rc != 0 and fn_add_fb != 0
+      rc = _gpu_i32_sext (ffi.call8 fn_add_fb drm_fd w h 24 32 stride handle fb_ptr)
+    if rc == 0
+      fb_id = ffi.read_u32 fb_ptr 0
+    ffi.free fb_ptr
+  if fb_id != 0
+    gpu.bo_fbs.push (GpuBoFb { bo_ptr: bo, fb_id })
+  fb_id
+
+## Release previous locked gbm_bo after page flip and promote current bo to prev_bo
+def gpu_release_prev_bo inout gpu:GpuBackend cur_bo:i64 -> ()
+  if gpu.prev_bo != 0 and gpu.prev_bo != cur_bo and gpu.gbm_surf != 0 and gpu.lib.fn_gbm_surface_release_buffer != 0
+    unsafe
+      _ = ffi.call2 gpu.lib.fn_gbm_surface_release_buffer gpu.gbm_surf gpu.prev_bo
+  gpu.prev_bo = cur_bo
+
+def gpu_shutdown inout gpu:GpuBackend -> ()
+  lib = gpu.lib
+  unsafe
+    if gpu.prev_bo != 0 and gpu.gbm_surf != 0 and lib.fn_gbm_surface_release_buffer != 0
+      _ = ffi.call2 lib.fn_gbm_surface_release_buffer gpu.gbm_surf gpu.prev_bo
+      gpu.prev_bo = 0
+    if gpu.egl_dpy != 0 and lib.fn_eglMakeCurrent != 0
+      _ = ffi.call4 lib.fn_eglMakeCurrent gpu.egl_dpy 0 0 0
+    if gpu.egl_dpy != 0 and lib.fn_eglDestroyImageKHR != 0
+      for st in gpu.surf_textures
+        if st.egl_image != 0
+          _ = ffi.call2 lib.fn_eglDestroyImageKHR gpu.egl_dpy st.egl_image
+    if gpu.egl_surf != 0 and lib.fn_eglDestroySurface != 0
+      _ = ffi.call2 lib.fn_eglDestroySurface gpu.egl_dpy gpu.egl_surf
+      gpu.egl_surf = 0
+    if gpu.egl_ctx != 0 and lib.fn_eglDestroyContext != 0
+      _ = ffi.call2 lib.fn_eglDestroyContext gpu.egl_dpy gpu.egl_ctx
+      gpu.egl_ctx = 0
+    if gpu.egl_dpy != 0 and lib.fn_eglTerminate != 0
+      _ = ffi.call1 lib.fn_eglTerminate gpu.egl_dpy
+      gpu.egl_dpy = 0
+    if gpu.gbm_surf != 0 and lib.fn_gbm_surface_destroy != 0
+      _ = ffi.call1 lib.fn_gbm_surface_destroy gpu.gbm_surf
+      gpu.gbm_surf = 0
+    if gpu.gbm_dev != 0 and lib.fn_gbm_device_destroy != 0
+      _ = ffi.call1 lib.fn_gbm_device_destroy gpu.gbm_dev
+      gpu.gbm_dev = 0
+    if gpu.scratch != 0
+      ffi.free gpu.scratch
+      gpu.scratch = 0
+  gpu.surf_textures = []
+  gpu.bo_fbs = []
+  gpu.active = false
