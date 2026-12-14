@@ -1,7 +1,8 @@
 ## Pure-BenLang Linux evdev Input Backend (`src/input_backend.ben`)
 ## Non-blocking reads of /dev/input/event0..63 (struct input_event = 24 bytes:
-## tv_sec(8), tv_usec(8), type(2), code(2), value(4)) for EV_KEY, EV_REL, EV_ABS.
-## Works directly in bare-metal TTY & QEMU (virtio-keyboard/virtio-tablet/PS2) without seatd/logind.
+## tv_sec(8), tv_usec(8), type(2), code(2), value(4)) for EV_SYN, EV_KEY, EV_REL, EV_ABS.
+## Classifies multitouch touchpads (e.g. Apple Magic Trackpad) via EVIOCGPROP / EVIOCGBIT
+## and tracks relative finger deltas (never absolute screen warping/recentering).
 import ffi
 import string
 import layout
@@ -11,10 +12,24 @@ struct InputDevice
   fd: i64
   path: String
   has_abs: bool
+  is_touchpad: bool
   abs_min_x: i64
   abs_max_x: i64
   abs_min_y: i64
   abs_max_y: i64
+  touch_active: bool
+  two_finger: bool
+  cur_slot: i64
+  has_prev_x: bool
+  has_prev_y: bool
+  prev_x: i64
+  prev_y: i64
+  cur_x: i64
+  cur_y: i64
+  dirty_x: bool
+  dirty_y: bool
+  tp_rem_x: i64
+  tp_rem_y: i64
 
 struct InputBackend
   active: bool
@@ -51,6 +66,38 @@ def _inp_clamp v:i64 lo:i64 hi:i64 -> i64
     return hi
   v
 
+def _inp_bit_is_set buf:i64 bit:i64 -> bool
+  byte_idx = bit / 8
+  bit_off = bit - (byte_idx * 8)
+  b = unsafe
+    ffi.read_u8 buf byte_idx
+  ((b >> bit_off) & 1) != 0
+
+def input_new_device fd:i64 path:String has_abs:bool is_touchpad:bool min_x:i64 max_x:i64 min_y:i64 max_y:i64 -> InputDevice
+  InputDevice {
+    fd,
+    path,
+    has_abs,
+    is_touchpad,
+    abs_min_x: min_x,
+    abs_max_x: max_x,
+    abs_min_y: min_y,
+    abs_max_y: max_y,
+    touch_active: false,
+    two_finger: false,
+    cur_slot: 0,
+    has_prev_x: false,
+    has_prev_y: false,
+    prev_x: 0,
+    prev_y: 0,
+    cur_x: 0,
+    cur_y: 0,
+    dirty_x: false,
+    dirty_y: false,
+    tp_rem_x: 0,
+    tp_rem_y: 0
+  }
+
 def input_empty out_w:i64 out_h:i64 -> InputBackend
   InputBackend {
     active: false,
@@ -82,6 +129,9 @@ def input_rescan inout inp:InputBackend -> i64
   mut added: i64 = 0
   unsafe
     abs_buf = ffi.alloc 24
+    prop_buf = ffi.alloc 8
+    key_bits = ffi.alloc 64
+    abs_bits = ffi.alloc 8
     mut idx: i64 = 0
     while idx < 64
       path = "/dev/input/event${idx}"
@@ -90,13 +140,14 @@ def input_rescan inout inp:InputBackend -> i64
         fd = _inp_i32_sext (ffi.call3 inp.fn_open (ffi.cstr path) 526336 0)
         if fd >= 0
           mut has_abs = false
+          mut is_touchpad = false
           mut min_x: i64 = 0
           mut max_x: i64 = 32767
           mut min_y: i64 = 0
           mut max_y: i64 = 32767
           if inp.fn_ioctl != 0
+            ## Query EVIOCGABS(ABS_X=0) = 0x80184540 = 2149074240
             ffi.memset abs_buf 0 24
-            ## EVIOCGABS(0) = 0x80184540 = 2149074240
             rx = _inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2149074240 abs_buf)
             if rx == 0
               ax_min = ffi.read_i32 abs_buf 4
@@ -105,7 +156,7 @@ def input_rescan inout inp:InputBackend -> i64
                 min_x = ax_min
                 max_x = ax_max
                 ffi.memset abs_buf 0 24
-                ## EVIOCGABS(1) = 0x80184541 = 2149074241
+                ## EVIOCGABS(ABS_Y=1) = 0x80184541 = 2149074241
                 ry = _inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2149074241 abs_buf)
                 if ry == 0
                   ay_min = ffi.read_i32 abs_buf 4
@@ -114,18 +165,60 @@ def input_rescan inout inp:InputBackend -> i64
                     min_y = ay_min
                     max_y = ay_max
                     has_abs = true
-          inp.devices.push (InputDevice {
-            fd,
-            path,
-            has_abs,
-            abs_min_x: min_x,
-            abs_max_x: max_x,
-            abs_min_y: min_y,
-            abs_max_y: max_y
-          })
+
+            ## Fallback: query EVIOCGABS(ABS_MT_POSITION_X=53) = 0x80184575 = 2149074293
+            if not has_abs
+              ffi.memset abs_buf 0 24
+              rmx = _inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2149074293 abs_buf)
+              if rmx == 0
+                mx_min = ffi.read_i32 abs_buf 4
+                mx_max = ffi.read_i32 abs_buf 8
+                if mx_max > mx_min
+                  min_x = mx_min
+                  max_x = mx_max
+                  ffi.memset abs_buf 0 24
+                  ## EVIOCGABS(ABS_MT_POSITION_Y=54) = 0x80184576 = 2149074294
+                  rmy = _inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2149074294 abs_buf)
+                  if rmy == 0
+                    my_min = ffi.read_i32 abs_buf 4
+                    my_max = ffi.read_i32 abs_buf 8
+                    if my_max > my_min
+                      min_y = my_min
+                      max_y = my_max
+                      has_abs = true
+
+            ## Query EVIOCGPROP(8) = 0x80084509 = 2148025609
+            ffi.memset prop_buf 0 8
+            mut props: i64 = 0
+            if (_inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2148025609 prop_buf)) >= 0
+              props = ffi.read_u8 prop_buf 0
+            ## Query EVIOCGBIT(EV_KEY=1, 64) = 0x80404521 = 2151695649
+            ffi.memset key_bits 0 64
+            mut has_btn_finger = false
+            if (_inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2151695649 key_bits)) >= 0
+              ## BTN_TOOL_FINGER = 325
+              has_btn_finger = _inp_bit_is_set key_bits 325
+            ## Query EVIOCGBIT(EV_ABS=3, 8) = 0x80084523 = 2148025635
+            ffi.memset abs_bits 0 8
+            mut has_mt_pos = false
+            if (_inp_i32_sext (ffi.call3 inp.fn_ioctl fd 2148025635 abs_bits)) >= 0
+              ## ABS_MT_POSITION_X = 53
+              has_mt_pos = _inp_bit_is_set abs_bits 53
+
+            ## Classify touchpad: BTN_TOOL_FINGER, ABS_MT_POSITION_X, INPUT_PROP_BUTTONPAD(bit 2),
+            ## or INPUT_PROP_POINTER(bit 0) without INPUT_PROP_DIRECT(bit 1).
+            is_pointer_prop = ((props & 1) != 0) and ((props & 2) == 0)
+            is_buttonpad = (props & 4) != 0
+            if has_btn_finger or has_mt_pos or is_buttonpad or (is_pointer_prop and has_abs)
+              is_touchpad = true
+
+          inp.devices.push (input_new_device fd path has_abs is_touchpad min_x max_x min_y max_y)
           added += 1
       idx += 1
     ffi.free abs_buf
+    ffi.free prop_buf
+    ffi.free key_bits
+    ffi.free abs_bits
   if inp.devices.length > 0
     inp.active = true
   added
@@ -142,7 +235,11 @@ def input_init out_w:i64 out_h:i64 -> InputBackend
     return inp
   _ = input_rescan inp
   if inp.devices.length > 0
-    print "INFO arbor-ben/input: opened ${inp.devices.length} evdev input device(s)"
+    mut tp_count: i64 = 0
+    for d in inp.devices
+      if d.is_touchpad
+        tp_count += 1
+    print "INFO arbor-ben/input: opened ${inp.devices.length} evdev input device(s) (${tp_count} touchpad(s) in relative mode)"
   inp
 
 def input_collect_fds inp:InputBackend -> Array[i64]
@@ -152,29 +249,62 @@ def input_collect_fds inp:InputBackend -> Array[i64]
       fds.push d.fd
   fds
 
-## Find topmost mapped surface containing (px, py): Top/Overlay layers -> xdg_toplevels -> Bottom/Bg layers
-def _inp_hit_surface srv:WlServer px:i64 py:i64 -> i64
-  ## 1. Top / Overlay layer surfaces
+## Find topmost mapped surface containing logical (px, py) in exact reverse paint order:
+## Overlay (3) -> Top (2) -> xdg_popup -> focused xdg_toplevel -> other xdg_toplevels -> Bottom (1) -> Background (0)
+def input_hit_surface srv:WlServer px:i64 py:i64 -> i64
+  ## 1. Overlay layer (3)
   mut i: i64 = srv.surfaces.length - 1
   while i >= 0
     sf = srv.surfaces[i]
-    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and (sf.layer == 2 or sf.layer == 3)
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 3
       if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
         return i
     i -= 1
-  ## 2. XDG toplevel windows
+  ## 2. Top layer (2)
   i = srv.surfaces.length - 1
   while i >= 0
     sf = srv.surfaces[i]
-    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized)
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 2
       if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
         return i
     i -= 1
-  ## 3. Bottom / Background layer surfaces
+  ## 3. xdg_popup surfaces
   i = srv.surfaces.length - 1
   while i >= 0
     sf = srv.surfaces[i]
-    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and (sf.layer == 0 or sf.layer == 1)
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_popup"
+      if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
+        return i
+    i -= 1
+  ## 4. Focused xdg_toplevel
+  if srv.focused_surface_gid > 0
+    fi = wl_server.wl_find_surface_by_gid srv srv.focused_surface_gid
+    if fi >= 0
+      sf = srv.surfaces[fi]
+      if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized)
+        if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
+          return fi
+  ## 5. Other xdg_toplevel windows
+  i = srv.surfaces.length - 1
+  while i >= 0
+    sf = srv.surfaces[i]
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and sf.global_id != srv.focused_surface_gid
+      if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
+        return i
+    i -= 1
+  ## 6. Bottom layer (1)
+  i = srv.surfaces.length - 1
+  while i >= 0
+    sf = srv.surfaces[i]
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 1
+      if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
+        return i
+    i -= 1
+  ## 7. Background layer (0)
+  i = srv.surfaces.length - 1
+  while i >= 0
+    sf = srv.surfaces[i]
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 0
       if px >= sf.layout_x and px < (sf.layout_x + sf.layout_w) and py >= sf.layout_y and py < (sf.layout_y + sf.layout_h)
         return i
     i -= 1
@@ -188,8 +318,18 @@ def _inp_find_client_idx srv:WlServer client_id:i64 -> i64
     i += 1
   -1
 
+def _inp_send_leave_current inout srv:WlServer -> ()
+  if srv.pointer_surface_gid > 0
+    old_si = wl_server.wl_find_surface_by_gid srv srv.pointer_surface_gid
+    if old_si >= 0
+      old_sf = srv.surfaces[old_si]
+      old_ci = _inp_find_client_idx srv old_sf.client_id
+      if old_ci >= 0
+        wl_server.wl_send_pointer_leave srv old_ci old_sf.obj_id
+    srv.pointer_surface_gid = 0
+
 def _inp_update_pointer_pos inout inp:InputBackend inout srv:WlServer -> ()
-  si = _inp_hit_surface srv inp.ptr_x inp.ptr_y
+  si = input_hit_surface srv inp.ptr_x inp.ptr_y
   if si >= 0
     sf = srv.surfaces[si]
     sx = inp.ptr_x - sf.layout_x
@@ -197,12 +337,13 @@ def _inp_update_pointer_pos inout inp:InputBackend inout srv:WlServer -> ()
     ci = _inp_find_client_idx srv sf.client_id
     if ci >= 0
       if srv.pointer_surface_gid != sf.global_id
+        _inp_send_leave_current srv
         srv.pointer_surface_gid = sf.global_id
         wl_server.wl_send_pointer_enter srv ci sf.obj_id sx sy
       else
         wl_server.wl_send_pointer_motion srv ci sx sy
   else
-    srv.pointer_surface_gid = 0
+    _inp_send_leave_current srv
   srv.needs_composite = true
 
 def _inp_mod_mask inp:InputBackend -> i64
@@ -220,15 +361,14 @@ def _inp_mod_mask inp:InputBackend -> i64
 def _inp_handle_key inout inp:InputBackend inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool code:i64 value:i64 -> ()
   ## Mouse buttons: BTN_MOUSE (272) .. BTN_TASK (279)
   if code >= 272 and code <= 279
-    si = _inp_hit_surface srv inp.ptr_x inp.ptr_y
+    si = input_hit_surface srv inp.ptr_x inp.ptr_y
     if si >= 0
       sf = srv.surfaces[si]
       ci = _inp_find_client_idx srv sf.client_id
-      if value == 1 and sf.role == "xdg_toplevel" and srv.focused_surface_gid != sf.global_id
-        srv.focused_surface_gid = sf.global_id
-        if ci >= 0
-          wl_server.wl_send_keyboard_enter srv ci sf.obj_id
-        srv.needs_composite = true
+      if value == 1
+        ## Give keyboard focus on click to xdg_toplevel or interactive layer_surface (keyboard_interactivity >= 1)
+        if sf.role == "xdg_toplevel" or (sf.role == "layer_surface" and sf.keyboard_interactivity >= 1)
+          wl_server.wl_set_keyboard_focus srv sf.global_id
       if ci >= 0
         mut btn_state: i64 = 0
         if value != 0
@@ -288,6 +428,215 @@ def _inp_handle_key inout inp:InputBackend inout srv:WlServer inout workspaces:A
         if value == 0 or value == 1
           wl_server.wl_send_keyboard_key srv ci code value
 
+## Flush pending touchpad relative delta on EV_SYN / SYN_REPORT
+def _inp_flush_touchpad_syn inout inp:InputBackend inout dev:InputDevice inout srv:WlServer -> bool
+  if (not dev.is_touchpad) or ((not dev.dirty_x) and (not dev.dirty_y))
+    return false
+  mut moved = false
+  if dev.touch_active
+    mut dx: i64 = 0
+    mut dy: i64 = 0
+    if dev.dirty_x
+      if dev.has_prev_x
+        dx = dev.cur_x - dev.prev_x
+      dev.prev_x = dev.cur_x
+      dev.has_prev_x = true
+    if dev.dirty_y
+      if dev.has_prev_y
+        dy = dev.cur_y - dev.prev_y
+      dev.prev_y = dev.cur_y
+      dev.has_prev_y = true
+
+    span_x = dev.abs_max_x - dev.abs_min_x
+    ## Guard against finger-swap jumps (> 1/3 of trackpad width in a single frame)
+    mut max_jump: i64 = 2000
+    if span_x > 300
+      max_jump = span_x / 3
+    if dx > max_jump or dx < (0 - max_jump) or dy > max_jump or dy < (0 - max_jump)
+      dx = 0
+      dy = 0
+
+    if dx != 0 or dy != 0
+      mut px_dx: i64 = 0
+      mut px_dy: i64 = 0
+      if span_x > 0
+        target_span = (inp.out_w * 3) / 4
+        acc_x = (dx * target_span) + dev.tp_rem_x
+        px_dx = acc_x / span_x
+        dev.tp_rem_x = acc_x - (px_dx * span_x)
+        acc_y = (dy * target_span) + dev.tp_rem_y
+        px_dy = acc_y / span_x
+        dev.tp_rem_y = acc_y - (px_dy * span_x)
+      else
+        acc_x = dx + dev.tp_rem_x
+        px_dx = acc_x / 4
+        dev.tp_rem_x = acc_x - (px_dx * 4)
+        acc_y = dy + dev.tp_rem_y
+        px_dy = acc_y / 4
+        dev.tp_rem_y = acc_y - (px_dy * 4)
+
+      if dev.two_finger
+        ## Two-finger natural scrolling
+        si = input_hit_surface srv inp.ptr_x inp.ptr_y
+        if si >= 0
+          sf = srv.surfaces[si]
+          ci = _inp_find_client_idx srv sf.client_id
+          if ci >= 0
+            if px_dy != 0
+              wl_server.wl_send_pointer_axis srv ci 0 (0 - px_dy)
+            if px_dx != 0
+              wl_server.wl_send_pointer_axis srv ci 1 (0 - px_dx)
+      else
+        if px_dx != 0 or px_dy != 0
+          inp.ptr_x = _inp_clamp (inp.ptr_x + px_dx) 0 (inp.out_w - 1)
+          inp.ptr_y = _inp_clamp (inp.ptr_y + px_dy) 0 (inp.out_h - 1)
+          moved = true
+  dev.dirty_x = false
+  dev.dirty_y = false
+  moved
+
+## Process a single evdev event (EV_SYN=0, EV_KEY=1, EV_REL=2, EV_ABS=3)
+def input_process_evdev_event inout inp:InputBackend inout dev:InputDevice inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool ev_type:i64 ev_code:i64 ev_val:i64 -> bool
+  if ev_type == 0
+    ## EV_SYN: SYN_REPORT (0)
+    if ev_code == 0 and dev.is_touchpad
+      return _inp_flush_touchpad_syn inp dev srv
+    return false
+  elif ev_type == 1
+    ## EV_KEY
+    if ev_code == 325
+      ## BTN_TOOL_FINGER -> definitely a touchpad
+      dev.is_touchpad = true
+      return false
+    elif ev_code == 333
+      ## BTN_TOOL_DOUBLETAP -> two-finger gesture
+      dev.is_touchpad = true
+      dev.two_finger = (ev_val != 0)
+      dev.has_prev_x = false
+      dev.has_prev_y = false
+      return false
+    elif ev_code == 330
+      ## BTN_TOUCH -> finger down/up on touchpad
+      if ev_val != 0
+        dev.touch_active = true
+      else
+        dev.touch_active = false
+      dev.has_prev_x = false
+      dev.has_prev_y = false
+      dev.dirty_x = false
+      dev.dirty_y = false
+      return false
+    _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit ev_code ev_val
+    return false
+  elif ev_type == 2
+    ## EV_REL
+    if ev_code == 0
+      inp.ptr_x = _inp_clamp (inp.ptr_x + ev_val) 0 (inp.out_w - 1)
+      return true
+    elif ev_code == 1
+      inp.ptr_y = _inp_clamp (inp.ptr_y + ev_val) 0 (inp.out_h - 1)
+      return true
+    elif ev_code == 8
+      ## REL_WHEEL -> vertical scroll axis (0)
+      si = input_hit_surface srv inp.ptr_x inp.ptr_y
+      if si >= 0
+        sf = srv.surfaces[si]
+        ci = _inp_find_client_idx srv sf.client_id
+        if ci >= 0
+          wl_server.wl_send_pointer_axis srv ci 0 (0 - (ev_val * 15))
+    elif ev_code == 6
+      ## REL_HWHEEL -> horizontal scroll axis (1)
+      si = input_hit_surface srv inp.ptr_x inp.ptr_y
+      if si >= 0
+        sf = srv.surfaces[si]
+        ci = _inp_find_client_idx srv sf.client_id
+        if ci >= 0
+          wl_server.wl_send_pointer_axis srv ci 1 (ev_val * 15)
+    return false
+  elif ev_type == 3
+    ## EV_ABS
+    ## Dynamically promote multitouch devices so touchpads NEVER warp as absolute tablets
+    if ev_code == 47
+      ## ABS_MT_SLOT
+      dev.is_touchpad = true
+      dev.cur_slot = ev_val
+      return false
+    elif ev_code == 57
+      ## ABS_MT_TRACKING_ID
+      dev.is_touchpad = true
+      if dev.cur_slot == 0
+        if ev_val < 0
+          dev.touch_active = false
+        else
+          dev.touch_active = true
+        dev.has_prev_x = false
+        dev.has_prev_y = false
+        dev.dirty_x = false
+        dev.dirty_y = false
+      return false
+    elif ev_code == 53
+      ## ABS_MT_POSITION_X
+      dev.is_touchpad = true
+      if dev.cur_slot == 0
+        dev.cur_x = ev_val
+        dev.dirty_x = true
+      return false
+    elif ev_code == 54
+      ## ABS_MT_POSITION_Y
+      dev.is_touchpad = true
+      if dev.cur_slot == 0
+        dev.cur_y = ev_val
+        dev.dirty_y = true
+      return false
+
+    if dev.is_touchpad
+      ## Touchpad ABS_X / ABS_Y: track relative delta (flushed on SYN_REPORT)
+      if ev_code == 0
+        dev.cur_x = ev_val
+        dev.dirty_x = true
+      elif ev_code == 1
+        dev.cur_y = ev_val
+        dev.dirty_y = true
+      return false
+
+    ## Direct absolute tablet (e.g. QEMU virtio-tablet / touchscreen)
+    if ev_code == 0 and dev.has_abs and dev.abs_max_x > dev.abs_min_x
+      span = dev.abs_max_x - dev.abs_min_x
+      inp.ptr_x = _inp_clamp (((ev_val - dev.abs_min_x) * (inp.out_w - 1)) / span) 0 (inp.out_w - 1)
+      return true
+    elif ev_code == 1 and dev.has_abs and dev.abs_max_y > dev.abs_min_y
+      span = dev.abs_max_y - dev.abs_min_y
+      inp.ptr_y = _inp_clamp (((ev_val - dev.abs_min_y) * (inp.out_h - 1)) / span) 0 (inp.out_h - 1)
+      return true
+  false
+
+## IPC / test injection helpers (logical coordinates)
+def input_inject_pointer inout inp:InputBackend inout srv:WlServer x:i64 y:i64 -> ()
+  inp.ptr_x = _inp_clamp x 0 (inp.out_w - 1)
+  inp.ptr_y = _inp_clamp y 0 (inp.out_h - 1)
+  _inp_update_pointer_pos inp srv
+
+def input_inject_click inout inp:InputBackend inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool x:i64 y:i64 -> ()
+  inp.ptr_x = _inp_clamp x 0 (inp.out_w - 1)
+  inp.ptr_y = _inp_clamp y 0 (inp.out_h - 1)
+  prev_gid = srv.pointer_surface_gid
+  _inp_update_pointer_pos inp srv
+  ## If we just entered a new surface, also emit a motion event at the exact click coords
+  if srv.pointer_surface_gid > 0 and srv.pointer_surface_gid != prev_gid
+    si = wl_server.wl_find_surface_by_gid srv srv.pointer_surface_gid
+    if si >= 0
+      sf = srv.surfaces[si]
+      ci = _inp_find_client_idx srv sf.client_id
+      if ci >= 0
+        wl_server.wl_send_pointer_motion srv ci (inp.ptr_x - sf.layout_x) (inp.ptr_y - sf.layout_y)
+  ## BTN_LEFT = 272 press then release
+  _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit 272 1
+  _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit 272 0
+
+def input_inject_key inout inp:InputBackend inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool keycode:i64 -> ()
+  _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit keycode 1
+  _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit keycode 0
+
 ## Poll & dispatch pending evdev events from all opened input devices
 def input_dispatch inout inp:InputBackend inout srv:WlServer inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool -> ()
   if (not inp.active) or inp.devices.is_empty
@@ -297,7 +646,7 @@ def input_dispatch inout inp:InputBackend inout srv:WlServer inout workspaces:Ar
     ffi.alloc 1536
   mut di: i64 = 0
   while di < inp.devices.length
-    dev = inp.devices[di]
+    mut dev = inp.devices[di]
     if dev.fd >= 0
       n = unsafe
         ffi.call3 inp.fn_read dev.fd ev_buf 1536
@@ -311,44 +660,13 @@ def input_dispatch inout inp:InputBackend inout srv:WlServer inout workspaces:Ar
           ev_code = _inp_read_u16 base 18
           ev_val = unsafe
             ffi.read_i32 base 20
-          if ev_type == 1
-            ## EV_KEY
-            _inp_handle_key inp srv workspaces active_ws_idx overview_open should_quit ev_code ev_val
-          elif ev_type == 2
-            ## EV_REL
-            if ev_code == 0
-              inp.ptr_x = _inp_clamp (inp.ptr_x + ev_val) 0 (inp.out_w - 1)
-              ptr_moved = true
-            elif ev_code == 1
-              inp.ptr_y = _inp_clamp (inp.ptr_y + ev_val) 0 (inp.out_h - 1)
-              ptr_moved = true
-            elif ev_code == 8
-              ## REL_WHEEL -> vertical scroll axis (0)
-              si = _inp_hit_surface srv inp.ptr_x inp.ptr_y
-              if si >= 0
-                sf = srv.surfaces[si]
-                ci = _inp_find_client_idx srv sf.client_id
-                if ci >= 0
-                  wl_server.wl_send_pointer_axis srv ci 0 (0 - (ev_val * 15))
-            elif ev_code == 6
-              ## REL_HWHEEL -> horizontal scroll axis (1)
-              si = _inp_hit_surface srv inp.ptr_x inp.ptr_y
-              if si >= 0
-                sf = srv.surfaces[si]
-                ci = _inp_find_client_idx srv sf.client_id
-                if ci >= 0
-                  wl_server.wl_send_pointer_axis srv ci 1 (ev_val * 15)
-          elif ev_type == 3
-            ## EV_ABS
-            if ev_code == 0 and dev.has_abs and dev.abs_max_x > dev.abs_min_x
-              span = dev.abs_max_x - dev.abs_min_x
-              inp.ptr_x = _inp_clamp (((ev_val - dev.abs_min_x) * (inp.out_w - 1)) / span) 0 (inp.out_w - 1)
-              ptr_moved = true
-            elif ev_code == 1 and dev.has_abs and dev.abs_max_y > dev.abs_min_y
-              span = dev.abs_max_y - dev.abs_min_y
-              inp.ptr_y = _inp_clamp (((ev_val - dev.abs_min_y) * (inp.out_h - 1)) / span) 0 (inp.out_h - 1)
-              ptr_moved = true
+          if input_process_evdev_event inp dev srv workspaces active_ws_idx overview_open should_quit ev_type ev_code ev_val
+            ptr_moved = true
           ei += 1
+        if dev.is_touchpad and (dev.dirty_x or dev.dirty_y)
+          if _inp_flush_touchpad_syn inp dev srv
+            ptr_moved = true
+        inp.devices.set di dev
         if ptr_moved
           _inp_update_pointer_pos inp srv
     di += 1
