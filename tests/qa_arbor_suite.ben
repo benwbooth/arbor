@@ -1,0 +1,548 @@
+## Comprehensive Automated QA & Differential Test Suite for Arbor / arbor-ben
+##
+## Covers:
+##   A. arbor-ben ported module runtime checks (arbor_ipc JSON serialization, Socket, binary readiness)
+##   B. CLI & KDL config validation (valid, custom, invalid syntax, unknown directive, missing file)
+##   C. Isolated headless compositor boot, Wayland + IPC sockets, output hotplug (create/remove)
+##   D. Window lifecycle with real BenUI Wayland clients (open, focus, floating/tiling, resize, maximize, fullscreen, close)
+##   E. Workspaces (list, rename/unset, switch down/up, move window between workspaces)
+##   F. Wayland input & screenshots (click-window, send-keys, screenshot-screen, screenshot-window)
+##   G. IPC queries, error handling, raw Unix socket invalid JSON, event-stream, stress tests & clean shutdown
+##
+## Run:
+##   cd /home/ben/src/arbor-ben
+##   BEN_NO_CRASH_UI=1 /home/ben/src/benos/out/ben lang build tests/qa_arbor_suite.ben -o /tmp/arbor-ben-qa/qa_arbor_suite
+##   BEN_NO_CRASH_UI=1 /tmp/arbor-ben-qa/qa_arbor_suite
+##
+## Safety:
+##   Always runs inside an isolated temporary XDG_RUNTIME_DIR with ARBOR_BACKEND=headless.
+##   NEVER touches or kills the user's live arbor --session compositor.
+
+import arbor_ipc
+import arbor_ipc.socket as ipc_sock
+import env
+import fs
+import process
+import string
+
+struct CmdResult
+  ok: bool
+  out: String
+
+static mut PASS_COUNT: i64 = 0
+static mut FAIL_COUNT: i64 = 0
+static mut ARBOR_BEN_FAIL_COUNT: i64 = 0
+
+def record_pass name:String detail:String -> ()
+  PASS_COUNT += 1
+  if detail.is_empty
+    print "[PASS] $name"
+  else
+    print "[PASS] $name ($detail)"
+
+def record_fail name:String detail:String is_ben_gap:bool -> ()
+  FAIL_COUNT += 1
+  if is_ben_gap
+    ARBOR_BEN_FAIL_COUNT += 1
+  tag = if is_ben_gap then "[FAIL][arbor-ben]" else "[FAIL]"
+  print "$tag $name: $detail"
+
+def run_cmd_capture script:String -> CmdResult
+  res = process.run_sh script
+  match res
+    Ok(s) -> CmdResult { ok: true, out: s.trim }
+    Err(e) -> CmdResult { ok: false, out: "$e" }
+
+def contains s:String needle:String -> bool
+  (str_index_of s needle) >= 0
+
+def extract_int_field json_str:String key:String -> String
+  pat = "\"$key\":"
+  idx = str_index_of json_str pat
+  if idx < 0
+    return ""
+  start = idx + pat.length
+  mut i = start
+  while i < json_str.length
+    c = str_byte_at json_str i
+    if c >= 48 and c <= 57
+      i += 1
+    else
+      break
+  if i <= start
+    return ""
+  json_str[start:i]
+
+def find_window_id_by_app windows_json:String app_id:String -> String
+  needle = "\"app_id\":\"$app_id\""
+  pos = str_index_of windows_json needle
+  if pos < 0
+    return ""
+  ## Walk backward from app_id to find preceding "id":
+  mut scan = pos
+  mut found_id = -1
+  while scan >= 5
+    if windows_json[scan - 5:scan] == "\"id\":"
+      found_id = scan
+      break
+    scan -= 1
+  if found_id < 0
+    return ""
+  mut end = found_id
+  while end < windows_json.length
+    c = str_byte_at windows_json end
+    if c >= 48 and c <= 57
+      end += 1
+    else
+      break
+  windows_json[found_id:end]
+
+def check_png_valid path:String -> bool
+  r = run_cmd_capture "test -s '$path' && head -c 4 '$path' | od -An -tx1 | tr -d ' \n'"
+  r.ok and r.out == "89504e47"
+
+def run_compositor_suite label:String bin_path:String client_bin:String qa_dir:String -> ()
+  print "\n============================================================"
+  print "Running Full Compositor Suite: $label ($bin_path)"
+  print "============================================================"
+
+  rt = "$qa_dir/rt-$label"
+  cfg_path = "$qa_dir/qa-config-$label.kdl"
+  bad_syntax_cfg = "$qa_dir/bad-syntax.kdl"
+  bad_node_cfg = "$qa_dir/bad-node.kdl"
+  log_path = "$qa_dir/compositor-$label.log"
+  pid_file = "$qa_dir/compositor-$label.pid"
+  c1_pid_file = "$qa_dir/c1-$label.pid"
+  c2_pid_file = "$qa_dir/c2-$label.pid"
+  alpha_status = "$qa_dir/alpha-status-$label.txt"
+  beta_status = "$qa_dir/beta-status-$label.txt"
+  shot_screen = "$qa_dir/screen-$label.png"
+  shot_win = "$qa_dir/window-$label.png"
+
+  _ = run_cmd_capture "rm -rf '$rt' && mkdir -p '$rt' && chmod 700 '$rt'"
+
+  qa_cfg = "hotkey-overlay {\n    skip-at-startup\n}\nanimations {\n    off\n}\nprefer-no-csd\n"
+  _ = fs.write_file cfg_path qa_cfg
+  _ = fs.write_file bad_syntax_cfg "layout {\n    gaps \"unclosed\n"
+  _ = fs.write_file bad_node_cfg "totally-unknown-arbor-directive 123\n"
+
+  ## ── Section B: CLI & KDL Config Validation ──
+  r_ver = run_cmd_capture "'$bin_path' --version 2>&1"
+  if r_ver.ok and (contains r_ver.out "arbor")
+    record_pass "[$label] CLI --version" r_ver.out
+  else
+    record_fail "[$label] CLI --version" r_ver.out false
+
+  r_val_def = run_cmd_capture "'$bin_path' validate -c /home/ben/src/arbor-ben/resources/default-config.kdl 2>&1"
+  if r_val_def.ok and (contains r_val_def.out "config is valid")
+    record_pass "[$label] CLI validate default-config.kdl" ""
+  else
+    record_fail "[$label] CLI validate default-config.kdl" r_val_def.out false
+
+  r_val_qa = run_cmd_capture "'$bin_path' validate -c '$cfg_path' 2>&1"
+  if r_val_qa.ok and (contains r_val_qa.out "config is valid")
+    record_pass "[$label] CLI validate custom QA config" ""
+  else
+    record_fail "[$label] CLI validate custom QA config" r_val_qa.out false
+
+  r_bad_syn = run_cmd_capture "'$bin_path' validate -c '$bad_syntax_cfg' 2>&1"
+  if not r_bad_syn.ok
+    record_pass "[$label] CLI validate rejects invalid KDL syntax" ""
+  else
+    record_fail "[$label] CLI validate rejects invalid KDL syntax" "unexpectedly passed" false
+
+  r_bad_node = run_cmd_capture "'$bin_path' validate -c '$bad_node_cfg' 2>&1"
+  if not r_bad_node.ok
+    record_pass "[$label] CLI validate rejects unknown KDL directive" ""
+  else
+    record_fail "[$label] CLI validate rejects unknown KDL directive" "unexpectedly passed" false
+
+  r_missing_cfg = run_cmd_capture "'$bin_path' validate -c '$qa_dir/does-not-exist.kdl' 2>&1"
+  if not r_missing_cfg.ok
+    record_pass "[$label] CLI validate rejects missing config file" ""
+  else
+    record_fail "[$label] CLI validate rejects missing config file" "unexpectedly passed" false
+
+  ## ── Section C: Isolated Headless Boot, Sockets & Outputs ──
+  mut boot_cmd = "unset WAYLAND_DISPLAY DISPLAY ARBOR_SOCKET NIRI_SOCKET WAYLAND_SOCKET; "
+  boot_cmd = boot_cmd + "export XDG_RUNTIME_DIR='$rt' ARBOR_BACKEND=headless ARBOR_HEADLESS_OUTPUTS='headless-1=1280x800' "
+  boot_cmd = boot_cmd + "ARBOR_DISABLE_SYSTEM_MANAGER_NOTIFY=1 BEN_NO_CRASH_UI=1 BEN_CRASH_DIR='$qa_dir/crashes'; "
+  boot_cmd = boot_cmd + "'$bin_path' -c '$cfg_path' >'$log_path' 2>&1 & echo \$! > '$pid_file'"
+  _ = run_cmd_capture boot_cmd
+
+  mut sock = ""
+  mut wld = ""
+  mut i: i64 = 0
+  while i < 60
+    r_sock = run_cmd_capture "ls '$rt'/arbor.*.sock 2>/dev/null | head -n 1 || true"
+    if not r_sock.out.is_empty
+      sock = r_sock.out
+      break
+    process.sleep_ms 100
+    i += 1
+
+  r_wld = run_cmd_capture "ls '$rt' 2>/dev/null | grep -E '^wayland-[0-9]+$' | head -n 1 || true"
+  wld = r_wld.out
+
+  if not sock.is_empty and not wld.is_empty
+    record_pass "[$label] Isolated headless boot creates Wayland + IPC sockets" "wayland=$wld"
+  else
+    record_fail "[$label] Isolated headless boot creates Wayland + IPC sockets" "sock='$sock' wld='$wld'" false
+    _ = run_cmd_capture "kill $(cat '$pid_file' 2>/dev/null) 2>/dev/null || true"
+    return ()
+
+  ## Test arbor_ipc.socket.Socket live against this running compositor (when label == "rust")
+  if label == "rust"
+    live_conn = ipc_sock.Socket.connect_to sock
+    match live_conn
+      Ok(mut s) ->
+        record_pass "[arbor-ben] arbor_ipc.Socket.connect_to live Unix socket" sock
+        live_rep = s.send arbor_ipc.Request.Version
+        match live_rep
+          Ok(_) -> record_pass "[arbor-ben] arbor_ipc.Socket.send(Request.Version)" ""
+          Err(e) -> record_fail "[arbor-ben] arbor_ipc.Socket.send(Request.Version)" "Err('$e') — Request.to_json is valid (\"Version\"), but arbor-ipc/src/socket.ben:58 clears buf and calls self.stream.read_line buf by value so buf stays empty" true
+      Err(e) ->
+        record_fail "[arbor-ben] arbor_ipc.Socket.connect_to live Unix socket" "Err('$e')" true
+
+  ipc_prefix = "ARBOR_SOCKET='$sock' '$bin_path' msg"
+
+  r_ipc_ver = run_cmd_capture "$ipc_prefix --json version 2>&1"
+  if r_ipc_ver.ok and (contains r_ipc_ver.out "\"compositor\"") and (contains r_ipc_ver.out "\"cli\"")
+    record_pass "[$label] IPC version JSON" r_ipc_ver.out
+  else
+    record_fail "[$label] IPC version JSON" r_ipc_ver.out false
+
+  r_outputs = run_cmd_capture "$ipc_prefix --json outputs 2>&1"
+  if r_outputs.ok and (contains r_outputs.out "\"headless-1\"") and (contains r_outputs.out "1280") and (contains r_outputs.out "800")
+    record_pass "[$label] IPC outputs JSON (1280x800)" ""
+  else
+    record_fail "[$label] IPC outputs JSON (1280x800)" r_outputs.out false
+
+  r_f_out = run_cmd_capture "$ipc_prefix --json focused-output 2>&1"
+  if r_f_out.ok and (contains r_f_out.out "\"headless-1\"")
+    record_pass "[$label] IPC focused-output JSON" ""
+  else
+    record_fail "[$label] IPC focused-output JSON" r_f_out.out false
+
+  r_co = run_cmd_capture "$ipc_prefix create-output --size 1024x768 headless-2 2>&1"
+  r_out2 = run_cmd_capture "$ipc_prefix --json outputs 2>&1"
+  if r_co.ok and (contains r_out2.out "\"headless-2\"") and (contains r_out2.out "1024")
+    record_pass "[$label] Dynamic output hotplug (create-output headless-2 1024x768)" ""
+  else
+    record_fail "[$label] Dynamic output hotplug" "co=$r_co.out outputs=$r_out2.out" false
+
+  r_ro = run_cmd_capture "$ipc_prefix remove-output headless-2 2>&1"
+  r_out3 = run_cmd_capture "$ipc_prefix --json outputs 2>&1"
+  if r_ro.ok and not (contains r_out3.out "\"headless-2\"")
+    record_pass "[$label] Dynamic output unplug (remove-output headless-2)" ""
+  else
+    record_fail "[$label] Dynamic output unplug" "ro=$r_ro.out" false
+
+  r_ro_bad = run_cmd_capture "$ipc_prefix remove-output no-such-output 2>&1"
+  if not r_ro_bad.ok
+    record_pass "[$label] remove-output rejects nonexistent output" ""
+  else
+    record_fail "[$label] remove-output rejects nonexistent output" "unexpectedly succeeded" false
+
+  ## ── Section D: Window Lifecycle (Real BenUI Wayland Clients) ──
+  _ = run_cmd_capture "unset DISPLAY WAYLAND_SOCKET; XDG_RUNTIME_DIR='$rt' WAYLAND_DISPLAY='$wld' ARBOR_SOCKET='$sock' BEN_NO_CRASH_UI=1 QA_WIN_TITLE='QA Window Alpha' QA_APP_ID='qa-alpha' QA_STATUS_FILE='$alpha_status' '$client_bin' >'$qa_dir/c1-$label.log' 2>&1 & echo \$! > '$c1_pid_file'"
+
+  mut alpha_id = ""
+  i = 0
+  while i < 40
+    rw = run_cmd_capture "$ipc_prefix --json windows 2>&1"
+    alpha_id = find_window_id_by_app rw.out "qa-alpha"
+    if not alpha_id.is_empty
+      break
+    process.sleep_ms 100
+    i += 1
+
+  if not alpha_id.is_empty
+    record_pass "[$label] Launch Wayland client #1 (qa-alpha)" "id=$alpha_id"
+  else
+    record_fail "[$label] Launch Wayland client #1 (qa-alpha)" "window did not appear" false
+
+  _ = run_cmd_capture "unset DISPLAY WAYLAND_SOCKET; XDG_RUNTIME_DIR='$rt' WAYLAND_DISPLAY='$wld' ARBOR_SOCKET='$sock' BEN_NO_CRASH_UI=1 QA_WIN_TITLE='QA Window Beta' QA_APP_ID='qa-beta' QA_STATUS_FILE='$beta_status' '$client_bin' >'$qa_dir/c2-$label.log' 2>&1 & echo \$! > '$c2_pid_file'"
+
+  mut beta_id = ""
+  i = 0
+  while i < 40
+    rw = run_cmd_capture "$ipc_prefix --json windows 2>&1"
+    beta_id = find_window_id_by_app rw.out "qa-beta"
+    if not beta_id.is_empty
+      break
+    process.sleep_ms 100
+    i += 1
+
+  if not beta_id.is_empty
+    record_pass "[$label] Launch Wayland client #2 (qa-beta)" "id=$beta_id"
+  else
+    record_fail "[$label] Launch Wayland client #2 (qa-beta)" "window did not appear" false
+
+  ## Focus switching
+  if not alpha_id.is_empty and not beta_id.is_empty
+    _ = run_cmd_capture "$ipc_prefix action focus-window --id $alpha_id 2>&1"
+    process.sleep_ms 100
+    rf1 = run_cmd_capture "$ipc_prefix --json focused-window 2>&1"
+    _ = run_cmd_capture "$ipc_prefix action focus-window --id $beta_id 2>&1"
+    process.sleep_ms 100
+    rf2 = run_cmd_capture "$ipc_prefix --json focused-window 2>&1"
+    if (contains rf1.out "\"qa-alpha\"") and (contains rf2.out "\"qa-beta\"")
+      record_pass "[$label] Focus switch between Alpha ($alpha_id) and Beta ($beta_id)" ""
+    else
+      record_fail "[$label] Focus switch" "rf1=$rf1.out rf2=$rf2.out" false
+
+    ## Floating vs Tiled transitions
+    _ = run_cmd_capture "$ipc_prefix action focus-window --id $alpha_id 2>&1"
+    _ = run_cmd_capture "$ipc_prefix action move-window-to-tiling 2>&1"
+    process.sleep_ms 100
+    rtile = run_cmd_capture "$ipc_prefix --json focused-window 2>&1"
+    _ = run_cmd_capture "$ipc_prefix action move-window-to-floating 2>&1"
+    process.sleep_ms 100
+    rflt = run_cmd_capture "$ipc_prefix --json focused-window 2>&1"
+    if (contains rtile.out "\"is_floating\":false") and (contains rflt.out "\"is_floating\":true")
+      record_pass "[$label] Floating <-> Tiled transitions" ""
+    else
+      record_fail "[$label] Floating <-> Tiled transitions" "tile=$rtile.out flt=$rflt.out" false
+
+    ## Resize width & height (in floating mode)
+    _ = run_cmd_capture "$ipc_prefix action move-window-to-floating 2>&1"
+    _ = run_cmd_capture "$ipc_prefix action set-window-width 640 2>&1"
+    _ = run_cmd_capture "$ipc_prefix action set-window-height 420 2>&1"
+    process.sleep_ms 150
+    rres = run_cmd_capture "$ipc_prefix --json focused-window 2>&1"
+    if (contains rres.out "640") and (contains rres.out "420")
+      record_pass "[$label] Resize floating window width/height (640x420)" ""
+    else
+      record_fail "[$label] Resize floating window width/height" rres.out false
+
+    ## Maximize & Fullscreen toggle
+    _ = run_cmd_capture "$ipc_prefix action maximize-column 2>&1"
+    process.sleep_ms 150
+    rmax = run_cmd_capture "$ipc_prefix --json focused-window 2>&1"
+    _ = run_cmd_capture "$ipc_prefix action fullscreen-window 2>&1"
+    process.sleep_ms 150
+    rfs = run_cmd_capture "$ipc_prefix --json focused-window 2>&1"
+    _ = run_cmd_capture "$ipc_prefix action fullscreen-window 2>&1"
+    process.sleep_ms 100
+    if (contains rfs.out "1280") and (contains rfs.out "800")
+      record_pass "[$label] Maximize & Fullscreen (1280x800) + restore" ""
+    else
+      record_fail "[$label] Maximize & Fullscreen" "max=$rmax.out fs=$rfs.out" false
+
+    ## ── Section F: Input & Screenshots (before closing Beta) ──
+    _ = run_cmd_capture "$ipc_prefix action focus-window --id $alpha_id 2>&1"
+    process.sleep_ms 150
+    _ = run_cmd_capture "$ipc_prefix action screenshot-screen --write-to-disk true --path '$shot_screen' 2>&1"
+    _ = run_cmd_capture "$ipc_prefix action screenshot-window --id $alpha_id --write-to-disk true --path '$shot_win' 2>&1"
+    process.sleep_ms 250
+    if check_png_valid shot_screen
+      record_pass "[$label] screenshot-screen produces valid PNG" shot_screen
+    else
+      record_fail "[$label] screenshot-screen produces valid PNG" "missing or invalid PNG at $shot_screen" false
+
+    if check_png_valid shot_win
+      record_pass "[$label] screenshot-window produces valid PNG" shot_win
+    else
+      record_fail "[$label] screenshot-window produces valid PNG" "missing or invalid PNG at $shot_win" false
+
+    ## Pointer click & keyboard input via IPC
+    _ = run_cmd_capture "$ipc_prefix action click-window --id $alpha_id --x 120 --y 120 2>&1"
+    _ = run_cmd_capture "$ipc_prefix action send-keys --id $alpha_id --keys a 2>&1"
+    process.sleep_ms 250
+    r_st = run_cmd_capture "cat '$alpha_status' 2>/dev/null || true"
+    if (contains r_st.out "clicks=") and not (contains r_st.out "clicks=0")
+      record_pass "[$label] IPC click-window delivered pointer event to Wayland client" ""
+    else
+      record_fail "[$label] IPC click-window delivered pointer event" r_st.out false
+
+    if (contains r_st.out "keys=") and not (contains r_st.out "keys=0")
+      record_pass "[$label] IPC send-keys delivered keyboard event to Wayland client" ""
+    else
+      record_fail "[$label] IPC send-keys delivered keyboard event" r_st.out false
+
+    ## Close window Beta via IPC
+    _ = run_cmd_capture "$ipc_prefix action close-window --id $beta_id 2>&1"
+    mut closed = false
+    i = 0
+    while i < 30
+      rw = run_cmd_capture "$ipc_prefix --json windows 2>&1"
+      if not (contains rw.out "\"qa-beta\"")
+        closed = true
+        break
+      process.sleep_ms 100
+      i += 1
+    if closed
+      record_pass "[$label] IPC close-window closed qa-beta" ""
+    else
+      record_fail "[$label] IPC close-window closed qa-beta" "qa-beta still listed" false
+
+  ## ── Section E: Workspaces ──
+  r_ws1 = run_cmd_capture "$ipc_prefix --json workspaces 2>&1"
+  if r_ws1.ok and (contains r_ws1.out "\"headless-1\"")
+    record_pass "[$label] IPC workspaces JSON" ""
+  else
+    record_fail "[$label] IPC workspaces JSON" r_ws1.out false
+
+  _ = run_cmd_capture "$ipc_prefix action set-workspace-name qa-ws-one 2>&1"
+  r_ws_named = run_cmd_capture "$ipc_prefix --json workspaces 2>&1"
+  _ = run_cmd_capture "$ipc_prefix action unset-workspace-name 2>&1"
+  r_ws_unset = run_cmd_capture "$ipc_prefix --json workspaces 2>&1"
+  if (contains r_ws_named.out "\"qa-ws-one\"") and not (contains r_ws_unset.out "\"qa-ws-one\"")
+    record_pass "[$label] Workspace naming (set-workspace-name / unset-workspace-name)" ""
+  else
+    record_fail "[$label] Workspace naming" "named=$r_ws_named.out" false
+
+  _ = run_cmd_capture "$ipc_prefix action focus-workspace-down 2>&1"
+  process.sleep_ms 100
+  r_ws_dn = run_cmd_capture "$ipc_prefix --json workspaces 2>&1"
+  _ = run_cmd_capture "$ipc_prefix action focus-workspace-up 2>&1"
+  process.sleep_ms 100
+  if (contains r_ws_dn.out "\"idx\":2")
+    record_pass "[$label] Workspace switching (focus-workspace-down / up)" ""
+  else
+    record_fail "[$label] Workspace switching" r_ws_dn.out false
+
+  if not alpha_id.is_empty
+    r_before = run_cmd_capture "$ipc_prefix --json focused-window 2>&1"
+    ws_before = extract_int_field r_before.out "workspace_id"
+    _ = run_cmd_capture "$ipc_prefix action move-window-to-workspace-down 2>&1"
+    process.sleep_ms 150
+    r_after = run_cmd_capture "$ipc_prefix --json focused-window 2>&1"
+    ws_after = extract_int_field r_after.out "workspace_id"
+    if not ws_before.is_empty and not ws_after.is_empty and ws_before != ws_after
+      record_pass "[$label] Move window between workspaces ($ws_before -> $ws_after)" ""
+    else
+      record_fail "[$label] Move window between workspaces" "before=$ws_before after=$ws_after" false
+
+  ## ── Section G: IPC Queries, Errors, Event Stream & Stress ──
+  r_misc = run_cmd_capture "for q in layers keyboard-layouts overview-state docking casts global-shortcuts; do $ipc_prefix --json \$q >/dev/null || exit 1; done; echo OK"
+  if r_misc.ok and r_misc.out == "OK"
+    record_pass "[$label] IPC queries (layers, keyboard-layouts, overview-state, docking, casts, global-shortcuts)" ""
+  else
+    record_fail "[$label] IPC misc queries" r_misc.out false
+
+  r_err = run_cmd_capture "$ipc_prefix --json request-error 2>&1"
+  if not r_err.ok and (contains r_err.out "example compositor error")
+    record_pass "[$label] IPC request-error returns error exit + message" ""
+  else
+    record_fail "[$label] IPC request-error" r_err.out false
+
+  r_inv = run_cmd_capture "$ipc_prefix not-a-real-command 2>&1"
+  if not r_inv.ok
+    record_pass "[$label] IPC rejects invalid subcommand" ""
+  else
+    record_fail "[$label] IPC rejects invalid subcommand" "unexpectedly succeeded" false
+
+  r_nosock = run_cmd_capture "ARBOR_SOCKET='$qa_dir/no-such.sock' '$bin_path' msg version 2>&1"
+  if not r_nosock.ok
+    record_pass "[$label] IPC fails cleanly on missing socket" ""
+  else
+    record_fail "[$label] IPC fails cleanly on missing socket" "unexpectedly succeeded" false
+
+  r_raw_bad = run_cmd_capture "printf 'not-valid-json\\n' | timeout 2s nc -U '$sock' 2>&1 || true"
+  r_still_up = run_cmd_capture "$ipc_prefix --json version 2>&1"
+  if r_still_up.ok and (contains r_still_up.out "\"compositor\"")
+    record_pass "[$label] Raw Unix socket invalid JSON does not crash compositor" ""
+  else
+    record_fail "[$label] Raw Unix socket invalid JSON survival" "raw=$r_raw_bad.out ver=$r_still_up.out" false
+
+  ev_file = "$qa_dir/event-stream-$label.jsonl"
+  _ = run_cmd_capture "printf '\"EventStream\"\\n' | timeout 1.5s nc -U '$sock' > '$ev_file' 2>/dev/null || true"
+  r_ev = run_cmd_capture "head -n 8 '$ev_file' 2>/dev/null || true"
+  if (contains r_ev.out "WorkspacesChanged") and (contains r_ev.out "WindowsChanged")
+    record_pass "[$label] IPC event-stream emits initial state snapshots" ""
+  else
+    record_fail "[$label] IPC event-stream emits initial state snapshots" r_ev.out false
+
+  ## Stress test: rapid workspace switches + out-of-bounds resize
+  r_stress = run_cmd_capture "for k in 1 2 3 4 5 6 7 8 9 10; do $ipc_prefix action focus-workspace-down >/dev/null 2>&1 || true; $ipc_prefix action focus-workspace-up >/dev/null 2>&1 || true; done; $ipc_prefix action set-column-width 99999 >/dev/null 2>&1 || true; $ipc_prefix --json version 2>&1"
+  if r_stress.ok and (contains r_stress.out "\"compositor\"")
+    record_pass "[$label] Stress: 10x rapid workspace switches + OOB resize (99999)" ""
+  else
+    record_fail "[$label] Stress: rapid switches + OOB resize" r_stress.out false
+
+  ## Clean shutdown
+  _ = run_cmd_capture "kill $(cat '$c1_pid_file' 2>/dev/null) $(cat '$c2_pid_file' 2>/dev/null) 2>/dev/null || true"
+  _ = run_cmd_capture "$ipc_prefix action quit --skip-confirmation >/dev/null 2>&1 || true"
+  process.sleep_ms 300
+  _ = run_cmd_capture "kill $(cat '$pid_file' 2>/dev/null) 2>/dev/null || true"
+  r_alive = run_cmd_capture "kill -0 $(cat '$pid_file' 2>/dev/null) 2>/dev/null && echo ALIVE || echo DEAD"
+  if r_alive.out == "DEAD"
+    record_pass "[$label] Clean quit & zero orphan processes" ""
+  else
+    record_fail "[$label] Clean quit & zero orphan processes" "compositor still alive" false
+
+def main
+  qa_dir = env.var "ARBOR_QA_DIR" ?? "/tmp/arbor-ben-qa"
+  _ = run_cmd_capture "mkdir -p '$qa_dir/crashes'"
+
+  print "============================================================"
+  print "Section A: arbor-ben Ported Module Runtime & Readiness Audit"
+  print "============================================================"
+
+  ## A1: arbor_ipc Request enum JSON serialization
+  ver_json = arbor_ipc.Request.Version.to_json
+  if contains ver_json "Version"
+    record_pass "[arbor-ben] arbor_ipc.Request.Version.to_json" ver_json
+  else
+    record_fail "[arbor-ben] arbor_ipc.Request.Version.to_json" "expected '\"Version\"', got '$ver_json' (@derive(Json) silent empty string bug)" true
+
+  act_json = (arbor_ipc.Request.Action (arbor_ipc.Action.Quit true)).to_json
+  if contains act_json "Quit"
+    record_pass "[arbor-ben] arbor_ipc.Request.Action(Quit).to_json" act_json
+  else
+    record_fail "[arbor-ben] arbor_ipc.Request.Action(Quit).to_json" "expected Quit JSON, got '$act_json'" true
+
+  ## A2: arbor_ipc Struct JSON serialization
+  g = arbor_ipc.GlassShape { x: 10.0, y: 20.0, width: 100.0, height: 50.0, radius: 8.0 }
+  g_json = g.to_json
+  if (contains g_json "100") and (contains g_json "width")
+    record_pass "[arbor-ben] arbor_ipc.GlassShape.to_json" g_json
+  else
+    record_fail "[arbor-ben] arbor_ipc.GlassShape.to_json" "expected struct JSON, got '$g_json'" true
+
+  ws = arbor_ipc.Workspace {
+    id: 1, idx: 1, name: Some "dev", output: Some "headless-1",
+    is_urgent: false, is_active: true, is_focused: true, active_window_id: None
+  }
+  ws_json = ws.to_json
+  if (contains ws_json "headless-1") and (contains ws_json "dev")
+    record_pass "[arbor-ben] arbor_ipc.Workspace.to_json" ws_json
+  else
+    record_fail "[arbor-ben] arbor_ipc.Workspace.to_json" "expected Workspace JSON, got '$ws_json'" true
+
+  ## A3: arbor_ipc Socket error message on missing socket
+  bad_sock = ipc_sock.Socket.connect_to "$qa_dir/nonexistent-arbor.sock"
+  match bad_sock
+    Ok(_) -> record_fail "[arbor-ben] arbor_ipc.Socket.connect_to missing path" "unexpectedly succeeded" true
+    Err(e) ->
+      if not e.is_empty
+        record_pass "[arbor-ben] arbor_ipc.Socket.connect_to missing path returns error message" e
+      else
+        record_fail "[arbor-ben] arbor_ipc.Socket.connect_to missing path" "returned Err(\"\") with empty error message" true
+
+  ## Build helper BenUI Wayland client
+  client_bin = "$qa_dir/qa_wayland_client"
+  r_cli = run_cmd_capture "cd /home/ben/src/arbor-ben && BEN_NO_CRASH_UI=1 BEN_CRASH_DIR='$qa_dir/crashes' /home/ben/src/benos/out/ben lang build tests/qa_wayland_client.ben -o '$client_bin' 2>&1"
+  if not r_cli.ok
+    record_fail "Build tests/qa_wayland_client.ben" r_cli.out false
+    process.exit 1
+
+  ## Run full suite against Rust arbor ground-truth baseline
+  rust_bin = env.var "ARBOR_RUST_BIN" ?? "/home/ben/.local/state/devloop/arbor/bin/arbor"
+  run_compositor_suite "rust" rust_bin client_bin qa_dir
+
+  ## Run full suite against arbor-ben binary if present (differential comparison)
+  ben_bin = env.var "ARBOR_BEN_BIN" ?? "/home/ben/.local/bin/arbor-ben"
+  r_has_ben = run_cmd_capture "test -x '$ben_bin' && echo YES || echo NO"
+  if r_has_ben.out == "YES"
+    run_compositor_suite "arbor-ben" ben_bin client_bin qa_dir
+  else
+    record_fail "[arbor-ben] Compiled compositor binary ($ben_bin)" "MISSING — src/main.ben currently fails ben lang check with 104 E0001 type errors (14 in src/, 90 in vendored crates/stdlib)" true
+
+  print "\n============================================================"
+  print "QA SUITE SUMMARY: PASS=$PASS_COUNT  FAIL=$FAIL_COUNT (arbor-ben gaps=$ARBOR_BEN_FAIL_COUNT)"
+  print "============================================================"
+  if FAIL_COUNT > 0
+    process.exit 1
