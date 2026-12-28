@@ -1,0 +1,610 @@
+## Auto-ported from wlr_layer.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import tracing
+import tracing.__macro_support
+import tracing.metadata
+import tracing.callsite
+import tracing.subscriber
+import tracing.level_filters
+import tracing.field
+import tracing.log
+import tracing.dispatcher
+from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+from wayland_protocols_wlr.layer_shell.v1.server.zwlr_layer_shell_v1 import ZwlrLayerShellV1
+from wayland_protocols_wlr.layer_shell.v1.server import zwlr_layer_surface_v1
+from wayland_server import Client
+from wayland_server import DisplayHandle
+from wayland_server import GlobalDispatch
+from wayland_server import Resource
+from wayland_server.backend import GlobalId
+from wayland_server.r_protocol.wl_output import WlOutput
+from wayland_server.r_protocol import wl_surface
+from smithay.utils import Logical
+from smithay.utils import SERIAL_COUNTER
+from smithay.utils import Serial
+from smithay.utils import Size
+from smithay.utils.alive_tracker import IsAlive
+from smithay.app_wayland import compositor
+from smithay.app_wayland.compositor import BufferAssignment
+from smithay.app_wayland.compositor import Cacheable
+from smithay.app_wayland.compositor import SurfaceAttributes
+from smithay.app_wayland.shell import xdg
+from handlers import WlrLayerSurfaceUserData
+from types import Anchor
+from types import ExclusiveZone
+from types import KeyboardInteractivity
+from types import Layer
+from types import Margins
+from tracing import Level
+from tracing import Span
+from tracing import Event
+
+## The role of a wlr_layer_shell_surface
+pub const LAYER_SURFACE_ROLE: String = "zwlr_layer_surface_v1"
+## Data associated with layer surface
+##
+## ```no_run
+## use smithay::wayland::compositor;
+## use smithay::wayland::shell::wlr_layer::LayerSurfaceData;
+##
+## # let wl_surface = todo!();
+## compositor::with_states(&wl_surface, |states| {
+## states.data_map.get::<LayerSurfaceData>();
+## });
+## ```
+pub type LayerSurfaceData = Mutex[LayerSurfaceAttributes]
+## Attributes for layer surface
+pub struct LayerSurfaceAttributes
+  surface: zwlr_layer_surface_v1.ZwlrLayerSurfaceV1
+  ## Holds the state if the surface has sent the initial
+  ## configure event to the client. It is expected that
+  ## during the first commit a initial
+  ## configure event is sent to the client
+  initial_configure_sent: bool
+  ## Holds the configures the server has sent out
+  ## to the client waiting to be acknowledged by
+  ## the client. All pending configures that are older
+  ## than the acknowledged one will be discarded during
+  ## processing layer_surface.ack_configure.
+  pending_configures: Array[LayerSurfaceConfigure]
+  ## Holds the pending state as set by the server.
+  server_pending: Option[LayerSurfaceState]
+  ## Holds the last configure that has been acknowledged by the client. This state should be
+  ## cloned to the current during a commit. Note that this state can be newer than the last
+  ## acked state at the time of the last commit.
+  last_acked: Option[LayerSurfaceConfigure]
+
+impl Debug for LayerSurfaceAttributes
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field5_finish f "LayerSurfaceAttributes" "surface" self.surface "initial_configure_sent" self.initial_configure_sent "pending_configures" self.pending_configures "server_pending" self.server_pending "last_acked" self.last_acked
+
+impl LayerSurfaceAttributes
+  def new surface:zwlr_layer_surface_v1.ZwlrLayerSurfaceV1 -> LayerSurfaceAttributes
+    LayerSurfaceAttributes { surface: surface, initial_configure_sent: false, pending_configures: [], server_pending: None, last_acked: None }
+
+  def ack_configure inout self serial:Serial -> Option[LayerSurfaceConfigure]
+    mut configure = (self.pending_configures.find (fn (configure:LayerSurfaceConfigure) = configure.serial == serial))?
+    self.last_acked = Some configure
+    self.pending_configures.retain (fn (c) = c.serial > serial)
+    Some configure
+
+  def reset inout self -> ()
+    self.initial_configure_sent = false
+    self.pending_configures = []
+    self.server_pending = None
+    self.last_acked = None
+
+  def current_server_state self -> LayerSurfaceState
+    ((self.pending_configures.last.map (fn (c:LayerSurfaceConfigure) = c.state)).or_else (fn () = (self.last_acked.map (fn (c:LayerSurfaceConfigure) = c.state)))) ?? LayerSurfaceState.default_val
+
+  def has_pending_changes self -> bool
+    (self.server_pending.map (fn (s:LayerSurfaceState) = s != self.current_server_state)) ?? false
+
+
+## State of a layer surface
+pub struct LayerSurfaceState
+  ## The suggested size of the surface
+  size: Option[Size[i32, Logical]]
+
+impl Debug for LayerSurfaceState
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field1_finish f "LayerSurfaceState" "size" self.size
+
+impl LayerSurfaceState
+  pub def default -> LayerSurfaceState
+    LayerSurfaceState { size: Default.default_val }
+
+  pub def default_val -> LayerSurfaceState = LayerSurfaceState.default
+
+impl Copy for LayerSurfaceState
+
+impl TrivialClone for LayerSurfaceState
+
+impl LayerSurfaceState
+  def clone self -> LayerSurfaceState
+    self
+
+impl StructuralPartialEq for LayerSurfaceState
+
+impl PartialEq for LayerSurfaceState
+  def eq self other:LayerSurfaceState -> bool
+    self.size == other.size
+
+impl Eq for LayerSurfaceState
+  def assert_fields_are_eq self -> ()
+
+## Represents the client pending state
+pub struct LayerSurfaceCachedState
+  ## The size requested by the client
+  size: Size[i32, Logical]
+  ## Anchor bitflags, describing how the layers surface should be positioned and sized
+  anchor: Anchor
+  ## Description of exclusive zone
+  exclusive_zone: ExclusiveZone
+  ## Edge for exclusive zone
+  exclusive_edge: Option[Anchor]
+  ## Describes distance from the anchor point of the output
+  margin: Margins
+  ## Describes how keyboard events are delivered to this surface
+  keyboard_interactivity: KeyboardInteractivity
+  ## The layer that the surface is rendered on
+  layer: Layer
+  ## Configure last acknowledged by the client at the time of the commit.
+  ##
+  ## Reset to `None` when the surface unmaps.
+  last_acked: Option[LayerSurfaceConfigure]
+
+impl Debug for LayerSurfaceCachedState
+  def fmt self inout f:Formatter -> Result
+    mut names = ["size", "anchor", "exclusive_zone", "exclusive_edge", "margin", "keyboard_interactivity", "layer", "last_acked"]
+    mut values: Array[dyn Debug] = [self.size, self.anchor, self.exclusive_zone, self.exclusive_edge, self.margin, self.keyboard_interactivity, self.layer, self.last_acked]
+    Formatter.debug_struct_fields_finish f "LayerSurfaceCachedState" names values
+
+impl LayerSurfaceCachedState
+  pub def default -> LayerSurfaceCachedState
+    LayerSurfaceCachedState { size: Default.default_val, anchor: Default.default_val, exclusive_zone: Default.default_val, exclusive_edge: Default.default_val, margin: Default.default_val, keyboard_interactivity: Default.default_val, layer: Default.default_val, last_acked: Default.default_val }
+
+  pub def default_val -> LayerSurfaceCachedState = LayerSurfaceCachedState.default
+
+impl Copy for LayerSurfaceCachedState
+
+impl TrivialClone for LayerSurfaceCachedState
+
+impl LayerSurfaceCachedState
+  def clone self -> LayerSurfaceCachedState
+    self
+
+impl Cacheable for LayerSurfaceCachedState
+  def commit inout self _dh:DisplayHandle -> LayerSurfaceCachedState
+    self
+  def merge_into self inout into:LayerSurfaceCachedState _dh:DisplayHandle -> ()
+    into = self
+
+## Shell global state
+##
+## This state allows you to retrieve a list of surfaces
+## currently known to the shell global.
+pub struct WlrLayerShellState
+  known_layers: Mutex[Array[LayerSurface]]
+  shell_global: GlobalId
+
+impl Debug for WlrLayerShellState
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "WlrLayerShellState" "known_layers" self.known_layers "shell_global" self.shell_global
+
+impl WlrLayerShellState
+  def clone self -> WlrLayerShellState
+    WlrLayerShellState { known_layers: Clone.clone self.known_layers, shell_global: Clone.clone self.shell_global }
+
+## Data associated with a layer shell global
+pub struct WlrLayerShellGlobalData
+  filter: fn (Client) -> bool
+
+impl WlrLayerShellState
+  ## Create a new `wlr_layer_shell` global
+  pub def new[D] display:DisplayHandle -> WlrLayerShellState where D: GlobalDispatch
+    Self__new_with_filter[D] display (fn (_) = true)
+
+  ## Create a new `wlr_layer_shell` global with a client filter
+  pub def new_with_filter[D, F] display:DisplayHandle filter:F -> WlrLayerShellState where D: GlobalDispatch, F: for
+    shell_global = display.create_global 5 (WlrLayerShellGlobalData { filter: filter })
+    WlrLayerShellState { known_layers: Mutex.new ([]), shell_global: shell_global }
+
+  ## Get shell global id
+  pub def shell_global self -> GlobalId
+    self.shell_global
+
+  ## Access all the shell surfaces known by this handler
+  pub def layer_surfaces self -> DoubleEndedIterator
+    self.known_layers.get
+
+
+## Handler for wlr layer shell
+pub protocol WlrLayerShellHandler
+  ## [WlrLayerShellState] getter
+  def shell_state inout self -> WlrLayerShellState
+  ## A new layer surface was created
+  ##
+  ## You likely need to send a [`LayerSurfaceConfigure`] to the surface, to hint the
+  ## client as to how its layer surface should be sized.
+  def new_layer_surface inout self surface:LayerSurface output:Option[WlOutput] layer:Layer namespace:String -> ()
+  ## A new popup was assigned a layer surface as it's parent
+  def new_popup inout self parent:LayerSurface popup:xdg.PopupSurface -> ()
+    ()
+  ## A surface has acknowledged a configure serial.
+  def ack_configure inout self surface:wl_surface.WlSurface configure:LayerSurfaceConfigure -> ()
+    ()
+  ## A layer surface was destroyed.
+  ##
+  ## Note: Destruction might happen explicitly by the client, or implicitly
+  ## when the client quits. In case of implicit destruction the order the
+  ## callbacks are called in is undefined.
+  def layer_destroyed inout self surface:LayerSurface -> ()
+    ()
+
+## A handle to a layer surface
+pub struct LayerSurface
+  wl_surface: wl_surface.WlSurface
+  shell_surface: zwlr_layer_surface_v1.ZwlrLayerSurfaceV1
+
+impl Debug for LayerSurface
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "LayerSurface" "wl_surface" self.wl_surface "shell_surface" self.shell_surface
+
+impl LayerSurface
+  def clone self -> LayerSurface
+    LayerSurface { wl_surface: Clone.clone self.wl_surface, shell_surface: Clone.clone self.shell_surface }
+
+impl PartialEq for LayerSurface
+  def eq self other:LayerSurface -> bool
+    self.wl_surface == other.wl_surface
+
+impl LayerSurface
+  ## Checks if the surface is still alive
+  pub def alive self -> bool
+    self.wl_surface.alive and self.shell_surface.alive
+
+  ## Gets the current pending state for a configure
+  ##
+  ## Returns `Some` if either no initial configure has been sent or
+  ## the `server_pending` is `Some` and different from the last pending
+  ## configure or `last_acked` if there is no pending
+  ##
+  ## Returns `None` if either no `server_pending` or the pending
+  ## has already been sent to the client or the pending is equal
+  ## to the `last_acked`
+  def get_pending_state self inout attributes:LayerSurfaceAttributes -> Option[LayerSurfaceState]
+    if not attributes.initial_configure_sent
+      _opt0 = attributes.server_pending.take
+      return Some (_opt0 ?? attributes.current_server_state)
+    if not attributes.has_pending_changes
+      return None
+    attributes.server_pending.take
+
+  ## Send a pending configure event to this layer surface to suggest it a new configuration
+  ##
+  ## If changes have occurred a configure event will be send to the clients and the serial will be returned
+  ## (for tracking the configure in [`WlrLayerShellHandler::ack_configure`] if desired).
+  ## If no changes occurred no event will be send and `None` will be returned.
+  ##
+  ## See [`send_configure`](LayerSurface::send_configure) and [`has_pending_changes`](LayerSurface::has_pending_changes)
+  ## for more information.
+  pub def send_pending_configure self -> Option[Serial]
+    if self.has_pending_changes
+      Some self.send_configure
+    else
+      None
+
+  ## Send a configure event to this layer surface to suggest it a new configuration
+  ##
+  ## The serial of this configure will be tracked waiting for the client to ACK it.
+  ##
+  ## You can manipulate the state that will be sent to the client with the [`with_pending_state`](#method.with_pending_state)
+  ## method.
+  ##
+  ## Note: This will always send a configure event, if you intend to only send a configure event on changes take a look at
+  ## [`send_pending_configure`](LayerSurface::send_pending_configure)
+  pub def send_configure self -> Serial
+    _call4 = compositor.with_states self.wl_surface fn (states)
+      _mtx1 = states.data_map.get.unwrap
+      mut attributes = _mtx1.raw_lock
+      mut _held2 = true
+      defer
+        if _held2
+          _mtx1.raw_store attributes
+          _mtx1.unlock
+      _opt3 = self.get_pending_state attributes
+      state = _opt3 ?? attributes.current_server_state
+      configure = LayerSurfaceConfigure { serial: SERIAL_COUNTER.next_serial, state: state }
+      attributes.pending_configures.push configure
+      attributes.initial_configure_sent = true
+      configure
+    configure = _call4
+    (width, height) = configure.state.size ?? ""
+    serial = configure.serial
+    self.shell_surface.configure serial (trunc_u32 width) (trunc_u32 height)
+    serial
+
+  ## Send a "close" event to the client
+  pub def send_close self -> ()
+    self.shell_surface.closed
+
+  ## Access the underlying `wl_surface` of this layer surface
+  ##
+  ## Returns `None` if the layer surface actually no longer exists.
+  pub def wl_surface self -> wl_surface.WlSurface
+    self.wl_surface
+
+  ## Allows the pending state of this layer to
+  ## be manipulated.
+  ##
+  ## This should be used to inform the client about size and state changes,
+  ## for example after a resize request from the client.
+  ##
+  ## The state will be sent to the client when calling [`send_configure`](#method.send_configure).
+  pub def with_pending_state[F, T] self f:F -> T
+    compositor.with_states self.wl_surface fn (states)
+      _mtx5 = states.data_map.get.unwrap
+      mut attributes = _mtx5.raw_lock
+      mut _held6 = true
+      defer
+        if _held6
+          _mtx5.raw_store attributes
+          _mtx5.unlock
+      if attributes.server_pending.is_none
+        attributes.server_pending = Some attributes.current_server_state
+      server_pending = attributes.server_pending.unwrap
+      f server_pending
+
+  ## Tests this [`LayerSurface`] for pending changes
+  ##
+  ## Returns `true` if [`with_pending_state`](LayerSurface::with_pending_state) was used to manipulate the state
+  ## and resulted in a different state or if the initial configure is still pending.
+  pub def has_pending_changes self -> bool
+    compositor.with_states self.wl_surface fn (states)
+      _mtx7 = states.data_map.get.unwrap
+      mut attributes = _mtx7.raw_lock
+      mut _held8 = true
+      defer
+        if _held8
+          _mtx7.raw_store attributes
+          _mtx7.unlock
+      (not attributes.initial_configure_sent) or attributes.has_pending_changes
+
+  ## Provides access to the current committed cached state.
+  pub def with_cached_state[F, T] self f:F -> T
+    compositor.with_states self.wl_surface fn (states)
+      mut guard = states.cached_state.get
+      f guard.current
+
+  ## Provides access to the current committed state.
+  ##
+  ## This is the state that the client last acked before making the current commit.
+  pub def with_committed_state[F, T] self f:F -> T
+    _tmp9 = fn (state)
+      f (state.last_acked.map (fn (c) = c.state))
+    self.with_cached_state fn (state)
+      f (state.last_acked.map (fn (c) = c.state))
+
+  ## Handles the role specific commit error checking
+  ##
+  ## This should be called when the underlying WlSurface
+  ## handles a wl_surface.commit request.
+  pub def pre_commit_hook[D] inout _state:D _dh:DisplayHandle surface:wl_surface.WlSurface -> ()
+    _blk18 = do
+      _blk11 = do
+        _blk10 = do
+          NAME: FieldName[__cg920578730_401] = tracing.__macro_support.FieldName.new "surface"
+          NAME
+        META: log.TraceMetadata = tracing_core.metadata.Metadata.new "layer-surface pre-commit" "smithay::wayland::shell::wlr_layer" tracing.Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/wlr_layer/mod.rs") (tracing_core.__macro_support.Option.Some 483) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::wlr_layer") (tracing_core.field.FieldSet.new [_blk10] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+        tracing.callsite.DefaultCallsite.new META
+      __CALLSITE: DefaultCallsite = _blk11
+      mut interest = tracing.subscriber.Interest.never
+      mut _sc13 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+      if _sc13
+        _blk12 = do
+          interest = __CALLSITE.interest
+          not interest.is_never
+        _sc13 = _blk12
+      if _sc13 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut meta = __CALLSITE.metadata
+        _blk14 = do
+          meta.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.display surface.id)]
+        Span.new meta _blk14
+      else
+        span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+        _mv16 = do
+          _m15 = Level.TRACE
+          match _m15
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+        if _mv16 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            _blk17 = do
+              __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.display surface.id)]
+            span.record_all _blk17
+          else
+            ()
+        else
+          ()
+        span
+    _span = _blk18.entered
+    compositor.with_states surface fn (states)
+      _mtx19 = states.data_map.get.unwrap
+      mut role = _mtx19.raw_lock
+      mut _held20 = true
+      defer
+        if _held20
+          _mtx19.raw_store role
+          _mtx19.unlock
+      mut guard_layer = states.cached_state.get
+      pending = guard_layer.pending
+      if (pending.size.w == 0) and (not pending.anchor.anchored_horizontally)
+        role.surface.post_error zwlr_layer_surface_v1.Error.InvalidSize "width 0 requested without setting left and right anchors"
+        return ()
+      if (pending.size.h == 0) and (not pending.anchor.anchored_vertically)
+        role.surface.post_error zwlr_layer_surface_v1.Error.InvalidSize "height 0 requested without setting top and bottom anchors"
+        return ()
+      if let Some(_ifb21) = pending.exclusive_edge
+        mut edge = _ifb21
+        if not (pending.anchor.contains edge)
+          role.surface.post_error zwlr_layer_surface_v1.Error.InvalidExclusiveEdge "exclusive edge is not an anchor"
+          return ()
+      had_buffer_before = pending.last_acked.is_some
+      mut guard_surface = states.cached_state.get
+      _mv26 = do
+        _ms22 = guard_surface.pending.buffer
+        mut _mf23 = false
+        mut _mres24: Option[bool] = None
+        if not _mf23
+          if _ms22.is_some
+            _vp25 = _ms22.unwrap
+            match _vp25
+              BufferAssignment.NewBuffer(_) ->
+                _mf23 = true
+                _mres24 = Some (true)
+              _ -> ()
+        if not _mf23
+          if ((_ms22.is_some) and ((_ms22.unwrap) == BufferAssignment.Removed))
+            _mf23 = true
+            _mres24 = Some (false)
+        if not _mf23
+          if (_ms22.is_none)
+            _mf23 = true
+            _mres24 = Some (had_buffer_before)
+        _mres24.unwrap
+      has_buffer = _mv26
+      got_unmapped = had_buffer_before and (not has_buffer)
+      if (has_buffer and true)
+        _le27 = role.last_acked
+        if _le27.is_none
+          role.surface.post_error zwlr_layer_surface_v1.Error.InvalidSurfaceState "must ack the initial configure before attaching buffer"
+          return ()
+        mut last_acked = (_le27.unwrap)
+        pending.last_acked = Some last_acked
+      else
+        pending.last_acked = None
+      if (got_unmapped and true)
+        _blk28 = do
+          META: log.TraceMetadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/shell/wlr_layer/mod.rs:550" "smithay::wayland::shell::wlr_layer" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/wlr_layer/mod.rs") (tracing_core.__macro_support.Option.Some 550) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::wlr_layer") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        __CALLSITE: DefaultCallsite = _blk28
+        mut _sc30 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+        if _sc30
+          _blk29 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          _sc30 = _blk29
+        mut enabled = _sc30
+        if (enabled and true)
+          _blk35 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "got unmapped; resetting role and cached state; have ${role.pending_configures.length} pending configures"]
+          _tmp36 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            _mv32 = do
+              _m31 = Level.TRACE
+              match _m31
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+            if _mv32 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                _mv34 = do
+                  _m33 = Level.TRACE
+                  match _m33
+                    tracing.Level.ERROR -> tracing.log.Level.Error
+                    tracing.Level.WARN -> tracing.log.Level.Warn
+                    tracing.Level.INFO -> tracing.log.Level.Info
+                    tracing.Level.DEBUG -> tracing.log.Level.Debug
+                    _ -> tracing.log.Level.Trace
+                level = _mv34
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          _tmp36 _blk35
+        else
+          _mv38 = do
+            _m37 = Level.TRACE
+            match _m37
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+          if _mv38 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              _mv40 = do
+                _m39 = Level.TRACE
+                match _m39
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+              level = _mv40
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                logger = log.logger
+                if logger.enabled log_meta
+                  _blk41 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "got unmapped; resetting role and cached state; have ${role.pending_configures.length} pending configures"]
+                  tracing.__macro_support.__tracing_log meta logger log_meta _blk41
+            else
+              ()
+          else
+            ()
+        pending_configures = role.pending_configures
+        role.reset
+        role.pending_configures = pending_configures
+        guard_layer.pending = ()
+        ()
+      else
+        ()
+
+  ## Access the underlying `zwlr_layer_surface_v1` of this layer surface
+  ##
+  pub def shell_surface self -> zwlr_layer_surface_v1.ZwlrLayerSurfaceV1
+    self.shell_surface
+
+
+## A configure message for layer surfaces
+pub struct LayerSurfaceConfigure
+  ## The state associated with this configure
+  state: LayerSurfaceState
+  ## A serial number to track ACK from the client
+  ##
+  ## This should be an ever increasing number, as the ACK-ing
+  ## from a client for a serial will validate all pending lower
+  ## serials.
+  serial: Serial
+
+impl Debug for LayerSurfaceConfigure
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "LayerSurfaceConfigure" "state" self.state "serial" self.serial
+
+impl Copy for LayerSurfaceConfigure
+
+impl TrivialClone for LayerSurfaceConfigure
+
+impl LayerSurfaceConfigure
+  def clone self -> LayerSurfaceConfigure
+    self
+
+const __cg920578730_401 = tracing.__macro_support.FieldName.len "surface"

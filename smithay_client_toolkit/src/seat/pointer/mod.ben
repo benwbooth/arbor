@@ -1,0 +1,573 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import env
+import log
+import pointer.cursor_shape as cursor_shape
+pub from cursor_icon import ParseError as CursorIconParseError
+from wayland_backend.client import InvalidId
+from wayland_backend.smallvec import SmallVec
+import wayland_client.r_protocol.wl_pointer as wl_pointer
+from wayland_client.r_protocol.wl_pointer import WlPointer
+from wayland_client.r_protocol.wl_seat import WlSeat
+from wayland_client.r_protocol.wl_shm import WlShm
+from wayland_client.r_protocol.wl_surface import WlSurface
+from wayland_client import Connection
+from wayland_client import Dispatch
+from wayland_client import Proxy
+from wayland_client import QueueHandle
+from wayland_client import WEnum
+from wayland_cursor import Cursor
+from wayland_cursor import CursorTheme
+from wayland_protocols.wp.cursor_shape.v1.client.wp_cursor_shape_device_v1 import WpCursorShapeDeviceV1
+from smithay_client_toolkit.compositor import SurfaceData
+from smithay_client_toolkit.compositor import SurfaceDataExt
+from smithay_client_toolkit.app_error import GlobalError
+from seat import SeatState
+from cursor_icon import CursorIcon
+from pointer.cursor_shape  import cursor_icon_to_shape
+
+pub const BTN_LEFT: u32 = 0x110
+pub const BTN_RIGHT: u32 = 0x111
+pub const BTN_MIDDLE: u32 = 0x112
+## The fourth non-scroll button, which is often used as "back" in web browsers.
+pub const BTN_SIDE: u32 = 0x113
+## The fifth non-scroll button, which is often used as "forward" in web browsers.
+pub const BTN_EXTRA: u32 = 0x114
+## See also [`BTN_EXTRA`].
+pub const BTN_FORWARD: u32 = 0x115
+## See also [`BTN_SIDE`].
+pub const BTN_BACK: u32 = 0x116
+pub const BTN_TASK: u32 = 0x117
+## Describes a scroll along one axis
+@derive(Default, Debug, Eq)
+pub struct AxisScroll
+  ## The scroll measured in pixels.
+  absolute: f64
+  ## The scroll measured in steps.
+  ##
+  ## Note: this might always be zero if the scrolling is due to a touchpad or other continuous
+  ## source.
+  discrete: i32
+  ## The scroll was stopped.
+  ##
+  ## Generally this is encountered when hardware indicates the end of some continuous scrolling.
+  stop: bool
+
+impl AxisScroll
+  pub def default -> AxisScroll
+    AxisScroll
+      absolute: 0.0
+      discrete: 0
+      stop: false
+  pub def default_val -> AxisScroll = AxisScroll.default
+
+impl AxisScroll
+  ## Returns true if there was no movement along this axis.
+  pub def is_none self -> bool
+    self == AxisScroll.default_val
+
+  def merge inout self other:AxisScroll -> ()
+    self.absolute += other.absolute
+    self.discrete += other.discrete
+    self.stop = (self.stop | other.stop)
+
+
+## A single pointer event.
+@derive(Debug)
+pub struct PointerEvent
+  surface: WlSurface
+  position: (f64, f64)
+  kind: PointerEventKind
+
+@derive(Debug)
+pub enum PointerEventKind
+  Enter(serial: u32)
+  Leave(serial: u32)
+  Motion(time: u32)
+  Press(time: u32, button: u32, serial: u32)
+  Release(time: u32, button: u32, serial: u32)
+  Axis(time: u32, horizontal: AxisScroll, vertical: AxisScroll, source: Option[wl_pointer.AxisSource])
+
+pub protocol PointerHandler
+  ## One or more pointer events are available.
+  ##
+  ## Multiple related events may be grouped together in a single frame.  Some examples:
+  ##
+  ## - A drag that terminates outside the surface may send the Release and Leave events as one frame
+  ## - Movement from one surface to another may send the Enter and Leave events in one frame
+  def pointer_frame inout self conn:Connection qh:QueueHandle[PointerHandler] pointer:WlPointer events:Array[PointerEvent] -> ()
+
+@derive(Debug)
+pub struct PointerData
+  seat: WlSeat
+  inner: Mutex[PointerDataInner]
+
+impl PointerData
+  pub def new seat:WlSeat -> PointerData
+    PointerData { seat: seat, inner: Mutex.new (PointerDataInner.default_val) }
+
+  ## The seat associated with this pointer.
+  pub def seat self -> WlSeat
+    self.seat
+
+  ## Serial from the latest [`PointerEventKind::Enter`] event.
+  pub def latest_enter_serial self -> Option[u32]
+    self.inner.get.latest_enter
+
+  ## Serial from the latest button [`PointerEventKind::Press`] and
+  ## [`PointerEventKind::Release`] events.
+  pub def latest_button_serial self -> Option[u32]
+    self.inner.get.latest_btn
+
+
+pub protocol PointerDataExt
+  def pointer_data self -> PointerData
+
+impl PointerDataExt for PointerData
+  def pointer_data self -> PointerData
+    self
+
+@derive(Debug, Default)
+pub struct PointerDataInner
+  ## Surface the pointer most recently entered
+  surface: Option[WlSurface]
+  ## Position relative to the surface
+  position: (f64, f64)
+  ## List of pending events.  Only used for version >= 5.
+  pending: Array[Array[PointerEvent]]
+  ## The serial of the latest enter event for the pointer
+  latest_enter: Option[u32]
+  ## The serial of the latest button event for the pointer
+  latest_btn: Option[u32]
+
+impl PointerDataInner
+  pub def default -> PointerDataInner
+    PointerDataInner
+      surface: None
+      position: (0.0, 0.0)
+      pending: []
+      latest_enter: None
+      latest_btn: None
+  pub def default_val -> PointerDataInner = PointerDataInner.default
+
+impl[D, U] Dispatch[WlPointer, U, D] for SeatState where D: Dispatch + PointerHandler, U: PointerDataExt
+  def event inout data:D pointer:WlPointer event:wl_pointer.Event udata:U conn:Connection qh:QueueHandle[D] -> ()
+    _udata0 = udata.pointer_data
+    _mtx1 = _udata0.inner
+    mut guard = _mtx1.raw_lock
+    mut _held2 = true
+    defer
+      if _held2
+        _mtx1.raw_store guard
+        _mtx1.unlock
+    mut leave_surface = None
+    _mv18 = do
+      _ms3 = event
+      mut _mf4 = false
+      mut _mres5: Option[PointerEventKind.Enter] = None
+      if not _mf4
+        mut surface = _ms3.surface
+        mut surface_x = _ms3.surface_x
+        mut surface_y = _ms3.surface_y
+        mut serial = _ms3.serial
+        _mf4 = true
+        guard.surface = Some surface
+        guard.position = (surface_x, surface_y)
+        _old6 = guard.latest_enter
+        guard.latest_enter = serial
+        _old6
+        _mres5 = Some (PointerEventKind.Enter serial)
+      if not _mf4
+        mut surface = _ms3.surface
+        mut serial = _ms3.serial
+        _mf4 = true
+        if guard.surface == (Some surface)
+          guard.surface = None
+        leave_surface = Some surface
+        _mres5 = Some (PointerEventKind.Leave serial)
+      if not _mf4
+        mut time = _ms3.time
+        mut surface_x = _ms3.surface_x
+        mut surface_y = _ms3.surface_y
+        _mf4 = true
+        guard.position = (surface_x, surface_y)
+        _mres5 = Some (PointerEventKind.Motion time)
+      if not _mf4
+        mut time = _ms3.time
+        mut button = _ms3.button
+        mut state = _ms3.state
+        mut serial = _ms3.serial
+        _mf4 = true
+        _old7 = guard.latest_btn
+        guard.latest_btn = serial
+        _old7
+        _mv13 = do
+          _ms8 = state
+          mut _mf9 = false
+          mut _mres10: Option[PointerEventKind.Press] = None
+          if not _mf9
+            match _ms8
+              WEnum.Value(_vp11) ->
+                if (_vp11 == wl_pointer.ButtonState.Pressed)
+                  _mf9 = true
+                  _mres10 = Some (PointerEventKind.Press time button serial)
+              _ -> ()
+          if not _mf9
+            match _ms8
+              WEnum.Value(_vp12) ->
+                if (_vp12 == wl_pointer.ButtonState.Released)
+                  _mf9 = true
+                  _mres10 = Some (PointerEventKind.Release time button serial)
+              _ -> ()
+          if not _mf9
+            match _ms8
+              WEnum.Unknown(unknown) ->
+                _mf9 = true
+                log.warn target
+                "sctk"
+                "{}: invalid pointer button state: {:x}"
+                pointer.id
+                unknown
+                return ()
+                _mres10 = Some ()
+              _ -> ()
+          if not _mf9
+            _mf9 = true
+            panic "unreachable"
+          _mres10.unwrap
+        _mres5 = Some (_mv13)
+      if not _mf4
+        mut time = _ms3.time
+        mut axis = _ms3.axis
+        mut value = _ms3.value
+        _mf4 = true
+        _mv14 = do
+          match axis
+            WEnum.Value(axis) ->
+              mut (horizontal, vertical) = default
+              match axis
+                wl_pointer.Axis.VerticalScroll ->
+                  vertical.absolute = value
+                wl_pointer.Axis.HorizontalScroll ->
+                  horizontal.absolute = value
+                _ ->
+                  panic "unreachable"
+              PointerEventKind.Axis time horizontal vertical None
+            WEnum.Unknown(unknown) ->
+              log.warn target
+              "sctk"
+              "{}: invalid pointer axis: {:x}"
+              pointer.id
+              unknown
+              return ()
+              ()
+        _mres5 = Some (_mv14)
+      if not _mf4
+        mut axis_source = _ms3.axis_source
+        _mf4 = true
+        _mv15 = do
+          match axis_source
+            WEnum.Value(source) ->
+              mut source = source
+              PointerEventKind.Axis 0 AxisScroll.default_val AxisScroll.default_val (Some source)
+            WEnum.Unknown(unknown) ->
+              log.warn target
+              "sctk"
+              "unknown pointer axis source: {:x}"
+              unknown
+              return ()
+              ()
+        _mres5 = Some (_mv15)
+      if not _mf4
+        mut time = _ms3.time
+        mut axis = _ms3.axis
+        _mf4 = true
+        _mv16 = do
+          match axis
+            WEnum.Value(axis) ->
+              mut (horizontal, vertical) = default
+              match axis
+                wl_pointer.Axis.VerticalScroll ->
+                  vertical.stop = true
+                wl_pointer.Axis.HorizontalScroll ->
+                  horizontal.stop = true
+                _ ->
+                  panic "unreachable"
+              PointerEventKind.Axis time horizontal vertical None
+            WEnum.Unknown(unknown) ->
+              log.warn target
+              "sctk"
+              "{}: invalid pointer axis: {:x}"
+              pointer.id
+              unknown
+              return ()
+              ()
+        _mres5 = Some (_mv16)
+      if not _mf4
+        mut axis = _ms3.axis
+        mut discrete = _ms3.discrete
+        _mf4 = true
+        _mv17 = do
+          match axis
+            WEnum.Value(axis) ->
+              mut (horizontal, vertical) = default
+              match axis
+                wl_pointer.Axis.VerticalScroll ->
+                  vertical.discrete = discrete
+                wl_pointer.Axis.HorizontalScroll ->
+                  horizontal.discrete = discrete
+                _ ->
+                  panic "unreachable"
+              PointerEventKind.Axis 0 horizontal vertical None
+            WEnum.Unknown(unknown) ->
+              log.warn target
+              "sctk"
+              "{}: invalid pointer axis: {:x}"
+              pointer.id
+              unknown
+              return ()
+              ()
+        _mres5 = Some (_mv17)
+      if not _mf4
+        if (_ms3 == wl_pointer.Event.Frame)
+          _mf4 = true
+          mut pending = guard.pending
+          if _held2
+            _mtx1.raw_store guard
+            _mtx1.unlock
+            _held2 = false
+          if not pending.is_empty
+            data.pointer_frame conn qh pointer pending
+          return ()
+          _mres5 = Some ()
+      if not _mf4
+        _mf4 = true
+        panic "unreachable"
+      _mres5.unwrap
+    kind = _mv18
+    _mv22 = do
+      _ms19 = (leave_surface, guard.surface)
+      mut _mf20 = false
+      mut _mres21 = None
+      if not _mf20
+        if ((_ms19.0.is_some))
+          mut surface = (_ms19.0.unwrap)
+          _mf20 = true
+          _mres21 = Some (surface)
+      if not _mf20
+        if ((_ms19.0.is_none) and (_ms19.1.is_some))
+          mut surface = (_ms19.1.unwrap)
+          _mf20 = true
+          _mres21 = Some (surface)
+      if not _mf20
+        if ((_ms19.0.is_none) and (_ms19.1.is_none))
+          _mf20 = true
+          log.warn target
+          "sctk"
+          "{}: got pointer event {:?} without an entered surface"
+          pointer.id
+          kind
+          return ()
+          _mres21 = Some ()
+      _mres21.unwrap
+    mut surface = _mv22
+    mut event = PointerEvent { surface: surface, position: guard.position, kind: kind }
+    if pointer.version < 5
+      if _held2
+        _mtx1.raw_store guard
+        _mtx1.unlock
+        _held2 = false
+      data.pointer_frame conn qh pointer [event]
+    else
+      _ifl23 = (guard.pending.last_mut, event)
+      mut _ifm24 = false
+      if not _ifm24
+        match _ifl23.0
+          Some(_np25) ->
+            match _np25.kind
+              PointerEventKind.Axis(_nf26, _oh_b, _ov_b, _nf27) ->
+                mut ot = _nf26
+                mut oh = _oh_b
+                mut ov = _ov_b
+                mut os = _nf27
+                match _ifl23.1.kind
+                  PointerEventKind.Axis(nt, _nf28, _nf29, _nf30) ->
+                    mut nh = _nf28
+                    mut nv = _nf29
+                    mut ns = _nf30
+                    _ifm24 = true
+                    if ot == 0
+                      ot = nt
+                    oh.merge nh
+                    ov.merge nv
+                    os = os.or_else (fn () = ns)
+                    return ()
+                  _ -> ()
+              _ -> ()
+          _ -> ()
+      guard.pending.push event
+
+## Pointer themeing
+@derive(Debug)
+pub struct ThemedPointer[U, S]
+  themes: Mutex[Themes]
+  ## The underlying wl_pointer.
+  pointer: WlPointer
+  shm: WlShm
+  ## The surface owned by the cursor to present the icon.
+  surface: WlSurface
+  shape_device: Option[WpCursorShapeDeviceV1]
+  _marker: ()
+  _surface_data: ()
+
+impl[U: PointerDataExt, S: SurfaceDataExt] ThemedPointer[U, S]
+  ## Set the cursor to the given [`CursorIcon`].
+  ##
+  ## The cursor icon should be reloaded on every [`PointerEventKind::Enter`] event.
+  pub def set_cursor self conn:Connection icon:CursorIcon -> Result[(), PointerThemeError]
+    _mv32 = do
+      _m31 = self.pointer.data.and_then (fn (data) = data.pointer_data.latest_enter_serial)
+      if _m31.is_some
+        _m31.unwrap
+      else
+        return Err PointerThemeError.MissingEnterSerial
+    mut serial = _mv32
+    if let Some(_ifb33) = self.shape_device
+      shape_device = _ifb33
+      shape_device.set_shape serial (cursor_icon_to_shape icon)
+      Ok ()
+    else
+      self.set_cursor_legacy conn serial icon
+
+  ## The legacy method of loading the cursor from the system cursor
+  ## theme instead of relying on compositor to set the cursor.
+  def set_cursor_legacy self conn:Connection serial:u32 icon:CursorIcon -> Result[(), PointerThemeError]
+    _mtx34 = self.themes
+    mut themes = _mtx34.raw_lock
+    mut _held35 = true
+    defer
+      if _held35
+        _mtx34.raw_store themes
+        _mtx34.unlock
+    mut scale = self.surface.data.unwrap.surface_data.scale_factor
+    for _cursor_icon_name in [icon.name].chain icon.alt_names
+      mut cursor_icon_name = _cursor_icon_name
+      if let Some(_ifb36) = ((themes.get_cursor conn cursor_icon_name (trunc_u32 scale) self.shm).map_err PointerThemeError.InvalidId)?
+        cursor = _ifb36
+        mut image = cursor[0]
+        (w, h) = image.dimensions
+        (hx, hy) = image.hotspot
+        self.surface.set_buffer_scale scale
+        self.surface.attach (Some image) 0 0
+        if self.surface.version >= 4
+          self.surface.damage_buffer 0 0 (trunc_i32 w) (trunc_i32 h)
+        else
+          self.surface.damage 0 0 ((trunc_i32 w) / scale) ((trunc_i32 h) / scale)
+        self.surface.commit
+        self.pointer.set_cursor serial (Some self.surface) ((trunc_i32 hx) / scale) ((trunc_i32 hy) / scale)
+        return Ok ()
+    Err PointerThemeError.CursorNotFound
+
+  ## Hide the cursor by providing empty surface for it.
+  ##
+  ## The cursor should be hidden on every [`PointerEventKind::Enter`] event.
+  pub def hide_cursor self -> Result[(), PointerThemeError]
+    data = self.pointer.data
+    if let Some(_ifb37) = data.and_then (fn (data) = data.pointer_data.latest_enter_serial)
+      mut serial = _ifb37
+      self.pointer.set_cursor serial None 0 0
+      Ok ()
+    else
+      Err PointerThemeError.MissingEnterSerial
+
+  ## The [`WlPointer`] associated with this [`ThemedPointer`].
+  pub def pointer self -> WlPointer
+    self.pointer
+
+  ## The associated [`WlSurface`] with this [`ThemedPointer`].
+  pub def surface self -> WlSurface
+    self.surface
+
+
+impl[U, S] ThemedPointer[U, S]
+  def drop inout self -> ()
+    if let Some(_ifb38) = self.shape_device.take
+      shape_device = _ifb38
+      shape_device.destroy
+    if self.pointer.version >= 3
+      self.pointer.release
+    self.surface.destroy
+
+## Specifies which cursor theme should be used by the theme manager.
+@derive(Debug)
+pub enum ThemeSpec
+  ## Use this specific theme with the given base size.
+  Named(name: String, size: u32)
+  ## Use the system provided theme
+  ##
+  ## In this case SCTK will read the `XCURSOR_THEME` and
+  ## `XCURSOR_SIZE` environment variables to figure out the
+  ## theme to use.
+  System
+
+impl ThemeSpec
+  pub def default -> ThemeSpec
+    ThemeSpec.System
+
+  pub def default_val -> ThemeSpec = ThemeSpec.default
+
+## An error indicating that the cursor was not found.
+@derive(Debug)
+pub enum PointerThemeError
+  ## An invalid ObjectId was used.
+  InvalidId(InvalidId)
+  ## A global error occurred.
+  GlobalError(GlobalError)
+  ## The requested cursor was not found.
+  CursorNotFound
+  ## There has been no enter event yet for the pointer.
+  MissingEnterSerial
+
+@derive(Debug)
+pub struct Themes
+  name: String
+  size: u32
+  themes: Dict[u32, CursorTheme]
+
+impl Themes
+  pub def default -> Themes
+    Themes.new ThemeSpec.default_val
+
+  pub def default_val -> Themes = Themes.default
+
+impl Themes
+  pub def new spec:ThemeSpec -> Themes
+    _mv42 = do
+      match spec
+        ThemeSpec.Named(name, size) -> (name, size)
+        ThemeSpec.System ->
+          _opt39 = (env.var "XCURSOR_THEME").ok
+          name = _opt39 ?? "default"
+          _call41 = (env.var "XCURSOR_SIZE").ok.and_then fn (s:String)
+            _prs40 = s.parse[i64]
+            (if (_prs40.is_some) == true then Ok (_prs40.unwrap) else Err "parse error").ok
+          size = _call41 ?? 24
+          (name, size)
+    mut (name, size) = _mv42
+    Themes { name: name, size: size, themes: Dict {} }
+
+  def get_cursor inout self conn:Connection name:String scale:u32 shm:WlShm -> Result[Option[Cursor], InvalidId]
+    _ifl43 = self.themes.entry scale
+    mut _ifm44 = false
+    if not _ifm44
+      match _ifl43
+        Entry.Vacant(_vp45) ->
+          mut e = _vp45
+          _ifm44 = true
+          mut theme = (CursorTheme.load_from_name conn shm self.name (self.size * scale))?
+          e.insert theme
+        _ -> ()
+    mut theme = (self.themes.get_mut scale).unwrap
+    Ok (theme.get_cursor name)
+
+

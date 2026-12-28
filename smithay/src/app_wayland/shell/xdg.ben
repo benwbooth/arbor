@@ -1,0 +1,2452 @@
+## Auto-ported from xdg.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import utils
+import tracing
+import tracing.__macro_support
+import tracing.metadata
+import tracing.callsite
+import tracing.subscriber
+import tracing.level_filters
+import tracing.field
+import tracing.log
+import tracing.dispatcher
+import decoration
+import handlers
+from smithay.utils.alive_tracker import IsAlive
+from smithay.utils import Logical
+from smithay.utils import Point
+from smithay.utils import Rectangle
+from smithay.utils import Size
+from smithay.utils.user_data import UserDataMap
+from smithay.utils import SERIAL_COUNTER
+from smithay.utils import Serial
+from smithay.app_wayland.compositor import Cacheable
+from smithay.app_wayland import compositor
+from smithay.app_wayland.compositor import BufferAssignment
+from smithay.app_wayland.compositor import SurfaceAttributes
+from smithay.app_wayland.shell.xdg.dialog import ToplevelDialogHint
+from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+from wayland_protocols.xdg.decoration.zv1.server import zxdg_toplevel_decoration_v1
+from wayland_protocols.xdg.shell.server.xdg_positioner import Anchor
+from wayland_protocols.xdg.shell.server.xdg_positioner import ConstraintAdjustment
+from wayland_protocols.xdg.shell.server.xdg_positioner import Gravity
+from wayland_protocols.xdg.shell.server import xdg_surface
+from wayland_protocols.xdg.shell.server.xdg_wm_base import XdgWmBase
+from wayland_protocols.xdg.shell.server import xdg_popup
+from wayland_protocols.xdg.shell.server import xdg_positioner
+from wayland_protocols.xdg.shell.server import xdg_toplevel
+from wayland_protocols.xdg.shell.server import xdg_wm_base
+from wayland_server.backend import GlobalId
+from wayland_server import DisplayHandle
+from wayland_server import GlobalDispatch
+from wayland_server import Resource
+from wayland_server.r_protocol import wl_output
+from wayland_server.r_protocol import wl_seat
+from wayland_server.r_protocol import wl_surface
+from app_wayland.shell import PingError
+from handlers import XdgPositionerUserData
+from handlers import XdgShellSurfaceUserData
+from handlers import XdgSurfaceUserData
+from handlers import XdgWmBaseUserData
+from tracing import Level
+from tracing import Span
+from tracing import Event
+
+def version_needed_for_state state:xdg_toplevel.State -> u32
+  match state
+    xdg_toplevel.State.TiledLeft ->
+      XDG_TOPLEVEL_STATE_TILED_SINCE
+    xdg_toplevel.State.TiledRight ->
+      XDG_TOPLEVEL_STATE_TILED_SINCE
+    xdg_toplevel.State.TiledTop ->
+      XDG_TOPLEVEL_STATE_TILED_SINCE
+    xdg_toplevel.State.TiledBottom ->
+      XDG_TOPLEVEL_STATE_TILED_SINCE
+    xdg_toplevel.State.ConstrainedLeft ->
+      XDG_TOPLEVEL_STATE_CONSTRAINED_SINCE
+    xdg_toplevel.State.ConstrainedRight ->
+      XDG_TOPLEVEL_STATE_CONSTRAINED_SINCE
+    xdg_toplevel.State.ConstrainedTop ->
+      XDG_TOPLEVEL_STATE_CONSTRAINED_SINCE
+    xdg_toplevel.State.ConstrainedBottom ->
+      XDG_TOPLEVEL_STATE_CONSTRAINED_SINCE
+    xdg_toplevel.State.Suspended ->
+      XDG_TOPLEVEL_STATE_SUSPENDED_SINCE
+    _ ->
+      1
+
+
+## The role of an XDG toplevel surface.
+pub const XDG_TOPLEVEL_ROLE: String = "xdg_toplevel"
+## The role of an XDG popup surface.
+pub const XDG_POPUP_ROLE: String = "xdg_popup"
+## Constant for toplevel state version checking
+const XDG_TOPLEVEL_STATE_TILED_SINCE: u32 = 2
+const XDG_TOPLEVEL_STATE_SUSPENDED_SINCE: u32 = 6
+const XDG_TOPLEVEL_STATE_CONSTRAINED_SINCE: u32 = 7
+pub struct ToplevelConfigure
+  ## The state associated with this configure
+  state: ToplevelState
+  ## A serial number to track ACK from the client
+  ##
+  ## This should be an ever increasing number, as the ACK-ing
+  ## from a client for a serial will validate all pending lower
+  ## serials.
+  serial: Serial
+
+impl Debug for ToplevelConfigure
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "ToplevelConfigure" "state" self.state "serial" self.serial
+
+impl ToplevelConfigure
+  def clone self -> ToplevelConfigure
+    ToplevelConfigure { state: Clone.clone self.state, serial: Clone.clone self.serial }
+
+pub struct XdgToplevelSurfaceRoleAttributes
+  ## Holds the state if the surface has sent the initial
+  ## configure event to the client. It is expected that
+  ## during the first commit a initial
+  ## configure event is sent to the client
+  initial_configure_sent: bool
+  ## Holds the configures the server has sent out
+  ## to the client waiting to be acknowledged by
+  ## the client. All pending configures that are older
+  ## than the acknowledged one will be discarded during
+  ## processing xdg_surface.ack_configure.
+  pending_configures: Array[ToplevelConfigure]
+  ## Holds the pending state as set by the server.
+  server_pending: Option[ToplevelState]
+  ## Holds the last configure that has been acknowledged by the client. This state
+  ## should be cloned to the current during a commit. Note that this state can be
+  ## newer than the last acked state at the time of the last commit.
+  last_acked: Option[ToplevelConfigure]
+  parent: Option[wl_surface.WlSurface]
+  dialog_hint: ToplevelDialogHint
+  title: Option[String]
+  app_id: Option[String]
+  initial_decoration_configure_sent: bool
+
+impl Debug for XdgToplevelSurfaceRoleAttributes
+  def fmt self inout f:Formatter -> Result
+    mut names = ["initial_configure_sent", "pending_configures", "server_pending", "last_acked", "parent", "dialog_hint", "title", "app_id", "initial_decoration_configure_sent"]
+    mut values: Array[dyn Debug] = [self.initial_configure_sent, self.pending_configures, self.server_pending, self.last_acked, self.parent, self.dialog_hint, self.title, self.app_id, self.initial_decoration_configure_sent]
+    Formatter.debug_struct_fields_finish f "XdgToplevelSurfaceRoleAttributes" names values
+
+impl XdgToplevelSurfaceRoleAttributes
+  def ack_configure inout self serial:Serial -> Option[Configure]
+    _mv1 = do
+      _m0 = self.pending_configures.find (fn (configure:ToplevelConfigure) = configure.serial == serial)
+      match _m0
+        Some(configure) -> configure
+        None ->
+          return None
+          ()
+    configure = _mv1
+    self.last_acked = Some configure
+    self.pending_configures.retain (fn (c) = c.serial > serial)
+    Some configure
+
+  ## Gets the latest state that has been configured
+  ## on the server and sent to the client.
+  ##
+  ## The state includes all changes that have been
+  ## made on the server, including all not yet
+  ## acked or committed changes, but excludes the
+  ## current [`server_pending`](#structfield.server_pending) state.
+  ##
+  ## This can be used for example to check if the
+  ## [`server_pending`](#structfield.server_pending) state
+  ## is different from the last configured.
+  pub def current_server_state self -> ToplevelState
+    _call2 = (self.pending_configures.last.map (fn (c:ToplevelConfigure) = c.state)).or_else fn ()
+      self.last_acked.map (fn (c:ToplevelConfigure) = c.state)
+    _call2 ?? ToplevelState.default_val
+
+  ## Check if the state has pending changes that have
+  ## not been sent to the client.
+  ##
+  ## This differs from just checking if the [`server_pending`](#structfield.server_pending)
+  ## state is [`Some`] in that it also checks if a current pending
+  ## state is different from the [`current_server_state`](#method.current_server_state).
+  pub def has_pending_changes self -> bool
+    (self.server_pending.map (fn (s:ToplevelState) = s != self.current_server_state)) ?? false
+
+  ## Returns a list of configures sent to, but not yet acknowledged by the client.
+  ##
+  ## The list is ordered by age, so the last configure in the list is the last one sent
+  ## to the client.
+  pub def pending_configures self -> Array[ToplevelConfigure]
+    self.pending_configures
+
+
+impl XdgToplevelSurfaceRoleAttributes
+  pub def default -> XdgToplevelSurfaceRoleAttributes
+    XdgToplevelSurfaceRoleAttributes { pending_configures: [], initial_configure_sent: false, server_pending: None, last_acked: None, parent: None, dialog_hint: ToplevelDialogHint.default_val, title: None, app_id: None, initial_decoration_configure_sent: false }
+
+  pub def default_val -> XdgToplevelSurfaceRoleAttributes = XdgToplevelSurfaceRoleAttributes.default
+
+pub struct ToplevelCachedState
+  ## Configure last acknowledged by the client at the time of the commit.
+  ##
+  ## Reset to `None` when the surface unmaps.
+  last_acked: Option[ToplevelConfigure]
+
+impl Debug for ToplevelCachedState
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field1_finish f "ToplevelCachedState" "last_acked" self.last_acked
+
+impl ToplevelCachedState
+  pub def default -> ToplevelCachedState
+    ToplevelCachedState { last_acked: Default.default_val }
+
+  pub def default_val -> ToplevelCachedState = ToplevelCachedState.default
+
+impl ToplevelCachedState
+  def clone self -> ToplevelCachedState
+    ToplevelCachedState { last_acked: Clone.clone self.last_acked }
+
+impl Cacheable for ToplevelCachedState
+  def commit inout self _dh:DisplayHandle -> ToplevelCachedState
+    self
+  def merge_into self inout into:ToplevelCachedState _dh:DisplayHandle -> ()
+    into = self
+
+## Data associated with XDG toplevel surface
+##
+## ```no_run
+## use smithay::wayland::compositor;
+## use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
+##
+## # let wl_surface = todo!();
+## compositor::with_states(&wl_surface, |states| {
+## states.data_map.get::<XdgToplevelSurfaceData>();
+## });
+## ```
+pub type XdgToplevelSurfaceData = Mutex[XdgToplevelSurfaceRoleAttributes]
+pub struct PopupConfigure
+  ## The state associated with this configure
+  state: PopupState
+  ## A serial number to track ACK from the client
+  ##
+  ## This should be an ever increasing number, as the ACK-ing
+  ## from a client for a serial will validate all pending lower
+  ## serials.
+  serial: Serial
+  reposition_token: Option[u32]
+
+impl Debug for PopupConfigure
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field3_finish f "PopupConfigure" "state" self.state "serial" self.serial "reposition_token" self.reposition_token
+
+impl TrivialClone for PopupConfigure
+
+impl PopupConfigure
+  def clone self -> PopupConfigure
+    self
+
+impl Copy for PopupConfigure
+
+pub struct XdgPopupSurfaceRoleAttributes
+  ## Holds the state if the surface has sent the initial
+  ## configure event to the client. It is expected that
+  ## during the first commit a initial
+  ## configure event is sent to the client
+  initial_configure_sent: bool
+  ## Holds the configures the server has sent out
+  ## to the client waiting to be acknowledged by
+  ## the client. All pending configures that are older
+  ## than the acknowledged one will be discarded during
+  ## processing xdg_surface.ack_configure.
+  pending_configures: Array[PopupConfigure]
+  ## Holds the pending state as set by the server.
+  server_pending: Option[PopupState]
+  ## Holds the last configure that has been acknowledged by the client. This state
+  ## should be cloned to the current during a commit. Note that this state can be
+  ## newer than the last acked state at the time of the last commit.
+  last_acked: Option[PopupConfigure]
+  parent: Option[wl_surface.WlSurface]
+  requested_grab: Option[(wl_seat.WlSeat, Serial)]
+
+impl Debug for XdgPopupSurfaceRoleAttributes
+  def fmt self inout f:Formatter -> Result
+    mut names = ["initial_configure_sent", "pending_configures", "server_pending", "last_acked", "parent", "requested_grab"]
+    mut values: Array[dyn Debug] = [self.initial_configure_sent, self.pending_configures, self.server_pending, self.last_acked, self.parent, self.requested_grab]
+    Formatter.debug_struct_fields_finish f "XdgPopupSurfaceRoleAttributes" names values
+
+impl XdgPopupSurfaceRoleAttributes
+  def ack_configure inout self serial:Serial -> Option[Configure]
+    _mv4 = do
+      _m3 = self.pending_configures.find (fn (configure:PopupConfigure) = configure.serial == serial)
+      match _m3
+        Some(configure) -> configure
+        None ->
+          return None
+          ()
+    configure = _mv4
+    self.last_acked = Some configure
+    self.pending_configures.retain (fn (c) = c.serial > serial)
+    Some configure
+
+  ## Gets the latest state that has been configured
+  ## on the server and sent to the client.
+  ##
+  ## The state includes all changes that have been
+  ## made on the server, including all not yet
+  ## acked or committed changes, but excludes the
+  ## current [`server_pending`](#structfield.server_pending) state.
+  ##
+  ## This can be used for example to check if the
+  ## [`server_pending`](#structfield.server_pending) state
+  ## is different from the last configured.
+  pub def current_server_state self -> PopupState
+    _call5 = (self.pending_configures.last.map (fn (c:PopupConfigure) = c.state)).or_else fn ()
+      self.last_acked.map (fn (c:PopupConfigure) = c.state)
+    _call5 ?? PopupState.default_val
+
+  ## Check if the state has pending changes that have
+  ## not been sent to the client.
+  ##
+  ## This differs from just checking if the [`server_pending`](#structfield.server_pending)
+  ## state is [`Some`] in that it also checks if a current pending
+  ## state is different from the [`current_server_state`](#method.current_server_state).
+  pub def has_pending_changes self -> bool
+    (self.server_pending.map (fn (s:PopupState) = s != self.current_server_state)) ?? false
+
+  ## Returns a list of configures sent to, but not yet acknowledged by the client.
+  ##
+  ## The list is ordered by age, so the last configure in the list is the last one sent
+  ## to the client.
+  pub def pending_configures self -> Array[PopupConfigure]
+    self.pending_configures
+
+
+impl XdgPopupSurfaceRoleAttributes
+  pub def default -> XdgPopupSurfaceRoleAttributes
+    XdgPopupSurfaceRoleAttributes { pending_configures: [], initial_configure_sent: false, server_pending: None, last_acked: None, parent: None, requested_grab: None }
+
+  pub def default_val -> XdgPopupSurfaceRoleAttributes = XdgPopupSurfaceRoleAttributes.default
+
+pub struct PopupCachedState
+  ## Configure last acknowledged by the client at the time of the commit.
+  ##
+  ## Reset to `None` when the surface unmaps.
+  last_acked: Option[PopupConfigure]
+
+impl Debug for PopupCachedState
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field1_finish f "PopupCachedState" "last_acked" self.last_acked
+
+impl PopupCachedState
+  pub def default -> PopupCachedState
+    PopupCachedState { last_acked: Default.default_val }
+
+  pub def default_val -> PopupCachedState = PopupCachedState.default
+
+impl PopupCachedState
+  def clone self -> PopupCachedState
+    PopupCachedState { last_acked: Clone.clone self.last_acked }
+
+impl Cacheable for PopupCachedState
+  def commit inout self _dh:DisplayHandle -> PopupCachedState
+    self
+  def merge_into self inout into:PopupCachedState _dh:DisplayHandle -> ()
+    into = self
+
+## Data associated with XDG popup surface
+##
+## ```no_run
+## use smithay::wayland::compositor;
+## use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
+##
+## # let wl_surface = todo!();
+## compositor::with_states(&wl_surface, |states| {
+## states.data_map.get::<XdgPopupSurfaceData>();
+## });
+## ```
+pub type XdgPopupSurfaceData = Mutex[XdgPopupSurfaceRoleAttributes]
+## Represents the state of the popup
+pub struct PopupState
+  ## The positioner state can be used by the compositor
+  ## to calculate the best placement for the popup.
+  ##
+  ## For example the compositor should prevent that a popup
+  ## is placed outside the visible rectangle of a output.
+  positioner: PositionerState
+  ## Holds the geometry of the popup as defined by the positioner.
+  ##
+  ## `Rectangle::width` and `Rectangle::height` holds the size of the
+  ## of the popup in surface-local coordinates and corresponds to the
+  ## window geometry
+  ##
+  ## `Rectangle::x` and `Rectangle::y` holds the position of the popup
+  ## The position is relative to the window geometry as defined by
+  ## xdg_surface.set_window_geometry of the parent surface.
+  geometry: Rectangle[i32, Logical]
+
+impl Debug for PopupState
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "PopupState" "positioner" self.positioner "geometry" self.geometry
+
+impl PopupState
+  pub def default -> PopupState
+    PopupState { positioner: Default.default_val, geometry: Default.default_val }
+
+  pub def default_val -> PopupState = PopupState.default
+
+impl TrivialClone for PopupState
+
+impl PopupState
+  def clone self -> PopupState
+    self
+
+impl Copy for PopupState
+
+impl StructuralPartialEq for PopupState
+
+impl PartialEq for PopupState
+  def eq self other:PopupState -> bool
+    (self.positioner == other.positioner) and (self.geometry == other.geometry)
+
+impl Eq for PopupState
+  def assert_fields_are_eq self -> ()
+
+## The state of a positioner, as set by the client
+pub struct PositionerState
+  ## Size of the rectangle that needs to be positioned
+  rect_size: Size[i32, Logical]
+  ## Anchor rectangle in the parent surface coordinates
+  ## relative to which the surface must be positioned
+  anchor_rect: Rectangle[i32, Logical]
+  ## Edges defining the anchor point
+  anchor_edges: xdg_positioner.Anchor
+  ## Gravity direction for positioning the child surface
+  ## relative to its anchor point
+  gravity: xdg_positioner.Gravity
+  ## Adjustments to do if previous criteria constrain the
+  ## surface
+  constraint_adjustment: xdg_positioner.ConstraintAdjustment
+  ## Offset placement relative to the anchor point
+  offset: Point[i32, Logical]
+  ## When set reactive, the surface is reconstrained if the conditions
+  ## used for constraining changed, e.g. the parent window moved.
+  ##
+  ## If the conditions changed and the popup was reconstrained,
+  ## an xdg_popup.configure event is sent with updated geometry,
+  ## followed by an xdg_surface.configure event.
+  reactive: bool
+  ## The parent window geometry the compositor should use when
+  ## positioning the popup. The compositor may use this information
+  ## to determine the future state the popup should be constrained using.
+  ## If this doesn't match the dimension of the parent the popup is
+  ## eventually positioned against, the behavior is undefined.
+  ##
+  ## The arguments are given in the surface-local coordinate space.
+  parent_size: Option[Size[i32, Logical]]
+  ## The serial of an xdg_surface.configure event this positioner will
+  ## be used in response to. The compositor may use this information
+  ## together with set_parent_size to determine what future state the
+  ## popup should be constrained using.
+  parent_configure: Option[Serial]
+
+impl TrivialClone for PositionerState
+
+impl PositionerState
+  def clone self -> PositionerState
+    self
+
+impl Copy for PositionerState
+
+impl Debug for PositionerState
+  def fmt self inout f:Formatter -> Result
+    mut names = ["rect_size", "anchor_rect", "anchor_edges", "gravity", "constraint_adjustment", "offset", "reactive", "parent_size", "parent_configure"]
+    mut values: Array[dyn Debug] = [self.rect_size, self.anchor_rect, self.anchor_edges, self.gravity, self.constraint_adjustment, self.offset, self.reactive, self.parent_size, self.parent_configure]
+    Formatter.debug_struct_fields_finish f "PositionerState" names values
+
+impl StructuralPartialEq for PositionerState
+
+impl PartialEq for PositionerState
+  def eq self other:PositionerState -> bool
+    ((((((((self.reactive == other.reactive) and (self.rect_size == other.rect_size)) and (self.anchor_rect == other.anchor_rect)) and (self.anchor_edges == other.anchor_edges)) and (self.gravity == other.gravity)) and (self.constraint_adjustment == other.constraint_adjustment)) and (self.offset == other.offset)) and (self.parent_size == other.parent_size)) and (self.parent_configure == other.parent_configure)
+
+impl Eq for PositionerState
+  def assert_fields_are_eq self -> ()
+
+impl PositionerState
+  pub def default -> PositionerState
+    PositionerState { anchor_edges: xdg_positioner.Anchor.None, anchor_rect: "", constraint_adjustment: xdg_positioner.ConstraintAdjustment.empty, gravity: xdg_positioner.Gravity.None, offset: "", rect_size: "", reactive: false, parent_size: None, parent_configure: None }
+
+  pub def default_val -> PositionerState = PositionerState.default
+
+impl PositionerState
+  pub def anchor_has_edge self edge:xdg_positioner.Anchor -> bool
+    match edge
+      xdg_positioner.Anchor.Top ->
+        ((self.anchor_edges == xdg_positioner.Anchor.Top) or (self.anchor_edges == xdg_positioner.Anchor.TopLeft)) or (self.anchor_edges == xdg_positioner.Anchor.TopRight)
+      xdg_positioner.Anchor.Bottom ->
+        ((self.anchor_edges == xdg_positioner.Anchor.Bottom) or (self.anchor_edges == xdg_positioner.Anchor.BottomLeft)) or (self.anchor_edges == xdg_positioner.Anchor.BottomRight)
+      xdg_positioner.Anchor.Left ->
+        ((self.anchor_edges == xdg_positioner.Anchor.Left) or (self.anchor_edges == xdg_positioner.Anchor.TopLeft)) or (self.anchor_edges == xdg_positioner.Anchor.BottomLeft)
+      xdg_positioner.Anchor.Right ->
+        ((self.anchor_edges == xdg_positioner.Anchor.Right) or (self.anchor_edges == xdg_positioner.Anchor.TopRight)) or (self.anchor_edges == xdg_positioner.Anchor.BottomRight)
+      _ ->
+        panic "internal error: entered unreachable code"
+
+  ## Get the anchor point for a popup as defined by this positioner.
+  ##
+  ## Defined by `xdg_positioner.set_anchor_rect` and
+  ## `xdg_positioner.set_anchor`.
+  pub def get_anchor_point self -> Point[i32, Logical]
+    mut point = self.anchor_rect.loc
+    _ifv6 = do
+      if self.anchor_has_edge xdg_positioner.Anchor.Top
+        0
+      elif self.anchor_has_edge xdg_positioner.Anchor.Bottom
+        self.anchor_rect.size.h
+      else
+        self.anchor_rect.size.h / 2
+    point.y += _ifv6
+    _ifv7 = do
+      if self.anchor_has_edge xdg_positioner.Anchor.Left
+        0
+      elif self.anchor_has_edge xdg_positioner.Anchor.Right
+        self.anchor_rect.size.w
+      else
+        self.anchor_rect.size.w / 2
+    point.x += _ifv7
+    point
+
+  pub def gravity_has_edge self edge:xdg_positioner.Gravity -> bool
+    match edge
+      xdg_positioner.Gravity.Top ->
+        ((self.gravity == xdg_positioner.Gravity.Top) or (self.gravity == xdg_positioner.Gravity.TopLeft)) or (self.gravity == xdg_positioner.Gravity.TopRight)
+      xdg_positioner.Gravity.Bottom ->
+        ((self.gravity == xdg_positioner.Gravity.Bottom) or (self.gravity == xdg_positioner.Gravity.BottomLeft)) or (self.gravity == xdg_positioner.Gravity.BottomRight)
+      xdg_positioner.Gravity.Left ->
+        ((self.gravity == xdg_positioner.Gravity.Left) or (self.gravity == xdg_positioner.Gravity.TopLeft)) or (self.gravity == xdg_positioner.Gravity.BottomLeft)
+      xdg_positioner.Gravity.Right ->
+        ((self.gravity == xdg_positioner.Gravity.Right) or (self.gravity == xdg_positioner.Gravity.TopRight)) or (self.gravity == xdg_positioner.Gravity.BottomRight)
+      _ ->
+        panic "internal error: entered unreachable code"
+
+  ## Get the geometry for a popup as defined by this positioner.
+  ##
+  ## `Rectangle::width` and `Rectangle::height` corresponds to the
+  ## size set by `xdg_positioner.set_size`.
+  ##
+  ## `Rectangle::x` and `Rectangle::y` define the position of the
+  ## popup relative to its parent surface's `window_geometry`.
+  ## The position is calculated according to the rules defined
+  ## in the `xdg_shell` protocol.
+  ## The `constraint_adjustment` will not be considered by this
+  ## implementation and the position and size should be re-calculated
+  ## in the compositor if the compositor implements `constraint_adjustment`
+  ##
+  ## [`PositionerState::get_unconstrained_geometry`] does take `constraint_adjustment` into account.
+  pub def get_geometry self -> Rectangle[i32, Logical]
+    mut geometry = Rectangle.new self.offset self.rect_size
+    geometry.loc += self.get_anchor_point
+    if self.gravity_has_edge xdg_positioner.Gravity.Top
+      geometry.loc.y -= geometry.size.h
+    elif not (self.gravity_has_edge xdg_positioner.Gravity.Bottom)
+      geometry.loc.y -= geometry.size.h / 2
+    if self.gravity_has_edge xdg_positioner.Gravity.Left
+      geometry.loc.x -= geometry.size.w
+    elif not (self.gravity_has_edge xdg_positioner.Gravity.Right)
+      geometry.loc.x -= geometry.size.w / 2
+    geometry
+
+  ## Get the geometry for a popup as defined by this positioner, after trying to fit the popup into the
+  ## target rectangle.
+  ##
+  ## `Rectangle::width` and `Rectangle::height` corresponds to the size set by `xdg_positioner.set_size`.
+  ##
+  ## `Rectangle::x` and `Rectangle::y` define the position of the popup relative to its parent surface's
+  ## `window_geometry`. The position is calculated according to the rules defined in the `xdg_shell`
+  ## protocol.
+  ##
+  ## This method does consider `constrain_adjustment` by trying to fit the popup into the provided target
+  ## rectangle. The target rectangle is in the same coordinate system as the rectangle returned by this
+  ## method. So, it is relative to the parent surface's geometry.
+  pub def get_unconstrained_geometry self_in:PositionerState target:Rectangle[i32, Logical] -> Rectangle[i32, Logical]
+    mut self = self_in
+    mut geo = self.get_geometry
+    mut (off_left, off_right, off_top, off_bottom) = compute_offsets target geo
+    if ((off_left > 0) or (off_right > 0)) and (self.constraint_adjustment.contains ConstraintAdjustment.FlipX)
+      mut new = self
+      new.anchor_edges = invert_anchor_x new.anchor_edges
+      new.gravity = invert_gravity_x new.gravity
+      mut new_geo = new.get_geometry
+      (new_off_left, new_off_right, _, _) = compute_offsets target new_geo
+      if (new_off_left <= 0) and (new_off_right <= 0)
+        self = new
+        geo = new_geo
+        off_left = 0
+        off_right = 0
+    if ((off_top > 0) or (off_bottom > 0)) and (self.constraint_adjustment.contains ConstraintAdjustment.FlipY)
+      mut new = self
+      new.anchor_edges = invert_anchor_y new.anchor_edges
+      new.gravity = invert_gravity_y new.gravity
+      mut new_geo = new.get_geometry
+      (_, _, new_off_top, new_off_bottom) = compute_offsets target new_geo
+      if (new_off_top <= 0) and (new_off_bottom <= 0)
+        self = new
+        geo = new_geo
+        off_top = 0
+        off_bottom = 0
+    if ((off_left > 0) or (off_right > 0)) and (self.constraint_adjustment.contains ConstraintAdjustment.SlideX)
+      if off_left > 0
+        geo.loc.x += off_left
+      elif off_right > 0
+        geo.loc.x -= min off_right (-off_left)
+      (off_left, off_right, _, _) = compute_offsets target geo
+    if ((off_top > 0) or (off_bottom > 0)) and (self.constraint_adjustment.contains ConstraintAdjustment.SlideY)
+      if off_top > 0
+        geo.loc.y += off_top
+      elif off_bottom > 0
+        geo.loc.y -= min off_bottom (-off_top)
+      (_, _, off_top, off_bottom) = compute_offsets target geo
+    if self.constraint_adjustment.contains ConstraintAdjustment.ResizeX
+      if (off_left > 0) and (off_left < geo.size.w)
+        geo.loc.x += off_left
+        geo.size.w -= off_left
+      if (off_right > 0) and (off_right < geo.size.w)
+        geo.size.w -= off_right
+    if self.constraint_adjustment.contains ConstraintAdjustment.ResizeY
+      if (off_top > 0) and (off_top < geo.size.h)
+        geo.loc.y += off_top
+        geo.size.h -= off_top
+      if (off_bottom > 0) and (off_bottom < geo.size.h)
+        geo.size.h -= off_bottom
+    geo
+
+
+def compute_offsets target:Rectangle[i32, Logical] popup:Rectangle[i32, Logical] -> (i32, i32, i32, i32)
+  off_left = target.loc.x - popup.loc.x
+  off_right = (popup.loc.x + popup.size.w) - (target.loc.x + target.size.w)
+  off_top = target.loc.y - popup.loc.y
+  off_bottom = (popup.loc.y + popup.size.h) - (target.loc.y + target.size.h)
+  (off_left, off_right, off_top, off_bottom)
+
+def invert_anchor_x anchor:Anchor -> Anchor
+  match anchor
+    Anchor.Left ->
+      Anchor.Right
+    Anchor.Right ->
+      Anchor.Left
+    Anchor.TopLeft ->
+      Anchor.TopRight
+    Anchor.TopRight ->
+      Anchor.TopLeft
+    Anchor.BottomLeft ->
+      Anchor.BottomRight
+    Anchor.BottomRight ->
+      Anchor.BottomLeft
+    _ ->
+      x = anchor
+      x
+
+def invert_anchor_y anchor:Anchor -> Anchor
+  match anchor
+    Anchor.Top ->
+      Anchor.Bottom
+    Anchor.Bottom ->
+      Anchor.Top
+    Anchor.TopLeft ->
+      Anchor.BottomLeft
+    Anchor.TopRight ->
+      Anchor.BottomRight
+    Anchor.BottomLeft ->
+      Anchor.TopLeft
+    Anchor.BottomRight ->
+      Anchor.TopRight
+    _ ->
+      x = anchor
+      x
+
+def invert_gravity_x gravity:Gravity -> Gravity
+  match gravity
+    Gravity.Left ->
+      Gravity.Right
+    Gravity.Right ->
+      Gravity.Left
+    Gravity.TopLeft ->
+      Gravity.TopRight
+    Gravity.TopRight ->
+      Gravity.TopLeft
+    Gravity.BottomLeft ->
+      Gravity.BottomRight
+    Gravity.BottomRight ->
+      Gravity.BottomLeft
+    _ ->
+      x = gravity
+      x
+
+def invert_gravity_y gravity:Gravity -> Gravity
+  match gravity
+    Gravity.Top ->
+      Gravity.Bottom
+    Gravity.Bottom ->
+      Gravity.Top
+    Gravity.TopLeft ->
+      Gravity.BottomLeft
+    Gravity.TopRight ->
+      Gravity.BottomRight
+    Gravity.BottomLeft ->
+      Gravity.TopLeft
+    Gravity.BottomRight ->
+      Gravity.TopRight
+    _ ->
+      x = gravity
+      x
+
+## State of a regular toplevel surface
+pub struct ToplevelState
+  ## The suggested size of the surface
+  size: Option[Size[i32, Logical]]
+  ## The bounds for this toplevel
+  ##
+  ## The bounds can for example correspond to the size of a monitor excluding any panels or
+  ## other shell components, so that a surface isn't created in a way that it cannot fit.
+  bounds: Option[Size[i32, Logical]]
+  ## The states for this surface
+  states: ToplevelStateSet
+  ## The output for a fullscreen display
+  fullscreen_output: Option[wl_output.WlOutput]
+  ## The xdg decoration mode of the surface
+  decoration_mode: Option[zxdg_toplevel_decoration_v1.Mode]
+  ## The wm capabilities for this toplevel
+  capabilities: WmCapabilitySet
+
+impl Debug for ToplevelState
+  def fmt self inout f:Formatter -> Result
+    mut names = ["size", "bounds", "states", "fullscreen_output", "decoration_mode", "capabilities"]
+    mut values: Array[dyn Debug] = [self.size, self.bounds, self.states, self.fullscreen_output, self.decoration_mode, self.capabilities]
+    Formatter.debug_struct_fields_finish f "ToplevelState" names values
+
+impl ToplevelState
+  pub def default -> ToplevelState
+    ToplevelState { size: Default.default_val, bounds: Default.default_val, states: Default.default_val, fullscreen_output: Default.default_val, decoration_mode: Default.default_val, capabilities: Default.default_val }
+
+  pub def default_val -> ToplevelState = ToplevelState.default
+
+impl StructuralPartialEq for ToplevelState
+
+impl PartialEq for ToplevelState
+  def eq self other:ToplevelState -> bool
+    (((((self.size == other.size) and (self.bounds == other.bounds)) and (self.states == other.states)) and (self.fullscreen_output == other.fullscreen_output)) and (self.decoration_mode == other.decoration_mode)) and (self.capabilities == other.capabilities)
+
+impl Eq for ToplevelState
+  def assert_fields_are_eq self -> ()
+
+impl ToplevelState
+  def clone self -> ToplevelState
+    ToplevelState { fullscreen_output: self.fullscreen_output, states: self.states, size: self.size, bounds: self.bounds, decoration_mode: self.decoration_mode, capabilities: self.capabilities }
+
+## Container holding the states for a `XdgToplevel`
+##
+## This container will prevent the `XdgToplevel` from
+## having the same `xdg_toplevel::State` multiple times
+## and simplifies setting and un-setting a particularly
+## `xdg_toplevel::State`
+pub struct ToplevelStateSet
+  states: Array[xdg_toplevel.State]
+
+impl Debug for ToplevelStateSet
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field1_finish f "ToplevelStateSet" "states" self.states
+
+impl ToplevelStateSet
+  pub def default -> ToplevelStateSet
+    ToplevelStateSet { states: Default.default_val }
+
+  pub def default_val -> ToplevelStateSet = ToplevelStateSet.default
+
+impl ToplevelStateSet
+  def clone self -> ToplevelStateSet
+    ToplevelStateSet { states: Clone.clone self.states }
+
+impl StructuralPartialEq for ToplevelStateSet
+
+impl PartialEq for ToplevelStateSet
+  def eq self other:ToplevelStateSet -> bool
+    self.states == other.states
+
+impl Eq for ToplevelStateSet
+  def assert_fields_are_eq self -> ()
+
+impl ToplevelStateSet
+  ## Returns `true` if the states contains a state.
+  pub def contains self state:xdg_toplevel.State -> bool
+    self.states.contains state
+
+  ## Adds a state to the states.
+  ##
+  ## If the states did not have this state present, `true` is returned.
+  ##
+  ## If the states did have this state present, `false` is returned.
+  pub def set inout self state:xdg_toplevel.State -> bool
+    if self.contains state
+      false
+    else
+      self.states.push state
+      true
+
+  ## Removes a state from the states. Returns whether the state was
+  ## present in the states.
+  pub def unset inout self state:xdg_toplevel.State -> bool
+    if not (self.contains state)
+      false
+    else
+      self.states.retain (fn (s) = s != state)
+      true
+
+  ## Filter the states according to the provided version
+  ## of the [`XdgToplevel`]
+  pub def into_filtered_states self_in:ToplevelStateSet version:u32 -> Array[xdg_toplevel.State]
+    mut self = self_in
+    constrained_supported = version >= XDG_TOPLEVEL_STATE_CONSTRAINED_SINCE
+    if (constrained_supported and true)
+      return self.states
+    self.states.retain fn (state_in)
+      mut state = state_in
+      version >= (version_needed_for_state state)
+    self.states
+
+
+impl IntoIterator for ToplevelStateSet
+  type Item = xdg_toplevel.State
+  type IntoIter = IntoIter[Self.Item]
+  def into_iter self -> Self.IntoIter
+    self.states
+
+impl From[ToplevelStateSet] for Array[xdg_toplevel.State]
+  def r_from states:ToplevelStateSet -> Array[xdg_toplevel.State]
+    states.states
+
+## Container holding the [`xdg_toplevel::WmCapabilities`] for a toplevel
+pub struct WmCapabilitySet
+  capabilities: Set[xdg_toplevel.WmCapabilities]
+
+impl Debug for WmCapabilitySet
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field1_finish f "WmCapabilitySet" "capabilities" self.capabilities
+
+impl WmCapabilitySet
+  pub def default -> WmCapabilitySet
+    WmCapabilitySet { capabilities: Default.default_val }
+
+  pub def default_val -> WmCapabilitySet = WmCapabilitySet.default
+
+impl StructuralPartialEq for WmCapabilitySet
+
+impl PartialEq for WmCapabilitySet
+  def eq self other:WmCapabilitySet -> bool
+    self.capabilities == other.capabilities
+
+impl Eq for WmCapabilitySet
+  def assert_fields_are_eq self -> ()
+
+impl WmCapabilitySet
+  def clone self -> WmCapabilitySet
+    WmCapabilitySet { capabilities: Clone.clone self.capabilities }
+
+impl WmCapabilitySet
+  ## Returns `true` if the set contains a capability.
+  pub def contains self capability:xdg_toplevel.WmCapabilities -> bool
+    self.capabilities.contains capability
+
+  ## Adds a capability to the set.
+  ##
+  ## If the set did not have this capability present, `true` is returned.
+  ##
+  ## If the set did have this capability present, `false` is returned.
+  pub def set inout self capability:xdg_toplevel.WmCapabilities -> bool
+    self.capabilities.insert capability
+
+  ## Removes a capability from the set. Returns whether the capability was
+  ## present in the set.
+  pub def unset inout self capability:xdg_toplevel.WmCapabilities -> bool
+    self.capabilities.remove capability
+
+  ## Replace all capabilities in this set
+  pub def replace inout self capabilities:IntoIterator -> ()
+    self.capabilities.clear
+    self.capabilities.extend capabilities
+
+  ## Returns the raw [`xdg_toplevel::WmCapabilities`] stored in this set
+  pub def capabilities self -> Iterator
+    self.capabilities
+
+
+impl[T] From[T] for WmCapabilitySet
+  def r_from capabilities:T -> WmCapabilitySet
+    WmCapabilitySet { capabilities: capabilities }
+
+## Represents the client pending state
+pub struct SurfaceCachedState
+  ## Holds the double-buffered geometry that may be specified
+  ## by xdg_surface.set_window_geometry.
+  geometry: Option[Rectangle[i32, Logical]]
+  ## Minimum size requested for this surface
+  ##
+  ## A value of 0 on an axis means this axis is not constrained
+  ##
+  ## This is only relevant for xdg_toplevel, and will always be
+  ## `(0, 0)` for xdg_popup.
+  min_size: Size[i32, Logical]
+  ## Maximum size requested for this surface
+  ##
+  ## A value of 0 on an axis means this axis is not constrained
+  ##
+  ## This is only relevant for xdg_toplevel, and will always be
+  ## `(0, 0)` for xdg_popup.
+  max_size: Size[i32, Logical]
+
+impl Debug for SurfaceCachedState
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field3_finish f "SurfaceCachedState" "geometry" self.geometry "min_size" self.min_size "max_size" self.max_size
+
+impl SurfaceCachedState
+  pub def default -> SurfaceCachedState
+    SurfaceCachedState { geometry: Default.default_val, min_size: Default.default_val, max_size: Default.default_val }
+
+  pub def default_val -> SurfaceCachedState = SurfaceCachedState.default
+
+impl TrivialClone for SurfaceCachedState
+
+impl SurfaceCachedState
+  def clone self -> SurfaceCachedState
+    self
+
+impl Copy for SurfaceCachedState
+
+impl Cacheable for SurfaceCachedState
+  def commit inout self _dh:DisplayHandle -> SurfaceCachedState
+    self
+  def merge_into self inout into:SurfaceCachedState _dh:DisplayHandle -> ()
+    into = self
+
+## Xdg Shell handler type
+pub protocol XdgShellHandler
+  ## [XdgShellState] getter
+  def xdg_shell_state inout self -> XdgShellState
+  ## A new shell client was instantiated
+  def new_client inout self client:ShellClient -> ()
+    ()
+  ## The pong for a pending ping of this shell client was received
+  ##
+  ## The `ShellHandler` already checked for you that the serial matches the one
+  ## from the pending ping.
+  def client_pong inout self client:ShellClient -> ()
+    ()
+  ## A new toplevel surface was created
+  ##
+  ## You likely need to send a [`ToplevelConfigure`] to the surface, to hint the
+  ## client as to how its window should be sized.
+  def new_toplevel inout self surface:ToplevelSurface -> ()
+  ## A new popup surface was created
+  ##
+  ## You likely need to send a [`PopupConfigure`] to the surface, to hint the
+  ## client as to how its popup should be sized.
+  ##
+  ## ## Arguments
+  ##
+  ## - `positioner` - The state of the positioner at the timethe popup was requested.
+  ## The positioner state can be used by the compositor
+  ## to calculate the best placement for the popup.
+  ## For example the compositor should prevent that a popup
+  ## is placed outside the visible rectangle of a output.
+  def new_popup inout self surface:PopupSurface positioner:PositionerState -> ()
+  ## The client requested the start of an interactive move for this surface
+  def move_request inout self surface:ToplevelSurface seat:wl_seat.WlSeat serial:Serial -> ()
+    ()
+  ## The client requested the start of an interactive resize for this surface
+  def resize_request inout self surface:ToplevelSurface seat:wl_seat.WlSeat serial:Serial edges:xdg_toplevel.ResizeEdge -> ()
+    ()
+  ## This popup requests a grab of the pointer
+  ##
+  ## This means it requests to be sent a `popup_done` event when the pointer leaves
+  ## the grab area.
+  def grab inout self surface:PopupSurface seat:wl_seat.WlSeat serial:Serial -> ()
+  ## A toplevel surface requested to be maximized
+  def maximize_request inout self surface:ToplevelSurface -> ()
+    surface.send_configure
+  ## A toplevel surface requested to stop being maximized
+  def unmaximize_request inout self surface:ToplevelSurface -> ()
+    ()
+  ## A toplevel surface requested to be set fullscreen
+  def fullscreen_request inout self surface:ToplevelSurface output:Option[wl_output.WlOutput] -> ()
+    surface.send_configure
+  ## A toplevel surface request to stop being fullscreen
+  def unfullscreen_request inout self surface:ToplevelSurface -> ()
+    ()
+  ## A toplevel surface requested to be minimized
+  def minimize_request inout self surface:ToplevelSurface -> ()
+    ()
+  ## The client requests the window menu to be displayed on this surface at this location
+  ##
+  ## This menu belongs to the compositor. It is typically expected to contain options for
+  ## control of the window (maximize/minimize/close/move/etc...).
+  def show_window_menu inout self surface:ToplevelSurface seat:wl_seat.WlSeat serial:Serial location:Point[i32, Logical] -> ()
+    ()
+  ## A surface has acknowledged a configure serial.
+  def ack_configure inout self surface:wl_surface.WlSurface configure:Configure -> ()
+    ()
+  ## A client requested a reposition, providing a new positioner for a popup.
+  ##
+  ## To confirm the new popup position, `PopupSurface::send_repositioned` must be
+  ## called on the provided surface with the token.
+  ##
+  ## ## Arguments
+  ##
+  ## - `positioner` - The state of the positioner at the time the reposition request was made.
+  ## The positioner state can be used by the compositor
+  ## to calculate the best placement for the popup.
+  ## For example the compositor should prevent that a popup
+  ## is placed outside the visible rectangle of a output.
+  ## - `token` - The passed token will be sent in the corresponding xdg_popup.repositioned event.
+  ## The new popup position will not take effect until the corresponding configure event
+  ## is acknowledged by the client. See xdg_popup.repositioned for details.
+  ## The token itself is opaque, and has no other special meaning.
+  def reposition_request inout self surface:PopupSurface positioner:PositionerState token:u32 -> ()
+  ## A shell client was destroyed.
+  ##
+  ## Note: Destruction might happen explicitly by the client, or implicitly
+  ## when the client quits. In case of implicit destruction the order the
+  ## callbacks are called in is undefined.
+  def client_destroyed inout self client:ShellClient -> ()
+    ()
+  ## A toplevel surface was destroyed.
+  ##
+  ## Note: Destruction might happen explicitly by the client, or implicitly
+  ## when the client quits. In case of implicit destruction the order the
+  ## callbacks are called in is undefined.
+  def toplevel_destroyed inout self surface:ToplevelSurface -> ()
+    ()
+  ## A popup surface was destroyed.
+  ##
+  ## Note: Destruction might happen explicitly by the client, or implicitly
+  ## when the client quits. In case of implicit destruction the order the
+  ## callbacks are called in is undefined.
+  def popup_destroyed inout self surface:PopupSurface -> ()
+    ()
+  ## The toplevel surface set a different app id.
+  def app_id_changed inout self surface:ToplevelSurface -> ()
+    ()
+  ## The toplevel surface set a different title.
+  def title_changed inout self surface:ToplevelSurface -> ()
+    ()
+  ## The parent of a toplevel surface has changed.
+  def parent_changed inout self surface:ToplevelSurface -> ()
+    ()
+
+## Shell global state
+##
+## This state allows you to retrieve a list of surfaces
+## currently known to the shell global.
+pub struct XdgShellState
+  known_toplevels: Array[ToplevelSurface]
+  known_popups: Array[PopupSurface]
+  default_capabilities: WmCapabilitySet
+  global: GlobalId
+
+impl Debug for XdgShellState
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field4_finish f "XdgShellState" "known_toplevels" self.known_toplevels "known_popups" self.known_popups "default_capabilities" self.default_capabilities "global" self.global
+
+impl XdgShellState
+  ## Create a new `xdg_shell` global with all [`WmCapabilities`](xdg_toplevel::WmCapabilities)
+  pub def new[D] display:DisplayHandle -> XdgShellState where D: GlobalDispatch
+    Self__new_with_capabilities[D] display [xdg_toplevel.WmCapabilities.Fullscreen, xdg_toplevel.WmCapabilities.Maximize, xdg_toplevel.WmCapabilities.Minimize, xdg_toplevel.WmCapabilities.WindowMenu]
+
+  ## Create a new `xdg_shell` global with a specific set of [`WmCapabilities`](xdg_toplevel::WmCapabilities)
+  pub def new_with_capabilities[D] display:DisplayHandle capabilities:WmCapabilitySet -> XdgShellState where D: GlobalDispatch
+    global = display.create_global 7 ()
+    XdgShellState { known_toplevels: [], known_popups: [], default_capabilities: capabilities, global: global }
+
+  ## Replace the capabilities of this global
+  ##
+  ## *Note*: This does not update the capabilities on existing toplevels, only new
+  ## toplevels are affected. To update existing toplevels iterate over them,
+  ## update their capabilities and send a configure.
+  pub def replace_capabilities inout self capabilities:WmCapabilitySet -> ()
+    self.default_capabilities = capabilities
+
+  ## Access all the shell surfaces known by this handler
+  pub def toplevel_surfaces self -> Array[ToplevelSurface]
+    self.known_toplevels
+
+  ## Returns a [`ToplevelSurface`] from an underlying toplevel surface.
+  pub def get_toplevel self toplevel:xdg_toplevel.XdgToplevel -> Option[ToplevelSurface]
+    self.known_toplevels.find (fn (surface:ToplevelSurface) = surface.xdg_toplevel == toplevel)
+
+  ## Access all the popup surfaces known by this handler
+  pub def popup_surfaces self -> Array[PopupSurface]
+    self.known_popups
+
+  ## Returns a [`PopupSurface`] from an underlying popup surface.
+  pub def get_popup self popup:xdg_popup.XdgPopup -> Option[PopupSurface]
+    self.known_popups.find (fn (surface:PopupSurface) = surface.xdg_popup == popup)
+
+  ## Returns the xdg shell global.
+  pub def global self -> GlobalId
+    self.global
+
+
+pub struct ShellClientData
+  pending_ping: Option[Serial]
+  data: UserDataMap
+
+impl ShellClientData
+  pub def default -> ShellClientData
+    ShellClientData { pending_ping: Default.default_val, data: Default.default_val }
+
+  pub def default_val -> ShellClientData = ShellClientData.default
+
+impl Debug for ShellClientData
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "ShellClientData" "pending_ping" self.pending_ping "data" self.data
+
+## A shell client
+##
+## This represents an instantiation of a shell
+## global (be it `wl_shell` or `xdg_shell`).
+##
+## Most of the time, you can consider that a
+## Wayland client will be a single shell client.
+##
+## You can use this handle to access a storage for any
+## client-specific data you wish to associate with it.
+pub struct ShellClient
+  kind: xdg_wm_base.XdgWmBase
+
+impl Debug for ShellClient
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field1_finish f "ShellClient" "kind" self.kind
+
+impl PartialEq for ShellClient
+  def eq self other:ShellClient -> bool
+    self.kind == other.kind
+
+impl ShellClient
+  def new resource:xdg_wm_base.XdgWmBase -> ShellClient
+    ShellClient { kind: resource }
+
+  ## Is the shell client represented by this handle still connected?
+  pub def alive self -> bool
+    self.kind.alive
+
+  ## Send a ping request to this shell client
+  ##
+  ## You'll receive the reply as a [`XdgShellHandler::client_pong`] request.
+  ##
+  ## A typical use is to start a timer at the same time you send this ping
+  ## request, and cancel it when you receive the pong. If the timer runs
+  ## down to 0 before a pong is received, mark the client as unresponsive.
+  ##
+  ## Fails if this shell client already has a pending ping or is already dead.
+  pub def send_ping self serial:Serial -> Result[(), PingError]
+    if not self.alive
+      return Err PingError.DeadSurface
+    user_data = self.kind.data.unwrap
+    _mtx8 = user_data.client_data
+    mut guard = _mtx8.raw_lock
+    mut _held9 = true
+    defer
+      if _held9
+        _mtx8.raw_store guard
+        _mtx8.unlock
+    if let Some(_ifb10) = guard.pending_ping
+      mut pending_ping = _ifb10
+      return Err (PingError.PingAlreadyPending pending_ping)
+    guard.pending_ping = Some serial
+    self.kind.ping serial
+    Ok ()
+
+  ## Kill the shell client for being unresponsive.
+  ##
+  ## Generally this will be used if the client does not respond to a ping in a reasonable amount of time.
+  pub def unresponsive self -> Result[(), DeadResource]
+    if not self.alive
+      return Err utils.DeadResource
+    self.kind.post_error xdg_wm_base.Error.Unresponsive "client did not respond to ping on time"
+    Ok ()
+
+  ## Access the user data associated with this shell client
+  pub def with_data[F, T] self f:F -> Result[T, DeadResource]
+    if not self.alive
+      return Err utils.DeadResource
+    data = self.kind.data.unwrap
+    _mtx11 = data.client_data
+    mut guard = _mtx11.raw_lock
+    mut _held12 = true
+    defer
+      if _held12
+        _mtx11.raw_store guard
+        _mtx11.unlock
+    Ok (f guard.data)
+
+
+## A handle to a toplevel surface
+pub struct ToplevelSurface
+  wl_surface: wl_surface.WlSurface
+  shell_surface: xdg_toplevel.XdgToplevel
+
+impl Debug for ToplevelSurface
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "ToplevelSurface" "wl_surface" self.wl_surface "shell_surface" self.shell_surface
+
+impl ToplevelSurface
+  def clone self -> ToplevelSurface
+    ToplevelSurface { wl_surface: Clone.clone self.wl_surface, shell_surface: Clone.clone self.shell_surface }
+
+impl PartialEq for ToplevelSurface
+  def eq self other:ToplevelSurface -> bool
+    self.wl_surface == other.wl_surface
+
+impl ToplevelSurface
+  ## Is the toplevel surface referred by this handle still alive?
+  pub def alive self -> bool
+    self.wl_surface.alive and self.shell_surface.alive
+
+  ## Supported XDG shell protocol version.
+  pub def version self -> u32
+    self.shell_surface.version
+
+  ## Retrieve the shell client owning this toplevel surface
+  pub def client self -> ShellClient
+    _blk13 = do
+      data = self.shell_surface.data.unwrap
+      data.wm_base
+    shell = _blk13
+    ShellClient { kind: shell }
+
+  ## Gets the current pending state for a configure
+  ##
+  ## Returns `Some` if either no initial configure has been sent or
+  ## the `server_pending` is `Some` and different from the last pending
+  ## configure or `last_acked` if there is no pending
+  ##
+  ## Returns `None` if either no `server_pending` or the pending
+  ## has already been sent to the client or the pending is equal
+  ## to the `last_acked`
+  def get_pending_state self inout attributes:XdgToplevelSurfaceRoleAttributes -> Option[ToplevelState]
+    if not attributes.initial_configure_sent
+      _opt14 = attributes.server_pending.take
+      return Some (_opt14 ?? attributes.current_server_state)
+    if not attributes.has_pending_changes
+      return None
+    attributes.server_pending.take
+
+  ## Send a pending configure event to this toplevel surface to suggest it a new configuration
+  ##
+  ## If changes have occurred a configure event will be send to the clients and the serial will be returned
+  ## (for tracking the configure in [`XdgShellHandler::ack_configure`] if desired).
+  ## If no changes occurred no event will be send and `None` will be returned.
+  ##
+  ## See [`send_configure`](ToplevelSurface::send_configure) and [`has_pending_changes`](ToplevelSurface::has_pending_changes)
+  ## for more information.
+  pub def send_pending_configure self -> Option[Serial]
+    if self.has_pending_changes
+      Some self.send_configure
+    else
+      None
+
+  ## Send a configure event to this toplevel surface to suggest it a new configuration
+  ##
+  ## The serial of this configure will be tracked waiting for the client to ACK it.
+  ##
+  ## You can manipulate the state that will be sent to the client with the [`with_pending_state`](#method.with_pending_state)
+  ## method.
+  ##
+  ## Note: This will always send a configure event, if you intend to only send a configure event on changes take a look at
+  ## [`send_pending_configure`](ToplevelSurface::send_pending_configure)
+  pub def send_configure self -> Serial
+    shell_surface_data = self.shell_surface.data
+    mut decoration = shell_surface_data.and_then (fn (data) = data.decoration.get)
+    _call18 = compositor.with_states self.wl_surface fn (states)
+      _mtx15 = states.data_map.get.unwrap
+      mut attributes = _mtx15.raw_lock
+      mut _held16 = true
+      defer
+        if _held16
+          _mtx15.raw_store attributes
+          _mtx15.unlock
+      _opt17 = self.get_pending_state attributes
+      pending = _opt17 ?? attributes.current_server_state
+      current = attributes.current_server_state
+      decoration_mode_changed = (not attributes.initial_decoration_configure_sent) or (pending.decoration_mode != current.decoration_mode)
+      mut bounds_changed = (not attributes.initial_configure_sent) or (pending.bounds != current.bounds)
+      mut capabilities_changed = (not attributes.initial_configure_sent) or (pending.capabilities != current.capabilities)
+      mut configure = ToplevelConfigure { serial: SERIAL_COUNTER.next_serial, state: pending }
+      attributes.pending_configures.push configure
+      attributes.initial_configure_sent = true
+      if decoration.is_some
+        attributes.initial_decoration_configure_sent = true
+      (configure, decoration_mode_changed, bounds_changed, capabilities_changed)
+    mut (configure, decoration_mode_changed, bounds_changed, capabilities_changed) = _call18
+    if (decoration_mode_changed and true)
+      if let Some(_ifb19) = decoration
+        mut decoration = _ifb19
+        app_wayland.shell.xdg.decoration.send_decoration_configure decoration (configure.state.decoration_mode ?? zxdg_toplevel_decoration_v1.Mode.ClientSide)
+    serial = configure.serial
+    app_wayland.shell.xdg.handlers.send_toplevel_configure self.shell_surface configure bounds_changed capabilities_changed
+    serial
+
+  ## Did the surface sent the initial
+  ## configure event to the client.
+  ##
+  ## Calls [`compositor::with_states`] internally.
+  pub def is_initial_configure_sent self -> bool
+    compositor.with_states self.wl_surface fn (states)
+      states.data_map.get.unwrap.get.initial_configure_sent
+
+  ## Handles the role specific commit error checking
+  ##
+  ## This should be called when the underlying WlSurface
+  ## handles a wl_surface.commit request.
+  pub def pre_commit_hook[D: XdgShellHandler] inout state:D _dh:DisplayHandle surface:wl_surface.WlSurface -> ()
+    _blk28 = do
+      _blk21 = do
+        _blk20 = do
+          NAME: FieldName[__cg920578730_402] = tracing.__macro_support.FieldName.new "surface"
+          NAME
+        META: log.TraceMetadata = tracing_core.metadata.Metadata.new "xdg-toplevel pre-commit" "smithay::wayland::shell::xdg" tracing.Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/xdg/mod.rs") (tracing_core.__macro_support.Option.Some 1581) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::xdg") (tracing_core.field.FieldSet.new [_blk20] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+        tracing.callsite.DefaultCallsite.new META
+      __CALLSITE: DefaultCallsite = _blk21
+      mut interest = tracing.subscriber.Interest.never
+      mut _sc23 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+      if _sc23
+        _blk22 = do
+          interest = __CALLSITE.interest
+          not interest.is_never
+        _sc23 = _blk22
+      if _sc23 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut meta = __CALLSITE.metadata
+        _blk24 = do
+          meta.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.display surface.id)]
+        Span.new meta _blk24
+      else
+        span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+        _mv26 = do
+          _m25 = Level.TRACE
+          match _m25
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+        if _mv26 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            _blk27 = do
+              __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.display surface.id)]
+            span.record_all _blk27
+          else
+            ()
+        else
+          ()
+        span
+    _span = _blk28.entered
+    _call69 = compositor.with_states surface fn (states)
+      _mtx29 = states.data_map.get.unwrap
+      mut role = _mtx29.raw_lock
+      mut _held30 = true
+      defer
+        if _held30
+          _mtx29.raw_store role
+          _mtx29.unlock
+      mut guard_toplevel = states.cached_state.get
+      pending = guard_toplevel.pending
+      had_buffer_before = pending.last_acked.is_some
+      mut guard_surface = states.cached_state.get
+      _mv35 = do
+        _ms31 = guard_surface.pending.buffer
+        mut _mf32 = false
+        mut _mres33: Option[bool] = None
+        if not _mf32
+          if _ms31.is_some
+            _vp34 = _ms31.unwrap
+            match _vp34
+              BufferAssignment.NewBuffer(_) ->
+                _mf32 = true
+                _mres33 = Some (true)
+              _ -> ()
+        if not _mf32
+          if ((_ms31.is_some) and ((_ms31.unwrap) == BufferAssignment.Removed))
+            _mf32 = true
+            _mres33 = Some (false)
+        if not _mf32
+          if (_ms31.is_none)
+            _mf32 = true
+            _mres33 = Some (had_buffer_before)
+        _mres33.unwrap
+      has_buffer = _mv35
+      got_unmapped = had_buffer_before and (not has_buffer)
+      if (has_buffer and true)
+        _mv53 = do
+          _m36 = role.last_acked
+          if _m36.is_some
+            _m36.unwrap
+          else
+            _mv52 = do
+                _m37 = role.pending_configures.first
+                match _m37
+                  Some(initial) ->
+                    _blk38 = do
+                      META: log.TraceMetadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/shell/xdg/mod.rs:1617" "smithay::wayland::shell::xdg" Level.DEBUG (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/xdg/mod.rs") (tracing_core.__macro_support.Option.Some 1617) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::xdg") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+                      tracing.callsite.DefaultCallsite.new META
+                    __CALLSITE: DefaultCallsite = _blk38
+                    mut _sc40 = ((Level.DEBUG <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.DEBUG <= tracing.level_filters.LevelFilter.current))
+                    if _sc40
+                      _blk39 = do
+                        mut interest = __CALLSITE.interest
+                        (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+                      _sc40 = _blk39
+                    mut enabled = _sc40
+                    if (enabled and true)
+                      _blk45 = do
+                        __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "buffer attached before acking the initial configure; taking it as acked"]
+                      _tmp46 = fn (value_set_in:ValueSet)
+                        mut value_set = value_set_in
+                        mut meta = __CALLSITE.metadata
+                        Event.dispatch meta value_set
+                        _mv42 = do
+                          _m41 = Level.DEBUG
+                          match _m41
+                            tracing.Level.ERROR -> tracing.log.Level.Error
+                            tracing.Level.WARN -> tracing.log.Level.Warn
+                            tracing.Level.INFO -> tracing.log.Level.Info
+                            tracing.Level.DEBUG -> tracing.log.Level.Debug
+                            _ -> tracing.log.Level.Trace
+                        if _mv42 <= tracing.log.STATIC_MAX_LEVEL
+                          if not tracing.dispatcher.has_been_set
+                            _mv44 = do
+                              _m43 = Level.DEBUG
+                              match _m43
+                                tracing.Level.ERROR -> tracing.log.Level.Error
+                                tracing.Level.WARN -> tracing.log.Level.Warn
+                                tracing.Level.INFO -> tracing.log.Level.Info
+                                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                                _ -> tracing.log.Level.Trace
+                            mut level = _mv44
+                            if level <= log.max_level
+                              mut meta = __CALLSITE.metadata
+                              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                              mut logger = log.logger
+                              if logger.enabled log_meta
+                                tracing.__macro_support.__tracing_log meta logger log_meta value_set
+                          else
+                            ()
+                        else
+                          ()
+                        ()
+                      _tmp46 _blk45
+                    else
+                      _mv48 = do
+                        _m47 = Level.DEBUG
+                        match _m47
+                          tracing.Level.ERROR -> tracing.log.Level.Error
+                          tracing.Level.WARN -> tracing.log.Level.Warn
+                          tracing.Level.INFO -> tracing.log.Level.Info
+                          tracing.Level.DEBUG -> tracing.log.Level.Debug
+                          _ -> tracing.log.Level.Trace
+                      if _mv48 <= tracing.log.STATIC_MAX_LEVEL
+                        if not tracing.dispatcher.has_been_set
+                          _mv50 = do
+                            _m49 = Level.DEBUG
+                            match _m49
+                              tracing.Level.ERROR -> tracing.log.Level.Error
+                              tracing.Level.WARN -> tracing.log.Level.Warn
+                              tracing.Level.INFO -> tracing.log.Level.Info
+                              tracing.Level.DEBUG -> tracing.log.Level.Debug
+                              _ -> tracing.log.Level.Trace
+                          mut level = _mv50
+                          if level <= log.max_level
+                            mut meta = __CALLSITE.metadata
+                            mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                            mut logger = log.logger
+                            if logger.enabled log_meta
+                              _blk51 = do
+                                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "buffer attached before acking the initial configure; taking it as acked"]
+                              tracing.__macro_support.__tracing_log meta logger log_meta _blk51
+                        else
+                          ()
+                      else
+                        ()
+                    role.last_acked = Some initial
+                    initial
+                  None ->
+                    return Some (xdg_surface.Error.UnconfiguredBuffer, "must ack the initial configure before attaching buffer")
+                    ()
+              _mv52
+        last_acked = _mv53
+        pending.last_acked = Some last_acked
+      else
+        pending.last_acked = None
+      if (got_unmapped and true)
+        _blk54 = do
+          META: log.TraceMetadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/shell/xdg/mod.rs:1639" "smithay::wayland::shell::xdg" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/xdg/mod.rs") (tracing_core.__macro_support.Option.Some 1639) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::xdg") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        __CALLSITE: DefaultCallsite = _blk54
+        mut _sc56 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+        if _sc56
+          _blk55 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          _sc56 = _blk55
+        mut enabled = _sc56
+        if (enabled and true)
+          _blk61 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "got unmapped; resetting role and cached state; have ${role.pending_configures.length} pending configures"]
+          _tmp62 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            _mv58 = do
+              _m57 = Level.TRACE
+              match _m57
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+            if _mv58 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                _mv60 = do
+                  _m59 = Level.TRACE
+                  match _m59
+                    tracing.Level.ERROR -> tracing.log.Level.Error
+                    tracing.Level.WARN -> tracing.log.Level.Warn
+                    tracing.Level.INFO -> tracing.log.Level.Info
+                    tracing.Level.DEBUG -> tracing.log.Level.Debug
+                    _ -> tracing.log.Level.Trace
+                mut level = _mv60
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          _tmp62 _blk61
+        else
+          _mv64 = do
+            _m63 = Level.TRACE
+            match _m63
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+          if _mv64 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              _mv66 = do
+                _m65 = Level.TRACE
+                match _m65
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+              mut level = _mv66
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  _blk67 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "got unmapped; resetting role and cached state; have ${role.pending_configures.length} pending configures"]
+                  tracing.__macro_support.__tracing_log meta logger log_meta _blk67
+            else
+              ()
+          else
+            ()
+        pending_configures = role.pending_configures
+        role = ()
+        role.pending_configures = pending_configures
+        guard_toplevel.pending = ()
+        default_capabilities = state.xdg_shell_state.default_capabilities
+        role.server_pending = Some ()
+        mut current_capabilities = role.server_pending.unwrap.capabilities
+        _old68 = current_capabilities
+        current_capabilities = default_capabilities.capabilities
+        _old68
+      None
+    mut error = _call69
+    _ifl70 = error
+    if (_ifl70.is_some)
+      mut error = ((_ifl70.unwrap)).0
+      mut msg = ((_ifl70.unwrap)).1
+      toplevels = state.xdg_shell_state.known_toplevels
+      if let Some(_ifb71) = toplevels.find (fn (handle) = handle.wl_surface == surface)
+        toplevel = _ifb71
+        data = toplevel.shell_surface.data.unwrap
+        data.xdg_surface.post_error error msg
+      else
+        _blk72 = do
+          META: log.TraceMetadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/shell/xdg/mod.rs:1675" "smithay::wayland::shell::xdg" Level.ERROR (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/xdg/mod.rs") (tracing_core.__macro_support.Option.Some 1675) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::xdg") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        __CALLSITE: DefaultCallsite = _blk72
+        mut _sc74 = ((Level.ERROR <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.ERROR <= tracing.level_filters.LevelFilter.current))
+        if _sc74
+          _blk73 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          _sc74 = _blk73
+        mut enabled = _sc74
+        if (enabled and true)
+          _blk79 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "surface missing from known toplevels"]
+          _tmp80 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            _mv76 = do
+              _m75 = Level.ERROR
+              match _m75
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+            if _mv76 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                _mv78 = do
+                  _m77 = Level.ERROR
+                  match _m77
+                    tracing.Level.ERROR -> tracing.log.Level.Error
+                    tracing.Level.WARN -> tracing.log.Level.Warn
+                    tracing.Level.INFO -> tracing.log.Level.Info
+                    tracing.Level.DEBUG -> tracing.log.Level.Debug
+                    _ -> tracing.log.Level.Trace
+                mut level = _mv78
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          _tmp80 _blk79
+        else
+          _mv82 = do
+            _m81 = Level.ERROR
+            match _m81
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+          if _mv82 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              _mv84 = do
+                _m83 = Level.ERROR
+                match _m83
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+              mut level = _mv84
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  _blk85 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "surface missing from known toplevels"]
+                  tracing.__macro_support.__tracing_log meta logger log_meta _blk85
+            else
+              ()
+          else
+            ()
+
+  ## Send a "close" event to the client
+  pub def send_close self -> ()
+    self.shell_surface.close
+
+  ## Access the underlying `wl_surface` of this toplevel surface
+  pub def wl_surface self -> wl_surface.WlSurface
+    self.wl_surface
+
+  ## Access the underlying `xdg_toplevel` of this toplevel surface
+  pub def xdg_toplevel self -> xdg_toplevel.XdgToplevel
+    self.shell_surface
+
+  ## Allows the pending state of this toplevel to
+  ## be manipulated.
+  ##
+  ## This should be used to inform the client about size and state changes,
+  ## for example after a resize request from the client.
+  ##
+  ## The state will be sent to the client when calling [`send_configure`](#method.send_configure).
+  pub def with_pending_state[F, T] self f:F -> T
+    compositor.with_states self.wl_surface fn (states)
+      _mtx86 = states.data_map.get.unwrap
+      mut attributes = _mtx86.raw_lock
+      mut _held87 = true
+      defer
+        if _held87
+          _mtx86.raw_store attributes
+          _mtx86.unlock
+      if attributes.server_pending.is_none
+        attributes.server_pending = Some attributes.current_server_state
+      server_pending = attributes.server_pending.unwrap
+      f server_pending
+
+  ## Tests this [`ToplevelSurface`] for pending changes
+  ##
+  ## Returns `true` if [`with_pending_state`](ToplevelSurface::with_pending_state) was used to manipulate the state
+  ## and resulted in a different state or if the initial configure is still pending.
+  pub def has_pending_changes self -> bool
+    compositor.with_states self.wl_surface fn (states)
+      _mtx88 = states.data_map.get.unwrap
+      mut attributes = _mtx88.raw_lock
+      mut _held89 = true
+      defer
+        if _held89
+          _mtx88.raw_store attributes
+          _mtx88.unlock
+      (not attributes.initial_configure_sent) or attributes.has_pending_changes
+
+  ## Provides access to the current committed cached state.
+  pub def with_cached_state[F, T] self f:F -> T
+    compositor.with_states self.wl_surface fn (states)
+      mut guard = states.cached_state.get
+      f guard.current
+
+  ## Provides access to the current committed state.
+  ##
+  ## This is the state that the client last acked before making the current commit.
+  pub def with_committed_state[F, T] self f:F -> T
+    _tmp90 = fn (state)
+      f (state.last_acked.map (fn (c) = c.state))
+    self.with_cached_state fn (state)
+      f (state.last_acked.map (fn (c) = c.state))
+
+  ## Returns the parent of this toplevel surface.
+  pub def parent self -> Option[wl_surface.WlSurface]
+    handlers.get_parent self.shell_surface
+
+
+## Represents the possible errors that
+## can be returned from [`PopupSurface::send_configure`]
+pub enum PopupConfigureError
+  ## The popup has already been configured and the
+  ## protocol version forbids the popup to
+  ## be re-configured
+  AlreadyConfigured
+  ## The popup is not allowed to be re-configured,
+  ## the positioner is not reactive
+  NotReactive
+
+impl Debug for PopupConfigureError
+  def fmt self inout f:Formatter -> Result
+    _mv91 = do
+      match self
+        PopupConfigureError.AlreadyConfigured -> "AlreadyConfigured"
+        PopupConfigureError.NotReactive -> "NotReactive"
+    Formatter.write_str f _mv91
+
+impl Error for PopupConfigureError
+
+impl Display for PopupConfigureError
+  def fmt self inout __formatter:Formatter -> Result
+    match self
+      PopupConfigureError.AlreadyConfigured ->
+        __formatter.write_str "The popup has already been configured"
+      PopupConfigureError.NotReactive ->
+        __formatter.write_str "The popup positioner is not reactive"
+
+## A handle to a popup surface
+##
+## This is an unified abstraction over the popup surfaces
+## of both `wl_shell` and `xdg_shell`.
+pub struct PopupSurface
+  wl_surface: wl_surface.WlSurface
+  shell_surface: xdg_popup.XdgPopup
+
+impl Debug for PopupSurface
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "PopupSurface" "wl_surface" self.wl_surface "shell_surface" self.shell_surface
+
+impl PopupSurface
+  def clone self -> PopupSurface
+    PopupSurface { wl_surface: Clone.clone self.wl_surface, shell_surface: Clone.clone self.shell_surface }
+
+impl PartialEq for PopupSurface
+  def eq self other:PopupSurface -> bool
+    self.wl_surface == other.wl_surface
+
+impl PopupSurface
+  ## Is the toplevel surface referred by this handle still alive?
+  pub def alive self -> bool
+    self.wl_surface.alive and self.shell_surface.alive
+
+  ## Gets a reference of the parent WlSurface of
+  ## this popup.
+  pub def get_parent_surface self -> Option[wl_surface.WlSurface]
+    compositor.with_states self.wl_surface fn (states)
+      states.data_map.get.unwrap.get.parent
+
+  ## Retrieve the shell client owning this popup surface
+  pub def client self -> ShellClient
+    _blk92 = do
+      data = self.shell_surface.data.unwrap
+      data.wm_base
+    shell = _blk92
+    ShellClient { kind: shell }
+
+  ## Get the version of the popup resource
+  def version self -> u32
+    self.shell_surface.version
+
+  ## Internal configure function to re-use the configure
+  ## logic for both [`XdgRequest::send_configure`] and [`XdgRequest::send_repositioned`]
+  def send_configure_internal self reposition_token:Option[u32] -> Serial
+    _call96 = compositor.with_states self.wl_surface fn (states)
+      _mtx93 = states.data_map.get.unwrap
+      mut attributes = _mtx93.raw_lock
+      mut _held94 = true
+      defer
+        if _held94
+          _mtx93.raw_store attributes
+          _mtx93.unlock
+      _opt95 = attributes.server_pending.take
+      pending = _opt95 ?? attributes.current_server_state
+      mut configure = PopupConfigure { state: pending, serial: SERIAL_COUNTER.next_serial, reposition_token: reposition_token }
+      attributes.pending_configures.push configure
+      attributes.initial_configure_sent = true
+      configure
+    mut configure = _call96
+    serial = configure.serial
+    app_wayland.shell.xdg.handlers.send_popup_configure self.shell_surface configure
+    serial
+
+  ## Send a pending configure event to this popup surface to suggest it a new configuration
+  ##
+  ## If changes have occurred a configure event will be send to the clients and the serial will be returned
+  ## (for tracking the configure in [`XdgShellHandler::ack_configure`] if desired).
+  ## If no changes occurred no event will be send and `Ok(None)` will be returned.
+  ##
+  ## See [`send_configure`](PopupSurface::send_configure) and [`has_pending_changes`](PopupSurface::has_pending_changes)
+  ## for more information.
+  pub def send_pending_configure self -> Result[Option[Serial], PopupConfigureError]
+    if self.has_pending_changes
+      self.send_configure.map Some
+    else
+      Ok None
+
+  ## Send a configure event to this popup surface to suggest it a new configuration
+  ##
+  ## The serial of this configure will be tracked waiting for the client to ACK it.
+  ##
+  ## You can manipulate the state that will be sent to the client with the [`with_pending_state`](#method.with_pending_state)
+  ## method.
+  ##
+  ## Returns `Err(`[`PopupConfigureError`]`)` if the initial configure has already been sent and
+  ## the client protocol version disallows a re-configure or the current [`PositionerState`]
+  ## is not reactive.
+  ##
+  ## Note: This will always send a configure event, if you intend to only send a configure event on changes take a look at
+  ## [`send_pending_configure`](PopupSurface::send_pending_configure)
+  pub def send_configure self -> Result[Serial, PopupConfigureError]
+    _call99 = compositor.with_states self.wl_surface fn (states)
+      _mtx97 = states.data_map.get.unwrap
+      mut attributes = _mtx97.raw_lock
+      mut _held98 = true
+      defer
+        if _held98
+          _mtx97.raw_store attributes
+          _mtx97.unlock
+      if attributes.initial_configure_sent and (self.version < xdg_popup.EVT_REPOSITIONED_SINCE)
+        return Err PopupConfigureError.AlreadyConfigured
+      mut cached = states.cached_state.get
+      is_reactive = cached.current.last_acked.is_some_and (fn (c) = c.state.positioner.reactive)
+      if attributes.initial_configure_sent and (not is_reactive)
+        return Err PopupConfigureError.NotReactive
+      Ok ()
+    _call99?
+    mut serial = self.send_configure_internal None
+    Ok serial
+
+  ## Did the surface sent the initial
+  ## configure event to the client.
+  ##
+  ## Calls [`compositor::with_states`] internally.
+  pub def is_initial_configure_sent self -> bool
+    compositor.with_states self.wl_surface fn (states)
+      states.data_map.get.unwrap.get.initial_configure_sent
+
+  ## Send a configure event, including the `repositioned` event to the client
+  ## in response to a `reposition` request.
+  ##
+  ## For further information see [`send_configure`](#method.send_configure)
+  pub def send_repositioned self token:u32 -> Serial
+    self.send_configure_internal (Some token)
+
+  ## Handles the role specific commit error checking
+  ##
+  ## This should be called when the underlying WlSurface
+  ## handles a wl_surface.commit request.
+  pub def pre_commit_hook[D: XdgShellHandler] inout state:D _dh:DisplayHandle surface:wl_surface.WlSurface -> ()
+    _blk108 = do
+      _blk101 = do
+        _blk100 = do
+          NAME: FieldName[__cg920578730_403] = tracing.__macro_support.FieldName.new "surface"
+          NAME
+        META: log.TraceMetadata = tracing_core.metadata.Metadata.new "xdg-popup pre-commit" "smithay::wayland::shell::xdg" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/xdg/mod.rs") (tracing_core.__macro_support.Option.Some 1970) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::xdg") (tracing_core.field.FieldSet.new [_blk100] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+        tracing.callsite.DefaultCallsite.new META
+      __CALLSITE: DefaultCallsite = _blk101
+      mut interest = tracing.subscriber.Interest.never
+      mut _sc103 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+      if _sc103
+        _blk102 = do
+          interest = __CALLSITE.interest
+          not interest.is_never
+        _sc103 = _blk102
+      if _sc103 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut meta = __CALLSITE.metadata
+        _blk104 = do
+          meta.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.display surface.id)]
+        Span.new meta _blk104
+      else
+        span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+        _mv106 = do
+          _m105 = Level.TRACE
+          match _m105
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+        if _mv106 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            _blk107 = do
+              __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.display surface.id)]
+            span.record_all _blk107
+          else
+            ()
+        else
+          ()
+        span
+    _span = _blk108.entered
+    _call146 = compositor.with_states surface fn (states)
+      _mtx109 = states.data_map.get.unwrap
+      mut role = _mtx109.raw_lock
+      mut _held110 = true
+      defer
+        if _held110
+          _mtx109.raw_store role
+          _mtx109.unlock
+      if role.parent.is_none
+        return Err (xdg_surface.Error.NotConstructed, "xdg_popup must have parent before mapping")
+      mut guard_popup = states.cached_state.get
+      pending = guard_popup.pending
+      had_buffer_before = pending.last_acked.is_some
+      grab = role.requested_grab.take
+      if grab.is_some and had_buffer_before
+        popups = state.xdg_shell_state.known_popups
+        if let Some(_ifb111) = popups.find (fn (handle) = handle.wl_surface == surface)
+          popup = _ifb111
+          popup.shell_surface.post_error xdg_popup.Error.InvalidGrab "tried to grab after being mapped"
+        else
+          _blk112 = do
+            META: log.TraceMetadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/shell/xdg/mod.rs:2001" "smithay::wayland::shell::xdg" Level.ERROR (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/xdg/mod.rs") (tracing_core.__macro_support.Option.Some 2001) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::xdg") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+            tracing.callsite.DefaultCallsite.new META
+          __CALLSITE: DefaultCallsite = _blk112
+          mut _sc114 = ((Level.ERROR <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.ERROR <= tracing.level_filters.LevelFilter.current))
+          if _sc114
+            _blk113 = do
+              mut interest = __CALLSITE.interest
+              (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+            _sc114 = _blk113
+          mut enabled = _sc114
+          if (enabled and true)
+            _blk119 = do
+              __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "surface missing from known popups"]
+            _tmp120 = fn (value_set_in:ValueSet)
+              mut value_set = value_set_in
+              mut meta = __CALLSITE.metadata
+              Event.dispatch meta value_set
+              _mv116 = do
+                _m115 = Level.ERROR
+                match _m115
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+              if _mv116 <= tracing.log.STATIC_MAX_LEVEL
+                if not tracing.dispatcher.has_been_set
+                  _mv118 = do
+                    _m117 = Level.ERROR
+                    match _m117
+                      tracing.Level.ERROR -> tracing.log.Level.Error
+                      tracing.Level.WARN -> tracing.log.Level.Warn
+                      tracing.Level.INFO -> tracing.log.Level.Info
+                      tracing.Level.DEBUG -> tracing.log.Level.Debug
+                      _ -> tracing.log.Level.Trace
+                  mut level = _mv118
+                  if level <= log.max_level
+                    mut meta = __CALLSITE.metadata
+                    mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                    mut logger = log.logger
+                    if logger.enabled log_meta
+                      tracing.__macro_support.__tracing_log meta logger log_meta value_set
+                else
+                  ()
+              else
+                ()
+              ()
+            _tmp120 _blk119
+          else
+            _mv122 = do
+              _m121 = Level.ERROR
+              match _m121
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+            if _mv122 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                _mv124 = do
+                  _m123 = Level.ERROR
+                  match _m123
+                    tracing.Level.ERROR -> tracing.log.Level.Error
+                    tracing.Level.WARN -> tracing.log.Level.Warn
+                    tracing.Level.INFO -> tracing.log.Level.Info
+                    tracing.Level.DEBUG -> tracing.log.Level.Debug
+                    _ -> tracing.log.Level.Trace
+                mut level = _mv124
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    _blk125 = do
+                      __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "surface missing from known popups"]
+                    tracing.__macro_support.__tracing_log meta logger log_meta _blk125
+              else
+                ()
+            else
+              ()
+        return Ok None
+      mut guard_surface = states.cached_state.get
+      _mv130 = do
+        _ms126 = guard_surface.pending.buffer
+        mut _mf127 = false
+        mut _mres128: Option[bool] = None
+        if not _mf127
+          if _ms126.is_some
+            _vp129 = _ms126.unwrap
+            match _vp129
+              BufferAssignment.NewBuffer(_) ->
+                _mf127 = true
+                _mres128 = Some (true)
+              _ -> ()
+        if not _mf127
+          if ((_ms126.is_some) and ((_ms126.unwrap) == BufferAssignment.Removed))
+            _mf127 = true
+            _mres128 = Some (false)
+        if not _mf127
+          if (_ms126.is_none)
+            _mf127 = true
+            _mres128 = Some (had_buffer_before)
+        _mres128.unwrap
+      has_buffer = _mv130
+      got_unmapped = had_buffer_before and (not has_buffer)
+      if (has_buffer and true)
+        _le131 = role.last_acked
+        if _le131.is_none
+          return Err (xdg_surface.Error.UnconfiguredBuffer, "must ack the initial configure before attaching buffer")
+        mut last_acked = (_le131.unwrap)
+        pending.last_acked = Some last_acked
+      else
+        pending.last_acked = None
+      if (got_unmapped and true)
+        _blk132 = do
+          META: log.TraceMetadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/shell/xdg/mod.rs:2033" "smithay::wayland::shell::xdg" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/xdg/mod.rs") (tracing_core.__macro_support.Option.Some 2033) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::xdg") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        __CALLSITE: DefaultCallsite = _blk132
+        mut _sc134 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+        if _sc134
+          _blk133 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          _sc134 = _blk133
+        mut enabled = _sc134
+        if (enabled and true)
+          _blk139 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "got unmapped; resetting role and cached state; have ${role.pending_configures.length} pending configures"]
+          _tmp140 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            _mv136 = do
+              _m135 = Level.TRACE
+              match _m135
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+            if _mv136 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                _mv138 = do
+                  _m137 = Level.TRACE
+                  match _m137
+                    tracing.Level.ERROR -> tracing.log.Level.Error
+                    tracing.Level.WARN -> tracing.log.Level.Warn
+                    tracing.Level.INFO -> tracing.log.Level.Info
+                    tracing.Level.DEBUG -> tracing.log.Level.Debug
+                    _ -> tracing.log.Level.Trace
+                mut level = _mv138
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          _tmp140 _blk139
+        else
+          _mv142 = do
+            _m141 = Level.TRACE
+            match _m141
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+          if _mv142 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              _mv144 = do
+                _m143 = Level.TRACE
+                match _m143
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+              mut level = _mv144
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  _blk145 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "got unmapped; resetting role and cached state; have ${role.pending_configures.length} pending configures"]
+                  tracing.__macro_support.__tracing_log meta logger log_meta _blk145
+            else
+              ()
+          else
+            ()
+        pending_configures = role.pending_configures
+        role = ()
+        role.pending_configures = pending_configures
+        guard_popup.pending = ()
+      Ok grab
+    res = _call146
+    mut _mf147 = false
+    if not _mf147
+      if ((res.is_ok) and ((res.unwrap).is_some))
+        mut seat = (((res.unwrap).unwrap)).0
+        mut serial = (((res.unwrap).unwrap)).1
+        _mf147 = true
+        popups = state.xdg_shell_state.known_popups
+        if let Some(_ifb148) = popups.find (fn (handle) = handle.wl_surface == surface)
+          mut popup = _ifb148
+          XdgShellHandler.grab state popup seat serial
+        else
+          _blk149 = do
+            META: log.TraceMetadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/shell/xdg/mod.rs:2057" "smithay::wayland::shell::xdg" Level.ERROR (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/xdg/mod.rs") (tracing_core.__macro_support.Option.Some 2057) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::xdg") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+            tracing.callsite.DefaultCallsite.new META
+          __CALLSITE: DefaultCallsite = _blk149
+          mut _sc151 = ((Level.ERROR <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.ERROR <= tracing.level_filters.LevelFilter.current))
+          if _sc151
+            _blk150 = do
+              mut interest = __CALLSITE.interest
+              (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+            _sc151 = _blk150
+          mut enabled = _sc151
+          if (enabled and true)
+            _blk156 = do
+              __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "surface missing from known popups"]
+            _tmp157 = fn (value_set_in:ValueSet)
+              mut value_set = value_set_in
+              mut meta = __CALLSITE.metadata
+              Event.dispatch meta value_set
+              _mv153 = do
+                _m152 = Level.ERROR
+                match _m152
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+              if _mv153 <= tracing.log.STATIC_MAX_LEVEL
+                if not tracing.dispatcher.has_been_set
+                  _mv155 = do
+                    _m154 = Level.ERROR
+                    match _m154
+                      tracing.Level.ERROR -> tracing.log.Level.Error
+                      tracing.Level.WARN -> tracing.log.Level.Warn
+                      tracing.Level.INFO -> tracing.log.Level.Info
+                      tracing.Level.DEBUG -> tracing.log.Level.Debug
+                      _ -> tracing.log.Level.Trace
+                  mut level = _mv155
+                  if level <= log.max_level
+                    mut meta = __CALLSITE.metadata
+                    mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                    mut logger = log.logger
+                    if logger.enabled log_meta
+                      tracing.__macro_support.__tracing_log meta logger log_meta value_set
+                else
+                  ()
+              else
+                ()
+              ()
+            _tmp157 _blk156
+          else
+            _mv159 = do
+              _m158 = Level.ERROR
+              match _m158
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+            if _mv159 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                _mv161 = do
+                  _m160 = Level.ERROR
+                  match _m160
+                    tracing.Level.ERROR -> tracing.log.Level.Error
+                    tracing.Level.WARN -> tracing.log.Level.Warn
+                    tracing.Level.INFO -> tracing.log.Level.Info
+                    tracing.Level.DEBUG -> tracing.log.Level.Debug
+                    _ -> tracing.log.Level.Trace
+                mut level = _mv161
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    _blk162 = do
+                      __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "surface missing from known popups"]
+                    tracing.__macro_support.__tracing_log meta logger log_meta _blk162
+              else
+                ()
+            else
+              ()
+    if not _mf147
+      if ((res.is_ok) and ((res.unwrap).is_none))
+        _mf147 = true
+    if not _mf147
+      match res
+        Err(_vp163) ->
+          mut error = _vp163.0
+          mut msg = _vp163.1
+          _mf147 = true
+          popups = state.xdg_shell_state.known_popups
+          if let Some(_ifb164) = popups.find (fn (handle) = handle.wl_surface == surface)
+            popup = _ifb164
+            data = popup.shell_surface.data.unwrap
+            data.xdg_surface.post_error error msg
+          else
+            _blk165 = do
+              META: log.TraceMetadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/shell/xdg/mod.rs:2070" "smithay::wayland::shell::xdg" Level.ERROR (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/shell/xdg/mod.rs") (tracing_core.__macro_support.Option.Some 2070) (tracing_core.__macro_support.Option.Some "smithay::wayland::shell::xdg") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+              tracing.callsite.DefaultCallsite.new META
+            __CALLSITE: DefaultCallsite = _blk165
+            mut _sc167 = ((Level.ERROR <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.ERROR <= tracing.level_filters.LevelFilter.current))
+            if _sc167
+              _blk166 = do
+                mut interest = __CALLSITE.interest
+                (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+              _sc167 = _blk166
+            mut enabled = _sc167
+            if (enabled and true)
+              _blk172 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "surface missing from known popups"]
+              _tmp173 = fn (value_set_in:ValueSet)
+                mut value_set = value_set_in
+                mut meta = __CALLSITE.metadata
+                Event.dispatch meta value_set
+                _mv169 = do
+                  _m168 = Level.ERROR
+                  match _m168
+                    tracing.Level.ERROR -> tracing.log.Level.Error
+                    tracing.Level.WARN -> tracing.log.Level.Warn
+                    tracing.Level.INFO -> tracing.log.Level.Info
+                    tracing.Level.DEBUG -> tracing.log.Level.Debug
+                    _ -> tracing.log.Level.Trace
+                if _mv169 <= tracing.log.STATIC_MAX_LEVEL
+                  if not tracing.dispatcher.has_been_set
+                    _mv171 = do
+                      _m170 = Level.ERROR
+                      match _m170
+                        tracing.Level.ERROR -> tracing.log.Level.Error
+                        tracing.Level.WARN -> tracing.log.Level.Warn
+                        tracing.Level.INFO -> tracing.log.Level.Info
+                        tracing.Level.DEBUG -> tracing.log.Level.Debug
+                        _ -> tracing.log.Level.Trace
+                    mut level = _mv171
+                    if level <= log.max_level
+                      mut meta = __CALLSITE.metadata
+                      mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                      mut logger = log.logger
+                      if logger.enabled log_meta
+                        tracing.__macro_support.__tracing_log meta logger log_meta value_set
+                  else
+                    ()
+                else
+                  ()
+                ()
+              _tmp173 _blk172
+            else
+              _mv175 = do
+                _m174 = Level.ERROR
+                match _m174
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+              if _mv175 <= tracing.log.STATIC_MAX_LEVEL
+                if not tracing.dispatcher.has_been_set
+                  _mv177 = do
+                    _m176 = Level.ERROR
+                    match _m176
+                      tracing.Level.ERROR -> tracing.log.Level.Error
+                      tracing.Level.WARN -> tracing.log.Level.Warn
+                      tracing.Level.INFO -> tracing.log.Level.Info
+                      tracing.Level.DEBUG -> tracing.log.Level.Debug
+                      _ -> tracing.log.Level.Trace
+                  mut level = _mv177
+                  if level <= log.max_level
+                    mut meta = __CALLSITE.metadata
+                    mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                    mut logger = log.logger
+                    if logger.enabled log_meta
+                      _blk178 = do
+                        __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "surface missing from known popups"]
+                      tracing.__macro_support.__tracing_log meta logger log_meta _blk178
+                else
+                  ()
+              else
+                ()
+        _ -> ()
+
+  ## Send a `popup_done` event to the popup surface
+  ##
+  ## It means that the use has dismissed the popup surface, or that
+  ## the pointer has left the area of popup grab if there was a grab.
+  pub def send_popup_done self -> ()
+    self.shell_surface.popup_done
+
+  ## Access the underlying `wl_surface` of this popup surface
+  pub def wl_surface self -> wl_surface.WlSurface
+    self.wl_surface
+
+  ## Access the underlying `xdg_popup` of this popup surface
+  pub def xdg_popup self -> xdg_popup.XdgPopup
+    self.shell_surface
+
+  ## Allows the pending state of this popup to
+  ## be manipulated.
+  ##
+  ## This should be used to inform the client about size and position changes,
+  ## for example after a move of the parent toplevel.
+  ##
+  ## The state will be sent to the client when calling [`send_configure`](#method.send_configure).
+  pub def with_pending_state[F, T] self f:F -> T
+    compositor.with_states self.wl_surface fn (states)
+      _mtx179 = states.data_map.get.unwrap
+      mut attributes = _mtx179.raw_lock
+      mut _held180 = true
+      defer
+        if _held180
+          _mtx179.raw_store attributes
+          _mtx179.unlock
+      if attributes.server_pending.is_none
+        attributes.server_pending = Some attributes.current_server_state
+      server_pending = attributes.server_pending.unwrap
+      f server_pending
+
+  ## Tests this [`PopupSurface`] for pending changes
+  ##
+  ## Returns `true` if [`with_pending_state`](PopupSurface::with_pending_state) was used to manipulate the state
+  ## and resulted in a different state or if the initial configure is still pending.
+  pub def has_pending_changes self -> bool
+    compositor.with_states self.wl_surface fn (states)
+      _mtx181 = states.data_map.get.unwrap
+      mut attributes = _mtx181.raw_lock
+      mut _held182 = true
+      defer
+        if _held182
+          _mtx181.raw_store attributes
+          _mtx181.unlock
+      (not attributes.initial_configure_sent) or attributes.has_pending_changes
+
+  ## Provides access to the current committed cached state.
+  pub def with_cached_state[F, T] self f:F -> T
+    compositor.with_states self.wl_surface fn (states)
+      mut guard = states.cached_state.get
+      f guard.current
+
+  ## Provides access to the current committed state.
+  ##
+  ## This is the state that the client last acked before making the current commit.
+  pub def with_committed_state[F, T] self f:F -> T
+    _tmp183 = fn (state)
+      f (state.last_acked.map (fn (c) = c.state))
+    self.with_cached_state fn (state)
+      f (state.last_acked.map (fn (c) = c.state))
+
+
+## Defines the possible configure variants
+## for a XdgSurface that will be issued in
+## the user_impl for notifying about a ack_configure
+pub enum Configure
+  ## A xdg_surface with a role of xdg_toplevel
+  ## has processed an ack_configure request
+  Toplevel(ToplevelConfigure)
+  ## A xdg_surface with a role of xdg_popup
+  ## has processed an ack_configure request
+  Popup(PopupConfigure)
+
+impl Debug for Configure
+  def fmt self inout f:Formatter -> Result
+    match self
+      Configure.Toplevel(__self_0) ->
+        mut __self_0 = __self_0
+        Formatter.debug_tuple_field1_finish f "Toplevel" __self_0
+      Configure.Popup(__self_0) ->
+        mut __self_0 = __self_0
+        Formatter.debug_tuple_field1_finish f "Popup" __self_0
+
+impl From[ToplevelConfigure] for Configure
+  def r_from configure:ToplevelConfigure -> Configure
+    Configure.Toplevel configure
+
+impl From[PopupConfigure] for Configure
+  def r_from configure:PopupConfigure -> Configure
+    Configure.Popup configure
+
+const __cg920578730_402 = tracing.__macro_support.FieldName.len "surface"
+const __cg920578730_403 = tracing.__macro_support.FieldName.len "surface"

@@ -1,0 +1,366 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import datetime
+from fs import SeekFrom
+from rustix.fs import Mode
+from rustix.fs import memfd_create
+from rustix.fs import MemfdFlags
+from rustix.io import Errno
+from rustix import shm
+from wayland_client.backend import InvalidId
+from wayland_client.backend import ObjectData
+from wayland_client.backend import WeakBackend
+from wayland_client.r_protocol.wl_buffer import WlBuffer
+import wayland_client.r_protocol.wl_shm as wl_shm
+from wayland_client.r_protocol.wl_shm import Format
+from wayland_client.r_protocol.wl_shm import WlShm
+import wayland_client.r_protocol.wl_shm_pool as wl_shm_pool
+from wayland_client.r_protocol.wl_shm_pool import WlShmPool
+from wayland_client import Connection
+from wayland_client import Proxy
+from wayland_client import WEnum
+import xcursor.parser as xparser
+from xcursor import CursorTheme as XCursorTheme
+from xcursor.parser import Image as XCursorImage
+
+## Represents a cursor theme loaded from the system.
+@derive(Debug)
+pub struct CursorTheme
+  name: String
+  cursors: Array[Cursor]
+  size: u32
+  pool: WlShmPool
+  pool_size: i32
+  file: File
+  backend: WeakBackend
+  fallback: Option[FallBack]
+
+type FallBackInner = fn (String, u32) -> Option[Array[u8]]
+struct FallBack
+  _0: FallBackInner
+
+def FallBack _0:FallBackInner -> FallBack
+  FallBack { _0 }
+
+impl FallBack
+  def new[F] fallback:F -> FallBack
+    FallBack fallback
+
+
+impl Debug for FallBack
+  def fmt self inout f:Formatter -> Result
+    f.write_str "fallback function"
+
+impl CursorTheme
+  ## Load a cursor theme from system defaults.
+  ##
+  ## Same as calling the following:
+  ## ```
+  ## # use wayland_cursor::CursorTheme;
+  ## # use wayland_client::{Connection, backend::InvalidId, protocol::wl_shm};
+  ## # fn example(conn: &Connection, shm: wl_shm::WlShm, size: u32) -> Result<CursorTheme, InvalidId> {
+  ## CursorTheme::load_or(conn, shm, "default", size)
+  ## # }
+  ## ```
+  pub def load conn:Connection shm:WlShm size:u32 -> Result[CursorTheme, InvalidId]
+    CursorTheme.load_or conn shm "default" size
+
+  ## Load a cursor theme, using `name` as fallback.
+  ##
+  ## The theme name and cursor size are read from the `XCURSOR_THEME` and
+  ## `XCURSOR_SIZE` environment variables, respectively, or from the provided variables
+  ## if those are invalid.
+  pub def load_or conn:Connection shm:WlShm name:String size_in:u32 -> Result[CursorTheme, InvalidId]
+    mut size = size_in
+    mut name_string = name
+    mut name = (env.var "XCURSOR_THEME") ?? name_string
+    if let Ok(_ifb0) = env.var "XCURSOR_SIZE"
+      var = _ifb0
+      _prs1 = var.parse[i64]
+      _ifl2 = if (_prs1.is_some) == true then Ok (_prs1.unwrap) else Err "parse error"
+      if (_ifl2.is_ok)
+        mut int = (_ifl2.unwrap)
+        size = int
+    CursorTheme.load_from_name conn shm name size
+
+  ## Create a new cursor theme, ignoring the system defaults.
+  pub def load_from_name conn:Connection shm:WlShm name:String size:u32 -> Result[CursorTheme, InvalidId]
+    INITIAL_POOL_SIZE: i32 = trunc_i32 ((16 * 16) * 4)
+    mut mem_fd = create_shm_fd.expect "Shm fd allocation failed"
+    mut file = fs.File.r_from mem_fd
+    (file.set_len (trunc_u64 INITIAL_POOL_SIZE)).expect "Failed to set buffer length"
+    (file.write_all [0; trunc_i64 INITIAL_POOL_SIZE]).expect "Write to shm fd failed"
+    file.flush.expect "Flush on shm fd failed"
+    mut pool_id = (conn.send_request shm (wl_shm.Request.CreatePool { fd: file.as_fd, size: INITIAL_POOL_SIZE }) (Some IgnoreObjectData))?
+    pool = (WlShmPool.from_id conn pool_id)?
+    Ok (CursorTheme { name: name, file: file, size: size, pool: pool, pool_size: INITIAL_POOL_SIZE, cursors: [], backend: conn.backend.downgrade, fallback: None })
+
+  ## Retrieve a cursor from the theme.
+  ##
+  ## This method returns [`None`] if this cursor is not provided either by the theme, or by one of its parents.
+  ##
+  ## If a [fallback is set], it will use the data returned by the fallback.
+  ##
+  ## [fallback is set]: Self::set_fallback()
+  pub def get_cursor inout self name:String -> Option[Cursor]
+    _m3 = self.cursors.position (fn (cursor) = cursor.name == name)
+    match _m3
+      Some(i) ->
+        Some self.cursors[i]
+      None ->
+        _mv5 = do
+          _m4 = self.load_cursor name self.size
+          match _m4
+            None ->
+              fallback = self.fallback?
+              mut data = (fallback._0 name self.size)?
+              mut images = (xparser.parse_xcursor data)?
+              mut conn = Connection.from_backend (self.backend.upgrade?)
+              fs.Cursor.new conn name self images self.size
+            Some(cursor) -> cursor
+        mut cursor = _mv5
+        self.cursors.push cursor
+        self.cursors.last
+
+  ## Set a fallback to load the cursor data, in case the system theme is missing a cursor that you need.
+  ##
+  ## Your fallback will be invoked with the name and size of the requested cursor and should return a byte
+  ## array with the contents of an `xcursor` file, or [`None`] if you don't provide a fallback for this cursor.
+  ##
+  ## For example, this defines a generic fallback cursor image and uses it for all missing cursors:
+  ## ```ignore
+  ## use wayland_cursor::CursorTheme;
+  ## use wayland_client::{Connection, backend::InvalidId, protocol::wl_shm};
+  ## fn example(conn: &Connection, shm: wl_shm::WlShm, size: u32) -> Result<CursorTheme, InvalidId> {
+  ## let mut theme = CursorTheme::load_or(conn, shm, "default", size)?;
+  ## theme.set_fallback(|name, size| {
+  ## include_bytes!("./icons/default")
+  ## });
+  ## Ok(theme)
+  ## }
+  ## ```
+  pub def set_fallback[F] inout self fallback:F -> ()
+    self.fallback = Some (FallBack.new fallback)
+
+  ## This function loads a cursor, parses it and pushes the images onto the shm pool.
+  ##
+  ## Keep in mind that if the cursor is already loaded, the function will make a duplicate.
+  def load_cursor inout self name:String size:u32 -> Option[Cursor]
+    mut conn = Connection.from_backend (self.backend.upgrade?)
+    mut icon_path = ((XCursorTheme.load self.name).load_icon name)?
+    mut icon_file = (fs.File.open icon_path).ok?
+    mut buf = []
+    _blk6 = do
+      (icon_file.read_to_end buf).ok?
+      (xparser.parse_xcursor buf)?
+    mut images = _blk6
+    Some (fs.Cursor.new conn name self images size)
+
+  ## Grow the wl_shm_pool this theme is stored on.
+  ##
+  ## This method does nothing if the provided size is smaller or equal to the pool's current size.
+  def grow inout self size:i32 -> ()
+    if size > self.pool_size
+      (self.file.set_len (trunc_u64 size)).expect "Failed to set new buffer length"
+      self.pool.resize size
+      self.pool_size = size
+
+
+## A cursor from a theme. Can contain several images if animated.
+@derive(Debug)
+pub struct Cursor
+  name: String
+  images: Array[CursorImageBuffer]
+  total_duration: u32
+
+impl Cursor
+  ## Construct a new Cursor.
+  ##
+  ## Each of the provided images will be written into `theme`.
+  ## This will also grow `theme.pool` if necessary.
+  def new conn:Connection name:String inout theme:CursorTheme images:Array[XCursorImage] size:u32 -> Cursor
+    mut total_duration = 0
+    _call7 = (Cursor.nearest_images size images).map fn (image_in)
+      mut image = image_in
+      buffer = CursorImageBuffer.new conn theme image
+      total_duration += buffer.delay
+      buffer
+    mut images: Array[CursorImageBuffer] = _call7
+    Cursor { total_duration: total_duration, name: name, images: images }
+
+  def nearest_images size:u32 images:Array[XCursorImage] -> Iterator
+    _tmp9 = fn (image)
+      _abs8 = (trunc_i32 size) - (trunc_i32 image.size)
+      if (_abs8 < 0) == true then -_abs8 else _abs8
+    _call10 = images.min_by_key fn (image)
+      _abs8 = (trunc_i32 size) - (trunc_i32 image.size)
+      if (_abs8 < 0) == true then -_abs8 else _abs8
+    nearest_image = _call10.unwrap
+    images.filter fn (image:XCursorImage)
+      (image.width == nearest_image.width) and (image.height == nearest_image.height)
+
+  ## Given a time, calculate which frame to show, and how much time remains until the next frame.
+  ##
+  ## Time will wrap, so if for instance the cursor has an animation lasting 100ms,
+  ## then calling this function with 5ms and 105ms as input gives the same output.
+  pub def frame_and_duration self millis_in:u32 -> FrameAndDuration
+    mut millis = millis_in
+    millis = (millis % self.total_duration)
+    mut res = 0
+    for _for11 in self.images.enumerate
+      mut i = _for11.0
+      mut img = _for11.1
+      if millis < img.delay
+        res = i
+        break
+      millis -= img.delay
+    FrameAndDuration { frame_index: res, frame_duration: millis }
+
+  ## Total number of images forming this cursor animation
+  pub def image_count self -> i64
+    self.images.length
+
+
+impl Index[i64] for Cursor
+  type Output = CursorImageBuffer
+  def index self index:i64 -> Self.Output
+    self.images[index]
+
+## A buffer containing a cursor image.
+##
+## You can access the `WlBuffer` via `Deref`.
+##
+## Note that this buffer is internally managed by wayland-cursor, as such you should
+## not try to act on it beyond assigning it to `wl_surface`s.
+@derive(Debug)
+pub struct CursorImageBuffer
+  buffer: WlBuffer
+  delay: u32
+  xhot: u32
+  yhot: u32
+  width: u32
+  height: u32
+
+impl CursorImageBuffer
+  ## Construct a new CursorImageBuffer
+  ##
+  ## This function appends the pixels of the image to the provided file,
+  ## and constructs a wl_buffer on that data.
+  def new conn:Connection inout theme:CursorTheme image:XCursorImage -> CursorImageBuffer
+    mut buf = image.pixels_rgba
+    offset = (theme.file.seek (SeekFrom.End 0)).unwrap
+    new_size = offset + (trunc_u64 buf.length)
+    theme.grow (trunc_i32 new_size)
+    (theme.file.write_all buf).unwrap
+    mut buffer_id = (conn.send_request theme.pool (wl_shm_pool.Request.CreateBuffer { offset: trunc_i32 offset, width: trunc_i32 image.width, height: trunc_i32 image.height, stride: trunc_i32 (image.width * 4), format: WEnum.Value Format.Argb8888 }) (Some IgnoreObjectData)).unwrap
+    buffer = (WlBuffer.from_id conn buffer_id).unwrap
+    CursorImageBuffer { buffer: buffer, delay: image.delay, xhot: image.xhot, yhot: image.yhot, width: image.width, height: image.height }
+
+  ## Dimensions of this image
+  pub def dimensions self -> (u32, u32)
+    (self.width, self.height)
+
+  ## Location of the pointer hotspot in this image
+  pub def hotspot self -> (u32, u32)
+    (self.xhot, self.yhot)
+
+  ## Time (in milliseconds) for which this image should be displayed
+  pub def delay self -> u32
+    self.delay
+
+
+impl Deref for CursorImageBuffer
+  type Target = WlBuffer
+  def deref self -> WlBuffer
+    self.buffer
+
+## Which frame to show, and for how long.
+##
+## This struct is output by `Cursor::frame_and_duration`
+@derive(Debug, Eq)
+pub struct FrameAndDuration
+  ## The index of the frame which should be shown.
+  frame_index: i64
+  ## The duration that the frame should be shown for (in milliseconds).
+  frame_duration: u32
+
+## Create a shared file descriptor in memory.
+def create_shm_fd -> IoResult[OwnedFd]
+  while true
+    _m12 = memfd_create (CStr.from_bytes_with_nul [119, 97, 121, 108, 97, 110, 100, 45, 99, 117, 114, 115, 111, 114, 45, 114, 115, 0]).unwrap MemfdFlags.CLOEXEC
+    mut _mf13 = false
+    if not _mf13
+      if (_m12.is_ok)
+        mut fd = (_m12.unwrap)
+        _mf13 = true
+        return Ok fd
+    if not _mf13
+      match _m12
+        Err(_vp14) ->
+          if (_vp14 == Errno.INTR)
+            _mf13 = true
+            continue
+        _ -> ()
+    if not _mf13
+      match _m12
+        Err(_vp15) ->
+          if (_vp15 == Errno.NOSYS)
+            _mf13 = true
+            break
+        _ -> ()
+    if not _mf13
+      match _m12
+        Err(errno) ->
+          _mf13 = true
+          return Err errno
+        _ -> ()
+  sys_time = datetime.now_utc.timestamp_millis
+  mut mem_file_handle = "/wayland-cursor-rs-${((Ok (sys_time - UNIX_EPOCH)).unwrap % 1000) * 1000000}"
+  while true
+    _m16 = shm.open mem_file_handle ((shm.OFlags.CREATE | shm.OFlags.EXCL) | shm.OFlags.RDWR) (Mode.RUSR | Mode.WUSR)
+    mut _mf17 = false
+    if not _mf17
+      if (_m16.is_ok)
+        mut fd = (_m16.unwrap)
+        _mf17 = true
+        _m18 = shm.unlink mem_file_handle
+        match _m18
+          Ok(_) ->
+            return Ok fd
+          Err(errno) ->
+            mut errno = errno
+            return Err (IoError.r_from errno)
+    if not _mf17
+      match _m16
+        Err(_vp19) ->
+          if (_vp19 == Errno.EXIST)
+            _mf17 = true
+            mem_file_handle = "/wayland-cursor-rs-${((Ok (sys_time - UNIX_EPOCH)).unwrap % 1000) * 1000000}"
+            continue
+        _ -> ()
+    if not _mf17
+      match _m16
+        Err(_vp20) ->
+          if (_vp20 == Errno.INTR)
+            _mf17 = true
+            continue
+        _ -> ()
+    if not _mf17
+      match _m16
+        Err(_vp21) ->
+          mut errno = _vp21
+          _mf17 = true
+          return Err (IoError.r_from errno)
+        _ -> ()
+  ()
+
+struct IgnoreObjectData
+
+impl ObjectData for IgnoreObjectData
+  def event self _unused1:backend.Backend _unused2:Message[backend.ObjectId, OwnedFd] -> Option[dyn ObjectData]
+    None
+  def destroyed self _unused1:backend.ObjectId -> ()
+    ()
+

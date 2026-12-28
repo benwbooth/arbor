@@ -1,0 +1,909 @@
+## Auto-ported from monitor_expose.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import tracing
+import frame_stats
+import smithay.utils
+import layout
+import pangocairo.functions
+import pangocairo.pango
+from arbor_config import Color
+from arbor_config import CornerRadius
+from arbor_config import GradientInterpolation
+from pangocairo import cairo
+from pangocairo.cairo import ImageSurface
+from pangocairo.pango import Alignment
+from pangocairo.pango import EllipsizeMode
+from pangocairo.pango import FontDescription
+from pangocairo.pango import Weight
+from smithay.backend.allocator import Fourcc
+from smithay.backend.renderer.element.utils import CropRenderElement
+from smithay.backend.renderer.element.utils import Relocate
+from smithay.backend.renderer.element.utils import RelocateRenderElement
+from smithay.backend.renderer.element.utils import RescaleRenderElement
+from smithay.backend.renderer.element import Kind
+from smithay.backend.renderer.gles import GlesTexture
+from smithay.utils import Logical
+from smithay.utils import Point
+from smithay.utils import Rectangle
+from smithay.utils import Size
+from smithay.utils import Transform
+from layout import Monitor
+from layout import MonitorInnerRenderElement
+from layout import MonitorRenderElement
+import arbor.layout.expose as expose
+from arbor.layout.expose import lerp
+from arbor.layout.expose import ExposeHit
+from arbor.layout.expose import ExposeParams
+from arbor.layout.expose import ExposeSlot
+from arbor.layout.icon_tile import app_color
+from arbor.layout.icon_tile import app_icon
+from arbor.layout.icon_tile import app_letter
+from arbor.layout.icon_tile import paint_icon
+from arbor.layout.icon_tile import rounded_rect
+from arbor.layout.tile import Tile
+from arbor.layout.workspace import Workspace
+from arbor.layout.workspace import WorkspaceId
+from arbor.layout import LayoutElement
+from arbor.render_helpers.border import BorderRenderElement
+from arbor.render_helpers.memory import MemoryBuffer
+from arbor.render_helpers.primary_gpu_texture import PrimaryGpuTextureRenderElement
+from arbor.render_helpers.renderer import ArborRenderer
+from arbor.render_helpers.solid_color import SolidColorBuffer
+from arbor.render_helpers.solid_color import SolidColorRenderElement
+from arbor.render_helpers.texture import TextureBuffer
+from arbor.render_helpers.texture import TextureRenderElement
+from arbor.render_helpers.xray import XrayPos
+from arbor.render_helpers import RenderCtx
+from arbor.utils import to_physical_precise_round
+
+type Rect = Rectangle[f64, Logical]
+## Gap between windows and between rows.
+const GAP: f64 = 32.0
+## Label strip under each window (title and icon).
+const LABEL_HEIGHT: f64 = 34.0
+## Margin left and right of the exposé and the bar.
+const SIDE_MARGIN: f64 = 48.0
+## Space above and below the workspace bar.
+const BAR_PADDING: f64 = 16.0
+## Space below the exposé.
+const BOTTOM_MARGIN: f64 = 24.0
+## Gap between workspace thumbnails.
+const BAR_GAP: f64 = 16.0
+## Size of an app icon in a label.
+const LABEL_ICON: f64 = 20.0
+## Radius of a window's close button.
+const CLOSE_RADIUS: f64 = 12.0
+## Outline around the hovered window.
+const OUTLINE_WIDTH: f64 = 3.0
+const OUTLINE_PAD: f64 = 6.0
+## Accent colour (Breeze highlight).
+const ACCENT: (f64, f64, f64) = (0.239, 0.682, 0.914)
+## Darkening of the wallpaper behind the open overview.
+const DIM_ALPHA: f32 = 0.55
+## A window being dragged in the exposé.
+@derive(Debug)
+struct ExposeDrag[Id]
+  window: Id
+  ## Pointer position within the output.
+  pos: Point[f64, Logical]
+  ## Where the window was grabbed, relative to its slot (0..1).
+  grab: Point[f64, Logical]
+
+@derive(Debug, Eq, Hash)
+enum TexKey
+  Label(title: String, app_id: String, has_icon: bool, width: i32, scale: u64)
+  Close(scale: u64)
+  Thumb(ThumbKey)
+
+## A window in a workspace thumbnail: rectangle relative to the thumbnail (in 1/10000), app id,
+## whether its icon is loaded.
+type ThumbWindow = ((i32, i32, i32, i32), String, bool)
+@derive(Debug, Eq, Hash)
+struct ThumbKey
+  ## The layer under the live windows (the background) rather than the
+  ## one over them (app icons, name, border).
+  back: bool
+  size: (i32, i32)
+  scale: u64
+  name: String
+  is_active: bool
+  is_hovered: bool
+  windows: Array[ThumbWindow]
+
+struct CachedTex
+  buffer: Option[MemoryBuffer]
+  texture: Option[TextureBuffer[GlesTexture]]
+  used: bool
+
+## Per-monitor exposé state: pointer, drag, and cached textures.
+pub struct ExposeUi[Id]
+  pointer: Option[Point[f64, Logical]]
+  drag: Option[ExposeDrag[Id]]
+  textures: Dict[TexKey, CachedTex]
+  ## Textures being rasterized on a background thread.
+  in_flight: Set[TexKey]
+  ## Rasterized textures handed back by those threads, taken at the next render.
+  drawn: Mutex[Array[(TexKey, Option[MemoryBuffer], i64)]]
+  ## Outline elements (GPU-drawn, so they resize with the animation for free), reused across
+  ## frames to keep their ids stable for damage tracking.
+  outlines: Array[BorderRenderElement]
+  ## The texture last shown in each workspace thumbnail's place (by workspace index). While a
+  ## thumbnail's new look (hovered, a window moved...) is still being drawn, the old one stays
+  ## on screen instead of the thumbnail blinking out for a frame or two.
+  shown_thumbs: Dict[(i64, bool), TexKey]
+  ## Each workspace's window slots, laid out once when the overview opens (and again only
+  ## when its windows or the area change). Focusing a window raises it and moves the camera
+  ## to it; laying the windows out again from those new places would swap their slots, so a
+  ## different window would fly forward before the picked one snapped into place.
+  slots: Dict[WorkspaceId, (Rect, Array[(Id, ExposeSlot)])]
+  dim: SolidColorBuffer
+
+impl[Id] ExposeUi
+  pub def default -> ExposeUi[Id]
+    ExposeUi { pointer: None, drag: None, textures: Dict {}, in_flight: Set {}, drawn: Mutex.new [], outlines: [], shown_thumbs: Dict {}, slots: Dict {}, dim: SolidColorBuffer.new (0.0, 0.0) [0.0, 0.0, 0.0, 1.0] }
+
+
+impl[Id] Debug for ExposeUi[Id]
+  def fmt self inout f:Formatter -> Result
+    (((f.debug_struct "ExposeUi").field "pointer" self.pointer).field "drag" self.drag).finish_non_exhaustive
+
+## A window in the exposé: where it really is and where its slot is.
+struct Item[W: LayoutElement]
+  tile: Tile[W]
+  ## Real position (view coordinates) and scale.
+  from_loc: Point[f64, Logical]
+  from_scale: f64
+  slot: ExposeSlot
+
+impl[W: LayoutElement] Item[W]
+  ## Position and scale at overview progress `p`.
+  def at self p:f64 -> (Point[f64, Logical], f64)
+    loc = Point.r_from (lerp self.from_loc.x self.slot.rect.loc.x p, lerp self.from_loc.y self.slot.rect.loc.y p)
+    _mx0 = lerp self.from_scale self.slot.scale p
+    _mx1 = 0.0001
+    (loc, if (_mx0 > _mx1) == true then _mx0 else _mx1)
+
+  def rect_at self p:f64 -> Rect
+    mut (loc, scale) = self.at p
+    Rect.new loc (self.tile.tile_size.upscale scale)
+
+
+def scale_key scale:f64 -> u64
+  scale.to_bits
+
+def params -> ExposeParams
+  ExposeParams { gap: GAP, label_height: LABEL_HEIGHT, max_scale: 1.0 }
+
+def close_center rect:Rect -> Point[f64, Logical]
+  Point.r_from (((rect.loc.x + rect.size.w) - CLOSE_RADIUS) - 4.0, (rect.loc.y + CLOSE_RADIUS) + 4.0)
+
+def dist2 a:Point[f64, Logical] b:Point[f64, Logical] -> f64
+  d = a - b
+  (d.x * d.x) + (d.y * d.y)
+
+impl[W: LayoutElement] Monitor[W]
+  ## Whether the exposé is shown (open or animating).
+  pub def expose_active self -> bool
+    self.overview_progress.is_some
+
+  ## Overview progress, 0 (closed) to 1 (open); springs may overshoot slightly.
+  def expose_progress self -> f64
+    _cl2 = self.overview_progress.map_or 0.0 (fn (p) = p.value)
+    _tv3 = if (_cl2 < -0.1) == true then -0.1 else (if (_cl2 > 1.1) == true then 1.1 else _cl2)
+    _tv3
+
+  def expose_bar_strip self -> Rect
+    wa = self.working_area
+    _cl4 = self.view_size.h * 0.11
+    thumb_h = if (_cl4 < 56.0) == true then 56.0 else (if (_cl4 > 120.0) == true then 120.0 else _cl4)
+    _mx5 = wa.size.w - (SIDE_MARGIN * 2.0)
+    _mx6 = 0.0
+    Rect.new (Point.r_from (wa.loc.x + SIDE_MARGIN, wa.loc.y + BAR_PADDING)) (Size.r_from (if (_mx5 > _mx6) == true then _mx5 else _mx6, thumb_h))
+
+  ## The area windows are laid out in: the working area below the bar.
+  def expose_area self -> Rect
+    wa = self.working_area
+    bar = self.expose_bar_strip
+    top = ((bar.loc.y + bar.size.h) + BAR_PADDING) + 8.0
+    bottom = (wa.loc.y + wa.size.h) - BOTTOM_MARGIN
+    _mx7 = wa.size.w - (SIDE_MARGIN * 2.0)
+    _mx8 = 0.0
+    _mx9 = bottom - top
+    _mx10 = 0.0
+    Rect.new (Point.r_from (wa.loc.x + SIDE_MARGIN, top)) (Size.r_from (if (_mx7 > _mx8) == true then _mx7 else _mx8, if (_mx9 > _mx10) == true then _mx9 else _mx10))
+
+  ## Workspace thumbnails at progress `p` (they slide in from the top).
+  def expose_thumbs self p:f64 -> Array[Rect]
+    mut strip = self.expose_bar_strip
+    _mx11 = self.view_size.h
+    _mx12 = 1.0
+    mut aspect = self.view_size.w / (if (_mx11 > _mx12) == true then _mx11 else _mx12)
+    slide = (-((strip.loc.y + strip.size.h) + 8.0)) * (1.0 - (if (p < 0.0) == true then 0.0 else (if (p > 1.0) == true then 1.0 else p)))
+    _call13 = (expose.bar_layout self.workspaces.length strip aspect BAR_GAP).map fn (r_in)
+      mut r = r_in
+      r.loc.y += slide
+      r
+    _call13
+
+  ## The windows of `ws` with their real places and exposé slots, topmost first. Minimized
+  ## windows and hidden tabs are left out.
+  def expose_items self ws:Workspace[W] -> Array[Item[W]]
+    tiles = ws.expose_tiles
+    _call14 = tiles.map fn (_cp0)
+      mut tile = _cp0.0
+      mut pos = _cp0.1
+      mut zoom = _cp0.2
+      size = tile.tile_size
+      seen = size.upscale zoom
+      center = pos + (Point.r_from (seen.w / 2.0, seen.h / 2.0))
+      Rect.new (center - (Point.r_from (size.w / 2.0, size.h / 2.0))) size
+    mut windows: Array[Rect] = _call14
+    ids: Array[Id] = tiles.map (fn (_cp0) = _cp0.0.window.id)
+    mut area = self.expose_area
+    mut cache = self.expose.slots
+    _call16 = ((cache.get ws.id).filter (fn (_cp0) = (_cp0.0 == area) and (_cp0.1.length == ids.length))).and_then fn (_cp0)
+      mut cached = _cp0.1
+      _call15 = ids.map fn (id:Id)
+        (cached.find (fn (_cp0) = _cp0.0 == id)).map (fn (_cp0) = _cp0.1)
+      _call15
+    kept = _call16
+    _mv17 = do
+      if kept.is_some
+        kept.unwrap
+      else
+        mut slots = expose.layout windows area params
+        entry = (ids.map (fn (id:Id) = id)).zip slots
+        cache.insert ws.id (area, entry)
+        slots
+    mut slots = _mv17
+    _call18 = (tiles.zip slots).map fn (_cp0)
+      mut tile = (_cp0.0).0
+      mut pos = (_cp0.0).1
+      mut zoom = (_cp0.0).2
+      mut slot = _cp0.1
+      Item { tile: tile, from_loc: pos, from_scale: zoom, slot: slot }
+    _call18
+
+  ## Workspaces drawn now (more than one during a switch), with their offsets.
+  def expose_workspaces self -> Iterator
+    self.workspaces_with_render_geo.map (fn (_cp0) = (_cp0.0, _cp0.1.loc))
+
+  pub def expose_set_pointer inout self pos:Option[Point[f64, Logical]] -> bool
+    _pos19 = pos.filter (fn (_) = self.expose_active)
+    if self.expose.pointer == _pos19
+      return false
+    self.expose.pointer = _pos19
+    self.expose_active
+
+  ## The window under `pos` and whether `pos` is on its close button.
+  def expose_window_hit self pos:Point[f64, Logical] -> Option[(W, bool)]
+    mut p = self.expose_progress
+    for _for20 in self.expose_workspaces
+      mut ws = _for20.0
+      mut offset = _for20.1
+      for item in self.expose_items ws
+        mut rect = item.rect_at p
+        rect.loc += offset
+        on_close = (p > 0.99) and ((dist2 pos (close_center rect)) <= (CLOSE_RADIUS * CLOSE_RADIUS))
+        if on_close or (rect.contains pos)
+          return Some (item.tile.window, on_close)
+    None
+
+  def expose_thumb_under self pos:Point[f64, Logical] -> Option[i64]
+    (self.expose_thumbs self.expose_progress).position (fn (r) = r.contains pos)
+
+  pub def expose_window_under self pos:Point[f64, Logical] -> Option[W]
+    if (self.expose_thumb_under pos).is_some
+      return None
+    (self.expose_window_hit pos).map (fn (_cp0) = _cp0.0)
+
+  pub def expose_hit self pos:Point[f64, Logical] -> Option[ExposeHit[Id]]
+    if not self.expose_active
+      return None
+    if let Some(_ifb21) = self.expose_thumb_under pos
+      mut idx = _ifb21
+      return Some (ExposeHit.Workspace idx)
+    _ifl22 = self.expose_window_hit pos
+    if (_ifl22.is_some)
+      mut win = ((_ifl22.unwrap)).0
+      mut close = ((_ifl22.unwrap)).1
+      return Some (ExposeHit.Window { id: win.id, close: close })
+    Some ExposeHit.Empty
+
+  pub def expose_drag_begin inout self window:Id pos:Point[f64, Logical] -> ()
+    mut p = self.expose_progress
+    mut grab = Point.r_from (0.5, 0.5)
+    for _for23 in self.expose_workspaces
+      mut ws = _for23.0
+      mut offset = _for23.1
+      for item in self.expose_items ws
+        if item.tile.window.id == window
+          mut rect = item.rect_at p
+          rect.loc += offset
+          _mx24 = rect.size.w
+          _mx25 = 1.0
+          _cl26 = (pos.x - rect.loc.x) / (if (_mx24 > _mx25) == true then _mx24 else _mx25)
+          _mx27 = rect.size.h
+          _mx28 = 1.0
+          _cl29 = (pos.y - rect.loc.y) / (if (_mx27 > _mx28) == true then _mx27 else _mx28)
+          grab = Point.r_from (if (_cl26 < 0.0) == true then 0.0 else (if (_cl26 > 1.0) == true then 1.0 else _cl26), if (_cl29 < 0.0) == true then 0.0 else (if (_cl29 > 1.0) == true then 1.0 else _cl29))
+    self.expose.drag = Some (ExposeDrag { window: window, pos: pos, grab: grab })
+
+  pub def expose_drag_update inout self pos:Point[f64, Logical] -> ()
+    if let Some(_ifb30) = self.expose.drag
+      mut drag = _ifb30
+      drag.pos = pos
+    self.expose.pointer = Some pos
+
+  ## Ends a drag; returns the window and the workspace it was dropped on, if that is another
+  ## workspace than the one it is on.
+  pub def expose_drag_end inout self -> Option[(Id, i64)]
+    mut drag = self.expose.drag.take?
+    idx = (self.expose_thumb_under drag.pos)?
+    current = (self.workspaces.position (fn (ws) = ws.has_window drag.window))?
+    _tv31 = if ((idx != current)) == true then Some (drag.window, idx) else None
+    _tv31
+
+  ## Draws the exposé in place of the workspaces.
+  pub def render_expose[R: ArborRenderer] self ctx_in:RenderCtx[R] inout push:fn (MonitorRenderElement[R]) -> () -> ()
+    mut ctx = ctx_in
+    _span = tracing.span "Monitor::render_expose"
+    mut scale = self.scale.fractional_scale
+    mut p = self.expose_progress
+    mut alpha = (trunc_i64 (if (p < 0.0) == true then 0.0 else (if (p > 1.0) == true then 1.0 else p))) as f32
+    fade = (trunc_i64 ((if (p < 0.0) == true then 0.0 else (if (p > 1.0) == true then 1.0 else p)) * (if (p < 0.0) == true then 0.0 else (if (p > 1.0) == true then 1.0 else p)))) as f32
+    settled = p > 0.99
+    _take32 = self.expose.drawn.get
+    drawn = _take32
+    mut textures = self.expose.textures
+    mut in_flight = self.expose.in_flight
+    for _for33 in drawn
+      mut key = _for33.0
+      mut buffer = _for33.1
+      mut elapsed = _for33.2
+      frame_stats.overview_drawing elapsed
+      in_flight.remove key
+      textures.insert key (CachedTex { buffer: buffer, texture: None, used: false })
+    for _fk34 in textures.keys
+      textures[_fk34].used = false
+    drag = self.expose.drag
+    pointer = self.expose.pointer
+    thumbs = self.expose_thumbs p
+    _call35 = drag.and_then fn (d)
+      thumbs.position (fn (r) = r.contains d.pos)
+    drop_target = _call35
+    _call36 = pointer.and_then fn (pos)
+      thumbs.position (fn (r) = r.contains pos)
+    hover_thumb = _call36
+    _ifv37 = do
+      if drag.is_some or hover_thumb.is_some
+        None
+      else
+        pointer.and_then fn (pos_in)
+          mut pos = pos_in
+          self.expose_window_hit pos
+    hovered = _ifv37
+    mut tile_elems: Array[(Point[f64, Logical], f64, Tile[W])] = []
+    mut decorations: Array[(TexKey, Point[f64, Logical], f32)] = []
+    mut outlines: Array[(Rect, bool, f32)] = []
+    active_ws = self.active_workspace_idx
+    mut dragged: Option[(Point[f64, Logical], f64, Tile[W])] = None
+    for _for38 in self.expose_workspaces
+      mut ws = _for38.0
+      mut offset = _for38.1
+      focused = ws.active_window.map (fn (w) = w.id)
+      for item in self.expose_items ws
+        mut id = item.tile.window.id
+        mut (loc, item_scale) = item.at p
+        loc += offset
+        mut size = item.tile.tile_size.upscale item_scale
+        mut rect = Rect.new loc size
+        if let Some(_ifb39) = drag.filter (fn (d) = d.window == id)
+          d = _ifb39
+          mut s = item.slot.scale
+          _call40 = drop_target.and_then fn (idx_in)
+            mut idx = idx_in
+            thumbs.get idx
+          _ifl41 = _call40
+          if (_ifl41.is_some)
+            mut t = (_ifl41.unwrap)
+            tile_size = item.tile.tile_size
+            _mx42 = tile_size.w
+            _mx43 = 1.0
+            _mn44 = (t.size.w * 0.8) / (if (_mx42 > _mx43) == true then _mx42 else _mx43)
+            _mx45 = tile_size.h
+            _mx46 = 1.0
+            _mn47 = if (s < _mn44) == true then s else _mn44
+            _mn48 = (t.size.h * 0.8) / (if (_mx45 > _mx46) == true then _mx45 else _mx46)
+            s = if (_mn47 < _mn48) == true then _mn47 else _mn48
+          mut size = item.tile.tile_size.upscale s
+          mut loc = d.pos - (Point.r_from (d.grab.x * size.w, d.grab.y * size.h))
+          dragged = Some (loc, s, item.tile)
+          continue
+        title = item.tile.window.title ?? ""
+        mut app_id = item.tile.window.app_id ?? ""
+        _mx49 = item.slot.rect.size.w
+        _mx50 = LABEL_ICON * 4.0
+        mut label_w = if (_mx49 > _mx50) == true then _mx49 else _mx50
+        mut key = TexKey.Label title app_id ((not app_id.is_empty) and (app_icon app_id).is_some) (to_physical_precise_round[i32] scale label_w) (scale_key scale)
+        label_loc = Point.r_from (rect.loc.x + ((rect.size.w - label_w) / 2.0), (rect.loc.y + rect.size.h) + 6.0)
+        decorations.push (key, label_loc, fade)
+        is_hovered = hovered.is_some_and (fn (_cp0) = _cp0.0.id == id)
+        is_focused = (ws.id == self.workspaces[active_ws].id) and (focused == (Some id))
+        if is_hovered or is_focused
+          outer = Rect.new (rect.loc - (Point.r_from (OUTLINE_PAD, OUTLINE_PAD))) (Size.r_from (size.w + (OUTLINE_PAD * 2.0), size.h + (OUTLINE_PAD * 2.0)))
+          outlines.push (outer, is_hovered, alpha)
+        if is_hovered and settled
+          c = close_center rect
+          mut key = TexKey.Close (scale_key scale)
+          mut loc = c - (Point.r_from (CLOSE_RADIUS + 2.0, CLOSE_RADIUS + 2.0))
+          decorations.push (key, loc, 1.0)
+        tile_elems.push (loc, item_scale, item.tile)
+    _ifl51 = dragged
+    if (_ifl51.is_some)
+      mut loc = ((_ifl51.unwrap)).0
+      mut s = ((_ifl51.unwrap)).1
+      mut tile = ((_ifl51.unwrap)).2
+      self.push_expose_tile ctx.r tile loc s push
+    _tmp54 = fn (k:TexKey)
+      mut _mr52: Option[bool] = Some false
+      mut _mm53 = false
+      if not _mm53
+        match k
+          TexKey.Close(_) ->
+            _mm53 = true
+            _mr52 = Some (true)
+          _ -> ()
+      _mr52 ?? false
+    _call58 = decorations.filter fn (_cp0)
+      mut k = _cp0.0
+      _ca57 = do
+        mut k: TexKey = k
+        mut _mr55: Option[bool] = Some false
+        mut _mm56 = false
+        if not _mm56
+          match k
+            TexKey.Close(_) ->
+              _mm56 = true
+              _mr55 = Some (true)
+            _ -> ()
+        _mr55 ?? false
+      _ca57
+    for _for59 in _call58
+      mut key = _for59.0
+      mut loc = _for59.1
+      mut a = _for59.2
+      if let Some(_ifb60) = self.expose_texture ctx.renderer key loc a
+        mut elem = _ifb60
+        push (tex_elem elem)
+    if BorderRenderElement.has_shader ctx.renderer
+      self.push_outlines outlines push
+    _call64 = decorations.filter fn (_cp0)
+      mut k = _cp0.0
+      _ca63 = do
+        mut k: TexKey = k
+        mut _mr61: Option[bool] = Some false
+        mut _mm62 = false
+        if not _mm62
+          match k
+            TexKey.Close(_) ->
+              _mm62 = true
+              _mr61 = Some (true)
+            _ -> ()
+        _mr61 ?? false
+      not _ca63
+    for _for65 in _call64
+      mut key = _for65.0
+      mut loc = _for65.1
+      mut a = _for65.2
+      if let Some(_ifb66) = self.expose_texture ctx.renderer key loc a
+        mut elem = _ifb66
+        push (tex_elem elem)
+    view = self.view_size
+    for _for67 in (thumbs.zip self.workspaces).enumerate
+      mut idx = _for67.0
+      mut rect = (_for67.1).0
+      mut ws = (_for67.1).1
+      mut front = self.thumb_key ws rect scale (idx == active_ws) ((hover_thumb == (Some idx)) or (drop_target == (Some idx)))
+      mut back = ThumbKey { back: true, size: front.size, scale: front.scale, name: "", is_active: false, is_hovered: false, windows: [] }
+      self.push_thumb_layer ctx.renderer idx false front rect.loc alpha push
+      if alpha > 0.0
+        _mx68 = view.w
+        _mx69 = 1.0
+        k = rect.size.w / (if (_mx68 > _mx69) == true then _mx68 else _mx69)
+        for _for70 in ws.expose_tiles
+          mut tile = _for70.0
+          mut pos = _for70.1
+          mut zoom = _for70.2
+          if drag.is_some_and (fn (d) = d.window == tile.window.id)
+            continue
+          mut loc = rect.loc + (Point.r_from (pos.x * k, pos.y * k))
+          self.push_thumb_tile ctx.r tile loc (zoom * k) rect push
+      self.push_thumb_layer ctx.renderer idx true back rect.loc alpha push
+    for _for71 in tile_elems
+      mut loc = _for71.0
+      mut s = _for71.1
+      mut tile = _for71.2
+      self.push_expose_tile ctx.r tile loc s push
+    mut dim = self.expose.dim
+    dim.resize self.view_size
+    mut elem = SolidColorRenderElement.from_buffer dim (0.0, 0.0) (DIM_ALPHA * alpha) Kind.Unspecified
+    mut elem = MonitorInnerRenderElement.SolidColor elem
+    mut elem = RescaleRenderElement.from_element elem (Point.r_from (0, 0)) 1.0
+    push (RelocateRenderElement.from_element elem (Point.r_from (0, 0)) Relocate.Relative)
+    self.expose.textures.retain (fn (_, tex) = tex.used)
+    self.expose.slots.retain fn (id, _)
+      self.workspaces.any (fn (ws) = ws.id == id)
+
+  ## One layer of a workspace thumbnail. Until a new look (hovered, a window moved...) is
+  ## drawn, the previous one stands in, instead of the thumbnail blinking out for a frame.
+  def push_thumb_layer[R: ArborRenderer] self inout renderer:R idx:i64 back:bool key:ThumbKey loc:Point[f64, Logical] alpha:f32 inout push:fn (MonitorRenderElement[R]) -> () -> ()
+    mut key = TexKey.Thumb key
+    ready = self.expose_texture renderer key loc alpha
+    _mv73 = do
+      match ready
+        Some(elem) ->
+          mut elem = elem
+          self.expose.shown_thumbs.insert (idx, back) key
+          Some elem
+        None ->
+          _call72 = (self.expose.shown_thumbs.get (idx, back)).filter fn (old_in)
+            mut old = old_in
+            self.expose.textures.contains_key old
+          old = _call72
+          old.and_then fn (old_in)
+            mut old = old_in
+            self.expose_texture renderer old loc alpha
+    mut elem = _mv73
+    if let Some(_ifb74) = elem
+      mut elem = _ifb74
+      push (tex_elem elem)
+
+  ## Rounded outlines drawn by the border shader: no CPU rasterizing, whatever their size.
+  def push_outlines[R: ArborRenderer] self outlines:Array[(Rect, bool, f32)] inout push:fn (MonitorRenderElement[R]) -> () -> ()
+    mut scale = self.scale.fractional_scale
+    mut pool = self.expose.outlines
+    if pool.length < outlines.length
+      pool.resize_with outlines.length BorderRenderElement.empty
+    for _for75 in pool.zip outlines
+      mut border = _for75.0
+      mut rect = (_for75.1).0
+      mut hovered = (_for75.1).1
+      mut alpha = (_for75.1).2
+      mut loc = (rect.loc.to_physical_precise_round scale).to_logical scale
+      mut size = (rect.size.to_physical_precise_round scale).to_logical scale
+      mut area = Rectangle.from_size size
+      _ifv76 = do
+        if (hovered and true)
+          (r, g, b) = ACCENT
+          (OUTLINE_WIDTH, Color.new_unpremul ((trunc_i64 r) as f32) ((trunc_i64 g) as f32) ((trunc_i64 b) as f32) 1.0)
+        else
+          (2.0, Color.new_unpremul 1.0 1.0 1.0 0.5)
+      mut (width, color) = _ifv76
+      border.update size area GradientInterpolation.default_val color color 0.0 area (width as f32) (CornerRadius.r_from 12.0) ((trunc_i64 scale) as f32) alpha
+      mut elem = MonitorInnerRenderElement.ExposeOutline (border.with_location loc)
+      mut elem = RescaleRenderElement.from_element elem (Point.r_from (0, 0)) 1.0
+      push (RelocateRenderElement.from_element elem (Point.r_from (0, 0)) Relocate.Relative)
+
+  def push_expose_tile[R: ArborRenderer] self ctx:RenderCtx[R] tile:Tile[W] loc:Point[f64, Logical] tile_scale:f64 inout push:fn (MonitorRenderElement[R]) -> () -> ()
+    mut scale = self.scale.fractional_scale
+    mut loc = (loc.to_physical_precise_round scale).to_logical scale
+    mut xray_pos = XrayPos.new loc tile_scale
+    tile.render ctx (Point.r_from (0.0, 0.0)) xray_pos false fn (elem_in)
+      mut elem = elem_in
+      _elem77 = MonitorInnerRenderElement.ExposeTile elem
+      _elem78 = RescaleRenderElement.from_element _elem77 (Point.r_from (0, 0)) tile_scale
+      push (RelocateRenderElement.from_element _elem78 (loc.to_physical_precise_round scale) Relocate.Relative)
+      ()
+
+  ## A window in a workspace thumbnail: live, scaled down and cut to the thumbnail (windows
+  ## reaching past the screen edge would spill out of it).
+  def push_thumb_tile[R: ArborRenderer] self ctx:RenderCtx[R] tile:Tile[W] loc:Point[f64, Logical] tile_scale:f64 clip:Rect inout push:fn (MonitorRenderElement[R]) -> () -> ()
+    mut scale = self.scale.fractional_scale
+    output_scale = smithay.utils.Scale.r_from scale
+    mut loc = (loc.to_physical_precise_round scale).to_logical scale
+    _clip79 = clip.to_physical_precise_round scale
+    mut xray_pos = XrayPos.new loc tile_scale
+    tile.render ctx (Point.r_from (0.0, 0.0)) xray_pos false fn (elem_in)
+      mut elem = elem_in
+      _elem80 = RescaleRenderElement.from_element elem (Point.r_from (0, 0)) tile_scale
+      _elem81 = RelocateRenderElement.from_element _elem80 (loc.to_physical_precise_round scale) Relocate.Relative
+      _le82 = CropRenderElement.from_element _elem81 output_scale _clip79
+      if _le82.is_none
+        return ()
+      mut elem = (_le82.unwrap)
+      _elem83 = MonitorInnerRenderElement.ExposeThumbTile _elem81
+      _elem84 = RescaleRenderElement.from_element _elem83 (Point.r_from (0, 0)) 1.0
+      push (RelocateRenderElement.from_element _elem84 (Point.r_from (0, 0)) Relocate.Relative)
+      ()
+
+  def thumb_key self ws:Workspace[W] rect:Rect scale:f64 is_active:bool is_hovered:bool -> ThumbKey
+    view = self.view_size
+    _call95 = ws.expose_tiles.rev.map fn (_cp0)
+      mut tile = _cp0.0
+      mut pos = _cp0.1
+      mut zoom = _cp0.2
+      size = tile.tile_size.upscale zoom
+      _tmp86 = fn (v:f64, total:f64)
+        _mx85 = 1.0
+        trunc_i32 (math_round ((v / (if (total > _mx85) == true then total else _mx85)) * 10000.0))
+      app_id = tile.window.app_id ?? ""
+      has_icon = (not app_id.is_empty) and (app_icon app_id).is_some
+      _ca88 = do
+        mut v: f64 = pos.x
+        mut total: f64 = view.w
+        _mx87 = 1.0
+        trunc_i32 (math_round ((v / (if (total > _mx87) == true then total else _mx87)) * 10000.0))
+      _ca90 = do
+        mut v: f64 = pos.y
+        mut total: f64 = view.h
+        _mx89 = 1.0
+        trunc_i32 (math_round ((v / (if (total > _mx89) == true then total else _mx89)) * 10000.0))
+      _ca92 = do
+        mut v: f64 = size.w
+        mut total: f64 = view.w
+        _mx91 = 1.0
+        trunc_i32 (math_round ((v / (if (total > _mx91) == true then total else _mx91)) * 10000.0))
+      _ca94 = do
+        mut v: f64 = size.h
+        mut total: f64 = view.h
+        _mx93 = 1.0
+        trunc_i32 (math_round ((v / (if (total > _mx93) == true then total else _mx93)) * 10000.0))
+      ((_ca88, _ca90, _ca92, _ca94), app_id, has_icon)
+    windows = _call95
+    idx = (self.workspaces.position (fn (w) = w.id == ws.id)) ?? 0
+    _opt96 = ws.name
+    ThumbKey { back: false, size: (to_physical_precise_round[i32] scale rect.size.w, to_physical_precise_round[i32] scale rect.size.h), scale: scale_key scale, name: _opt96 ?? "${idx + 1}", is_active: is_active, is_hovered: is_hovered, windows: windows }
+
+  def expose_texture[R: ArborRenderer] self inout renderer:R key:TexKey loc:Point[f64, Logical] alpha:f32 -> Option[PrimaryGpuTextureRenderElement]
+    if alpha <= 0.0
+      return None
+    mut scale = self.scale.fractional_scale
+    mut textures = self.expose.textures
+    _le97 = textures.get_mut key
+    if _le97.is_none
+      if self.expose.in_flight.insert key
+        drawn = self.expose.drawn
+        _tmp101 = fn ()
+          start = os_monotonic_ms ()
+          _mv99 = do
+            _m98 = draw key scale
+            match _m98
+              Ok(buffer) -> buffer
+              Err(err) ->
+                log.warn "error drawing overview element: $err"
+                None
+          mut buffer = _mv99
+          elapsed = (os_monotonic_ms ()) - start
+          drawn.with_lock (fn (_mg100) = _mg100.push (key, buffer, elapsed))
+          layout.icon_tile.request_redraw
+          ()
+        _call102 = (sync.ThreadBuilder.new.name "arbor-overview-draw").spawn fn ()
+          start = os_monotonic_ms ()
+          _mv99 = do
+            _m98 = draw key scale
+            match _m98
+              Ok(buffer) -> buffer
+              Err(err) ->
+                log.warn "error drawing overview element: $err"
+                None
+          mut buffer = _mv99
+          elapsed = (os_monotonic_ms ()) - start
+          drawn.with_lock (fn (_mg100) = _mg100.push (key, buffer, elapsed))
+          layout.icon_tile.request_redraw
+          ()
+        res = _call102
+        if let Err(_ifb103) = res
+          err = _ifb103
+          log.warn "error spawning overview drawing thread: $err"
+      return None
+    mut tex = (_le97.unwrap)
+    tex.used = true
+    mut buffer = tex.buffer?
+    if tex.texture.is_none
+      tex.texture = (TextureBuffer.from_memory_buffer renderer.as_gles_renderer buffer).ok
+    mut texture = tex.texture?
+    mut loc = (loc.to_physical_precise_round scale).to_logical scale
+    mut elem = TextureRenderElement.from_texture_buffer texture loc alpha None None Kind.Unspecified
+    Some (PrimaryGpuTextureRenderElement elem)
+
+
+## A texture placed in logical output coordinates.
+def tex_elem[R: ArborRenderer] elem:PrimaryGpuTextureRenderElement -> MonitorRenderElement[R]
+  mut elem = MonitorInnerRenderElement.ExposeTexture elem
+  mut elem = RescaleRenderElement.from_element elem (Point.r_from (0, 0)) 1.0
+  RelocateRenderElement.from_element elem (Point.r_from (0, 0)) Relocate.Relative
+
+def surface w:i32 h:i32 -> Result[(ImageSurface, cairo.Context), String]
+  _mx104 = 1
+  _mx105 = 1
+  mut surface = (ImageSurface.create cairo.Format.ARgb32 (if (w > _mx104) == true then w else _mx104) (if (h > _mx105) == true then h else _mx105))?
+  cr = (cairo.Context.new surface)?
+  Ok (surface, cr)
+
+def finish surface:ImageSurface cr:cairo.Context scale:f64 -> Result[MemoryBuffer, String]
+  (w, h) = (surface.width, surface.height)
+  data = surface.take_data?
+  Ok (MemoryBuffer.new data.to_vec Fourcc.Argb8888 (w, h) scale Transform.Normal)
+
+def draw key:TexKey scale:f64 -> Result[Option[MemoryBuffer], String]
+  _span = tracing.span "monitor_expose::draw"
+  mut s = scale
+  _mv127 = do
+    match key
+      TexKey.Label(title, app_id, _, width, _) ->
+        mut app_id = app_id
+        mut width = width
+        mut h = to_physical_precise_round[i32] s (LABEL_HEIGHT - 6.0)
+        if (width <= 0) or (h <= 0)
+          return Ok None
+        mut (surf, cr) = (surface width h)?
+        mut (wf, hf) = (f64.r_from width, f64.r_from h)
+        mut icon_side = LABEL_ICON * s
+        spacing = 6.0 * s
+        mut font = FontDescription.from_string "sans 10"
+        font.set_absolute_size (to_physical_precise_round s font.size)
+        mut layout = pangocairo.functions.create_layout cr
+        layout.context.set_round_glyph_positions false
+        layout.set_font_description (Some font)
+        layout.set_ellipsize EllipsizeMode.End
+        layout.set_single_paragraph_mode true
+        mut text = if (title.is_empty) == true then app_id else title
+        layout.set_text text
+        _mx106 = ((wf - icon_side) - spacing) - (16.0 * s)
+        _mx107 = 0.0
+        mut max_text = if (_mx106 > _mx107) == true then _mx106 else _mx107
+        layout.set_width (trunc_i32 (max_text * (f64.r_from pangocairo.pango.SCALE)))
+        mut (tw, th) = layout.pixel_size
+        _mn108 = f64.r_from tw
+        mut tw = if (_mn108 < max_text) == true then _mn108 else max_text
+        content_w = (icon_side + spacing) + tw
+        _mx109 = (wf - content_w) / 2.0
+        _mx110 = 0.0
+        mut x0 = if (_mx109 > _mx110) == true then _mx109 else _mx110
+        _mn111 = (f64.r_from th) + (8.0 * s)
+        mut pill_h = if (_mn111 < hf) == true then _mn111 else hf
+        mut pill_y = (hf - pill_h) / 2.0
+        rounded_rect cr (x0 - (8.0 * s)) pill_y (content_w + (16.0 * s)) pill_h (pill_h / 2.0)
+        cr.set_source_rgba 0.0 0.0 0.0 0.45
+        cr.fill?
+        mut icon_y = (hf - icon_side) / 2.0
+        _m112 = (if ((not app_id.is_empty)) == true then Some (app_icon app_id) else None).flatten
+        match _m112
+          Some(icon) ->
+            mut icon = icon
+            (paint_icon cr icon x0 icon_y icon_side)?
+          None ->
+            mut (r, g, b) = app_color app_id
+            rounded_rect cr x0 icon_y icon_side icon_side (4.0 * s)
+            cr.set_source_rgb r g b
+            cr.fill?
+            mut f = FontDescription.from_string "sans bold"
+            f.set_absolute_size ((icon_side * 0.6) * (f64.r_from pangocairo.pango.SCALE))
+            mut l = pangocairo.functions.create_layout cr
+            l.set_font_description (Some f)
+            l.set_text (app_letter app_id)
+            mut (lw, lh) = l.pixel_size
+            cr.move_to (x0 + ((icon_side - (f64.r_from lw)) / 2.0)) (icon_y + ((icon_side - (f64.r_from lh)) / 2.0))
+            cr.set_source_rgba 1.0 1.0 1.0 0.95
+            pangocairo.functions.show_layout cr l
+        cr.move_to ((x0 + icon_side) + spacing) ((hf - (f64.r_from th)) / 2.0)
+        cr.set_source_rgba 1.0 1.0 1.0 0.95
+        pangocairo.functions.show_layout cr layout
+        (finish surf cr s)?
+      TexKey.Close(_) ->
+        mut side = to_physical_precise_round[i32] s ((CLOSE_RADIUS + 2.0) * 2.0)
+        mut (surf, cr) = (surface side side)?
+        mut c = (f64.r_from side) / 2.0
+        mut r = CLOSE_RADIUS * s
+        cr.arc c c r 0.0 (2.0 * PI)
+        cr.set_source_rgba 0.12 0.12 0.14 0.92
+        cr.fill_preserve?
+        cr.set_source_rgba 1.0 1.0 1.0 0.35
+        _mx113 = 1.0
+        cr.set_line_width (if (s > _mx113) == true then s else _mx113)
+        cr.stroke?
+        a = r * 0.38
+        cr.move_to (c - a) (c - a)
+        cr.line_to (c + a) (c + a)
+        cr.move_to (c + a) (c - a)
+        cr.line_to (c - a) (c + a)
+        cr.set_source_rgba 1.0 1.0 1.0 0.95
+        _mx114 = 1.8 * s
+        _mx115 = 1.0
+        cr.set_line_width (if (_mx114 > _mx115) == true then _mx114 else _mx115)
+        cr.set_line_cap cairo.LineCap.Round
+        cr.stroke?
+        (finish surf cr s)?
+      TexKey.Thumb(key) ->
+        mut key = key
+        mut (w, h) = key.size
+        if (w <= 0) or (h <= 0)
+          return Ok None
+        mut (surf, cr) = (surface w h)?
+        mut (wf, hf) = (f64.r_from w, f64.r_from h)
+        mut radius = 10.0 * s
+        if key.back
+          rounded_rect cr 0.0 0.0 wf hf radius
+          cr.set_source_rgba 0.1 0.11 0.13 0.82
+          cr.fill?
+          return Ok (Some ((finish surf cr s)?))
+        rounded_rect cr 0.0 0.0 wf hf radius
+        cr.save?
+        cr.clip
+        for _for116 in key.windows
+          mut x = (_for116.0).0
+          mut y = (_for116.0).1
+          mut ww = (_for116.0).2
+          mut hh = (_for116.0).3
+          mut app_id = _for116.1
+          mut x = ((f64.r_from x) / 10000.0) * wf
+          mut y = ((f64.r_from y) / 10000.0) * hf
+          mut ww = ((f64.r_from ww) / 10000.0) * wf
+          mut hh = ((f64.r_from hh) / 10000.0) * hf
+          if (ww < 1.0) or (hh < 1.0)
+            continue
+          _mn117 = (if (ww < hh) == true then ww else hh) * 0.55
+          _mn118 = 28.0 * s
+          mut side = if (_mn117 < _mn118) == true then _mn117 else _mn118
+          if side < 6.0
+            continue
+          mut (ix, iy) = (x + ((ww - side) / 2.0), y + ((hh - side) / 2.0))
+          _m119 = (if ((not app_id.is_empty)) == true then Some (app_icon app_id) else None).flatten
+          match _m119
+            Some(icon) ->
+              mut icon = icon
+              (paint_icon cr icon ix iy side)?
+            None ->
+              mut (r, g, b) = app_color app_id
+              rounded_rect cr ix iy side side (side * 0.22)
+              cr.set_source_rgb r g b
+              cr.fill?
+        cr.restore?
+        mut font = FontDescription.from_string "sans 9"
+        font.set_weight Weight.Bold
+        font.set_absolute_size (to_physical_precise_round s font.size)
+        mut layout = pangocairo.functions.create_layout cr
+        layout.set_font_description (Some font)
+        layout.set_alignment Alignment.Left
+        layout.set_ellipsize EllipsizeMode.End
+        _mx120 = wf - (12.0 * s)
+        _mx121 = 0.0
+        layout.set_width (trunc_i32 ((if (_mx120 > _mx121) == true then _mx120 else _mx121) * (f64.r_from pangocairo.pango.SCALE)))
+        layout.set_text key.name
+        mut (tw, th) = layout.pixel_size
+        rounded_rect cr (4.0 * s) (4.0 * s) ((f64.r_from tw) + (8.0 * s)) ((f64.r_from th) + (2.0 * s)) (4.0 * s)
+        cr.set_source_rgba 0.0 0.0 0.0 0.5
+        cr.fill?
+        cr.move_to (8.0 * s) (5.0 * s)
+        cr.set_source_rgba 1.0 1.0 1.0 0.95
+        pangocairo.functions.show_layout cr layout
+        mut (r, g, b) = ACCENT
+        _ifv125 = do
+          if key.is_active or key.is_hovered
+            2.5 * s
+          else
+            _mx123 = 1.0
+            _tv124 = if (s > _mx123) == true then s else _mx123
+            _tv124
+        mut lw = _ifv125
+        rounded_rect cr (lw / 2.0) (lw / 2.0) (wf - lw) (hf - lw) radius
+        if key.is_active
+          cr.set_source_rgba r g b 1.0
+        elif key.is_hovered
+          cr.set_source_rgba 1.0 1.0 1.0 0.8
+        else
+          cr.set_source_rgba 1.0 1.0 1.0 0.18
+        cr.set_line_width lw
+        cr.stroke?
+        if key.is_hovered and key.is_active
+          rounded_rect cr (lw * 1.5) (lw * 1.5) (wf - (lw * 3.0)) (hf - (lw * 3.0)) radius
+          cr.set_source_rgba 1.0 1.0 1.0 0.6
+          _mx126 = 1.0
+          cr.set_line_width (if (s > _mx126) == true then s else _mx126)
+          cr.stroke?
+        (finish surf cr s)?
+  Ok (Some _mv127)
+

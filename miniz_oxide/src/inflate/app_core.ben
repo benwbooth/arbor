@@ -1,0 +1,1643 @@
+## Auto-ported from core.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import miniz_oxide.inflate.app_core.inflate_flags
+from miniz_oxide.inflate.app_core.inflate_flags import TINFL_FLAG_PARSE_ZLIB_HEADER
+from miniz_oxide.inflate.app_core.inflate_flags import TINFL_FLAG_HAS_MORE_INPUT
+from miniz_oxide.inflate.app_core.inflate_flags import TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
+from miniz_oxide.inflate.app_core.inflate_flags import TINFL_FLAG_COMPUTE_ADLER32
+from miniz_oxide.inflate.app_core.inflate_flags import TINFL_FLAG_IGNORE_ADLER32
+from miniz_oxide.shared import update_adler32
+from miniz_oxide.shared import HUFFMAN_LENGTH_ORDER
+from miniz_oxide.inflate import TINFLStatus
+from miniz_oxide.inflate.output_buffer import InputWrapper
+from miniz_oxide.inflate.output_buffer import OutputBuffer
+
+pub const TINFL_LZ_DICT_SIZE: i64 = 32768
+## A struct containing huffman code lengths and the huffman code tree used by the decompressor.
+struct HuffmanTable
+  ## Fast lookup table for shorter huffman codes.
+  ##
+  ## See `HuffmanTable::fast_lookup`.
+  look_up: Array[i16]
+  ## Full huffman tree.
+  ##
+  ## Positive values are edge nodes/symbols, negative values are
+  ## parent nodes/references to other nodes.
+  tree: Array[i16]
+
+impl HuffmanTable
+  def new -> HuffmanTable
+    HuffmanTable { look_up: [0; trunc_i64 FAST_LOOKUP_SIZE], tree: [0; MAX_HUFF_TREE_SIZE] }
+
+  ## Look for a symbol in the fast lookup table.
+  ## The symbol is stored in the lower 9 bits, the length in the next 6.
+  ## If the returned value is negative, the code wasn't found in the
+  ## fast lookup table and the full tree has to be traversed to find the code.
+  def fast_lookup self bit_buf:BitBuffer -> i16
+    self.look_up[trunc_i64 (bit_buf & (BitBuffer.r_from (FAST_LOOKUP_SIZE - 1)))]
+
+  ## Get the symbol and the code length from the huffman tree.
+  def tree_lookup self fast_symbol:i32 bit_buf:BitBuffer code_len_in:u8 -> (i32, u32)
+    mut code_len = code_len_in
+    mut symbol = fast_symbol
+    while true
+      mut tree_index = trunc_i64 ((~symbol) + (trunc_i32 ((bit_buf >> code_len) & 1)))
+      assert (tree_index < self.tree.length)
+      symbol = i32.r_from ((self.tree.get tree_index) ?? 32767)
+      code_len += 1
+      if symbol >= 0
+        break
+    (symbol, u32.r_from code_len)
+
+  def lookup self bit_buf:BitBuffer -> (i32, u32)
+    mut symbol = self.fast_lookup bit_buf
+    if symbol >= 0
+      length = trunc_u32 (symbol >> 9)
+      (symbol, length)
+    else
+      self.tree_lookup symbol bit_buf FAST_LOOKUP_BITS
+
+
+## The number of huffman tables used.
+const MAX_HUFF_TABLES: i64 = 3
+## The length of the first (literal/length) huffman table.
+const MAX_HUFF_SYMBOLS_0: i64 = 288
+## The length of the second (distance) huffman table.
+const MAX_HUFF_SYMBOLS_1: i64 = 32
+## The length of the last (huffman code length) huffman table.
+const MAX_HUFF_SYMBOLS_2: i64 = 19
+## The maximum length of a code that can be looked up in the fast lookup table.
+const FAST_LOOKUP_BITS: u8 = 10
+## The size of the fast lookup table.
+const FAST_LOOKUP_SIZE: u16 = 1 << FAST_LOOKUP_BITS
+const MAX_HUFF_TREE_SIZE: i64 = MAX_HUFF_SYMBOLS_0 * 2
+const LITLEN_TABLE: i64 = 0
+const DIST_TABLE: i64 = 1
+const HUFFLEN_TABLE: i64 = 2
+const LEN_CODES_SIZE: i64 = 512
+const LEN_CODES_MASK: i64 = LEN_CODES_SIZE - 1
+const MIN_TABLE_SIZES: Array[u16] = [257, 1, 4]
+type BitBuffer = u64
+## Main decompression struct.
+##
+pub struct DecompressorOxide
+  ## Current state of the decompressor.
+  state: State
+  ## Number of bits in the bit buffer.
+  num_bits: u32
+  ## Zlib CMF
+  z_header0: u32
+  ## Zlib FLG
+  z_header1: u32
+  ## Adler32 checksum from the zlib header.
+  z_adler32: u32
+  ## 1 if the current block is the last block, 0 otherwise.
+  finish: u8
+  ## The type of the current block.
+  ## or if in a dynamic block, which huffman table we are currently
+  block_type: u8
+  ## 1 if the adler32 value should be checked.
+  check_adler32: u32
+  ## Last match distance.
+  dist: u32
+  ## Variable used for match length, symbols, and a number of other things.
+  counter: u32
+  ## Number of extra bits for the last length or distance code.
+  num_extra: u8
+  ## Number of entries in each huffman table.
+  table_sizes: Array[u16]
+  ## Buffer of input data.
+  bit_buf: BitBuffer
+  ## Huffman tables.
+  tables: Array[HuffmanTable]
+  code_size_literal: Array[u8]
+  code_size_dist: Array[u8]
+  code_size_huffman: Array[u8]
+  ## Raw block header.
+  raw_header: Array[u8]
+  ## Huffman length codes.
+  len_codes: Array[u8]
+
+impl DecompressorOxide
+  ## Create a new tinfl_decompressor with all fields set to 0.
+  pub def new -> DecompressorOxide
+    DecompressorOxide.default_val
+
+  ## Set the current state to `Start`.
+  pub def init inout self -> ()
+    self.state = State.Start
+
+  ## Returns the adler32 checksum of the currently decompressed data.
+  ## Note: Will return Some(1) if decompressing zlib but ignoring adler32.
+  pub def adler32 self -> Option[u32]
+    if ((self.state != State.Start) and (not self.state.is_failure)) and (self.z_header0 != 0)
+      Some self.check_adler32
+    else
+      None
+
+  ## Returns the adler32 that was read from the zlib header if it exists.
+  pub def adler32_header self -> Option[u32]
+    if ((self.state != State.Start) and (self.state != State.BadZlibHeader)) and (self.z_header0 != 0)
+      Some self.z_adler32
+    else
+      None
+
+
+impl DecompressorOxide
+  ## Create a new tinfl_decompressor with all fields set to 0.
+  pub def default -> DecompressorOxide
+    DecompressorOxide { state: State.Start, num_bits: 0, z_header0: 0, z_header1: 0, z_adler32: 0, finish: 0, block_type: 0, check_adler32: 0, dist: 0, counter: 0, num_extra: 0, table_sizes: [0; MAX_HUFF_TABLES], bit_buf: 0, tables: [HuffmanTable.new, HuffmanTable.new, HuffmanTable.new], code_size_literal: [0; MAX_HUFF_SYMBOLS_0], code_size_dist: [0; MAX_HUFF_SYMBOLS_1], code_size_huffman: [0; MAX_HUFF_SYMBOLS_2], raw_header: [0; 4], len_codes: [0; LEN_CODES_SIZE] }
+
+  pub def default_val -> DecompressorOxide = DecompressorOxide.default
+
+@derive(Eq, Debug)
+enum State
+  Start = 0
+  ReadZlibCmf
+  ReadZlibFlg
+  ReadBlockHeader
+  BlockTypeNoCompression
+  RawHeader
+  RawMemcpy1
+  RawMemcpy2
+  ReadTableSizes
+  ReadHufflenTableCodeSize
+  ReadLitlenDistTablesCodeSize
+  ReadExtraBitsCodeSize
+  DecodeLitlen
+  WriteSymbol
+  ReadExtraBitsLitlen
+  DecodeDistance
+  ReadExtraBitsDistance
+  RawReadFirstByte
+  RawStoreFirstByte
+  WriteLenBytesToEnd
+  BlockDone
+  HuffDecodeOuterLoop1
+  HuffDecodeOuterLoop2
+  ReadAdler32
+  DoneForever
+  BlockTypeUnexpected
+  BadCodeSizeSum
+  BadDistOrLiteralTableLength
+  BadTotalSymbols
+  BadZlibHeader
+  DistanceOutOfBounds
+  BadRawLength
+  BadCodeSizeDistPrevLookup
+  InvalidLitlen
+  InvalidDist
+
+impl State
+  pub def to_i64 self -> i64
+    match self
+      State.Start -> 0
+      State.ReadZlibCmf -> 1
+      State.ReadZlibFlg -> 2
+      State.ReadBlockHeader -> 3
+      State.BlockTypeNoCompression -> 4
+      State.RawHeader -> 5
+      State.RawMemcpy1 -> 6
+      State.RawMemcpy2 -> 7
+      State.ReadTableSizes -> 8
+      State.ReadHufflenTableCodeSize -> 9
+      State.ReadLitlenDistTablesCodeSize -> 10
+      State.ReadExtraBitsCodeSize -> 11
+      State.DecodeLitlen -> 12
+      State.WriteSymbol -> 13
+      State.ReadExtraBitsLitlen -> 14
+      State.DecodeDistance -> 15
+      State.ReadExtraBitsDistance -> 16
+      State.RawReadFirstByte -> 17
+      State.RawStoreFirstByte -> 18
+      State.WriteLenBytesToEnd -> 19
+      State.BlockDone -> 20
+      State.HuffDecodeOuterLoop1 -> 21
+      State.HuffDecodeOuterLoop2 -> 22
+      State.ReadAdler32 -> 23
+      State.DoneForever -> 24
+      State.BlockTypeUnexpected -> 25
+      State.BadCodeSizeSum -> 26
+      State.BadDistOrLiteralTableLength -> 27
+      State.BadTotalSymbols -> 28
+      State.BadZlibHeader -> 29
+      State.DistanceOutOfBounds -> 30
+      State.BadRawLength -> 31
+      State.BadCodeSizeDistPrevLookup -> 32
+      State.InvalidLitlen -> 33
+      State.InvalidDist -> 34
+
+impl State
+  def is_failure self -> bool
+    (self == BlockTypeUnexpected) or (self == BadCodeSizeSum) or (self == BadDistOrLiteralTableLength) or (self == BadTotalSymbols) or (self == BadZlibHeader) or (self == DistanceOutOfBounds) or (self == BadRawLength) or (self == BadCodeSizeDistPrevLookup) or (self == InvalidLitlen) or (self == InvalidDist)
+
+  def begin inout self new_state:State -> ()
+    self = new_state
+
+
+## Base length for each length code.
+##
+## The base is used together with the value of the extra bits to decode the actual
+## length/distance values in a match.
+const LENGTH_BASE: Array[u16] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 512, 512, 512]
+## Number of extra bits for each length code.
+const LENGTH_EXTRA: Array[u8] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0, 0]
+## Base length for each distance code.
+const DIST_BASE: Array[u16] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+## Get the number of extra bits used for a distance code.
+## (Code numbers above `NUM_DISTANCE_CODES` will give some garbage
+## value.)
+const def num_extra_bits_for_distance_code code:u8 -> u8
+  c = code >> 1
+  _ss0 = 1
+  _tv1 = if (c > _ss0) == true then (c - _ss0) else 0
+  _tv1
+
+## The mask used when indexing the base/extra arrays.
+const BASE_EXTRA_MASK: i64 = 32 - 1
+## Read an le u16 value from the slice iterator.
+##
+## # Panics
+## Panics if there are less than two bytes left.
+def read_u16_le inout iter:InputWrapper -> u16
+  _blk2 = do
+    mut two_bytes = iter.as_slice[:2].try_into ?? ""
+    u16.from_le_bytes two_bytes
+  ret = _blk2
+  iter.advance 2
+  ret
+
+## Ensure that there is data in the bit buffer.
+##
+## On 64-bit platform, we use a 64-bit value so this will
+## result in there being at least 32 bits in the bit buffer.
+## This function assumes that there is at least 4 bytes left in the input buffer.
+def fill_bit_buffer inout l:LocalVars inout in_iter:InputWrapper -> ()
+  if l.num_bits < 30
+    l.bit_buf = (l.bit_buf | ((BitBuffer.r_from in_iter.read_u32_le) << l.num_bits))
+    l.num_bits += 32
+
+## Check that the zlib header is correct and that there is enough space in the buffer
+## for the window size specified in the header.
+##
+## See https://tools.ietf.org/html/rfc1950
+const def validate_zlib_header cmf:u32 flg:u32 flags:u32 mask:i64 -> Action
+  mut failed = (((((cmf * 256) + flg) % 31) != 0) or ((flg & 0b00100000) != 0)) or ((cmf & 15) != 8)
+  window_size = 1 << ((cmf >> 4) + 8)
+  if (flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) == 0
+    failed = (failed | ((mask + 1) < window_size))
+  failed = (failed | (window_size > 32768))
+  if (failed and true)
+    Action.Jump BadZlibHeader
+  else
+    Action.Jump ReadBlockHeader
+
+enum Action
+  None
+  Jump(State)
+  End(TINFLStatus)
+
+## Try to decode the next huffman code, and puts it in the counter field of the decompressor
+## if successful.
+##
+## # Returns
+## The specified action returned from `f` on success,
+## `Action::End` if there are not enough data left to decode a symbol.
+def decode_huffman_code[F] inout r:DecompressorOxide inout l:LocalVars table:i64 flags:u32 inout in_iter:InputWrapper f:F -> Action
+  if l.num_bits < 15
+    if in_iter.bytes_left < 2
+      while true
+        mut temp = i32.r_from (r.tables[table].fast_lookup l.bit_buf)
+        if temp >= 0
+          mut code_len = trunc_u32 (temp >> 9)
+          if (code_len != 0) and (l.num_bits >= code_len)
+            break
+        elif l.num_bits > FAST_LOOKUP_BITS
+          mut code_len = u32.r_from FAST_LOOKUP_BITS
+          while true
+            temp = i32.r_from r.tables[table].tree[trunc_i64 ((not temp) + (trunc_i32 ((l.bit_buf >> code_len) & 1)))]
+            code_len += 1
+            if (temp >= 0) or (l.num_bits < (code_len + 1))
+              break
+          if temp >= 0
+            break
+        mut byte = 0
+        _call3 = read_byte in_iter flags fn (b)
+          byte = b
+          Action.None
+        _ifl4 = _call3
+        mut _ifm5 = false
+        if not _ifm5
+          mut a = _ifl4
+          match _ifl4
+            Action.End(_) ->
+              _ifm5 = true
+              return a
+            _ -> ()
+        l.bit_buf = (l.bit_buf | ((BitBuffer.r_from byte) << l.num_bits))
+        l.num_bits += 8
+        if l.num_bits >= 15
+          break
+    else
+      l.bit_buf = (l.bit_buf | ((BitBuffer.r_from (read_u16_le in_iter)) << l.num_bits))
+      l.num_bits += 16
+  mut symbol = i32.r_from (r.tables[table].fast_lookup l.bit_buf)
+  mut code_len = 0
+  if symbol >= 0
+    code_len = trunc_u32 (symbol >> 9)
+    symbol = (symbol & 511)
+  else
+    res = r.tables[table].tree_lookup symbol l.bit_buf FAST_LOOKUP_BITS
+    symbol = res.0
+    code_len = res.1
+  l.bit_buf = (l.bit_buf >> code_len)
+  l.num_bits -= code_len
+  f r l symbol
+
+## Try to read one byte from `in_iter` and call `f` with the read byte as an argument,
+## returning the result.
+## If reading fails, `Action::End is returned`
+def read_byte[F] inout in_iter:InputWrapper flags:u32 f:F -> Action
+  _m6 = in_iter.read_byte
+  match _m6
+    None ->
+      end_of_input flags
+    Some(byte) ->
+      mut byte = byte
+      f byte
+
+## Try to read `amount` number of bits from `in_iter` and call the function `f` with the bits as an
+## an argument after reading, returning the result of that function, or `Action::End` if there are
+## not enough bytes left.
+def read_bits[F] inout l:LocalVars amount:u32 inout in_iter:InputWrapper flags:u32 f:F -> Action
+  while l.num_bits < amount
+    _call7 = read_byte in_iter flags fn (byte_in)
+      mut byte = byte_in
+      l.bit_buf = (l.bit_buf | ((BitBuffer.r_from byte) << l.num_bits))
+      l.num_bits += 8
+      Action.None
+    action = _call7
+    if not (action == Action.None)
+      return action
+  mut bits = l.bit_buf & ((1 << amount) - 1)
+  l.bit_buf = (l.bit_buf >> amount)
+  l.num_bits -= amount
+  f l bits
+
+def pad_to_bytes[F] inout l:LocalVars inout in_iter:InputWrapper flags:u32 f:F -> Action
+  mut num_bits = l.num_bits & 7
+  read_bits l num_bits in_iter flags fn (l_in, _)
+    mut l = l_in
+    f l
+
+const def end_of_input flags:u32 -> Action
+  Action.End (if ((flags & TINFL_FLAG_HAS_MORE_INPUT) != 0) == true then TINFLStatus.NeedsMoreInput else TINFLStatus.FailedCannotMakeProgress)
+
+def undo_bytes inout l:LocalVars max:u32 -> u32
+  res = cmp.min (l.num_bits >> 3) max
+  l.num_bits -= res << 3
+  res
+
+def start_static_table inout r:DecompressorOxide -> ()
+  r.table_sizes[LITLEN_TABLE] = 288
+  r.table_sizes[DIST_TABLE] = 32
+  r.code_size_literal[0:144].fill 8
+  r.code_size_literal[144:256].fill 9
+  r.code_size_literal[256:280].fill 7
+  r.code_size_literal[280:288].fill 8
+  r.code_size_dist[0:32].fill 5
+
+def reverse_bits n:u16 -> u16
+  _blk8 = do
+    mut table = [0; 512]
+    mut i = 0
+    while i < 512
+      table[i] = (trunc_u16 i).reverse_bits
+      i += 1
+    table
+  REVERSED_BITS_LOOKUP: Array[u16] = _blk8
+  REVERSED_BITS_LOOKUP[trunc_i64 n]
+
+def init_tree inout r:DecompressorOxide inout l:LocalVars -> Option[Action]
+  while true
+    bt = trunc_i64 r.block_type
+    _mv9 = do
+      match bt
+        LITLEN_TABLE -> r.code_size_literal[:]
+        DIST_TABLE -> r.code_size_dist
+        HUFFLEN_TABLE -> r.code_size_huffman
+        _ -> return None
+    code_sizes = _mv9
+    mut table = r.tables[bt]
+    mut total_symbols = [0; 16]
+    mut next_code = [0; 17]
+    INVALID_CODE: i16 = trunc_i16 ((1 << 9) | 286)
+    table.look_up.fill INVALID_CODE
+    if bt != HUFFLEN_TABLE
+      table.tree.fill 0
+    table_size = trunc_i64 r.table_sizes[bt]
+    if table_size > code_sizes.length
+      return None
+    for code_size in code_sizes[:table_size]
+      cs = trunc_i64 code_size
+      if cs >= total_symbols.length
+        return None
+      total_symbols[cs] += 1
+    mut used_symbols = 0
+    mut total = 0
+    for _for10 in (total_symbols.zip next_code[1:]).skip 1
+      mut ts = _for10.0
+      mut next = _for10.1
+      used_symbols += ts
+      total += u32.r_from ts
+      total = (total << 1)
+      next = total
+    if (total != 65536) and ((used_symbols > 1) or (bt == HUFFLEN_TABLE))
+      return Some (Action.Jump BadTotalSymbols)
+    mut tree_next = -1
+    for symbol_index in 0..table_size
+      mut code_size = code_sizes[symbol_index] & 15
+      if code_size == 0
+        continue
+      cur_code = next_code[trunc_i64 code_size]
+      next_code[trunc_i64 code_size] += 1
+      mut n = trunc_u16 (cur_code & (4294967295 >> (32 - code_size)))
+      mut rev_code = (if (n < 512) == true then (reverse_bits n) else n.reverse_bits) >> (16 - code_size)
+      if code_size <= FAST_LOOKUP_BITS
+        k = ((i16.r_from code_size) << 9) | (trunc_i16 symbol_index)
+        while rev_code < FAST_LOOKUP_SIZE
+          table.look_up[trunc_i64 rev_code] = k
+          rev_code += 1 << code_size
+        continue
+      mut tree_cur = table.look_up[trunc_i64 (rev_code & (FAST_LOOKUP_SIZE - 1))]
+      if tree_cur == INVALID_CODE
+        table.look_up[trunc_i64 (rev_code & (FAST_LOOKUP_SIZE - 1))] = tree_next
+        tree_cur = tree_next
+        tree_next -= 2
+      rev_code = (rev_code >> (FAST_LOOKUP_BITS - 1))
+      for _ in (FAST_LOOKUP_BITS + 1)..code_size
+        rev_code = (rev_code >> 1)
+        tree_cur -= trunc_i16 (rev_code & 1)
+        tree_index = trunc_i64 ((-tree_cur) - 1)
+        if tree_index >= table.tree.length
+          return None
+        if table.tree[tree_index] == 0
+          table.tree[tree_index] = tree_next
+          tree_cur = tree_next
+          tree_next -= 2
+        else
+          tree_cur = table.tree[tree_index]
+      rev_code = (rev_code >> 1)
+      tree_cur -= trunc_i16 (rev_code & 1)
+      tree_index = trunc_i64 ((-tree_cur) - 1)
+      if tree_index >= table.tree.length
+        return None
+      table.tree[tree_index] = trunc_i16 symbol_index
+    if r.block_type == (trunc_u8 HUFFLEN_TABLE)
+      l.counter = 0
+      return Some (Action.Jump ReadLitlenDistTablesCodeSize)
+    if r.block_type == (trunc_u8 LITLEN_TABLE)
+      break
+    r.block_type -= 1
+  l.counter = 0
+  Some (Action.Jump DecodeLitlen)
+
+struct LocalVars
+  bit_buf: BitBuffer
+  num_bits: u32
+  dist: u32
+  counter: u32
+  num_extra: u8
+
+def transfer inout out_slice:Array[u8] source_pos_in:i64 out_pos_in:i64 match_len:i64 out_buf_size_mask:i64 -> ()
+  mut source_pos = source_pos_in
+  mut out_pos = out_pos_in
+  source_diff = if (source_pos > out_pos) == true then (source_pos - out_pos) else (out_pos - source_pos)
+  not_wrapping = (out_buf_size_mask == 9223372036854775807) or (((source_pos + match_len) - 3) < out_slice.length)
+  mut end_pos = ((match_len >> 2) * 4) + out_pos
+  if (not_wrapping and (source_diff == 1)) and (out_pos > source_pos)
+    r_end = ((match_len >> 2) * 4) + out_pos
+    mut init = out_slice[out_pos - 1]
+    out_slice[out_pos:r_end].fill init
+    out_pos = r_end
+    source_pos = r_end - 1
+  elif (not_wrapping and (out_pos > source_pos)) and ((out_pos - source_pos) >= 4)
+    _ss11 = out_slice.length
+    _ss12 = 3
+    mut end_pos = cmp.min end_pos (if (_ss11 > _ss12) == true then (_ss11 - _ss12) else 0)
+    while out_pos < end_pos
+      out_slice.copy_within (source_pos..=(source_pos + 3)) out_pos
+      source_pos += 4
+      out_pos += 4
+  else
+    _ss13 = out_slice.length
+    _ss14 = 3
+    mut end_pos = cmp.min end_pos (if (_ss13 > _ss14) == true then (_ss13 - _ss14) else 0)
+    while out_pos < end_pos
+      assert ((out_pos + 3) < out_slice.length)
+      assert (((source_pos + 3) & out_buf_size_mask) < out_slice.length)
+      out_slice[out_pos] = out_slice[source_pos & out_buf_size_mask]
+      out_slice[out_pos + 1] = out_slice[(source_pos + 1) & out_buf_size_mask]
+      out_slice[out_pos + 2] = out_slice[(source_pos + 2) & out_buf_size_mask]
+      out_slice[out_pos + 3] = out_slice[(source_pos + 3) & out_buf_size_mask]
+      source_pos += 4
+      out_pos += 4
+  _m15 = match_len & 3
+  match _m15
+    0 ->
+      ()
+    1 ->
+      out_slice[out_pos] = out_slice[source_pos & out_buf_size_mask]
+    2 ->
+      assert ((out_pos + 1) < out_slice.length)
+      assert (((source_pos + 1) & out_buf_size_mask) < out_slice.length)
+      out_slice[out_pos] = out_slice[source_pos & out_buf_size_mask]
+      out_slice[out_pos + 1] = out_slice[(source_pos + 1) & out_buf_size_mask]
+    3 ->
+      assert ((out_pos + 2) < out_slice.length)
+      assert (((source_pos + 2) & out_buf_size_mask) < out_slice.length)
+      out_slice[out_pos] = out_slice[source_pos & out_buf_size_mask]
+      out_slice[out_pos + 1] = out_slice[(source_pos + 1) & out_buf_size_mask]
+      out_slice[out_pos + 2] = out_slice[(source_pos + 2) & out_buf_size_mask]
+    _ ->
+      panic "unreachable"
+
+## Presumes that there is at least match_len bytes in output left.
+def apply_match inout out_slice:Array[u8] out_pos:i64 dist:i64 match_len:i64 out_buf_size_mask:i64 -> ()
+  assert ((out_pos.checked_add match_len).unwrap <= out_slice.length)
+  mut source_pos = (out_pos - dist) & out_buf_size_mask
+  if match_len == 3
+    mut out_slice = (Cell.from_mut out_slice).as_slice_of_cells
+    if let Some(_ifb16) = out_slice.get (out_pos..(out_pos + 3))
+      dst = _ifb16
+      src = ((out_slice.get source_pos).zip (out_slice.get ((source_pos + 1) & out_buf_size_mask))).zip (out_slice.get ((source_pos + 2) & out_buf_size_mask))
+      _ifl17 = src
+      if (_ifl17.is_some)
+        mut a = (((_ifl17.unwrap)).0).0
+        mut b = (((_ifl17.unwrap)).0).1
+        mut c = ((_ifl17.unwrap)).1
+        dst[0].set a.get
+        dst[1].set b.get
+        dst[2].set c.get
+    return ()
+  if (false and true)
+    transfer out_slice source_pos out_pos match_len out_buf_size_mask
+    return ()
+  if (source_pos >= out_pos) and ((source_pos - out_pos) < match_len)
+    transfer out_slice source_pos out_pos match_len out_buf_size_mask
+  elif (match_len <= dist) and ((source_pos + match_len) < out_slice.length)
+    if source_pos < out_pos
+      (from_slice, to_slice) = out_slice.split_at_mut out_pos
+      to_slice[:match_len].copy_from_slice from_slice[source_pos:(source_pos + match_len)]
+    else
+      (to_slice, from_slice) = out_slice.split_at_mut source_pos
+      to_slice[out_pos:(out_pos + match_len)].copy_from_slice from_slice[:match_len]
+  else
+    transfer out_slice source_pos out_pos match_len out_buf_size_mask
+
+## Fast inner decompression loop which is run  while there is at least
+## 259 bytes left in the output buffer, and at least 6 bytes left in the input buffer
+## (The maximum one match would need + 1).
+##
+## This was inspired by a similar optimization in zlib, which uses this info to do
+## faster unchecked copies of multiple bytes at a time.
+## Currently we don't do this here, but this function does avoid having to jump through the
+## big match loop on each state change(as rust does not have fallthrough or gotos at the moment),
+## and already improves decompression speed a fair bit.
+def decompress_fast inout r:DecompressorOxide inout in_iter:InputWrapper inout out_buf:OutputBuffer flags:u32 inout local_vars:LocalVars out_buf_size_mask:i64 -> (TINFLStatus, State)
+  mut l = local_vars
+  mut state = 0
+  mut _lres18: Option[TINFLStatus] = None
+  mut _brk_state_machine = false
+  mut _cnt_state_machine = false
+  while true
+    state = State.DecodeLitlen
+    while true
+      if (out_buf.bytes_left < 259) or (in_iter.bytes_left < 14)
+        state = State.DecodeLitlen
+        _lres18 = Some (TINFLStatus.Done)
+        _brk_state_machine = true
+        break
+      fill_bit_buffer l in_iter
+      mut (symbol, code_len) = r.tables[LITLEN_TABLE].lookup l.bit_buf
+      l.counter = trunc_u32 symbol
+      l.bit_buf = (l.bit_buf >> code_len)
+      l.num_bits -= code_len
+      if (l.counter & 256) != 0
+        break
+      else
+        if (false and true)
+          fill_bit_buffer l in_iter
+        mut (symbol, code_len) = r.tables[LITLEN_TABLE].lookup l.bit_buf
+        l.bit_buf = (l.bit_buf >> code_len)
+        l.num_bits -= code_len
+        out_buf.write_byte (trunc_u8 l.counter)
+        if (symbol & 256) != 0
+          l.counter = trunc_u32 symbol
+          break
+        else
+          out_buf.write_byte (trunc_u8 symbol)
+    if _brk_state_machine
+      break
+    if _cnt_state_machine
+      _cnt_state_machine = false
+      continue
+    l.counter = (l.counter & 511)
+    if l.counter == 256
+      state.begin BlockDone
+      _lres18 = Some (TINFLStatus.Done)
+      break
+    elif l.counter > 285
+      state.begin InvalidLitlen
+      _lres18 = Some (TINFLStatus.Failed)
+      break
+    else
+      l.num_extra = LENGTH_EXTRA[(trunc_i64 (l.counter - 257)) & BASE_EXTRA_MASK]
+      l.counter = u32.r_from LENGTH_BASE[(trunc_i64 (l.counter - 257)) & BASE_EXTRA_MASK]
+      fill_bit_buffer l in_iter
+      if l.num_extra != 0
+        extra_bits = l.bit_buf & ((1 << l.num_extra) - 1)
+        l.bit_buf = (l.bit_buf >> l.num_extra)
+        l.num_bits -= u32.r_from l.num_extra
+        l.counter += trunc_u32 extra_bits
+      if (false and true)
+        fill_bit_buffer l in_iter
+      mut (symbol, code_len) = r.tables[DIST_TABLE].lookup l.bit_buf
+      symbol = (symbol & 511)
+      l.bit_buf = (l.bit_buf >> code_len)
+      l.num_bits -= code_len
+      if symbol > 29
+        state.begin InvalidDist
+        _lres18 = Some (TINFLStatus.Failed)
+        break
+      l.num_extra = num_extra_bits_for_distance_code (trunc_u8 symbol)
+      l.dist = u32.r_from DIST_BASE[trunc_i64 symbol]
+      if l.num_extra != 0
+        fill_bit_buffer l in_iter
+        extra_bits = l.bit_buf & ((1 << l.num_extra) - 1)
+        l.bit_buf = (l.bit_buf >> l.num_extra)
+        l.num_bits -= u32.r_from l.num_extra
+        l.dist += trunc_u32 extra_bits
+      mut position = out_buf.position
+      if (((trunc_i64 l.dist) > out_buf.position) and ((flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) != 0)) or ((trunc_i64 l.dist) > out_buf.get_ref.length)
+        state.begin DistanceOutOfBounds
+        _lres18 = Some (TINFLStatus.Failed)
+        break
+      apply_match out_buf.get_mut position (trunc_i64 l.dist) (trunc_i64 l.counter) out_buf_size_mask
+      out_buf.set_position (position + (trunc_i64 l.counter))
+  status: TINFLStatus = _lres18.unwrap
+  local_vars = l
+  (status, state)
+
+## Main decompression function. Keeps decompressing data from `in_buf` until the `in_buf` is
+## empty, `out` is full, the end of the deflate stream is hit, or there is an error in the
+## deflate stream.
+##
+## # Arguments
+##
+## `r` is a [`DecompressorOxide`] struct with the state of this stream.
+##
+## `in_buf` is a reference to the compressed data that is to be decompressed. The decompressor will
+## start at the first byte of this buffer.
+##
+## `out` is a reference to the buffer that will store the decompressed data, and that
+## stores previously decompressed data if any.
+##
+## * The offset given by `out_pos` indicates where in the output buffer slice writing should start.
+## * If [`TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF`] is not set, the output buffer is used in a
+## wrapping manner, and it's size is required to be a power of 2.
+## * The decompression function normally needs access to 32KiB of the previously decompressed data
+## (or to the beginning of the decompressed data if less than 32KiB has been decompressed.)
+## - If this data is not available, decompression may fail.
+## - Some deflate compressors allow specifying a window size which limits match distances to
+## less than this, or alternatively an RLE mode where matches will only refer to the previous byte
+## and thus allows a smaller output buffer. The window size can be specified in the zlib
+## header structure, however, the header data should not be relied on to be correct.
+##
+## `flags` indicates settings and status to the decompression function.
+## * The [`TINFL_FLAG_HAS_MORE_INPUT`] has to be specified if more compressed data is to be provided
+## in a subsequent call to this function.
+## * See the the [`inflate_flags`] module for details on other flags.
+##
+## # Returns
+##
+## Returns a tuple containing the status of the compressor, the number of input bytes read, and the
+## number of bytes output to `out`.
+pub def decompress inout r:DecompressorOxide in_buf:Array[u8] inout out:Array[u8] out_pos:i64 flags:u32 -> (TINFLStatus, i64, i64)
+  _ifv24 = do
+    if (flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) != 0
+      9223372036854775807
+    else
+      _ss21 = out.length
+      _ss22 = 1
+      _tv23 = if (_ss21 > _ss22) == true then (_ss21 - _ss22) else 0
+      _tv23
+  mut out_buf_size_mask = _ifv24
+  if (((out_buf_size_mask + 1) & out_buf_size_mask) != 0) or (out_pos > out.length)
+    return (TINFLStatus.BadParam, 0, 0)
+  mut in_iter = InputWrapper.from_slice in_buf
+  mut state = r.state
+  mut out_buf = OutputBuffer.from_slice_and_pos out out_pos
+  mut l = LocalVars { bit_buf: r.bit_buf, num_bits: r.num_bits, dist: r.dist, counter: r.counter, num_extra: r.num_extra }
+  mut _lres25 = None
+  mut _brk_state_machine = false
+  mut _cnt_state_machine = false
+  while true
+    match state
+      Start ->
+        while true
+          _blk26 = do
+            l.bit_buf = 0
+            l.num_bits = 0
+            l.dist = 0
+            l.counter = 0
+            l.num_extra = 0
+            r.z_header0 = 0
+            r.z_header1 = 0
+            r.z_adler32 = 1
+            r.check_adler32 = 1
+            if (flags & TINFL_FLAG_PARSE_ZLIB_HEADER) != 0
+              Action.Jump State.ReadZlibCmf
+            else
+              Action.Jump State.ReadBlockHeader
+          match _blk26
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      ReadZlibCmf ->
+        while true
+          _call27 = read_byte in_iter flags fn (cmf_in)
+            mut cmf = cmf_in
+            r.z_header0 = u32.r_from cmf
+            Action.Jump State.ReadZlibFlg
+          match _call27
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      ReadZlibFlg ->
+        while true
+          _call28 = read_byte in_iter flags fn (flg_in)
+            mut flg = flg_in
+            r.z_header1 = u32.r_from flg
+            validate_zlib_header r.z_header0 r.z_header1 flags out_buf_size_mask
+          match _call28
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      ReadBlockHeader ->
+        while true
+          _call30 = read_bits l 3 in_iter flags fn (l_in, bits)
+            mut l = l_in
+            r.finish = trunc_u8 (bits & 1)
+            r.block_type = trunc_u8 ((bits >> 1) & 3)
+            _m29 = r.block_type
+            match _m29
+              0 ->
+                Action.Jump BlockTypeNoCompression
+              1 ->
+                start_static_table r
+                (init_tree r l) ?? (Action.End TINFLStatus.Failed)
+              2 ->
+                l.counter = 0
+                Action.Jump ReadTableSizes
+              3 ->
+                Action.Jump BlockTypeUnexpected
+              _ ->
+                panic "unreachable"
+          match _call30
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      BlockTypeNoCompression ->
+        while true
+          _call31 = pad_to_bytes l in_iter flags fn (l_in)
+            mut l = l_in
+            l.counter = 0
+            Action.Jump RawHeader
+          match _call31
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      RawHeader ->
+        while true
+          _ifv32 = do
+            if l.counter < 4
+              if l.num_bits != 0
+                read_bits l 8 in_iter flags fn (l_in, bits)
+                  mut l = l_in
+                  r.raw_header[trunc_i64 l.counter] = trunc_u8 bits
+                  l.counter += 1
+                  Action.None
+              else
+                read_byte in_iter flags fn (byte)
+                  r.raw_header[trunc_i64 l.counter] = byte
+                  l.counter += 1
+                  Action.None
+            else
+              length = (u16.r_from r.raw_header[0]) | ((u16.r_from r.raw_header[1]) << 8)
+              check = (u16.r_from r.raw_header[2]) | ((u16.r_from r.raw_header[3]) << 8)
+              valid = length == (~check)
+              l.counter = length
+              if not valid
+                Action.Jump BadRawLength
+              elif l.counter == 0
+                Action.Jump BlockDone
+              elif l.num_bits != 0
+                Action.Jump RawReadFirstByte
+              else
+                Action.Jump RawMemcpy1
+          match _ifv32
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      RawReadFirstByte ->
+        while true
+          _call33 = read_bits l 8 in_iter flags fn (l_in, bits)
+            mut l = l_in
+            l.dist = trunc_u32 bits
+            Action.Jump RawStoreFirstByte
+          match _call33
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      RawStoreFirstByte ->
+        while true
+          _ifv34 = do
+            if out_buf.bytes_left == 0
+              Action.End TINFLStatus.HasMoreOutput
+            else
+              out_buf.write_byte (trunc_u8 l.dist)
+              l.counter -= 1
+              if (l.counter == 0) or (l.num_bits == 0)
+                Action.Jump RawMemcpy1
+              else
+                Action.Jump RawReadFirstByte
+          match _ifv34
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      RawMemcpy1 ->
+        while true
+          _ifv35 = do
+            if l.counter == 0
+              Action.Jump BlockDone
+            elif out_buf.bytes_left == 0
+              Action.End TINFLStatus.HasMoreOutput
+            else
+              Action.Jump RawMemcpy2
+          match _ifv35
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      RawMemcpy2 ->
+        while true
+          _ifv36 = do
+            if in_iter.bytes_left > 0
+              mut space_left = out_buf.bytes_left
+              mut bytes_to_copy = cmp.min (cmp.min space_left in_iter.bytes_left) (trunc_i64 l.counter)
+              out_buf.write_slice in_iter.as_slice[:bytes_to_copy]
+              in_iter.advance bytes_to_copy
+              l.counter -= trunc_u32 bytes_to_copy
+              Action.Jump RawMemcpy1
+            else
+              end_of_input flags
+          match _ifv36
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      ReadTableSizes ->
+        while true
+          _ifv37 = do
+            if l.counter < 3
+              mut num_bits = [5, 5, 4][trunc_i64 l.counter]
+              read_bits l num_bits in_iter flags fn (l_in, bits)
+                mut l = l_in
+                r.table_sizes[trunc_i64 l.counter] = (trunc_u16 bits) + MIN_TABLE_SIZES[trunc_i64 l.counter]
+                l.counter += 1
+                Action.None
+            else
+              r.code_size_huffman.fill 0
+              l.counter = 0
+              if (r.table_sizes[LITLEN_TABLE] <= 286) and (r.table_sizes[DIST_TABLE] <= 30)
+                Action.Jump ReadHufflenTableCodeSize
+              else
+                Action.Jump BadDistOrLiteralTableLength
+          match _ifv37
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      ReadHufflenTableCodeSize ->
+        while true
+          _ifv38 = do
+            if l.counter < r.table_sizes[HUFFLEN_TABLE]
+              read_bits l 3 in_iter flags fn (l_in, bits)
+                mut l = l_in
+                r.code_size_huffman[trunc_i64 HUFFMAN_LENGTH_ORDER[trunc_i64 l.counter]] = trunc_u8 bits
+                l.counter += 1
+                Action.None
+            else
+              r.table_sizes[HUFFLEN_TABLE] = trunc_u16 MAX_HUFF_SYMBOLS_2
+              (init_tree r l) ?? (Action.End TINFLStatus.Failed)
+          match _ifv38
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      ReadLitlenDistTablesCodeSize ->
+        while true
+          _ifv41 = do
+            if l.counter < ((u32.r_from r.table_sizes[LITLEN_TABLE]) + (u32.r_from r.table_sizes[DIST_TABLE]))
+              decode_huffman_code r l HUFFLEN_TABLE flags in_iter fn (r_in, l_in, symbol)
+                mut r = r_in
+                mut l = l_in
+                l.dist = trunc_u32 symbol
+                if l.dist < 16
+                  r.len_codes[(trunc_i64 l.counter) & LEN_CODES_MASK] = trunc_u8 l.dist
+                  l.counter += 1
+                  Action.None
+                elif (l.dist == 16) and (l.counter == 0)
+                  Action.Jump BadCodeSizeDistPrevLookup
+                else
+                  l.num_extra = [2, 3, 7, 0][((trunc_i64 l.dist) - 16) & 3]
+                  Action.Jump ReadExtraBitsCodeSize
+            elif l.counter != ((u32.r_from r.table_sizes[LITLEN_TABLE]) + (u32.r_from r.table_sizes[DIST_TABLE]))
+              Action.Jump BadCodeSizeSum
+            else
+              r.code_size_literal[:(trunc_i64 r.table_sizes[LITLEN_TABLE])].copy_from_slice r.len_codes[:((trunc_i64 r.table_sizes[LITLEN_TABLE]) & LEN_CODES_MASK)]
+              dist_table_start = trunc_i64 r.table_sizes[LITLEN_TABLE]
+              assert (dist_table_start < r.len_codes.length)
+              dist_table_end = trunc_i64 (r.table_sizes[LITLEN_TABLE] + r.table_sizes[DIST_TABLE])
+              code_size_dist_end = trunc_i64 r.table_sizes[DIST_TABLE]
+              assert (dist_table_end < r.len_codes.length)
+              assert (code_size_dist_end < r.code_size_dist.length)
+              _dist_table_start39 = dist_table_start & LEN_CODES_MASK
+              _dist_table_end40 = dist_table_end & LEN_CODES_MASK
+              r.code_size_dist[:(code_size_dist_end & (MAX_HUFF_SYMBOLS_1 - 1))].copy_from_slice r.len_codes[_dist_table_start39:_dist_table_end40]
+              r.block_type -= 1
+              (init_tree r l) ?? (Action.End TINFLStatus.Failed)
+          match _ifv41
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      ReadExtraBitsCodeSize ->
+        while true
+          _blk43 = do
+            mut num_extra = l.num_extra
+            read_bits l num_extra in_iter flags fn (l_in, extra_bits_in)
+              mut l = l_in
+              mut extra_bits = extra_bits_in
+              extra_bits += [3, 3, 11][((trunc_i64 l.dist) - 16) & 2]
+              _ifv42 = do
+                if l.dist == 16
+                  assert (((trunc_i64 l.counter) - 1) < r.len_codes.length)
+                  r.len_codes[((trunc_i64 l.counter) - 1) & LEN_CODES_MASK]
+                else
+                  0
+              val = _ifv42
+              fill_start = trunc_i64 l.counter
+              fill_end = (trunc_i64 l.counter) + (trunc_i64 extra_bits)
+              assert (fill_start < r.len_codes.length)
+              assert (fill_end < r.len_codes.length)
+              r.len_codes[(fill_start & LEN_CODES_MASK):(fill_end & LEN_CODES_MASK)].fill val
+              l.counter += trunc_u32 extra_bits
+              Action.Jump ReadLitlenDistTablesCodeSize
+          match _blk43
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      DecodeLitlen ->
+        while true
+          _ifv44 = do
+            if (in_iter.bytes_left < 4) or (out_buf.bytes_left < 2)
+              decode_huffman_code r l LITLEN_TABLE flags in_iter fn (_r, l_in, symbol)
+                mut l = l_in
+                l.counter = trunc_u32 symbol
+                Action.Jump WriteSymbol
+            elif (out_buf.bytes_left >= 259) and (in_iter.bytes_left >= 14)
+              mut (status, new_state) = decompress_fast r in_iter out_buf flags l out_buf_size_mask
+              state = new_state
+              if status == TINFLStatus.Done
+                Action.Jump new_state
+              else
+                Action.End status
+            else
+              fill_bit_buffer l in_iter
+              (symbol, code_len) = r.tables[LITLEN_TABLE].lookup l.bit_buf
+              l.counter = trunc_u32 symbol
+              l.bit_buf = (l.bit_buf >> code_len)
+              l.num_bits -= code_len
+              if (l.counter & 256) != 0
+                Action.Jump HuffDecodeOuterLoop1
+              else
+                if (false and true)
+                  fill_bit_buffer l in_iter
+                mut (symbol, code_len) = r.tables[LITLEN_TABLE].lookup l.bit_buf
+                l.bit_buf = (l.bit_buf >> code_len)
+                l.num_bits -= code_len
+                out_buf.write_byte (trunc_u8 l.counter)
+                if (symbol & 256) != 0
+                  l.counter = trunc_u32 symbol
+                  Action.Jump HuffDecodeOuterLoop1
+                else
+                  out_buf.write_byte (trunc_u8 symbol)
+                  Action.None
+          match _ifv44
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      WriteSymbol ->
+        while true
+          _ifv45 = do
+            if l.counter >= 256
+              Action.Jump HuffDecodeOuterLoop1
+            elif out_buf.bytes_left > 0
+              out_buf.write_byte (trunc_u8 l.counter)
+              Action.Jump DecodeLitlen
+            else
+              Action.End TINFLStatus.HasMoreOutput
+          match _ifv45
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      HuffDecodeOuterLoop1 ->
+        while true
+          _blk46 = do
+            l.counter = (l.counter & 511)
+            if l.counter == 256
+              Action.Jump BlockDone
+            elif l.counter > 285
+              Action.Jump InvalidLitlen
+            else
+              l.num_extra = LENGTH_EXTRA[(trunc_i64 (l.counter - 257)) & BASE_EXTRA_MASK]
+              l.counter = u32.r_from LENGTH_BASE[(trunc_i64 (l.counter - 257)) & BASE_EXTRA_MASK]
+              if l.num_extra != 0
+                Action.Jump ReadExtraBitsLitlen
+              else
+                Action.Jump DecodeDistance
+          match _blk46
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      ReadExtraBitsLitlen ->
+        while true
+          _blk47 = do
+            mut num_extra = l.num_extra
+            read_bits l num_extra in_iter flags fn (l_in, extra_bits)
+              mut l = l_in
+              l.counter += trunc_u32 extra_bits
+              Action.Jump DecodeDistance
+          match _blk47
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      DecodeDistance ->
+        while true
+          _call49 = decode_huffman_code r l DIST_TABLE flags in_iter fn (_r, l_in, symbol)
+            mut l = l_in
+            _symbol48 = trunc_i64 symbol
+            if _symbol48 > 29
+              return Action.Jump InvalidDist
+            l.num_extra = num_extra_bits_for_distance_code (trunc_u8 _symbol48)
+            l.dist = u32.r_from DIST_BASE[_symbol48]
+            if l.num_extra != 0
+              Action.Jump ReadExtraBitsDistance
+            else
+              Action.Jump HuffDecodeOuterLoop2
+          match _call49
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      ReadExtraBitsDistance ->
+        while true
+          _blk50 = do
+            mut num_extra = l.num_extra
+            read_bits l num_extra in_iter flags fn (l_in, extra_bits)
+              mut l = l_in
+              l.dist += trunc_u32 extra_bits
+              Action.Jump HuffDecodeOuterLoop2
+          match _blk50
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      HuffDecodeOuterLoop2 ->
+        while true
+          _ifv51 = do
+            if (((trunc_i64 l.dist) > out_buf.position) and ((flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) != 0)) or ((trunc_i64 l.dist) > out_buf.get_ref.length)
+              Action.Jump DistanceOutOfBounds
+            else
+              mut out_pos = out_buf.position
+              mut source_pos = (out_buf.position - (trunc_i64 l.dist)) & out_buf_size_mask
+              out_len = out_buf.get_ref.length
+              match_end_pos = out_buf.position + (trunc_i64 l.counter)
+              if (match_end_pos > out_len) or ((source_pos >= out_pos) and ((source_pos - out_pos) < (trunc_i64 l.counter)))
+                if l.counter == 0
+                  Action.Jump DecodeLitlen
+                else
+                  Action.Jump WriteLenBytesToEnd
+              else
+                apply_match out_buf.get_mut out_pos (trunc_i64 l.dist) (trunc_i64 l.counter) out_buf_size_mask
+                out_buf.set_position (out_pos + (trunc_i64 l.counter))
+                Action.Jump DecodeLitlen
+          match _ifv51
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      WriteLenBytesToEnd ->
+        while true
+          _ifv52 = do
+            if out_buf.bytes_left > 0
+              mut out_pos = out_buf.position
+              mut source_pos = (out_buf.position - (trunc_i64 l.dist)) & out_buf_size_mask
+              mut len = cmp.min out_buf.bytes_left (trunc_i64 l.counter)
+              transfer out_buf.get_mut source_pos out_pos len out_buf_size_mask
+              out_buf.set_position (out_pos + len)
+              l.counter -= trunc_u32 len
+              if l.counter == 0
+                Action.Jump DecodeLitlen
+              else
+                Action.None
+            else
+              Action.End TINFLStatus.HasMoreOutput
+          match _ifv52
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      BlockDone ->
+        while true
+          _ifv53 = do
+            if r.finish != 0
+              pad_to_bytes l in_iter flags (fn (_) = Action.None)
+              in_consumed = in_buf.length - in_iter.bytes_left
+              undo = trunc_i64 (undo_bytes l (trunc_u32 in_consumed))
+              in_iter = InputWrapper.from_slice in_buf[(in_consumed - undo):].as_slice
+              l.bit_buf = (l.bit_buf & (((trunc_u64 1) << l.num_bits) - 1))
+              assert_eq l.num_bits 0
+              if (flags & TINFL_FLAG_PARSE_ZLIB_HEADER) != 0
+                l.counter = 0
+                Action.Jump ReadAdler32
+              else
+                Action.Jump DoneForever
+            else
+              Action.Jump ReadBlockHeader
+          match _ifv53
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      ReadAdler32 ->
+        while true
+          _ifv54 = do
+            if l.counter < 4
+              if l.num_bits != 0
+                read_bits l 8 in_iter flags fn (l_in, bits)
+                  mut l = l_in
+                  r.z_adler32 = (r.z_adler32 << 8)
+                  r.z_adler32 = (r.z_adler32 | (trunc_u32 bits))
+                  l.counter += 1
+                  Action.None
+              else
+                read_byte in_iter flags fn (byte_in)
+                  mut byte = byte_in
+                  r.z_adler32 = (r.z_adler32 << 8)
+                  r.z_adler32 = (r.z_adler32 | (u32.r_from byte))
+                  l.counter += 1
+                  Action.None
+            else
+              Action.Jump DoneForever
+          match _ifv54
+            Action.None ->
+              continue
+            Action.Jump(new_state) ->
+              state = new_state
+              _cnt_state_machine = true
+              break
+            Action.End(result) ->
+              _lres25 = Some (result)
+              _brk_state_machine = true
+              break
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+        if _brk_state_machine
+          break
+        if _cnt_state_machine
+          _cnt_state_machine = false
+          continue
+      DoneForever ->
+        _lres25 = Some (TINFLStatus.Done)
+        break
+      _ ->
+        _lres25 = Some (TINFLStatus.Failed)
+        break
+  mut status = _lres25.unwrap
+  in_undo = if ((status != TINFLStatus.NeedsMoreInput) and (status != TINFLStatus.FailedCannotMakeProgress)) == true then (trunc_i64 (undo_bytes l (trunc_u32 (in_buf.length - in_iter.bytes_left)))) else 0
+  if ((status == TINFLStatus.NeedsMoreInput) and (out_buf.bytes_left == 0)) and (state != State.ReadAdler32)
+    status = TINFLStatus.HasMoreOutput
+  r.state = state
+  r.bit_buf = l.bit_buf
+  r.num_bits = l.num_bits
+  r.dist = l.dist
+  r.counter = l.counter
+  r.num_extra = l.num_extra
+  r.bit_buf = (r.bit_buf & (((trunc_u64 1) << r.num_bits) - 1))
+  need_adler = if ((flags & TINFL_FLAG_IGNORE_ADLER32) == 0) == true then ((flags & (TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_COMPUTE_ADLER32)) != 0) else false
+  if need_adler and ((trunc_i32 status) >= 0)
+    out_buf_pos = out_buf.position
+    r.check_adler32 = update_adler32 r.check_adler32 out_buf.get_ref[out_pos:out_buf_pos]
+    if not false
+      if ((status == TINFLStatus.Done) and ((flags & TINFL_FLAG_PARSE_ZLIB_HEADER) != 0)) and (r.check_adler32 != r.z_adler32)
+        status = TINFLStatus.Adler32Mismatch
+  (status, (in_buf.length - in_iter.bytes_left) - in_undo, out_buf.position - out_pos)
+

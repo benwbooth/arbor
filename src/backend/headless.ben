@@ -1,0 +1,702 @@
+## Auto-ported from headless.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import fs
+import env
+import path
+import sync
+import log
+import arbor_ipc
+import tracing
+import frame_stats
+import render_helpers
+import utils
+from arbor_config import Config
+from arbor_config import OutputName
+from smithay.backend.allocator.dmabuf import Dmabuf
+from smithay.backend.allocator import Fourcc
+from smithay.backend.egl.native import EGLSurfacelessDisplay
+from smithay.backend.egl import EGLContext
+from smithay.backend.egl import EGLDevice
+from smithay.backend.egl import EGLDisplay
+from smithay.backend.renderer.damage import OutputDamageTracker
+from smithay.backend.renderer.element import RenderElementStates
+from smithay.backend.renderer.gles import GlesRenderer
+from smithay.backend.renderer.gles import GlesTexture
+from smithay.backend.renderer import Bind
+from smithay.backend.renderer import ImportDma
+from smithay.backend.renderer import Offscreen
+from smithay.output import Mode
+from smithay.output import Output
+from smithay.output import PhysicalProperties
+from smithay.output import Subpixel
+from smithay.reexports.calloop.timer import TimeoutAction
+from smithay.reexports.calloop.timer import Timer
+import smithay.reexports.wayland_protocols.wp.presentation_time.server.wp_presentation_feedback as wp_presentation_feedback
+from smithay.utils import Size
+from smithay.app_wayland.dmabuf import DmabufFeedbackBuilder
+from smithay.app_wayland.dmabuf import DmabufGlobal
+from smithay.app_wayland.presentation import Refresh
+from backend import IpcOutputMap
+from backend import OutputId
+from backend import RenderResult
+from arbor.arbor import Arbor
+from arbor.arbor import RedrawState
+import arbor.render_helpers.resources as resources
+import arbor.render_helpers.shaders as shaders
+from arbor.render_helpers import RenderCtx
+from arbor.render_helpers import RenderTarget
+from arbor.utils import get_monotonic_time
+from arbor.utils import logical_output
+from smithay.backend.renderer.element import Element
+from smithay.backend.renderer import ExportMem
+from smithay.utils import Rectangle
+from smithay.utils import Scale
+from smithay.utils import Transform
+
+def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+const REFRESH: i64 = 16667 / 1000
+pub struct Headless
+  renderer: Option[GlesRenderer]
+  ipc_outputs: Mutex[IpcOutputMap]
+  ## Every output this backend made, by connector name (for `remove-output`).
+  outputs: Dict[String, (Output, OutputId)]
+  ## Serial numbers handed out so far.
+  serials: u32
+  ## Set for a session (`ARBOR_BACKEND=headless`), not in unit tests.
+  live: Option[Live]
+
+struct Live
+  config: Config
+  outputs: Array[(String, (u16, u16))]
+  targets: Dict[Output, Target]
+  dmabuf_global: Option[DmabufGlobal]
+
+## An output's offscreen framebuffer.
+struct Target
+  texture: GlesTexture
+  size: Size[i32, utils.Physical]
+  damage_tracker: OutputDamageTracker
+  ## ARBOR_DAMAGE_CHECK: a swapchain-like ring of buffers (with the frame each was last drawn
+  ## in), so partial redraws run at buffer age 3 like on a real screen.
+  ring: Array[(GlesTexture, Option[u64])]
+  frame: u64
+  checked: u64
+  stale: u64
+
+## Whether `ARBOR_BACKEND=headless` asks for a headless session.
+pub def requested -> bool
+  (env.var "ARBOR_BACKEND").is_ok_and (fn (v) = v == "headless")
+
+def parse_outputs spec:String -> Result[Array[(String, (u16, u16))], String]
+  mut outputs = []
+  for _for0 in (((spec.split ",").map (fn (_x) = _x.trim)).filter (fn (s) = not s.is_empty)).enumerate
+    mut i = _for0.0
+    mut item = _for0.1
+    _mv7 = do
+      _so1 = item
+      _dlm2 = "="
+      _soi3 = str_index_of _so1 _dlm2
+      _ms4 = if _soi3 >= 0 then Some (_so1[0:_soi3], _so1[(_soi3 + _dlm2.length):]) else None
+      mut _mf5 = false
+      mut _mres6 = None
+      if not _mf5
+        if (_ms4.is_some)
+          mut name = ((_ms4.unwrap)).0
+          mut size = ((_ms4.unwrap)).1
+          _mf5 = true
+          _mres6 = Some ((name, size))
+      if not _mf5
+        if (_ms4.is_none)
+          _mf5 = true
+          _mres6 = Some (("headless-${i + 1}", item))
+      _mres6.unwrap
+    (name, size) = _mv7
+    _so8 = size
+    _dlm9 = "x"
+    _soi10 = str_index_of _so8 _dlm9
+    _ctx11 = (if _soi10 >= 0 then Some (_so8[0:_soi10], _so8[(_soi10 + _dlm9.length):]) else None)
+    (w, h) = (if (_ctx11.is_ok) == true then Ok (_ctx11.unwrap) else Err "output $item: expected WIDTHxHEIGHT")?
+    _prs12 = w.parse[i64]
+    _ctx13 = (if (_prs12.is_some) == true then Ok (_prs12.unwrap) else Err "parse error")
+    _w14: u16 = trunc_u16 ((if (_ctx13.is_ok) == true then Ok (_ctx13.unwrap) else Err "output $item: bad width")?)
+    _prs15 = h.parse[i64]
+    _ctx16 = (if (_prs15.is_some) == true then Ok (_prs15.unwrap) else Err "parse error")
+    _h17: u16 = trunc_u16 ((if (_ctx16.is_ok) == true then Ok (_ctx16.unwrap) else Err "output $item: bad height")?)
+    if not ((_w14 > 0) and (_h17 > 0))
+      return (Err "output $item: empty size")
+    outputs.push (name, (_w14, _h17))
+  if not (not outputs.is_empty)
+    return (Err "no outputs in $spec")
+  Ok outputs
+
+impl Headless
+  pub def new -> Headless
+    Headless { renderer: None, ipc_outputs: Mutex.new (IpcOutputMap.default_val), outputs: Dict {}, serials: 0, live: None }
+
+  ## A headless session (`ARBOR_BACKEND=headless`): renders, imports dmabufs, paces frames.
+  pub def new_session config:Config -> Result[Headless, String]
+    _opt18 = env.var "ARBOR_HEADLESS_OUTPUTS"
+    mut spec = _opt18 ?? "headless-1=1920x1080"
+    _ctx19 = (parse_outputs spec)
+    outputs = (if (_ctx19.is_ok) == true then Ok (_ctx19.unwrap) else Err "error parsing ARBOR_HEADLESS_OUTPUTS")?
+    mut headless = Headless.new
+    headless.live = Some (Live { config: config, outputs: outputs, targets: Dict {}, dmabuf_global: None })
+    headless.add_renderer?
+    Ok headless
+
+  pub def init inout self inout arbor:Arbor -> ()
+    _le20 = self.live
+    if _le20.is_none
+      return ()
+    mut live = (_le20.unwrap)
+    mut renderer = self.renderer.unwrap
+    mut config = live.config
+    if let Some(_ifb21) = config.animations.window_resize.custom_shader
+      mut src = _ifb21
+      shaders.set_custom_resize_program renderer (Some src)
+    if let Some(_ifb22) = config.animations.window_close.custom_shader
+      mut src = _ifb22
+      shaders.set_custom_close_program renderer (Some src)
+    if let Some(_ifb23) = config.animations.window_open.custom_shader
+      mut src = _ifb23
+      shaders.set_custom_open_program renderer (Some src)
+    arbor.update_shaders
+    _ctx24 = (EGLDevice.device_for_display renderer.egl_context.display)
+    _call28 = (if (_ctx24.is_ok) == true then Ok (_ctx24.unwrap) else Err "error getting EGL device").and_then fn (device)
+      _ctx25 = device.try_get_render_node
+      _ctx26 = ((if (_ctx25.is_ok) == true then Ok (_ctx25.unwrap) else Err "error getting EGL device render node")?)
+      _tv27 = if (_ctx26.is_ok) == true then Ok (_ctx26.unwrap) else Err "EGL device has no render node"
+      _tv27
+    _call31 = _call28.and_then fn (node)
+      _ctx29 = (DmabufFeedbackBuilder.new node.dev_id renderer.dmabuf_formats).build
+      _tv30 = if (_ctx29.is_ok) == true then Ok (_ctx29.unwrap) else Err "error building dmabuf feedback"
+      _tv30
+    mut feedback = _call31
+    _mv32 = do
+      match feedback
+        Ok(feedback) ->
+          mut feedback = feedback
+          arbor.dmabuf_state.create_global_with_default_feedback arbor.display_handle feedback
+        Err(err) ->
+          log.debug "dmabuf feedback unavailable, falling back to v3: $err"
+          arbor.dmabuf_state.create_global arbor.display_handle renderer.dmabuf_formats
+    mut global = _mv32
+    live.dmabuf_global = Some global
+    outputs = live.outputs
+    for _for33 in outputs
+      mut name = _for33.0
+      mut size = _for33.1
+      self.add_named_output arbor name size
+
+  pub def add_renderer inout self -> Result[(), String]
+    if self.renderer.is_some
+      log.error "add_renderer: renderer must not already exist"
+      return Ok ()
+    _call34 = ((env.get "ARBOR_HEADLESS_RENDER_NODE").map (fn (_p) = Path _p)).or_else fn ()
+      live = self.live?
+      live.config.debug.render_drm_device
+    node = _call34
+    _blk46 = do
+      _mv42 = do
+        match node
+          Some(node) ->
+            _ctx35 = EGLDevice.enumerate
+            _call36 = ((if (_ctx35.is_ok) == true then Ok (_ctx35.unwrap) else Err "error enumerating EGL devices")?).find fn (device)
+              device.try_get_render_node.ok.flatten.is_some_and fn (n)
+                n.dev_path.is_some_and fn (p)
+                  (p == node) or ((fs.canonicalize node).is_ok_and (fn (c) = c == p))
+            _ctx37 = _call36
+            mut device = (if (_ctx37.is_ok) == true then Ok (_ctx37.unwrap) else Err "no EGL device for ${node.display}")?
+            _ctx38 = (EGLDisplay.new device)
+            _tv39 = (if (_ctx38.is_ok) == true then Ok (_ctx38.unwrap) else Err "error creating EGL display")?
+            _tv39
+          None ->
+            _ctx40 = (EGLDisplay.new EGLSurfacelessDisplay)
+            _tv41 = (if (_ctx40.is_ok) == true then Ok (_ctx40.unwrap) else Err "error creating EGL display")?
+            _tv41
+      mut display = _mv42
+      _ctx43 = (EGLContext.new display)
+      mut context = (if (_ctx43.is_ok) == true then Ok (_ctx43.unwrap) else Err "error creating EGL context")?
+      _ctx44 = (GlesRenderer.new context)
+      _tv45 = (if (_ctx44.is_ok) == true then Ok (_ctx44.unwrap) else Err "error creating renderer")?
+      _tv45
+    mut renderer = _blk46
+    resources.init renderer
+    shaders.init renderer
+    self.renderer = Some renderer
+    Ok ()
+
+  pub def add_output inout self inout arbor:Arbor n:u8 size:(u16, u16) -> ()
+    self.add_named_output arbor "headless-$n" size
+
+  ## `arbor msg create-output`: plug in a monitor (Hyprland's `hyprctl output create
+  ## headless`).
+  pub def create_output inout self inout arbor:Arbor name:Option[String] size:(u16, u16) -> Result[(), String]
+    if (size.0 == 0) or (size.1 == 0)
+      return Err "the output needs a size"
+    _mv51 = do
+      _ms47 = name
+      mut _mf48 = false
+      mut _mres49: Option[Option[String]] = None
+      if not _mf48
+        if (_ms47.is_some)
+          mut name = (_ms47.unwrap)
+          if (self.outputs.contains_key name)
+            _mf48 = true
+            return Err "there is already an output called $name"
+            _mres49 = Some ()
+      if not _mf48
+        if (_ms47.is_some)
+          mut name = (_ms47.unwrap)
+          _mf48 = true
+          _mres49 = Some (name)
+      if not _mf48
+        if (_ms47.is_none)
+          _mf48 = true
+          _call50 = ((((1..9223372036854775807).map) (fn (n) = "headless-$n")).find) fn (n_in)
+            mut n = n_in
+            not (self.outputs.contains_key n)
+          _mres49 = Some (_call50.unwrap)
+      _mres49.unwrap
+    mut name = _mv51
+    self.add_named_output arbor name size
+    Ok ()
+
+  ## `arbor msg remove-output`: unplug a monitor (Hyprland's `hyprctl output remove`).
+  pub def remove_output inout self inout arbor:Arbor name:String -> Result[(), String]
+    _rmk52 = name
+    _rmv53 = self.outputs.get _rmk52
+    _ = self.outputs.remove _rmk52
+    mut (output, id) = (if (_rmv53.is_some) == true then Ok (_rmv53.unwrap) else Err "no output called $name")?
+    self.ipc_outputs.with_lock (fn (_mg54) = _mg54.remove id)
+    if let Some(_ifb55) = self.live
+      mut live = _ifb55
+      _ = live.targets.remove output
+    if arbor.output_state.contains_key output
+      arbor.remove_output output
+    Ok ()
+
+  def add_named_output inout self inout arbor:Arbor connector:String size:(u16, u16) -> ()
+    self.serials += 1
+    serial = "${self.serials}"
+    make = "arbor"
+    model = "headless"
+    mut output = Output.new connector (PhysicalProperties { size: (0, 0), subpixel: Subpixel.Unknown, make: make, model: model, serial_number: serial })
+    mut mode = Mode { size: Size.r_from (i32.r_from size.0, i32.r_from size.1), refresh: 60000 }
+    output.change_current_state (Some mode) None None None
+    output.set_preferred mode
+    output.user_data.insert_if_missing (fn () = OutputName { connector: connector, make: Some make, model: Some model, serial: Some serial })
+    physical_properties = output.physical_properties
+    mut id = OutputId.next
+    self.outputs.insert output.name (output, id)
+    self.ipc_outputs.with_lock (fn (_mg56) = _mg56.insert id (arbor_ipc.Output { name: output.name, make: physical_properties.make, model: physical_properties.model, serial: None, physical_size: None, modes: [arbor_ipc.Mode { width: size.0, height: size.1, refresh_rate: 60000, is_preferred: true }], current_mode: Some 0, is_custom_mode: true, vrr_supported: false, vrr_enabled: false, logical: Some (logical_output output) }))
+    mut refresh = if (self.live.is_some) == true then Some REFRESH else None
+    arbor.add_output output refresh false
+
+  pub def seat_name self -> String
+    "headless"
+
+  pub def with_primary_renderer[T] inout self f:fn (inout GlesRenderer) -> T -> Option[T]
+    self.renderer.map f
+
+  pub def render inout self inout arbor:Arbor output:Output -> RenderResult
+    if self.live.is_some
+      return self.render_session arbor output
+    mut states = RenderElementStates.default_val
+    mut presentation_feedbacks = arbor.take_presentation_feedbacks output states
+    presentation_feedbacks.presented get_monotonic_time Refresh.Unknown 0 wp_presentation_feedback.Kind.empty
+    mut output_state = (arbor.output_state.get_mut output).unwrap
+    _mrp57 = output_state.redraw_state
+    output_state.redraw_state = RedrawState.Idle
+    mut _mf58 = false
+    if not _mf58
+      if (_mrp57 == RedrawState.Idle)
+        _mf58 = true
+        panic "unreachable"
+    if not _mf58
+      if (_mrp57 == RedrawState.Queued)
+        _mf58 = true
+    if not _mf58
+      match _mrp57
+        RedrawState.WaitingForVBlank(_) ->
+          _mf58 = true
+          panic "unreachable"
+        _ -> ()
+    if not _mf58
+      match _mrp57
+        RedrawState.WaitingForEstimatedVBlank(_) ->
+          _mf58 = true
+          panic "unreachable"
+        _ -> ()
+    if not _mf58
+      match _mrp57
+        RedrawState.WaitingForEstimatedVBlankAndQueued(_) ->
+          _mf58 = true
+          panic "unreachable"
+        _ -> ()
+    output_state.frame_callback_sequence = output_state.frame_callback_sequence + 1
+    RenderResult.Submitted
+
+  ## Renders into the output's offscreen buffer, then waits out an estimated vblank (60 Hz)
+  ## before frame callbacks and the next frame, like a monitor would pace them.
+  def render_session inout self inout arbor:Arbor output:Output -> RenderResult
+    _span = tracing.span "Headless::render"
+    mut live = self.live.unwrap
+    mut renderer = self.renderer.unwrap
+    _ord59 = frame_stats.enabled
+    stats_start = if (_ord59 != 0) == true then _ord59 else (os_monotonic_ms ())
+    mut ctx = RenderCtx { renderer: renderer, target: RenderTarget.Output, xray: None }
+    mut elements = arbor.render_to_vec ctx output true
+    size = (output.current_mode.map (fn (m) = m.size)) ?? ""
+    if (live.targets.get output).is_none_or (fn (t:Target) = t.size != size)
+      _mx60 = size.w
+      _mx61 = 1
+      _mx62 = size.h
+      _mx63 = 1
+      mut buffer_size = Size.r_from (if (_mx60 > _mx61) == true then _mx60 else _mx61, if (_mx62 > _mx63) == true then _mx62 else _mx63)
+      _m64 = Offscreen__create_buffer[GlesTexture] renderer Fourcc.Abgr8888 buffer_size
+      match _m64
+        Ok(texture) ->
+          live.targets.insert output (Target { texture: texture, size: size, damage_tracker: OutputDamageTracker.from_output output, ring: [], frame: 0, checked: 0, stale: 0 })
+        Err(err) ->
+          log.warn "error creating headless framebuffer: $err"
+          return RenderResult.Skipped
+    mut target = (live.targets.get_mut output).unwrap
+    damage_check = (env.get "ARBOR_DAMAGE_CHECK").is_some_and (fn (v) = v != "0")
+    RING: i64 = 3
+    if damage_check and (target.ring.length < RING)
+      _mx65 = size.w
+      _mx66 = 1
+      _mx67 = size.h
+      _mx68 = 1
+      mut buffer_size = Size.r_from (if (_mx65 > _mx66) == true then _mx65 else _mx66, if (_mx67 > _mx68) == true then _mx67 else _mx68)
+      while target.ring.length < RING
+        _m69 = Offscreen__create_buffer[GlesTexture] renderer Fourcc.Abgr8888 buffer_size
+        match _m69
+          Ok(t) ->
+            target.ring.push (t, None)
+          Err(err) ->
+            log.warn "damage check: no ring buffer: $err"
+            return RenderResult.Skipped
+    _ifv70 = do
+      if (damage_check and true)
+        mut slot = trunc_i64 (target.frame % (trunc_u64 RING))
+        mut age = target.ring[slot].1.map_or 0 (fn (last) = trunc_i64 (target.frame - last))
+        (age, Some slot)
+      else
+        (0, None)
+    mut (age, slot) = _ifv70
+    _mv71 = do
+      match slot
+        Some(slot) -> target.ring[slot].0
+        None -> target.texture
+    mut buffer = _mv71
+    mut stale_frame = false
+    _mv74 = do
+      _m72 = renderer.bind buffer
+      match _m72
+        Ok(framebuffer) ->
+          mut framebuffer = framebuffer
+          (((target.damage_tracker.render_output renderer framebuffer age elements [0.0; 4]).map (fn (res) = (res.damage, res.states))).map_err (fn (err) = "$err")).map fn (_cp0)
+            mut damage = _cp0.0
+            mut states = _cp0.1
+            if (damage_check and true)
+              if let Some(_ifb73) = damage
+                mut damage = _ifb73
+                stale_frame = damage_check_frame renderer framebuffer output size elements damage age
+            (damage.is_some, states)
+        Err(err) -> Err "error binding headless framebuffer: $err"
+    res = _mv74
+    _mv75 = do
+      match res
+        Ok(v) -> v
+        Err(err) ->
+          log.warn "headless render failed: $err"
+          return RenderResult.Skipped
+          ()
+    mut (damaged, states) = _mv75
+    if let Some(_ifb76) = slot
+      mut slot = _ifb76
+      target.ring[slot].1 = Some target.frame
+      target.frame += 1
+      if (damaged and true)
+        target.checked += 1
+        target.stale += u64.r_from stale_frame
+        if (target.checked % 300) == 1
+          log.info "damage check ${output.name}: ${target.checked} frames compared, ${target.stale} with stale pixels"
+    if let Some(_ifb77) = stats_start
+      start = _ifb77
+      frame_stats.rendered output.name ((os_monotonic_ms ()) - start) elements.length (not damaged)
+    arbor.update_primary_scanout_output output states
+    _ifv78 = do
+      if (damaged and true)
+        mut feedbacks = arbor.take_presentation_feedbacks output states
+        feedbacks.presented (get_monotonic_time + REFRESH) (Refresh.fixed REFRESH) 0 wp_presentation_feedback.Kind.empty
+        RenderResult.Submitted
+      else
+        RenderResult.NoDamage
+    rv = _ifv78
+    queue_vblank_timer arbor output
+    rv
+
+  pub def import_dmabuf inout self dmabuf:Dmabuf -> bool
+    _le79 = self.renderer
+    if _le79.is_none
+      return false
+    mut renderer = (_le79.unwrap)
+    _m80 = renderer.import_dmabuf dmabuf None
+    match _m80
+      Ok(_texture) ->
+        true
+      Err(err) ->
+        log.debug "error importing dmabuf: $err"
+        false
+
+  pub def ipc_outputs self -> Mutex[IpcOutputMap]
+    self.ipc_outputs
+
+
+## After a frame: wait a refresh interval (keeping a timer already running), as the TTY
+## backend does when it has to estimate the vblank.
+def queue_vblank_timer inout arbor:Arbor output:Output -> ()
+  mut output_state = (arbor.output_state.get_mut output).unwrap
+  _m81 = output_state.redraw_state
+  mut _mf82 = false
+  if not _mf82
+    if (_m81 == RedrawState.Queued)
+      _mf82 = true
+  if not _mf82
+    match _m81
+      RedrawState.WaitingForEstimatedVBlank(_vp83) ->
+        mut token = _vp83
+        _mf82 = true
+        output_state.redraw_state = RedrawState.WaitingForEstimatedVBlank token
+        return ()
+      _ -> ()
+  if not _mf82
+    match _m81
+      RedrawState.WaitingForEstimatedVBlankAndQueued(_vp84) ->
+        mut token = _vp84
+        _mf82 = true
+        output_state.redraw_state = RedrawState.WaitingForEstimatedVBlank token
+        return ()
+      _ -> ()
+  if not _mf82
+    if (_m81 == RedrawState.Idle)
+      _mf82 = true
+      panic "unreachable"
+  if not _mf82
+    match _m81
+      RedrawState.WaitingForVBlank(_) ->
+        _mf82 = true
+        panic "unreachable"
+      _ -> ()
+  _call85 = arbor.event_loop.insert_source (Timer.from_duration REFRESH) fn (_, _, state_in)
+    mut state = state_in
+    on_vblank_timer state.arbor output
+    TimeoutAction.Drop
+  mut token = _call85.unwrap
+  output_state.redraw_state = RedrawState.WaitingForEstimatedVBlank token
+
+def on_vblank_timer inout arbor:Arbor output:Output -> ()
+  _le86 = arbor.output_state.get_mut output
+  if _le86.is_none
+    return ()
+  mut output_state = (_le86.unwrap)
+  output_state.frame_callback_sequence = output_state.frame_callback_sequence + 1
+  _mrp87 = output_state.redraw_state
+  output_state.redraw_state = RedrawState.Idle
+  match _mrp87
+    RedrawState.WaitingForEstimatedVBlank(_) ->
+      ()
+    RedrawState.WaitingForEstimatedVBlankAndQueued(_) ->
+      output_state.redraw_state = RedrawState.Queued
+      return ()
+    _ ->
+      other = _mrp87
+      output_state.redraw_state = other
+      return ()
+  if output_state.unfinished_animations_remain
+    arbor.queue_redraw output
+  else
+    arbor.send_frame_callbacks output
+
+impl Headless
+  pub def default -> Headless
+    Headless.new
+
+  pub def default_val -> Headless = Headless.default
+
+## ARBOR_DAMAGE_CHECK: compares the partially drawn `framebuffer` with `elements` drawn from
+## scratch and logs the elements over any difference.
+def damage_check_frame[E: RenderElement] inout renderer:GlesRenderer framebuffer:gles.GlesTarget output:Output size:Size[i32, utils.Physical] elements:Array[E] damage:Array[Rectangle[i32, utils.Physical]] age:i64 -> bool
+  _mv89 = do
+    _call88 = (render_helpers.copy_framebuffer renderer framebuffer Fourcc.Abgr8888).and_then fn (m_in)
+      mut m = m_in
+      (renderer.map_texture m).map (fn (b) = b.to_vec)
+    match _call88
+      Ok(v) -> v
+      Err(err) ->
+        log.warn "damage check: can't read the frame: $err"
+        return false
+        ()
+  mut partial = _mv89
+  mut scale = Scale.r_from output.current_scale.fractional_scale
+  _mv91 = do
+    _m90 = render_helpers.render_to_vec renderer size scale Transform.Normal Fourcc.Abgr8888 elements.rev
+    match _m90
+      Ok(v) -> v
+      Err(err) ->
+        log.warn "damage check: can't draw the reference frame: $err"
+        return false
+        ()
+  mut fresh = _mv91
+  if partial.length != fresh.length
+    return false
+  _mx92 = size.w
+  _mx93 = 1
+  _mx94 = size.h
+  _mx95 = 1
+  (w, h) = (trunc_i64 (if (_mx92 > _mx93) == true then _mx92 else _mx93), trunc_i64 (if (_mx94 > _mx95) == true then _mx94 else _mx95))
+  mut (x0, y0, x1, y1, n) = (9223372036854775807, 9223372036854775807, 0, 0, 0)
+  for _for96 in ((partial.chunks_exact 4).zip (fresh.chunks_exact 4)).enumerate
+    mut i = _for96.0
+    mut a = (_for96.1).0
+    mut b = (_for96.1).1
+    if (a.zip b).any (fn (_cp0) = (_cp0.0.abs_diff _cp0.1) > 6)
+      mut (x, y) = (i % w, i / w)
+      x0 = if (x0 < x) == true then x0 else x
+      y0 = if (y0 < y) == true then y0 else y
+      x1 = if (x1 > x) == true then x1 else x
+      y1 = if (y1 > y) == true then y1 else y
+      n += 1
+  if n == 0
+    return false
+  mut bbox = Rectangle__new[i32, utils.Physical] (trunc_i32 x0, trunc_i32 y0) (trunc_i32 ((x1 - x0) + 1), trunc_i32 ((y1 - y0) + 1))
+  _call98 = (elements.filter (fn (e:E) = (e.geometry scale).overlaps bbox)).map fn (e:E)
+    d = "$e"
+    _d97: String = (_ben_arr_take_str (_ben_utf8_chars d) (90 as i64)).string.join ""
+    "$_d97 @ ${e.geometry scale}"
+  over: Array[String] = _call98
+  _call99 = (damage.filter_map (fn (d:Rectangle[i32, utils.Physical]) = d.intersection bbox)).map fn (r_in)
+    mut r = r_in
+    (i64.r_from r.size.w) * (i64.r_from r.size.h)
+  covered: i64 = _call99.sum
+  area = (i64.r_from bbox.size.w) * (i64.r_from bbox.size.h)
+  _call100 = damage.filter fn (d:Rectangle[i32, utils.Physical])
+    around = Rectangle__new[i32, utils.Physical] (bbox.loc.x - 8, bbox.loc.y - 8) (bbox.size.w + 16, bbox.size.h + 16)
+    d.overlaps around
+  near = _call100
+  log.warn "damage check ${output.name}: $n stale pixels in $bbox of ${w}x$h; buffer age $age; redrawn this frame: $covered of $area px of that box; damage near it: $near; elements there (top first): $over"
+  if let Some(_ifb101) = env.get "ARBOR_DAMAGE_CHECK_DUMP"
+    mut dir = _ifb101
+    DUMPED: sync.AtomicUsize = sync.AtomicUsize.new 0
+    k = DUMPED.fetch_add 1 0
+    if k < 3
+      mut m = 40
+      (cx0, cy0) = (if (x0 > m) == true then (x0 - m) else 0, if (y0 > m) == true then (y0 - m) else 0)
+      _mn102 = x1 + m
+      _mn103 = w - 1
+      _mn104 = y1 + m
+      _mn105 = h - 1
+      (cx1, cy1) = (if (_mn102 < _mn103) == true then _mn102 else _mn103, if (_mn104 < _mn105) == true then _mn104 else _mn105)
+      (cw, ch) = ((cx1 - cx0) + 1, (cy1 - cy0) + 1)
+      _tmp106 = fn (src:Array[u8])
+        mut out = []
+        for y in cy0..=cy1
+          out.extend_from_slice src[(((y * w) + cx0) * 4):((((y * w) + cx1) + 1) * 4)]
+        out
+      _ca107 = do
+        mut src: Array[u8] = partial
+        mut out = []
+        for y in cy0..=cy1
+          out.extend_from_slice src[(((y * w) + cx0) * 4):((((y * w) + cx1) + 1) * 4)]
+        out
+      _ca108 = do
+        mut src: Array[u8] = fresh
+        mut out = []
+        for y in cy0..=cy1
+          out.extend_from_slice src[(((y * w) + cx0) * 4):((((y * w) + cx1) + 1) * 4)]
+        out
+      mut (a, b) = (_ca107, _ca108)
+      _call122 = ((a.chunks_exact 4).zip (b.chunks_exact 4)).flat_map fn (_cp0)
+        mut p = _cp0.0
+        mut q = _cp0.1
+        _tmp111 = fn (i:i64)
+          _mn109 = (trunc_u32 (p[i].abs_diff q[i])) * 16
+          _mn110 = 255
+          trunc_u8 (if (_mn109 < _mn110) == true then _mn109 else _mn110)
+        _d112 = _tmp111
+        _ca115 = do
+          mut i: i64 = 0
+          _mn113 = (trunc_u32 (p[i].abs_diff q[i])) * 16
+          _mn114 = 255
+          trunc_u8 (if (_mn113 < _mn114) == true then _mn113 else _mn114)
+        _ca118 = do
+          mut i: i64 = 1
+          _mn116 = (trunc_u32 (p[i].abs_diff q[i])) * 16
+          _mn117 = 255
+          trunc_u8 (if (_mn116 < _mn117) == true then _mn116 else _mn117)
+        _ca121 = do
+          mut i: i64 = 2
+          _mn119 = (trunc_u32 (p[i].abs_diff q[i])) * 16
+          _mn120 = 255
+          trunc_u8 (if (_mn119 < _mn120) == true then _mn119 else _mn120)
+        [_ca115, _ca118, _ca121, 255]
+      diff: Array[u8] = _call122
+      for _for123 in [("partial", a), ("fresh", b), ("diff", diff)]
+        mut name = _for123.0
+        mut data = _for123.1
+        mut path = (Path dir).join "stale$k-$name.png"
+        if let Ok(_ifb124) = fs.File.create path
+          mut f = _ifb124
+          utils.write_png_rgba8 f (trunc_u32 cw) (trunc_u32 ch) data
+      if k == 0
+        for i in (0..elements.length).rev
+          if not ((elements[i].geometry scale).overlaps bbox)
+            continue
+          _le125 = render_helpers.render_to_vec renderer size scale Transform.Normal Fourcc.Abgr8888 elements[i:].rev
+          if _le125.is_err
+            continue
+          mut layer = (_le125.unwrap)
+          if layer.length != partial.length
+            continue
+          _ca126 = do
+            mut src: Array[u8] = layer
+            mut out = []
+            for y in cy0..=cy1
+              out.extend_from_slice src[(((y * w) + cx0) * 4):((((y * w) + cx1) + 1) * 4)]
+            out
+          mut data = _ca126
+          mut path = (Path dir).join "stale0-upto$i.png"
+          if let Ok(_ifb127) = fs.File.create path
+            mut f = _ifb127
+            utils.write_png_rgba8 f (trunc_u32 cw) (trunc_u32 ch) data
+  true
+
