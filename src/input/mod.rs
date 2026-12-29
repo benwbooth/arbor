@@ -3249,6 +3249,10 @@ impl State {
             return;
         }
         self.focus_window(&window);
+        // Apply keyboard focus synchronously so `keyboard.input()` below delivers
+        // to `window` rather than the previously focused surface (which would
+        // otherwise stay active until the next `refresh_and_flush_clients()`).
+        self.update_keyboard_focus();
         for (mods, key) in chords {
             let locked = keyboard.modifier_state().serialized.locked;
             let codes = keyboard.with_xkb_state(self, |ctx| {
