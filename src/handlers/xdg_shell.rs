@@ -539,6 +539,7 @@ impl XdgShellHandler for State {
                     is_full_width,
                     output,
                     workspace_name,
+                    remembered_workspace: _,
                     is_pending_maximized,
                 } => {
                     // Figure out the monitor following a similar logic to initial configure.
@@ -758,6 +759,7 @@ impl XdgShellHandler for State {
                     is_full_width,
                     output,
                     workspace_name,
+                    remembered_workspace: _,
                     is_pending_maximized,
                 } => {
                     // Figure out the monitor following a similar logic to initial configure.
@@ -1162,11 +1164,23 @@ impl State {
         );
 
         // Tell the surface the preferred size and bounds for its likely output.
+        let remembered_workspace = if rules.open_on_workspace.is_none() {
+            crate::window_memory::remembered_workspace(toplevel.wl_surface())
+        } else {
+            None
+        };
         let ws = rules
             .open_on_workspace
             .as_deref()
-            .and_then(|name| mon.map(|mon| mon.find_named_workspace(name)))
-            .unwrap_or_else(|| {
+            .and_then(|name| mon.and_then(|mon| mon.find_named_workspace(name)))
+            .or_else(|| {
+                remembered_workspace.and_then(|rem| {
+                    self.arbor
+                        .layout
+                        .find_remembered_workspace(output.as_ref(), rem)
+                })
+            })
+            .or_else(|| {
                 mon.map(|mon| mon.active_workspace_ref())
                     .or_else(|| self.arbor.layout.active_workspace())
             });
@@ -1224,6 +1238,7 @@ impl State {
             is_full_width,
             output,
             workspace_name: ws.and_then(|w| w.name().cloned()),
+            remembered_workspace,
             is_pending_maximized,
         };
 

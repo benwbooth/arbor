@@ -110,6 +110,7 @@ impl CompositorHandler for State {
                         is_full_width,
                         output,
                         workspace_name,
+                        remembered_workspace,
                         is_pending_maximized,
                     } = state
                     {
@@ -117,11 +118,19 @@ impl CompositorHandler for State {
                         let output =
                             output.filter(|o| self.arbor.layout.monitor_for_output(o).is_some());
 
-                        // Check that the workspace still exists.
+                        // Check that the workspace still exists (named workspace first, then
+                        // remembered workspace from window memory).
                         let workspace_id = workspace_name
                             .as_deref()
                             .and_then(|n| self.arbor.layout.find_workspace_by_name(n))
-                            .map(|(_, ws)| ws.id());
+                            .map(|(_, ws)| ws.id())
+                            .or_else(|| {
+                                remembered_workspace.and_then(|rem| {
+                                    self.arbor
+                                        .layout
+                                        .resolve_remembered_workspace_for_map(output.as_ref(), rem)
+                                })
+                            });
 
                         (
                             rules,

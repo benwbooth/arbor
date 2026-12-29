@@ -883,11 +883,33 @@ impl<W: LayoutElement> Workspace<W> {
             let current = guard.current();
             (current.min_size, current.max_size)
         });
+        let kde_ssd = with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<crate::handlers::KdeDecorationsModeState>()
+                .map(crate::handlers::KdeDecorationsModeState::is_server)
+                == Some(true)
+        });
         toplevel.with_pending_state(|state| {
             if state.states.contains(xdg_toplevel::State::Fullscreen) {
                 state.size = Some(self.view_size.to_i32_round());
             } else if state.states.contains(xdg_toplevel::State::Maximized) {
-                state.size = Some(self.working_area.size.to_i32_round());
+                let mut size = self.working_area.size;
+                let has_ssd = match state.decoration_mode {
+                    Some(
+                        smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ServerSide,
+                    ) => true,
+                    None => kde_ssd,
+                    _ => false,
+                };
+                if !self.options.layout.title_bars.off && rules.title_bar != Some(false) && has_ssd {
+                    let bar = crate::utils::round_logical_in_physical_max1(
+                        self.scale.fractional_scale(),
+                        self.options.layout.title_bars.height,
+                    );
+                    size.h = f64::max(1., size.h - bar);
+                }
+                state.size = Some(size.to_i32_round());
             } else {
                 let size =
                     self.new_window_size(width, height, is_floating, rules, (min_size, max_size));

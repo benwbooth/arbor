@@ -22,6 +22,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use arbor_config::utils::FloatOrInt;
 use arbor_config::{FloatingPosition, PresetSize, RelativeTo};
@@ -30,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::with_states;
 
+use crate::layout::workspace::WorkspaceId;
 use crate::window::ResolvedWindowRules;
 
 /// Where an app's window was.
@@ -37,6 +39,12 @@ use crate::window::ResolvedWindowRules;
 pub struct Placement {
     /// Output (connector) name.
     pub output: String,
+    /// Named workspace, if the window was on a named workspace.
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+    /// 0-based workspace index on `output` when saved.
+    #[serde(default)]
+    pub workspace_idx: Option<usize>,
     /// Whether it was docked (in the dock tree) rather than floating.
     #[serde(default)]
     pub docked: bool,
@@ -46,6 +54,35 @@ pub struct Placement {
     /// Floating: window size (without arbor's title bar and border).
     #[serde(default)]
     pub size: Option<(i32, i32)>,
+    /// Docked: window size (width, height) when docked.
+    #[serde(default)]
+    pub dock_size: Option<(i32, i32)>,
+    /// Whether the window was maximized to edges when closed.
+    #[serde(default)]
+    pub maximized: bool,
+    /// Whether the window was fullscreen when closed.
+    #[serde(default)]
+    pub fullscreen: bool,
+}
+
+/// Ephemeral workspace info kept in memory for the current compositor session (not persisted to
+/// SQLite): lets a restarted window return to its exact workspace even if workspace indices shift
+/// or its unnamed workspace temporarily collapsed when it closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RememberedWorkspace {
+    pub workspace_id: Option<WorkspaceId>,
+    pub workspace_idx: Option<usize>,
+    pub was_alone: bool,
+    pub recorded_at: Option<Instant>,
+}
+
+impl RememberedWorkspace {
+    /// True when the window closed recently enough that reopening it is likely an app restart
+    /// (`ben dev`, `devloop`, crash relaunch) rather than a fresh launch hours later.
+    pub fn is_recent_restart(&self) -> bool {
+        self.recorded_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+    }
 }
 
 /// How many window titles are remembered per app (most recent kept).
@@ -69,6 +106,8 @@ pub struct WindowMemory {
     apps: BTreeMap<String, Placement>,
     /// Per app, the last placement of each window title, oldest first.
     titles: BTreeMap<String, Vec<(String, Placement)>>,
+    /// Per `(app_id, title)` ephemeral workspace metadata for the running compositor session.
+    ephemeral_ws: BTreeMap<(String, String), RememberedWorkspace>,
 }
 
 /// One change for the writer thread.
@@ -105,8 +144,40 @@ const SCHEMA: &str = "
         x REAL, y REAL,                -- floating: tile position in the working area
         w INTEGER, h INTEGER,          -- floating: window size
         seq INTEGER NOT NULL,          -- recency (higher = newer)
+        ws_name TEXT,                  -- named workspace, if any
+        ws_idx INTEGER,                -- 0-based workspace index on output
+        dock_w INTEGER, dock_h INTEGER,-- docked: window size
+        maximized INTEGER NOT NULL DEFAULT 0,
+        fullscreen INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (app_id, title)
     );";
+
+fn migrate_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(placements)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+    let additions = [
+        ("ws_name", "ALTER TABLE placements ADD COLUMN ws_name TEXT"),
+        ("ws_idx", "ALTER TABLE placements ADD COLUMN ws_idx INTEGER"),
+        ("dock_w", "ALTER TABLE placements ADD COLUMN dock_w INTEGER"),
+        ("dock_h", "ALTER TABLE placements ADD COLUMN dock_h INTEGER"),
+        (
+            "maximized",
+            "ALTER TABLE placements ADD COLUMN maximized INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "fullscreen",
+            "ALTER TABLE placements ADD COLUMN fullscreen INTEGER NOT NULL DEFAULT 0",
+        ),
+    ];
+    for (col, sql) in additions {
+        if !cols.iter().any(|c| c == col) {
+            conn.execute(sql, [])?;
+        }
+    }
+    Ok(())
+}
 
 fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(dir) = path.parent() {
@@ -114,6 +185,7 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     }
     let conn = Connection::open(path)?;
     conn.execute_batch(SCHEMA)?;
+    migrate_schema(&conn)?;
     Ok(conn)
 }
 
@@ -122,11 +194,22 @@ fn row_placement(row: &rusqlite::Row) -> rusqlite::Result<Placement> {
     let y: Option<f64> = row.get("y")?;
     let w: Option<i32> = row.get("w")?;
     let h: Option<i32> = row.get("h")?;
+    let ws_name: Option<String> = row.get("ws_name")?;
+    let ws_idx: Option<i64> = row.get("ws_idx")?;
+    let dock_w: Option<i32> = row.get("dock_w")?;
+    let dock_h: Option<i32> = row.get("dock_h")?;
+    let maximized: bool = row.get("maximized")?;
+    let fullscreen: bool = row.get("fullscreen")?;
     Ok(Placement {
         output: row.get("output")?,
+        workspace_name: ws_name.filter(|s| !s.is_empty()),
+        workspace_idx: ws_idx.and_then(|i| usize::try_from(i).ok()),
         docked: row.get("docked")?,
         pos: x.zip(y),
         size: w.zip(h),
+        dock_size: dock_w.zip(dock_h),
+        maximized,
+        fullscreen,
     })
 }
 
@@ -138,11 +221,14 @@ fn upsert(
     seq: i64,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO placements (app_id, title, output, docked, x, y, w, h, seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO placements (app_id, title, output, docked, x, y, w, h, seq, ws_name, ws_idx, dock_w, dock_h, maximized, fullscreen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT (app_id, title) DO UPDATE SET
            output = excluded.output, docked = excluded.docked, x = excluded.x, y = excluded.y,
-           w = excluded.w, h = excluded.h, seq = excluded.seq",
+           w = excluded.w, h = excluded.h, seq = excluded.seq,
+           ws_name = excluded.ws_name, ws_idx = excluded.ws_idx,
+           dock_w = excluded.dock_w, dock_h = excluded.dock_h,
+           maximized = excluded.maximized, fullscreen = excluded.fullscreen",
         params![
             app_id,
             title,
@@ -152,7 +238,13 @@ fn upsert(
             p.pos.map(|p| p.1),
             p.size.map(|s| s.0),
             p.size.map(|s| s.1),
-            seq
+            seq,
+            p.workspace_name.as_deref(),
+            p.workspace_idx.map(|i| i as i64),
+            p.dock_size.map(|s| s.0),
+            p.dock_size.map(|s| s.1),
+            p.maximized,
+            p.fullscreen,
         ],
     )?;
     Ok(())
@@ -275,16 +367,40 @@ impl WindowMemory {
 
     /// Where `app_id`'s window titled `title` was, else where its last window was.
     pub fn get(&self, app_id: &str, title: Option<&str>) -> Option<&Placement> {
-        title
-            .filter(|t| !t.is_empty())
-            .and_then(|title| {
-                self.titles
-                    .get(app_id)?
-                    .iter()
-                    .find(|(t, _)| t == title)
-                    .map(|(_, p)| p)
-            })
-            .or_else(|| self.apps.get(app_id))
+        self.get_with_workspace(app_id, title).map(|(p, _)| p)
+    }
+
+    /// Like [`Self::get`], also returning the ephemeral workspace metadata from the current
+    /// compositor session (falling back to the persisted `workspace_idx` when loaded from disk).
+    pub fn get_with_workspace(
+        &self,
+        app_id: &str,
+        title: Option<&str>,
+    ) -> Option<(&Placement, Option<RememberedWorkspace>)> {
+        let matched = title.filter(|t| !t.is_empty()).and_then(|title| {
+            self.titles
+                .get(app_id)?
+                .iter()
+                .find(|(t, _)| t == title)
+                .map(|(t, p)| (t.as_str(), p))
+        });
+        let (key_title, placement) = match matched {
+            Some(pair) => pair,
+            None => ("", self.apps.get(app_id)?),
+        };
+        let ws = self
+            .ephemeral_ws
+            .get(&(app_id.to_owned(), key_title.to_owned()))
+            .copied()
+            .or_else(|| {
+                placement.workspace_idx.map(|idx| RememberedWorkspace {
+                    workspace_id: None,
+                    workspace_idx: Some(idx),
+                    was_alone: false,
+                    recorded_at: None,
+                })
+            });
+        Some((placement, ws))
     }
 
     fn write(&self, write: Write) {
@@ -296,6 +412,22 @@ impl WindowMemory {
     /// Stores `placement` for `app_id` and its window `title` (written to the database when it
     /// changed).
     pub fn record(&mut self, app_id: &str, title: Option<&str>, placement: Placement) {
+        self.record_full(app_id, title, None, placement, None, false);
+    }
+
+    /// Stores `placement` (and ephemeral workspace info) for `app_id`, updating `opening_title`,
+    /// `closing_title` (if different), and when `single_window` is true also updating any older
+    /// title entries in the same dynamic document-title family (e.g. `"Kog"` <->
+    /// `"Start Jingle — Kog"`, `"Mail — Almanac"` <-> `"Calendar — Almanac"`).
+    pub fn record_full(
+        &mut self,
+        app_id: &str,
+        opening_title: Option<&str>,
+        closing_title: Option<&str>,
+        placement: Placement,
+        ephemeral_ws: Option<RememberedWorkspace>,
+        single_window: bool,
+    ) {
         if app_id.is_empty() {
             return;
         }
@@ -305,6 +437,10 @@ impl WindowMemory {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let mut changed = false;
+        if let Some(ws) = ephemeral_ws {
+            self.ephemeral_ws
+                .insert((app_id.to_owned(), String::new()), ws);
+        }
         if self.apps.get(app_id) != Some(&placement) {
             self.apps.insert(app_id.to_owned(), placement.clone());
             self.write(Write::Upsert {
@@ -315,35 +451,67 @@ impl WindowMemory {
             });
             changed = true;
         }
-        if let Some(title) = title.filter(|t| !t.is_empty()) {
+
+        let mut titles_to_record: Vec<String> = Vec::new();
+        if let Some(t) = opening_title.filter(|t| !t.is_empty()) {
+            titles_to_record.push(t.to_owned());
+        }
+        if let Some(t) = closing_title.filter(|t| !t.is_empty()) {
+            if !titles_to_record.iter().any(|x| x == t) {
+                titles_to_record.push(t.to_owned());
+            }
+        }
+        if single_window && !titles_to_record.is_empty() {
+            if let Some(existing) = self.titles.get(app_id) {
+                let mut family_matches: Vec<String> = Vec::new();
+                for (et, _) in existing {
+                    if !titles_to_record.iter().any(|x| x == et)
+                        && titles_to_record
+                            .iter()
+                            .any(|rt| same_title_family(et, rt))
+                    {
+                        family_matches.push(et.clone());
+                    }
+                }
+                titles_to_record.extend(family_matches);
+            }
+        }
+
+        for title in &titles_to_record {
+            if let Some(ws) = ephemeral_ws {
+                self.ephemeral_ws
+                    .insert((app_id.to_owned(), title.clone()), ws);
+            }
             let list = self.titles.entry(app_id.to_owned()).or_default();
             let idx = list.iter().position(|(t, _)| t == title);
             if idx.map(|i| &list[i].1) != Some(&placement) || idx != Some(list.len() - 1) {
                 if let Some(i) = idx {
                     list.remove(i);
                 }
-                list.push((title.to_owned(), placement.clone()));
+                list.push((title.clone(), placement.clone()));
                 let mut dropped = vec![];
                 while list.len() > TITLES_PER_APP {
                     dropped.push(list.remove(0).0);
                 }
                 self.write(Write::Upsert {
                     app_id: app_id.to_owned(),
-                    title: title.to_owned(),
+                    title: title.clone(),
                     placement: placement.clone(),
                     seq,
                 });
-                for title in dropped {
+                for dtitle in dropped {
+                    self.ephemeral_ws
+                        .remove(&(app_id.to_owned(), dtitle.clone()));
                     self.write(Write::Delete {
                         app_id: app_id.to_owned(),
-                        title,
+                        title: dtitle,
                     });
                 }
                 changed = true;
             }
         }
         if changed {
-            debug!("window memory: {app_id} {title:?} -> {placement:?}");
+            debug!("window memory: {app_id} {opening_title:?} -> {placement:?}");
         }
     }
 
@@ -357,17 +525,64 @@ impl WindowMemory {
     }
 }
 
+/// Extracts the app-name suffix from a document title like `"Start Jingle — Kog"` or
+/// `"Untitled - Turbine"`, returning the trimmed suffix after the last `" — "` or `" - "`,
+/// or the whole title if it has no separator.
+fn title_family_suffix(title: &str) -> Option<&str> {
+    let sep = title
+        .rfind(" — ")
+        .map(|i| (i, " — ".len()))
+        .or_else(|| title.rfind(" - ").map(|i| (i, " - ".len())));
+    let suffix = match sep {
+        Some((i, len)) => title[i + len..].trim(),
+        None => title.trim(),
+    };
+    (!suffix.is_empty()).then_some(suffix)
+}
+
+/// True when two titles of the same app are dynamic document/view variants of the same main window
+/// (e.g. `"Kog"` and `"Start Jingle — Kog"`, or `"Mail — Almanac"` and `"Calendar — Almanac"`),
+/// rather than distinct windows like `"Settings"` and `"Screenshot — Region"` or `"Main"` and
+/// `"Settings"`.
+fn same_title_family(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_has_sep = a.contains(" — ") || a.contains(" - ");
+    let b_has_sep = b.contains(" — ") || b.contains(" - ");
+    if !a_has_sep && !b_has_sep {
+        return false;
+    }
+    let (Some(sa), Some(sb)) = (title_family_suffix(a), title_family_suffix(b)) else {
+        return false;
+    };
+    sa.eq_ignore_ascii_case(sb)
+}
+
 /// The placement a new toplevel should open with, kept in its surface's data map so that every
 /// window-rule computation (initial configure, later recomputes) sees it.
 #[derive(Default)]
-struct RememberedPlacement(RefCell<Option<Placement>>);
+struct RememberedPlacement(RefCell<Option<(Placement, Option<RememberedWorkspace>)>>);
 
 /// Attaches `placement` (or clears it with `None`) to a toplevel's surface.
-pub fn set_for_surface(surface: &WlSurface, placement: Option<Placement>) {
+pub fn set_for_surface(
+    surface: &WlSurface,
+    placement: Option<(Placement, Option<RememberedWorkspace>)>,
+) {
     with_states(surface, |states| {
         let data = states.data_map.get_or_insert(RememberedPlacement::default);
         *data.0.borrow_mut() = placement;
     });
+}
+
+/// Returns the remembered workspace attached to `surface`, if any.
+pub fn remembered_workspace(surface: &WlSurface) -> Option<RememberedWorkspace> {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<RememberedPlacement>()
+            .and_then(|data| data.0.borrow().as_ref().and_then(|(_, ws)| *ws))
+    })
 }
 
 /// The title a toplevel had when it first opened. Its placement is stored under that title,
@@ -403,7 +618,7 @@ pub fn apply_to_rules(surface: &WlSurface, rules: &mut ResolvedWindowRules) {
         states
             .data_map
             .get::<RememberedPlacement>()
-            .and_then(|data| data.0.borrow().clone())
+            .and_then(|data| data.0.borrow().as_ref().map(|(p, _)| p.clone()))
     });
     if let Some(placement) = placement {
         fill_rules(&placement, rules);
@@ -414,9 +629,29 @@ fn fill_rules(placement: &Placement, rules: &mut ResolvedWindowRules) {
     if rules.open_on_output.is_none() && !placement.output.is_empty() {
         rules.open_on_output = Some(placement.output.clone());
     }
+    if rules.open_on_workspace.is_none() {
+        if let Some(ref name) = placement.workspace_name {
+            if !name.is_empty() {
+                rules.open_on_workspace = Some(name.clone());
+            }
+        }
+    }
+    if placement.fullscreen && rules.open_fullscreen.is_none() {
+        rules.open_fullscreen = Some(true);
+    } else if placement.maximized && rules.open_maximized_to_edges.is_none() {
+        rules.open_maximized_to_edges = Some(true);
+    }
     if placement.docked {
         if rules.open_docked.is_none() && rules.open_floating.is_none() {
             rules.open_docked = Some(true);
+        }
+        if let Some((w, h)) = placement.dock_size {
+            if rules.default_width.is_none() && w > 0 {
+                rules.default_width = Some(Some(PresetSize::Fixed(w.max(1))));
+            }
+            if rules.default_height.is_none() && h > 0 {
+                rules.default_height = Some(Some(PresetSize::Fixed(h.max(1))));
+            }
         }
         return;
     }
@@ -446,9 +681,14 @@ mod tests {
     fn floating() -> Placement {
         Placement {
             output: String::from("DP-1"),
+            workspace_name: None,
+            workspace_idx: Some(1),
             docked: false,
             pos: Some((100., 50.)),
             size: Some((800, 600)),
+            dock_size: None,
+            maximized: false,
+            fullscreen: false,
         }
     }
 
@@ -469,17 +709,21 @@ mod tests {
     }
 
     #[test]
-    fn docked_opens_docked() {
+    fn docked_opens_docked_with_saved_size() {
         let mut rules = ResolvedWindowRules::default();
         let p = Placement {
             docked: true,
             pos: None,
             size: None,
+            dock_size: Some((900, 720)),
+            workspace_name: Some(String::from("Work")),
             ..floating()
         };
         fill_rules(&p, &mut rules);
         assert_eq!(rules.open_docked, Some(true));
-        assert_eq!(rules.default_width, None);
+        assert_eq!(rules.default_width, Some(Some(PresetSize::Fixed(900))));
+        assert_eq!(rules.default_height, Some(Some(PresetSize::Fixed(720))));
+        assert_eq!(rules.open_on_workspace.as_deref(), Some("Work"));
 
         // A user rule saying floating wins.
         let mut rules = ResolvedWindowRules {
@@ -491,6 +735,132 @@ mod tests {
     }
 
     #[test]
+    fn maximized_and_fullscreen_fill_rules_while_keeping_floating_fallback() {
+        let mut rules = ResolvedWindowRules::default();
+        let p = Placement {
+            maximized: true,
+            ..floating()
+        };
+        fill_rules(&p, &mut rules);
+        assert_eq!(rules.open_maximized_to_edges, Some(true));
+        assert_eq!(rules.open_fullscreen, None);
+        assert_eq!(rules.default_width, Some(Some(PresetSize::Fixed(800))));
+        assert!(rules.default_floating_position.is_some());
+
+        let mut rules = ResolvedWindowRules::default();
+        let p_fs = Placement {
+            fullscreen: true,
+            ..floating()
+        };
+        fill_rules(&p_fs, &mut rules);
+        assert_eq!(rules.open_fullscreen, Some(true));
+        assert_eq!(rules.open_maximized_to_edges, None);
+    }
+
+    #[test]
+    fn title_family_propagates_document_titles_but_keeps_distinct_windows_separate() {
+        let mut mem = WindowMemory::default();
+        let old = Placement {
+            pos: Some((1360., 527.)),
+            size: Some((1120, 540)),
+            workspace_idx: Some(0),
+            ..floating()
+        };
+        let moved = Placement {
+            pos: Some((2880., 0.)),
+            size: Some((960, 1593)),
+            workspace_idx: Some(1),
+            ..floating()
+        };
+        mem.record_full("kog", Some("Kog"), None, old, None, true);
+        mem.record_full(
+            "kog",
+            Some("Start Jingle — Kog"),
+            None,
+            moved.clone(),
+            None,
+            true,
+        );
+        // Opening again as "Kog" must get the moved placement, not the stale one!
+        assert_eq!(mem.get("kog", Some("Kog")), Some(&moved));
+        assert_eq!(mem.get("kog", Some("Start Jingle — Kog")), Some(&moved));
+
+        // Distinct windows (e.g. org.quickshell Settings vs Screenshot — Region) stay separate.
+        let settings_p = Placement {
+            pos: Some((0., 0.)),
+            size: Some((960, 1563)),
+            ..floating()
+        };
+        let shot_p = Placement {
+            pos: Some((1510., 757.)),
+            size: Some((860, 600)),
+            ..floating()
+        };
+        mem.record_full(
+            "org.quickshell",
+            Some("Settings"),
+            None,
+            settings_p.clone(),
+            None,
+            true,
+        );
+        mem.record_full(
+            "org.quickshell",
+            Some("Screenshot — Region"),
+            None,
+            shot_p.clone(),
+            None,
+            true,
+        );
+        assert_eq!(mem.get("org.quickshell", Some("Settings")), Some(&settings_p));
+        assert_eq!(
+            mem.get("org.quickshell", Some("Screenshot — Region")),
+            Some(&shot_p)
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_sqlite_schema() {
+        let dir = std::env::temp_dir().join(format!("arbor-wm-mig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("windows.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE placements (
+                    app_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    output TEXT NOT NULL,
+                    docked INTEGER NOT NULL,
+                    x REAL, y REAL, w INTEGER, h INTEGER,
+                    seq INTEGER NOT NULL,
+                    PRIMARY KEY (app_id, title)
+                );
+                INSERT INTO placements VALUES ('almanac', '', 'DP-1', 0, 10.0, 20.0, 960, 1593, 1);",
+            )
+            .unwrap();
+        }
+        let mut mem = WindowMemory::load(Some(path.clone()));
+        let loaded = mem.get("almanac", None).unwrap().clone();
+        assert_eq!(loaded.pos, Some((10.0, 20.0)));
+        assert_eq!(loaded.size, Some((960, 1593)));
+        assert_eq!(loaded.workspace_idx, None);
+        assert!(!loaded.maximized);
+
+        let updated = Placement {
+            workspace_idx: Some(2),
+            maximized: true,
+            ..loaded
+        };
+        mem.record("almanac", None, updated.clone());
+        mem.flush();
+
+        let again = WindowMemory::load(Some(path));
+        assert_eq!(again.get("almanac", None), Some(&updated));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn store_round_trip() {
         let dir = std::env::temp_dir().join(format!("arbor-wm-test-{}", std::process::id()));
         let path = dir.join("windows.db");
@@ -498,6 +868,10 @@ mod tests {
         mem.record("org.example.App", Some("Main"), floating());
         let settings = Placement {
             pos: Some((5., 5.)),
+            workspace_name: Some(String::from("Tools")),
+            workspace_idx: Some(2),
+            dock_size: Some((780, 540)),
+            maximized: true,
             ..floating()
         };
         mem.record("org.example.App", Some("Settings"), settings.clone());
@@ -577,18 +951,23 @@ impl State {
             set_opening_title(toplevel.wl_surface(), title.clone());
             self.arbor
                 .window_memory
-                .get(&app_id, title.as_deref())
-                .cloned()
-                .map(|mut p| {
-                    // Another window of this app is open: only the size, or the new one would sit
-                    // exactly on top of it.
+                .get_with_workspace(&app_id, title.as_deref())
+                .map(|(p, ws)| (p.clone(), ws))
+                .map(|(mut p, mut ws)| {
+                    // Another window of this app is already open: restore only the size, so the
+                    // new window opens on the current workspace and doesn't cover the existing one.
                     let other_open = self.arbor.layout.windows().any(|(_, mapped)| {
                         mapped.toplevel() != toplevel && app_id_of(mapped.toplevel()) == app_id
                     });
                     if other_open {
                         p.pos = None;
+                        p.workspace_name = None;
+                        p.workspace_idx = None;
+                        p.maximized = false;
+                        p.fullscreen = false;
+                        ws = None;
                     }
-                    p
+                    (p, ws)
                 })
         };
         set_for_surface(toplevel.wl_surface(), placement);
@@ -606,20 +985,42 @@ impl State {
         if app_id.is_empty() {
             return;
         }
-        let Some(mut placement) = self.arbor.layout.window_placement(window) else {
+        let Some((mut placement, rem_ws)) = self.arbor.layout.window_placement(window) else {
             return;
         };
-        let title = opening_title(toplevel.wl_surface()).or_else(|| title_of(toplevel));
-        // Docked now: keep the last floating geometry for when it floats again.
-        if placement.docked {
-            if let Some(prev) = self.arbor.window_memory.get(&app_id, title.as_deref()) {
+        let open_title = opening_title(toplevel.wl_surface());
+        let close_title = title_of(toplevel);
+        let lookup_title = open_title.as_deref().or(close_title.as_deref());
+
+        if let Some(prev) = self.arbor.window_memory.get(&app_id, lookup_title) {
+            if placement.maximized || placement.fullscreen {
+                // Keep the previous normal floating/docked geometry so unmaximizing or
+                // unfullscreening returns to where the window used to be.
+                placement.docked = prev.docked;
                 placement.pos = prev.pos;
                 placement.size = prev.size;
+                placement.dock_size = prev.dock_size;
+            } else if placement.docked {
+                // Docked now: keep the last floating geometry for when it floats again.
+                placement.pos = prev.pos;
+                placement.size = prev.size;
+            } else {
+                // Floating now: keep the last docked size for when it docks again.
+                placement.dock_size = prev.dock_size;
             }
         }
-        self.arbor
-            .window_memory
-            .record(&app_id, title.as_deref(), placement);
+
+        let other_open = self.arbor.layout.windows().any(|(_, mapped)| {
+            mapped.window != *window && app_id_of(mapped.toplevel()) == app_id
+        });
+        self.arbor.window_memory.record_full(
+            &app_id,
+            open_title.as_deref(),
+            close_title.as_deref(),
+            placement,
+            Some(rem_ws),
+            !other_open,
+        );
     }
 
     /// Remembers every open window (arbor is quitting or restarting).
@@ -633,4 +1034,5 @@ impl State {
         for window in windows {
             self.window_memory_record(&window);
         }
-    }}
+    }
+}

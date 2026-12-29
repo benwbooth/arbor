@@ -65,8 +65,11 @@ pub enum InitialConfigureState {
         ///   should fetch the parent's current output again upon mapping.
         output: Option<Output>,
 
-        /// Workspace to open this window on.
+        /// Workspace to open this window on (named workspace).
         workspace_name: Option<String>,
+
+        /// Remembered workspace from window memory (for unnamed workspaces or live workspace id).
+        remembered_workspace: Option<crate::window_memory::RememberedWorkspace>,
 
         /// Whether the window should be maximized.
         ///
