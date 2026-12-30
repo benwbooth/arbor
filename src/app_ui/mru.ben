@@ -1,0 +1,2207 @@
+## Auto-ported from mru.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+from smithay.backend.renderer.element import Element
+from smithay.backend.renderer.element import Id
+from smithay.backend.renderer.element import RenderElement
+from smithay.backend.renderer.element import UnderlyingStorage
+from smithay.backend.renderer.gles import GlesError
+from smithay.backend.renderer.gles import GlesFrame
+from smithay.backend.renderer.utils import CommitCounter
+from smithay.backend.renderer.utils import DamageSet
+from smithay.backend.renderer.utils import OpaqueRegions
+from smithay.utils import Buffer
+from smithay.utils import Physical
+from smithay.utils.user_data import UserDataMap
+from arbor.backend.tty import TtyFrame
+from arbor.backend.tty import TtyRenderer
+from arbor.backend.tty import TtyRendererError
+import rs_compat
+import log
+import arbor_config
+import tracing
+import pangocairo.functions
+from arbor_config import Action
+from arbor_config import Bind
+from arbor_config import Color
+from arbor_config import Config
+from arbor_config import CornerRadius
+from arbor_config import GradientInterpolation
+from arbor_config import Key
+from arbor_config import Modifiers
+from arbor_config import MruDirection
+from arbor_config import MruFilter
+from arbor_config import MruScope
+from arbor_config import Trigger
+from pango import FontDescription
+from pangocairo import cairo
+from pangocairo.cairo import ImageSurface
+from smithay.backend.allocator import Fourcc
+from smithay.backend.renderer.element.utils import Relocate
+from smithay.backend.renderer.element.utils import RelocateRenderElement
+from smithay.backend.renderer.element.utils import RescaleRenderElement
+from smithay.backend.renderer.element import Kind
+from smithay.backend.renderer.gles import GlesRenderer
+from smithay.backend.renderer.gles import GlesTexture
+from smithay.backend.renderer import Color32F
+from smithay.input.keyboard import Keysym
+from smithay.output import Output
+from smithay.utils import Logical
+from smithay.utils import Point
+from smithay.utils import Rectangle
+from smithay.utils import Scale
+from smithay.utils import Size
+from smithay.utils import Transform
+from arbor.animation import Animation
+from arbor.animation import Clock
+from arbor.arbor import Arbor
+from lib import arbor_render_elements
+from arbor.layout.focus_ring import FocusRing
+from arbor.layout.focus_ring import FocusRingRenderElement
+from arbor.layout import Layout
+from arbor.layout import LayoutElement
+from arbor.layout import LayoutElementRenderElement
+from arbor.render_helpers.border import BorderRenderElement
+from arbor.render_helpers.clipped_surface import ClippedSurfaceRenderElement
+from arbor.render_helpers.gradient_fade_texture import GradientFadeTextureRenderElement
+from arbor.render_helpers.offscreen import OffscreenBuffer
+from arbor.render_helpers.offscreen import OffscreenRenderElement
+from arbor.render_helpers.primary_gpu_texture import PrimaryGpuTextureRenderElement
+from arbor.render_helpers.renderer import ArborRenderer
+from arbor.render_helpers.solid_color import SolidColorBuffer
+from arbor.render_helpers.solid_color import SolidColorRenderElement
+from arbor.render_helpers.texture import TextureBuffer
+from arbor.render_helpers.texture import TextureRenderElement
+from arbor.render_helpers import RenderCtx
+from arbor.utils import baba_is_float_offset
+from arbor.utils import output_size
+from arbor.utils import round_logical_in_physical
+from arbor.utils import to_physical_precise_round
+from arbor.utils import with_toplevel_role
+from arbor.window.mapped import MappedId
+from arbor.window import Mapped
+
+def make_panel_text idx:i64 -> String
+  mut span_unselected = "<span fgcolor='#999999'>"
+  mut span_end = "</span>"
+  span_shortcut = "<span face='mono' bgcolor='#2C2C2C' letter_spacing='5000'><b>"
+  span_shortcut_end = "</b></span>"
+  mut buf = "\u{200B}$span_unselected${span_shortcut}S${span_shortcut_end}cope:$span_end"
+  for scope in SCOPE_CYCLE
+    buf += "  "
+    if 0 != idx
+      buf += span_unselected
+    _mv142 = do
+      match scope
+        MruScope.All -> "${span_shortcut}A${span_shortcut_end}ll"
+        MruScope.Output -> "${span_shortcut}O${span_shortcut_end}utput"
+        MruScope.Workspace -> "${span_shortcut}W${span_shortcut_end}orkspace"
+    mut text = _mv142
+    buf += text
+    if 0 != idx
+      buf += span_end
+  buf
+
+
+## Windows up to this size don't get scaled further down.
+const PREVIEW_MIN_SIZE: f64 = 16.0
+## Border width on the selected window preview.
+const BORDER: f64 = 2.0
+## Gap from the window preview to the window title.
+const TITLE_GAP: f64 = 14.0
+## Gap between thumbnails.
+const GAP: f64 = 16.0
+## How much of the next window will always peek from the side of the screen.
+const STRUT: f64 = 192.0
+## Padding in the scope indication panel.
+const PANEL_PADDING: i32 = 12
+## Border size of the scope indication panel.
+const PANEL_BORDER: i32 = 4
+## Backdrop color behind the previews.
+const BACKDROP_COLOR: Color32F = Color32F.new 0.0 0.0 0.0 0.8
+## Font used to render the window titles.
+const FONT: String = "sans 14px"
+## Scopes in the order they are cycled through.
+##
+## Count must match one defined in `generate_scope_panels()`.
+static mut SCOPE_CYCLE: Array[MruScope] = [MruScope.All, MruScope.Workspace, MruScope.Output]
+## Window MRU traversal context.
+@derive(Debug)
+pub struct WindowMru
+  ## Windows in MRU order.
+  thumbnails: Array[Thumbnail]
+  ## Id of the currently selected window.
+  current_id: Option[MappedId]
+  ## Current scope.
+  scope: MruScope
+  ## Current filter.
+  app_id_filter: Option[String]
+
+pub struct WindowMruUi
+  state: UiState
+  preset_opened_binds: Array[Bind]
+  dynamic_opened_binds: Array[Bind]
+  config: Config
+
+pub enum MruCloseRequest
+  Cancel
+  Confirm
+
+enum UiState
+  Open(Inner)
+  Closing(inner: Inner, anim: Animation)
+  Closed(previous_scope: MruScope)
+
+## State of an opened MRU UI.
+struct Inner
+  ## List of Window Ids to display in the MRU UI.
+  wmru: WindowMru
+  ## View position relative to the leftmost visible window.
+  view_pos: ViewPos
+  freeze_view: bool
+  ## Animation clock.
+  clock: Clock
+  ## Current config.
+  config: Config
+  ## Time when the UI should appear.
+  open_at: i64
+  ## Output the UI was opened on.
+  output: Output
+  ## Scope panel textures.
+  scope_panel: ScopePanel
+  ## Backdrop buffers for each output.
+  backdrop_buffers: Dict[Output, SolidColorBuffer]
+  ## Offscreen buffer for the closing fade animation on the main output.
+  offscreen: OffscreenBuffer
+
+@derive(Debug)
+enum ViewPos
+  ## The view position is static.
+  Static(f64)
+  ## The view position is animating.
+  Animation(Animation)
+
+@derive(Debug)
+struct MoveAnimation
+  anim: Animation
+  r_from: f64
+
+type MruTexture = TextureBuffer[GlesTexture]
+## Cached title texture.
+@derive(Debug, Default)
+struct TitleTexture
+  title: String
+  scale: f64
+  texture: Option[Option[MruTexture]]
+
+impl TitleTexture
+  pub def default -> TitleTexture
+    TitleTexture
+      title: ""
+      scale: 0.0
+      texture: None
+  pub def default_val -> TitleTexture = TitleTexture.default
+
+## Cached scope panel textures.
+@derive(Debug, Default)
+struct ScopePanel
+  scale: f64
+  textures: Option[Option[Array[MruTexture]]]
+
+impl ScopePanel
+  pub def default -> ScopePanel
+    ScopePanel
+      scale: 0.0
+      textures: None
+  pub def default_val -> ScopePanel = ScopePanel.default
+
+@derive(Debug)
+struct Thumbnail
+  id: MappedId
+  ## Focus timestamp, if any.
+  timestamp: Option[i64]
+  ## Whether the window is on the current MRU workspace.
+  on_current_workspace: bool
+  ## Whether the window is on the current MRU output.
+  on_current_output: bool
+  ## Cached app ID of the window.
+  ##
+  ## Currently not updated live to avoid having to refilter windows.
+  app_id: Option[String]
+  ## Cached size of the window.
+  size: Size[i32, Logical]
+  clock: Clock
+  config: arbor_config.MruPreviews
+  open_animation: Option[Animation]
+  move_animation: Option[MoveAnimation]
+  title_texture: TitleTexture
+  background: FocusRing
+  border: FocusRing
+
+impl Thumbnail
+  def from_mapped mapped:Mapped clock:Clock config:arbor_config.MruPreviews -> Thumbnail
+    app_id = with_toplevel_role mapped.toplevel (fn (role) = role.app_id)
+    mut _su0 = arbor_config.FocusRing.default
+    _su0.off = false
+    _su0.width = 0.0
+    _su0.active_gradient = None
+    mut background = FocusRing.new _su0
+    mut _su1 = arbor_config.FocusRing.default
+    _su1.off = false
+    _su1.active_gradient = None
+    mut border = FocusRing.new _su1
+    Thumbnail { id: mapped.id, timestamp: mapped.get_focus_timestamp, on_current_output: false, on_current_workspace: false, app_id: app_id, size: mapped.size, clock: clock, config: config, open_animation: None, move_animation: None, title_texture: TitleTexture.default_val, background: background, border: border }
+
+  def are_animations_ongoing self -> bool
+    self.open_animation.is_some or self.move_animation.is_some
+
+  def advance_animations inout self -> ()
+    self.open_animation.take_if (fn (a) = a.is_done)
+    self.move_animation.take_if (fn (a) = a.anim.is_done)
+
+  ## Animate thumbnail motion from given location.
+  def animate_move_from_with_config inout self r_from:f64 config:arbor_config.Animation -> ()
+    current_offset = self.render_offset
+    anim = self.move_animation.take.map (fn (ma:MoveAnimation) = ma.anim)
+    _opt2 = anim.map (fn (anim:Animation) = anim.restarted 1.0 0.0 0.0)
+    _anim3 = _opt2 ?? (Animation.new self.clock 1.0 0.0 0.0 config)
+    self.move_animation = Some (MoveAnimation { anim: _anim3, r_from: r_from + current_offset })
+
+  def animate_open_with_config inout self config:arbor_config.Animation -> ()
+    self.open_animation = Some (Animation.new self.clock 0.0 1.0 0.0 config)
+
+  def render_offset self -> f64
+    (self.move_animation.map (fn (ma:MoveAnimation) = ma.r_from * ma.anim.value)) ?? 0.0
+
+  def update_window inout self mapped:Mapped -> ()
+    self.size = mapped.size
+
+  def preview_size self output_size:Size[f64, Logical] scale:f64 -> Size[f64, Logical]
+    mut max_height = f64.max 1.0 self.config.max_height
+    mut max_scale = f64.max 0.001 self.config.max_scale
+    mut max_height = f64.min max_height (output_size.h * max_scale)
+    output_ratio = output_size.w / output_size.h
+    max_width = max_height * output_ratio
+    mut size = self.size.to_f64
+    mut min_scale = f64.min 1.0 (PREVIEW_MIN_SIZE / (f64.max size.w size.h))
+    mut thumb_scale = f64.min (max_width / size.w) (max_height / size.h)
+    mut thumb_scale = f64.min max_scale thumb_scale
+    mut thumb_scale = f64.max min_scale thumb_scale
+    mut size = size.to_f64.upscale thumb_scale
+    (size.to_physical_precise_round scale).to_logical scale
+
+  def title_texture self inout renderer:GlesRenderer mapped:Mapped scale:f64 -> Option[MruTexture]
+    with_toplevel_role mapped.toplevel fn (role)
+      role.title.and_then fn (title_in)
+        mut title = title_in
+        self.title_texture.get renderer title scale
+
+  def render[R: ArborRenderer] self ctx_in:RenderCtx[R] config:arbor_config.RecentWindows mapped:Mapped preview_geo:Rectangle[f64, Logical] scale:f64 is_active:bool bob_y:f64 inout push:fn (WindowMruUiRenderElement[R]) -> () -> ()
+    mut ctx = ctx_in
+    _span = tracing.span "Thumbnail::render"
+    _tmp4 = fn (logical_in:f64)
+      mut logical = logical_in
+      round_logical_in_physical scale logical
+    _ca5 = do
+      mut logical: f64 = config.highlight.padding
+      round_logical_in_physical scale logical
+    mut padding = _ca5
+    _ca6 = do
+      mut logical: f64 = TITLE_GAP
+      round_logical_in_physical scale logical
+    title_gap = _ca6
+    mut s = Scale.r_from scale
+    _cl7 = self.open_animation.map_or 1.0 (fn (a) = (trunc_i64 a.clamped_value) as f32)
+    mut preview_alpha = if (_cl7 < 0.0) == true then 0.0 else (if (_cl7 > 1.0) == true then 1.0 else _cl7)
+    mut bob_y = if (mapped.rules.baba_is_float == (Some true)) == true then bob_y else 0.0
+    bob_offset = Point.new 0.0 bob_y
+    mut radius = if (mapped.sizing_mode.is_normal) == true then mapped.geometry_corner_radius else CornerRadius.default_val
+    has_border_shader = BorderRenderElement.has_shader ctx.renderer
+    clip_shader = ClippedSurfaceRenderElement.shader ctx.renderer
+    geo = Rectangle.from_size self.size.to_f64
+    _tmp15 = fn (elem_in)
+      mut elem = elem_in
+      _mv14 = do
+        _ms8 = elem
+        mut _mf9 = false
+        mut _mres10 = None
+        if not _mf9
+          match _ms8
+            LayoutElementRenderElement.Wayland(_vp11) ->
+              mut elem = _vp11
+              _mf9 = true
+              if let Some(_ifb12) = clip_shader
+                shader = _ifb12
+                if ClippedSurfaceRenderElement.will_clip elem s geo radius
+                  mut elem = ClippedSurfaceRenderElement.new elem s geo shader radius
+                  return ThumbnailRenderElement.ClippedSurface elem
+              mut elem = LayoutElementRenderElement.Wayland elem
+              _mres10 = Some (ThumbnailRenderElement.LayoutElement elem)
+            _ -> ()
+        if not _mf9
+          match _ms8
+            LayoutElementRenderElement.SolidColor(_vp13) ->
+              mut elem = _vp13
+              _mf9 = true
+              if (radius != CornerRadius.default_val) and has_border_shader
+                return BorderRenderElement.new geo.size (Rectangle.from_size geo.size) GradientInterpolation.default_val (Color.from_color32f elem.color) (Color.from_color32f elem.color) 0.0 (Rectangle.from_size geo.size) 0.0 radius (scale as f32) 1.0
+              _mres10 = Some (LayoutElementRenderElement.SolidColor elem)
+            _ -> ()
+        if not _mf9
+          mut elem = _ms8
+          match _ms8
+            LayoutElementRenderElement.SeeThrough(_) ->
+              _mf9 = true
+              _mres10 = Some (elem)
+            _ -> ()
+        if not _mf9
+          match _ms8
+            LayoutElementRenderElement.BackgroundEffect(_vp_bg) ->
+              _mf9 = true
+              clipped = _vp_bg.with_clip geo radius
+              _mres10 = Some (LayoutElementRenderElement.BackgroundEffect clipped)
+            _ -> ()
+        _mres10.unwrap
+      _mv14
+    clip = _tmp15
+    _tmp16 = fn (elem_in)
+      mut elem = elem_in
+      thumb_scale = Scale { x: preview_geo.size.w / geo.size.w, y: preview_geo.size.h / geo.size.h }
+      offset = (Point.new (preview_geo.size.w - (geo.size.w * thumb_scale.x)) (preview_geo.size.h - (geo.size.h * thumb_scale.y))).downscale 2.0
+      mut elem = RescaleRenderElement.from_element elem (Point.new 0 0) thumb_scale
+      mut elem = RelocateRenderElement.from_element elem (((preview_geo.loc + offset) + bob_offset).to_physical_precise_round scale) Relocate.Relative
+      WindowMruUiRenderElement.Thumbnail elem
+    mapped.render_normal ctx.r (Point.new 0.0 0.0) s preview_alpha fn (elem_in)
+      mut elem = elem_in
+      mut elem = clip elem
+      _ca17 = do
+        mut elem = elem
+        thumb_scale = Scale { x: preview_geo.size.w / geo.size.w, y: preview_geo.size.h / geo.size.h }
+        offset = (Point.new (preview_geo.size.w - (geo.size.w * thumb_scale.x)) (preview_geo.size.h - (geo.size.h * thumb_scale.y))).downscale 2.0
+        mut elem = RescaleRenderElement.from_element elem (Point.new 0 0) thumb_scale
+        mut elem = RelocateRenderElement.from_element elem (((preview_geo.loc + offset) + bob_offset).to_physical_precise_round scale) Relocate.Relative
+        WindowMruUiRenderElement.Thumbnail elem
+      mut elem = _ca17
+      push elem
+    mut title_size = None
+    title_texture = self.title_texture ctx.as_gles.renderer mapped scale
+    _call18 = title_texture.map fn (texture)
+      mut size = texture.logical_size
+      size.w = f64.min size.w preview_geo.size.w
+      title_size = Some size
+      (texture, size)
+    _title_texture19 = _call18
+    should_block_out = ctx.target.should_block_out mapped.rules.block_out_from
+    _title_texture20 = _title_texture19.filter (fn (_) = not should_block_out)
+    _ifl21 = _title_texture20
+    if (_ifl21.is_some)
+      mut texture = ((_ifl21.unwrap)).0
+      mut size = ((_ifl21.unwrap)).1
+      mut src = Rectangle.from_size size
+      mut loc = preview_geo.loc + (Point.new ((preview_geo.size.w - size.w) / 2.0) (preview_geo.size.h + title_gap))
+      mut loc = (loc.to_physical_precise_round scale).to_logical scale
+      mut texture = TextureRenderElement.from_texture_buffer texture loc preview_alpha (Some src) None Kind.Unspecified
+      mut ctx = ctx.as_gles
+      if let Some(_ifb22) = GradientFadeTextureRenderElement.shader ctx.renderer
+        mut program = _ifb22
+        mut elem = GradientFadeTextureRenderElement.new texture program
+        push (WindowMruUiRenderElement.GradientFadeElem elem)
+      else
+        mut elem = PrimaryGpuTextureRenderElement texture
+        push (WindowMruUiRenderElement.TextureElement elem)
+    is_urgent = mapped.is_urgent
+    if is_active or is_urgent
+      mut padding = Point.new padding padding
+      mut size = preview_geo.size
+      size += padding.to_size.upscale 2.0
+      if let Some(_ifb23) = title_size
+        mut title_size = _ifb23
+        size.h += title_gap + title_size.h
+        _ca24 = do
+          mut logical: f64 = padding.y / 2.0
+          round_logical_in_physical scale logical
+        size.h -= _ca24
+      mut color = if (is_urgent) == true then config.highlight.urgent_color else config.highlight.active_color
+      if not is_active
+        color *= 0.4
+      mut radius = CornerRadius.r_from ((trunc_i64 config.highlight.corner_radius) as f32)
+      mut loc = preview_geo.loc - padding
+      mut background = self.background
+      mut config = background.config
+      config.active_color = color
+      background.update_config config
+      background.update_render_elements size true false false Rectangle.default_val radius scale 0.5
+      background.render ctx.renderer loc fn (elem_in)
+        mut elem = elem_in
+        push (WindowMruUiRenderElement.FocusRing elem)
+      mut border = self.border
+      mut config = border.config
+      config.off = not is_active
+      _ca25 = do
+        mut logical: f64 = BORDER
+        round_logical_in_physical scale logical
+      config.width = _ca25
+      config.active_color = color
+      border.update_config config
+      border.set_thicken_corners false
+      border.update_render_elements size true true false Rectangle.default_val (radius.expanded_by ((trunc_i64 config.width) as f32)) scale 1.0
+      border.render ctx.renderer loc fn (elem_in)
+        mut elem = elem_in
+        push (WindowMruUiRenderElement.FocusRing elem)
+
+
+impl WindowMru
+  pub def new arbor:Arbor -> WindowMru
+    _le26 = arbor.layout.active_output
+    if _le26.is_none
+      return WindowMru { thumbnails: [], current_id: None, scope: MruScope.All, app_id_filter: None }
+    mut output = (_le26.unwrap)
+    mut config = arbor.config.recent_windows.previews
+    mut thumbnails = []
+    for _for27 in arbor.layout.workspaces
+      mut mon = _for27.0
+      mut ws_idx = _for27.1
+      mut ws = _for27.2
+      mon = mon.expect "an active output exists so all workspaces have a monitor"
+      on_current_output = mon.output == output
+      on_current_workspace = on_current_output and (mon.active_workspace_idx == ws_idx)
+      for _mapped in ws.windows
+        mut mapped = _mapped
+        mut thumbnail = Thumbnail.from_mapped mapped arbor.clock config
+        thumbnail.on_current_output = on_current_output
+        thumbnail.on_current_workspace = on_current_workspace
+        thumbnails.push thumbnail
+    thumbnails.sort_by fn (_cp0:Thumbnail, _cp1:Thumbnail)
+      mut t1 = _cp0.timestamp
+      mut t2 = _cp1.timestamp
+      if (t2 < t1) == true then -1 else (if (t2 > t1) == true then 1 else 0)
+    current_id = thumbnails.first.map (fn (t) = t.id)
+    WindowMru { thumbnails: thumbnails, current_id: current_id, scope: MruScope.All, app_id_filter: None }
+
+  pub def is_empty self -> bool
+    self.thumbnails.is_empty
+
+  def thumbnails self -> DoubleEndedIterator
+    matches = match_filter self.scope self.app_id_filter
+    self.thumbnails.filter fn (t_in:Thumbnail)
+      mut t = t_in
+      matches t
+
+  def thumbnails_mut inout self -> DoubleEndedIterator
+    matches = match_filter self.scope self.app_id_filter
+    self.thumbnails.filter fn (t_in:Thumbnail)
+      mut t = t_in
+      matches t
+
+  def thumbnails_with_idx self -> DoubleEndedIterator
+    matches = match_filter self.scope self.app_id_filter
+    self.thumbnails.enumerate.filter (fn (_cp0) = matches _cp0.1)
+
+  def are_animations_ongoing self -> bool
+    self.thumbnails.any (fn (t:Thumbnail) = t.are_animations_ongoing)
+
+  def advance_animations inout self -> ()
+    for thumbnail in self.thumbnails
+      thumbnail.advance_animations
+
+  def forward inout self -> ()
+    _le28 = self.current_id
+    if _le28.is_none
+      return ()
+    mut id = (_le28.unwrap)
+    next = (self.thumbnails.skip_while (fn (t) = t.id != id)).nth 1
+    _ifv30 = do
+      if let Some(_ifb29) = next
+        mut next = _ifb29
+        next.id
+      else
+        self.thumbnails.next.unwrap.id
+    self.current_id = Some _ifv30
+
+  def backward inout self -> ()
+    _le31 = self.current_id
+    if _le31.is_none
+      return ()
+    mut id = (_le31.unwrap)
+    next = (self.thumbnails.rev.skip_while (fn (t) = t.id != id)).nth 1
+    _ifv33 = do
+      if let Some(_ifb32) = next
+        mut next = _ifb32
+        next.id
+      else
+        self.thumbnails.next_back.unwrap.id
+    self.current_id = Some _ifv33
+
+  def set_current inout self id:MappedId -> ()
+    if self.thumbnails.any (fn (thumbnail) = thumbnail.id == id)
+      self.current_id = Some id
+
+  def first_id self -> Option[MappedId]
+    self.thumbnails.next.map (fn (thumbnail) = thumbnail.id)
+
+  def first inout self -> ()
+    self.current_id = self.first_id
+
+  def last inout self -> ()
+    id = self.thumbnails.next_back.map (fn (thumbnail) = thumbnail.id)
+    self.current_id = id
+
+  pub def set_scope inout self scope:MruScope -> Option[MruScope]
+    if self.scope == scope
+      return None
+    rv = Some self.scope
+    if let Some(_ifb34) = self.current_id
+      mut id = _ifb34
+      (current_idx, _) = (self.thumbnails_with_idx.find (fn (_cp0) = _cp0.1.id == id)).unwrap
+      self.scope = scope
+      mut id = self.first_id
+      for _for35 in self.thumbnails_with_idx
+        mut idx = _for35.0
+        mut thumbnail = _for35.1
+        if idx > current_idx
+          break
+        id = Some thumbnail.id
+      self.current_id = id
+    else
+      self.scope = scope
+      self.current_id = self.first_id
+    rv
+
+  pub def set_filter inout self filter:MruFilter -> Option[Option[String]]
+    if self.app_id_filter.is_some == (filter == MruFilter.AppId)
+      return None
+    if let Some(_ifb36) = self.current_id
+      mut id = _ifb36
+      (current_idx, current_thumbnail) = (self.thumbnails_with_idx.find (fn (_cp0) = _cp0.1.id == id)).unwrap
+      _mv38 = do
+        match filter
+          MruFilter.All ->
+            mut old = self.app_id_filter.take
+            Some (old.expect "verified by early return at the top")
+          MruFilter.AppId ->
+            mut current = current_thumbnail.app_id?
+            _old37 = self.app_id_filter
+            self.app_id_filter = current
+            mut old = _old37
+            assert old.is_none
+            None
+      mut old = _mv38
+      mut id = self.first_id
+      for _for39 in self.thumbnails_with_idx
+        mut idx = _for39.0
+        mut thumbnail = _for39.1
+        if idx > current_idx
+          break
+        id = Some thumbnail.id
+      self.current_id = id
+      Some old
+    else
+      match filter
+        MruFilter.All ->
+          mut old = self.app_id_filter.take
+          mut old = old.expect "verified by early return at the top"
+          self.current_id = self.first_id
+          Some (Some old)
+        MruFilter.AppId ->
+          None
+
+  def idx_of self id:MappedId -> Option[i64]
+    self.thumbnails.position (fn (t) = t.id == id)
+
+  def remove_by_idx inout self idx:i64 -> Option[Thumbnail]
+    mut id = self.thumbnails[idx].id
+    if self.current_id == (Some id)
+      self.forward
+    if self.current_id == (Some id)
+      self.current_id = None
+    Some (self.thumbnails.remove idx)
+
+  ## Returns the thumbnail if it's visible to the left of the currently selected one.
+  def thumbnail_left_of_current self id:MappedId -> Option[Thumbnail]
+    for _thumbnail in self.thumbnails
+      mut thumbnail = _thumbnail
+      if (Some thumbnail.id) == self.current_id
+        return None
+      elif thumbnail.id == id
+        return Some thumbnail
+    None
+
+
+def matches scope:MruScope app_id_filter:Option[String] thumbnail:Thumbnail -> bool
+  _mv40 = do
+    match scope
+      MruScope.All -> true
+      MruScope.Output -> thumbnail.on_current_output
+      MruScope.Workspace -> thumbnail.on_current_workspace
+  x = _mv40
+  if not x
+    return false
+  if let Some(_ifb41) = app_id_filter
+    mut app_id = _ifb41
+    thumbnail.app_id == (Some app_id)
+  else
+    true
+
+def match_filter scope:MruScope app_id_filter:Option[String] -> fn (Thumbnail) -> bool
+  fn (thumbnail_in)
+    mut thumbnail = thumbnail_in
+    matches scope app_id_filter thumbnail
+
+impl ViewPos
+  def current self -> f64
+    match self
+      ViewPos.Static(pos) ->
+        pos
+      ViewPos.Animation(anim) ->
+        anim.value
+
+  def target self -> f64
+    match self
+      ViewPos.Static(pos) ->
+        pos
+      ViewPos.Animation(anim) ->
+        anim.to
+
+  def are_animations_ongoing self -> bool
+    match self
+      ViewPos.Static(_) ->
+        false
+      ViewPos.Animation(_) ->
+        true
+
+  def advance_animations inout self -> ()
+    _ifl42 = self
+    mut _ifm43 = false
+    if not _ifm43
+      match _ifl42
+        ViewPos.Animation(anim) ->
+          _ifm43 = true
+          if anim.is_done
+            self = ViewPos.Static anim.to
+        _ -> ()
+
+  def animate_from_with_config inout self r_from:f64 config:arbor_config.Animation clock:Clock -> ()
+    mut anim = Animation.new clock (self.current + r_from) self.target 0.0 config
+    self = ViewPos.Animation anim
+
+  def offset inout self delta:f64 -> ()
+    match self
+      ViewPos.Static(pos) ->
+        mut pos = pos
+        pos += delta
+      ViewPos.Animation(mut anim) ->
+        anim.offset delta
+
+
+impl WindowMruUi
+  pub def new config:Config -> WindowMruUi
+    mut rv = WindowMruUi { state: UiState.Closed MruScope.default_val, preset_opened_binds: make_preset_opened_binds, dynamic_opened_binds: [], config: config }
+    rv.update_binds
+    rv
+
+  pub def update_binds inout self -> ()
+    self.dynamic_opened_binds = make_dynamic_opened_binds self.config
+
+  pub def update_config inout self -> ()
+    _mv45 = do
+      _m44 = self.state
+      match _m44
+        UiState.Open(inner) -> inner
+        UiState.Closing(inner, _) -> inner
+        UiState.Closed(_) -> return ()
+    inner = _mv45
+    inner.update_config
+
+  pub def is_open self -> bool
+    _ms46 = self.state
+    mut _mr47: Option[bool] = Some false
+    mut _mm48 = false
+    if not _mm48
+      match _ms46
+        UiState.Open(_) ->
+          _mm48 = true
+          _mr47 = Some (true)
+        _ -> ()
+    _mr47 ?? false
+
+  pub def open inout self clock:Clock wmru:WindowMru output:Output -> ()
+    if self.is_open
+      return ()
+    mut open_delay = self.config.recent_windows.open_delay_ms
+    mut open_delay = u64.r_from open_delay
+    mut inner = Inner { wmru: wmru, view_pos: ViewPos.Static 0.0, freeze_view: false, open_at: clock.now_unadjusted + open_delay, clock: clock, config: self.config, output: output, scope_panel: ScopePanel.default_val, backdrop_buffers: Dict {}, offscreen: OffscreenBuffer.default_val }
+    inner.view_pos = ViewPos.Static inner.compute_view_pos
+    self.state = UiState.Open inner
+
+  pub def close inout self close_request:MruCloseRequest -> Option[MappedId]
+    if not self.is_open
+      return None
+    _mrp49 = self.state
+    self.state = UiState.Closed MruScope.default_val
+    state = _mrp49
+    _le50: UiState = state
+    mut inner_opt = None
+    mut _lem51 = false
+    if not _lem51
+      match _le50
+        UiState.Open(_vp52) ->
+          mut inner = _vp52
+          _lem51 = true
+          inner_opt = Some inner
+        _ -> ()
+    if not _lem51
+      panic "unreachable"
+    mut inner = inner_opt.unwrap
+    _mv53 = do
+      match close_request
+        MruCloseRequest.Cancel -> None
+        MruCloseRequest.Confirm -> inner.wmru.current_id
+    response = _mv53
+    if not inner.is_fully_open
+      _le54: UiState = self.state
+      mut previous_scope_opt = None
+      mut _lem55 = false
+      if not _lem55
+        match _le54
+          UiState.Closed(_vf56) ->
+            mut previous_scope = _vf56
+            _lem55 = true
+            previous_scope_opt = Some previous_scope
+          _ -> ()
+      if not _lem55
+        panic "unreachable"
+      mut previous_scope = previous_scope_opt.unwrap
+      previous_scope = inner.wmru.scope
+      return response
+    mut config = self.config
+    mut config = config.animations.recent_windows_close.0
+    anim = Animation.new inner.clock 1.0 0.0 0.0 config
+    self.state = UiState.Closing inner anim
+    response
+
+  pub def advance inout self dir:MruDirection filter:Option[MruFilter] -> ()
+    _le57: UiState = self.state
+    mut inner_opt = None
+    mut _lem58 = false
+    if not _lem58
+      match _le57
+        UiState.Open(_vp59) ->
+          mut inner = _vp59
+          _lem58 = true
+          inner_opt = Some inner
+        _ -> ()
+    if not _lem58
+      return ()
+    mut inner = inner_opt.unwrap
+    inner.freeze_view = false
+    if let Some(_ifb60) = filter
+      mut filter = _ifb60
+      inner.set_filter filter
+    match dir
+      MruDirection.Forward ->
+        inner.wmru.forward
+      MruDirection.Backward ->
+        inner.wmru.backward
+
+  pub def set_scope inout self scope:MruScope -> ()
+    _le61: UiState = self.state
+    mut inner_opt = None
+    mut _lem62 = false
+    if not _lem62
+      match _le61
+        UiState.Open(_vp63) ->
+          mut inner = _vp63
+          _lem62 = true
+          inner_opt = Some inner
+        _ -> ()
+    if not _lem62
+      return ()
+    mut inner = inner_opt.unwrap
+    inner.freeze_view = false
+    inner.set_scope scope
+
+  pub def cycle_scope inout self -> ()
+    _le64: UiState = self.state
+    mut inner_opt = None
+    mut _lem65 = false
+    if not _lem65
+      match _le64
+        UiState.Open(_vp66) ->
+          mut inner = _vp66
+          _lem65 = true
+          inner_opt = Some inner
+        _ -> ()
+    if not _lem65
+      return ()
+    mut inner = inner_opt.unwrap
+    mut scope = inner.wmru.scope
+    mut scope = ((SCOPE_CYCLE.cycle.skip_while (fn (s) = s != scope)).nth 1).unwrap
+    self.set_scope scope
+
+  pub def pointer_motion inout self pos_within_output:Point[f64, Logical] -> Option[MappedId]
+    _le67: UiState = self.state
+    mut inner_opt = None
+    mut _lem68 = false
+    if not _lem68
+      match _le67
+        UiState.Open(_vp69) ->
+          mut inner = _vp69
+          _lem68 = true
+          inner_opt = Some inner
+        _ -> ()
+    if not _lem68
+      return None
+    mut inner = inner_opt.unwrap
+    if not inner.is_fully_open
+      return None
+    inner.freeze_view = true
+    mut id = inner.thumbnail_under pos_within_output
+    if let Some(_ifb70) = id
+      mut id = _ifb70
+      inner.wmru.set_current id
+    id
+
+  pub def first inout self -> ()
+    _le71: UiState = self.state
+    mut inner_opt = None
+    mut _lem72 = false
+    if not _lem72
+      match _le71
+        UiState.Open(_vp73) ->
+          mut inner = _vp73
+          _lem72 = true
+          inner_opt = Some inner
+        _ -> ()
+    if not _lem72
+      return ()
+    mut inner = inner_opt.unwrap
+    inner.freeze_view = false
+    inner.wmru.first
+
+  pub def last inout self -> ()
+    _le74: UiState = self.state
+    mut inner_opt = None
+    mut _lem75 = false
+    if not _lem75
+      match _le74
+        UiState.Open(_vp76) ->
+          mut inner = _vp76
+          _lem75 = true
+          inner_opt = Some inner
+        _ -> ()
+    if not _lem75
+      return ()
+    mut inner = inner_opt.unwrap
+    inner.freeze_view = false
+    inner.wmru.last
+
+  pub def scope self -> MruScope
+    _m77 = self.state
+    match _m77
+      UiState.Closed(previous_scope) ->
+        previous_scope
+      UiState.Open(inner) ->
+        inner.wmru.scope
+      UiState.Closing(inner, _) ->
+        inner.wmru.scope
+
+  pub def current_window_id self -> Option[MappedId]
+    _le78: UiState = self.state
+    mut inner_opt = None
+    mut _lem79 = false
+    if not _lem79
+      match _le78
+        UiState.Open(_vp80) ->
+          mut inner = _vp80
+          _lem79 = true
+          inner_opt = Some inner
+        _ -> ()
+    if not _lem79
+      return None
+    mut inner = inner_opt.unwrap
+    inner.wmru.current_id
+
+  pub def update_window inout self layout:Layout[Mapped] id:MappedId -> ()
+    _le81: UiState = self.state
+    mut inner_opt = None
+    mut _lem82 = false
+    if not _lem82
+      match _le81
+        UiState.Open(_vp83) ->
+          mut inner = _vp83
+          _lem82 = true
+          inner_opt = Some inner
+        _ -> ()
+    if not _lem82
+      return ()
+    mut inner = inner_opt.unwrap
+    inner.update_window layout id
+
+  pub def remove_window inout self id:MappedId -> ()
+    _le84: UiState = self.state
+    mut inner_opt = None
+    mut _lem85 = false
+    if not _lem85
+      match _le84
+        UiState.Open(_vp86) ->
+          mut inner = _vp86
+          _lem85 = true
+          inner_opt = Some inner
+        _ -> ()
+    if not _lem85
+      return ()
+    mut inner = inner_opt.unwrap
+    _le87 = inner.remove_window id
+    if _le87.is_none
+      return ()
+    mut _thumbnail = (_le87.unwrap)
+    if inner.wmru.thumbnails.is_empty
+      self.close MruCloseRequest.Cancel
+
+  pub def render_output[R: ArborRenderer] self arbor:Arbor output:Output ctx_in:RenderCtx[R] inout push:fn (WindowMruUiRenderElement[R]) -> () -> ()
+    mut ctx = ctx_in
+    _mv89 = do
+      _m88 = self.state
+      match _m88
+        UiState.Closed(_) -> return ()
+        UiState.Closing(inner, anim) -> (inner, anim.clamped_value)
+        UiState.Open(inner) ->
+          if inner.is_fully_open
+            (inner, 1.0)
+          else
+            return ()
+            ()
+    (inner, progress) = _mv89
+    _span = tracing.span "WindowMruUi::render_output"
+    mut alpha = (trunc_i64 (if (progress < 0.0) == true then 0.0 else (if (progress > 1.0) == true then 1.0 else progress))) as f32
+    mut buffers = inner.backdrop_buffers
+    mut buffer = (buffers.entry output).or_default
+    buffer.resize (output_size output)
+    buffer.set_color BACKDROP_COLOR
+    _tmp90 = fn (alpha_in)
+      mut alpha = alpha_in
+      SolidColorRenderElement.from_buffer buffer (Point.new 0.0 0.0) alpha Kind.Unspecified
+    mut pushed_offscreen = false
+    if (output == inner.output) and (alpha < 1.0)
+      mut ctx = ctx.as_gles
+      mut elems = []
+      inner.render arbor ctx.r fn (elem_in)
+        mut elem = elem_in
+        elems.push elem
+      _ca91 = do
+        mut alpha = 1.0
+        SolidColorRenderElement.from_buffer buffer (Point.new 0.0 0.0) alpha Kind.Unspecified
+      elems.push (WindowMruUiRenderElement.SolidColor _ca91)
+      mut scale = output.current_scale.fractional_scale
+      _m92 = inner.offscreen.render ctx.renderer (Scale.r_from scale) elems
+      mut _mf93 = false
+      if not _mf93
+        if (_m92.is_ok)
+          mut elem = ((_m92.unwrap)).0
+          mut _sync = ((_m92.unwrap)).1
+          mut _data = ((_m92.unwrap)).2
+          _mf93 = true
+          push (WindowMruUiRenderElement.Offscreen (elem.with_alpha alpha))
+          pushed_offscreen = true
+      if not _mf93
+        match _m92
+          Err(err) ->
+            _mf93 = true
+            log.warn "error rendering MRU to offscreen for fade-out: $err"
+          _ -> ()
+    if (output == inner.output) and (alpha == 1.0)
+      inner.render arbor ctx fn (elem_in)
+        mut elem = elem_in
+        push elem
+    if not pushed_offscreen
+      _ca94 = do
+        mut alpha = alpha
+        SolidColorRenderElement.from_buffer buffer (Point.new 0.0 0.0) alpha Kind.Unspecified
+      push (WindowMruUiRenderElement.SolidColor _ca94)
+
+  pub def are_animations_ongoing self -> bool
+    _m95 = self.state
+    match _m95
+      UiState.Open(inner) ->
+        inner.are_animations_ongoing
+      UiState.Closing(_, _) ->
+        true
+      UiState.Closed(_) ->
+        false
+
+  pub def advance_animations inout self -> ()
+    _m96 = self.state
+    match _m96
+      UiState.Open(inner) ->
+        inner.advance_animations
+      UiState.Closing(inner, anim) ->
+        if anim.is_done
+          self.state = UiState.Closed inner.wmru.scope
+          return ()
+        inner.advance_animations
+      UiState.Closed(_) ->
+        ()
+
+  pub def opened_bindings inout self mods:Modifiers -> Iterator
+    for _bind in self.preset_opened_binds
+      mut bind = _bind
+      bind.key.modifiers = mods
+    for _bind in self.dynamic_opened_binds
+      mut bind = _bind
+      bind.key.modifiers = mods
+    self.preset_opened_binds.chain self.dynamic_opened_binds
+
+  pub def output self -> Option[Output]
+    _m97 = self.state
+    match _m97
+      UiState.Open(inner) ->
+        mut inner = inner
+        Some inner.output
+      _ ->
+        None
+
+
+def compute_view_offset cur_x:f64 working_width:f64 new_col_x:f64 new_col_width:f64 -> f64
+  new_x = new_col_x
+  new_right_x = new_col_x + new_col_width
+  if (cur_x <= new_x) and (new_right_x <= (cur_x + working_width))
+    return -(new_col_x - cur_x)
+  dist_to_left = math_fabs (cur_x - new_x)
+  dist_to_right = math_fabs ((cur_x + working_width) - new_right_x)
+  if dist_to_left <= dist_to_right
+    0.0
+  else
+    -(working_width - new_col_width)
+
+impl Inner
+  def update_config inout self -> ()
+    self.freeze_view = false
+    config = self.config.recent_windows.previews
+    for _thumbnail in self.wmru.thumbnails
+      mut thumbnail = _thumbnail
+      thumbnail.config = config
+
+  def are_animations_ongoing self -> bool
+    ((self.clock.now_unadjusted < self.open_at) or self.view_pos.are_animations_ongoing) or self.wmru.are_animations_ongoing
+
+  def advance_animations inout self -> ()
+    self.view_pos.advance_animations
+    self.wmru.advance_animations
+    if not self.freeze_view
+      new_view_pos = self.compute_view_pos
+      mut delta = new_view_pos - self.view_pos.target
+      pixel = 1.0 / self.output.current_scale.fractional_scale
+      if (if (delta < 0) == true then -delta else delta) > pixel
+        self.animate_view_pos_from (-delta)
+      self.view_pos.offset delta
+
+  def is_fully_open self -> bool
+    self.open_at <= self.clock.now_unadjusted
+
+  def animate_view_pos_from inout self r_from:f64 -> ()
+    mut config = self.config.animations.window_movement.0
+    self.view_pos.animate_from_with_config r_from config self.clock
+
+  def compute_view_pos self -> f64
+    _le98 = self.wmru.current_id
+    if _le98.is_none
+      return 0.0
+    mut current_id = (_le98.unwrap)
+    output_size = output_size self.output
+    working_x = STRUT + GAP
+    _mx99 = output_size.w - (working_x * 2.0)
+    _mx100 = 0.0
+    mut working_width = if (_mx99 > _mx100) == true then _mx99 else _mx100
+    mut current_geo = Rectangle.default_val
+    mut strip_width = 0.0
+    for _for101 in self.thumbnails
+      mut thumbnail = _for101.0
+      mut geo = _for101.1
+      if thumbnail.id == current_id
+        current_geo = geo
+      strip_width = geo.loc.x + geo.size.w
+      if (current_geo.size.w != 0.0) and (strip_width > working_width)
+        break
+    if strip_width <= working_width
+      return (-(output_size.w - strip_width)) / 2.0
+    ((compute_view_offset (self.view_pos.target + working_x) working_width current_geo.loc.x current_geo.size.w) + current_geo.loc.x) - working_x
+
+  def update_window inout self layout:Layout[Mapped] id:MappedId -> ()
+    mut output_size = output_size self.output
+    mut scale = self.output.current_scale.fractional_scale
+    left = self.wmru.thumbnail_left_of_current id
+    prev_size = left.map (fn (thumbnail) = thumbnail.preview_size output_size scale)
+    _le102 = self.wmru.thumbnails.find (fn (t:Thumbnail) = t.id == id)
+    if _le102.is_none
+      return ()
+    mut thumbnail = (_le102.unwrap)
+    _le103 = layout.windows.find (fn (_cp0) = _cp0.1.id == id)
+    if _le103.is_none
+      log.error "window in the MRU must be present in the layout"
+      return ()
+    mut mapped = ((_le103.unwrap)).1
+    thumbnail.update_window mapped
+    if let Some(_ifb104) = prev_size
+      prev = _ifb104
+      new = thumbnail.preview_size output_size scale
+      mut delta = new.w - prev.w
+      self.view_pos.offset delta
+
+  def remove_window inout self id:MappedId -> Option[Thumbnail]
+    mut idx = (self.wmru.idx_of id)?
+    last_visible = self.wmru.thumbnails.next_back
+    removing_last_visible = last_visible.is_some_and (fn (t) = t.id == id)
+    if not removing_last_visible
+      mut output_size = output_size self.output
+      mut scale = self.output.current_scale.fractional_scale
+      _tmp105 = fn (logical_in:f64)
+        mut logical = logical_in
+        round_logical_in_physical scale logical
+      mut padding = self.config.recent_windows.highlight.padding
+      _ca106 = do
+        mut logical: f64 = padding
+        round_logical_in_physical scale logical
+      _ca107 = do
+        mut logical: f64 = BORDER
+        round_logical_in_physical scale logical
+      mut padding = _ca106 + _ca107
+      _ca108 = do
+        mut logical: f64 = GAP
+        round_logical_in_physical scale logical
+      gap = (padding + _ca108) + padding
+      prev_size = self.wmru.thumbnails[idx].preview_size output_size scale
+      mut delta = prev_size.w + gap
+      mut config = self.config.animations.window_movement.0
+      if (self.wmru.thumbnail_left_of_current id).is_some
+        self.view_pos.offset (-delta)
+        for thumbnail in self.wmru.thumbnails_mut.take_while (fn (t) = t.id != id)
+          thumbnail.animate_move_from_with_config (-delta) config
+      else
+        for thumbnail in self.wmru.thumbnails_mut.rev.take_while (fn (t) = t.id != id)
+          thumbnail.animate_move_from_with_config delta config
+    self.wmru.remove_by_idx idx
+
+  def set_scope inout self scope:MruScope -> ()
+    mut was_empty = self.wmru.current_id.is_none
+    if let Some(_ifb109) = self.wmru.set_scope scope
+      mut old_scope = _ifb109
+      self.animate_scope_filter_change was_empty old_scope None
+
+  def set_filter inout self filter:MruFilter -> ()
+    mut was_empty = self.wmru.current_id.is_none
+    if let Some(_ifb110) = self.wmru.set_filter filter
+      mut old_filter = _ifb110
+      mut old_filter = Some old_filter
+      self.animate_scope_filter_change was_empty self.wmru.scope old_filter
+
+  def animate_scope_filter_change inout self was_empty:bool old_scope:MruScope old_filter:Option[Option[String]] -> ()
+    _le111 = self.wmru.current_id
+    if _le111.is_none
+      return ()
+    mut id = (_le111.unwrap)
+    idx = (self.wmru.idx_of id).unwrap
+    mut config = self.config.animations.window_open.anim
+    mut old_filter = old_filter ?? self.wmru.app_id_filter
+    matches_old = match_filter old_scope old_filter
+    matches_new = match_filter self.wmru.scope self.wmru.app_id_filter
+    for _thumbnail in self.wmru.thumbnails
+      mut thumbnail = _thumbnail
+      if (matches_new thumbnail) and (not (matches_old thumbnail))
+        thumbnail.animate_open_with_config config
+    if (was_empty and true)
+      self.view_pos = ViewPos.Static self.compute_view_pos
+      return ()
+    mut output_size = output_size self.output
+    mut scale = self.output.current_scale.fractional_scale
+    _tmp112 = fn (logical_in:f64)
+      mut logical = logical_in
+      round_logical_in_physical scale logical
+    mut padding = self.config.recent_windows.highlight.padding
+    _ca113 = do
+      mut logical: f64 = padding
+      round_logical_in_physical scale logical
+    _ca114 = do
+      mut logical: f64 = BORDER
+      round_logical_in_physical scale logical
+    mut padding = _ca113 + _ca114
+    _ca115 = do
+      mut logical: f64 = GAP
+      round_logical_in_physical scale logical
+    gap = (padding + _ca115) + padding
+    mut config = self.config.animations.window_movement.0
+    mut delta = 0.0
+    for _t in self.wmru.thumbnails[(idx + 1):]
+      mut t = _t
+      _m116 = (matches_old t, matches_new t)
+      mut _mf117 = false
+      if not _mf117
+        if ((_m116.0 == true) and (_m116.1 == true))
+          _mf117 = true
+          t.animate_move_from_with_config delta config
+      if not _mf117
+        if ((_m116.0 == true) and (_m116.1 == false))
+          _mf117 = true
+          delta += (t.preview_size output_size scale).w + gap
+      if not _mf117
+        if ((_m116.0 == false) and (_m116.1 == true))
+          _mf117 = true
+          delta -= (t.preview_size output_size scale).w + gap
+      if not _mf117
+        if ((_m116.0 == false) and (_m116.1 == false))
+          _mf117 = true
+    mut delta = 0.0
+    for _t in self.wmru.thumbnails[:idx].rev
+      mut t = _t
+      _m118 = (matches_old t, matches_new t)
+      mut _mf119 = false
+      if not _mf119
+        if ((_m118.0 == true) and (_m118.1 == true))
+          _mf119 = true
+          t.animate_move_from_with_config (-delta) config
+      if not _mf119
+        if ((_m118.0 == true) and (_m118.1 == false))
+          _mf119 = true
+          delta += (t.preview_size output_size scale).w + gap
+      if not _mf119
+        if ((_m118.0 == false) and (_m118.1 == true))
+          _mf119 = true
+          delta -= (t.preview_size output_size scale).w + gap
+      if not _mf119
+        if ((_m118.0 == false) and (_m118.1 == false))
+          _mf119 = true
+    self.view_pos.offset (-delta)
+
+  def thumbnails self -> Iterator
+    output_size = output_size self.output
+    scale = self.output.current_scale.fractional_scale
+    _tmp120 = fn (logical_in:f64)
+      mut logical = logical_in
+      round_logical_in_physical scale logical
+    mut padding = self.config.recent_windows.highlight.padding
+    _ca121 = do
+      mut logical: f64 = padding
+      round_logical_in_physical scale logical
+    _ca122 = do
+      mut logical: f64 = BORDER
+      round_logical_in_physical scale logical
+    mut padding = _ca121 + _ca122
+    _ca123 = do
+      mut logical: f64 = GAP
+      round_logical_in_physical scale logical
+    gap = (padding + _ca123) + padding
+    mut x = 0.0
+    self.wmru.thumbnails.map fn (thumbnail)
+      size = thumbnail.preview_size output_size scale
+      _ca124 = do
+        mut logical: f64 = (output_size.h - size.h) / 2.0
+        round_logical_in_physical scale logical
+      y = _ca124
+      loc = Point.new x y
+      x += size.w + gap
+      geo = Rectangle.new loc size
+      (thumbnail, geo)
+
+  def thumbnails_in_view_static self -> Iterator
+    output_size = output_size self.output
+    scale = self.output.current_scale.fractional_scale
+    _tmp125 = fn (logical_in:f64)
+      mut logical = logical_in
+      round_logical_in_physical scale logical
+    _ca126 = do
+      mut logical: f64 = self.view_pos.current
+      round_logical_in_physical scale logical
+    view_pos = _ca126
+    leftmost = view_pos
+    rightmost = view_pos + output_size.w
+    _tmp127 = fn (_cp0)
+      mut thumbnail = _cp0.0
+      mut geo = _cp0.1
+      if rightmost <= geo.loc.x
+        return None
+      geo.loc.x -= view_pos
+      Some (thumbnail, geo)
+    (self.thumbnails.skip_while (fn (_cp0) = (_cp0.1.loc.x + _cp0.1.size.w) <= leftmost)).map_while fn (_cp0)
+      mut thumbnail = _cp0.0
+      mut geo = _cp0.1
+      if rightmost <= geo.loc.x
+        return None
+      geo.loc.x -= view_pos
+      Some (thumbnail, geo)
+
+  def thumbnails_in_view_render self -> Iterator
+    output_size = output_size self.output
+    scale = self.output.current_scale.fractional_scale
+    _tmp128 = fn (logical_in:f64)
+      mut logical = logical_in
+      round_logical_in_physical scale logical
+    _ca129 = do
+      mut logical: f64 = self.view_pos.current
+      round_logical_in_physical scale logical
+    view_pos = _ca129
+    self.thumbnails.filter_map fn (_cp0)
+      mut thumbnail = _cp0.0
+      mut geo = _cp0.1
+      geo.loc.x -= view_pos
+      _ca130 = do
+        mut logical: f64 = thumbnail.render_offset
+        round_logical_in_physical scale logical
+      geo.loc.x += _ca130
+      if ((geo.loc.x + geo.size.w) < 0.0) or (output_size.w < geo.loc.x)
+        return None
+      Some (thumbnail, geo)
+
+  def render[R: ArborRenderer] self arbor:Arbor ctx_in:RenderCtx[R] inout push:fn (WindowMruUiRenderElement[R]) -> () -> ()
+    mut ctx = ctx_in
+    mut output_size = output_size self.output
+    mut scale = self.output.current_scale.fractional_scale
+    panel_texture = self.scope_panel.get ctx.as_gles.renderer scale self.wmru.scope
+    if let Some(_ifb131) = panel_texture
+      texture = _ifb131
+      padding = round_logical_in_physical scale (f64.r_from PANEL_PADDING)
+      size = texture.logical_size
+      mut location = Point.new ((output_size.w - size.w) / 2.0) (padding * 2.0)
+      mut elem = PrimaryGpuTextureRenderElement (TextureRenderElement.from_texture_buffer texture location 1.0 None None Kind.Unspecified)
+      push (WindowMruUiRenderElement.TextureElement elem)
+    current_id = self.wmru.current_id
+    mut bob_y = baba_is_float_offset self.clock.now output_size.h
+    mut bob_y = round_logical_in_physical scale bob_y
+    mut config = self.config
+    for _for132 in self.thumbnails_in_view_render
+      mut thumbnail = _for132.0
+      mut geo = _for132.1
+      mut id = thumbnail.id
+      _le133 = arbor.layout.windows.find (fn (_cp0) = _cp0.1.id == id)
+      if _le133.is_none
+        log.error "window in the MRU must be present in the layout"
+        continue
+      mut mapped = ((_le133.unwrap)).1
+      mut config = config.recent_windows
+      mut is_active = (Some id) == current_id
+      thumbnail.render ctx.r config mapped geo scale is_active bob_y push
+
+  def thumbnail_under self pos:Point[f64, Logical] -> Option[MappedId]
+    scale = self.output.current_scale.fractional_scale
+    _tmp134 = fn (logical_in:f64)
+      mut logical = logical_in
+      round_logical_in_physical scale logical
+    mut padding = self.config.recent_windows.highlight.padding
+    _ca135 = do
+      mut logical: f64 = padding
+      round_logical_in_physical scale logical
+    _ca136 = do
+      mut logical: f64 = BORDER
+      round_logical_in_physical scale logical
+    mut padding = _ca135 + _ca136
+    mut padding = Point.new padding padding
+    _ca137 = do
+      mut logical: f64 = TITLE_GAP
+      round_logical_in_physical scale logical
+    title_gap = _ca137
+    for _for138 in self.thumbnails_in_view_static
+      mut thumbnail = _for138.0
+      mut geo = _for138.1
+      geo.loc -= padding
+      geo.size += padding.to_size.upscale 2.0
+      if let Some(_ifb139) = thumbnail.title_texture.get_stale
+        texture = _ifb139
+        title_size = texture.logical_size
+        geo.size.h += title_gap + title_size.h
+        _ca140 = do
+          mut logical: f64 = padding.y / 2.0
+          round_logical_in_physical scale logical
+        geo.size.h -= _ca140
+      if geo.contains pos
+        return Some thumbnail.id
+    None
+
+
+impl TitleTexture
+  def get inout self inout renderer:GlesRenderer title:String scale:f64 -> Option[MruTexture]
+    if (self.title != title) or (self.scale != scale)
+      self.texture = None
+      self.title = title
+      self.scale = scale
+    self.texture.get_or_insert_with (fn () = (generate_title_texture renderer title scale).ok)
+
+  def get_stale self -> Option[MruTexture]
+    _ifl141 = self.texture
+    if ((_ifl141.is_some) and ((_ifl141.unwrap).is_some))
+      mut texture = ((_ifl141.unwrap).unwrap)
+      Some texture
+    else
+      None
+
+
+def generate_title_texture inout renderer:GlesRenderer title:String scale:f64 -> Result[MruTexture, String]
+  _span = tracing.span "mru::generate_title_texture"
+  mut font = FontDescription.from_string FONT
+  font.set_absolute_size (to_physical_precise_round scale font.size)
+  mut surface = (ImageSurface.create cairo.Format.ARgb32 0 0)?
+  mut cr = (cairo.Context.new surface)?
+  mut layout = pangocairo.functions.create_layout cr
+  layout.context.set_round_glyph_positions false
+  layout.set_single_paragraph_mode true
+  layout.set_font_description (Some font)
+  layout.set_text title
+  mut (width, height) = layout.pixel_size
+  if not ((width > 0) and (height > 0))
+    return (Err "ensure failed")
+  mut width = min width 16383
+  mut height = min height 16383
+  mut surface = (ImageSurface.create cairo.Format.ARgb32 width height)?
+  mut cr = (cairo.Context.new surface)?
+  cr.set_source_rgb 1.0 1.0 1.0
+  pangocairo.functions.show_layout cr layout
+  mut data = surface.take_data.unwrap
+  mut buffer = (TextureBuffer.from_memory renderer data Fourcc.Argb8888 (width, height) false scale Transform.Normal [])?
+  Ok buffer
+
+impl ScopePanel
+  def get inout self inout renderer:GlesRenderer scale:f64 scope:MruScope -> Option[MruTexture]
+    if self.scale != scale
+      self.textures = None
+      self.scale = scale
+    (self.textures.get_or_insert_with (fn () = (generate_scope_panels renderer scale).ok)).map (fn (x) = x[0])
+
+
+def generate_scope_panels inout renderer:GlesRenderer scale:f64 -> Result[Array[MruTexture], String]
+  Ok [(render_panel renderer scale (make_panel_text 0))?, (render_panel renderer scale (make_panel_text 1))?, (render_panel renderer scale (make_panel_text 2))?]
+
+def render_panel inout renderer:GlesRenderer scale:f64 text:String -> Result[MruTexture, String]
+  _span = tracing.span "mru::render_panel"
+  mut font = FontDescription.from_string FONT
+  font.set_absolute_size (to_physical_precise_round scale font.size)
+  mut padding: i32 = to_physical_precise_round scale PANEL_PADDING
+  mut surface = (ImageSurface.create cairo.Format.ARgb32 0 0)?
+  mut cr = (cairo.Context.new surface)?
+  mut layout = pangocairo.functions.create_layout cr
+  layout.context.set_round_glyph_positions false
+  layout.set_font_description (Some font)
+  layout.set_markup text
+  mut (width, height) = layout.pixel_size
+  width += padding * 2
+  height += padding * 2
+  mut surface = (ImageSurface.create cairo.Format.ARgb32 width height)?
+  mut cr = (cairo.Context.new surface)?
+  cr.set_source_rgb 0.1 0.1 0.1
+  cr.paint?
+  mut padding = f64.r_from padding
+  cr.move_to padding padding
+  mut layout = pangocairo.functions.create_layout cr
+  layout.context.set_round_glyph_positions false
+  layout.set_font_description (Some font)
+  layout.set_markup text
+  cr.set_source_rgb 1.0 1.0 1.0
+  pangocairo.functions.show_layout cr layout
+  cr.move_to 0.0 0.0
+  cr.line_to width 0.0
+  cr.line_to width height
+  cr.line_to 0.0 height
+  cr.line_to 0.0 0.0
+  cr.set_source_rgb 0.5 0.5 0.5
+  cr.set_line_width ((math_round (((f64.r_from PANEL_BORDER) / 2.0) * scale)) * 2.0)
+  cr.stroke?
+  mut data = surface.take_data.unwrap
+  mut buffer = (TextureBuffer.from_memory renderer data Fourcc.Argb8888 (width, height) false scale Transform.Normal [])?
+  Ok buffer
+
+## Returns key bindings available when the MRU UI is open.
+def make_preset_opened_binds -> Array[Bind]
+  mut rv: Array[Bind] = []
+  _tmp143 = fn (trigger_in, action)
+    mut trigger = trigger_in
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca144 = do
+    mut trigger = Keysym.Escape
+    mut action = Action.MruCancel
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca144
+  _ca145 = do
+    mut trigger = Keysym.Return
+    mut action = Action.MruConfirm
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca145
+  _ca146 = do
+    mut trigger = Keysym.space
+    mut action = Action.MruConfirm
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca146
+  _ca147 = do
+    mut trigger = Keysym.a
+    mut action = Action.MruSetScope MruScope.All
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca147
+  _ca148 = do
+    mut trigger = Keysym.o
+    mut action = Action.MruSetScope MruScope.Output
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca148
+  _ca149 = do
+    mut trigger = Keysym.w
+    mut action = Action.MruSetScope MruScope.Workspace
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca149
+  _ca150 = do
+    mut trigger = Keysym.s
+    mut action = Action.MruCycleScope
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca150
+  _ca151 = do
+    mut trigger = Keysym.Home
+    mut action = Action.MruFirst
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca151
+  _ca152 = do
+    mut trigger = Keysym.End
+    mut action = Action.MruLast
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca152
+  _ca153 = do
+    mut trigger = Keysym.Left
+    mut action = Action.MruAdvance { direction: MruDirection.Backward, scope: None, filter: None }
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca153
+  _ca154 = do
+    mut trigger = Keysym.Right
+    mut action = Action.MruAdvance { direction: MruDirection.Forward, scope: None, filter: None }
+    rv.push (Bind { key: Key { trigger: Trigger.Keysym trigger, modifiers: 0 }, action: action, repeat: true, cooldown: None, allow_when_locked: false, allow_inhibiting: false, hotkey_overlay_title: None })
+  _ca154
+  rv
+
+## Returns dynamic key bindings available when the MRU UI is open.
+##
+## These ones are generated based on the normal bindings.
+def make_dynamic_opened_binds config:Config -> Array[Bind]
+  mut binds: Dict[Trigger, Array[Bind]] = Dict {}
+  for _bind in config.binds.0
+    mut bind = _bind
+    _mv158 = do
+      _ms155 = bind.action
+      mut _mf156 = false
+      mut _mres157: Option[Action.MruAdvance] = None
+      if not _mf156
+        if (_ms155 == Action.FocusColumnRight)
+          _mf156 = true
+          _mres157 = Some (Action.MruAdvance { direction: MruDirection.Forward, scope: None, filter: None })
+      if not _mf156
+        if (_ms155 == Action.FocusColumnRightOrFirst)
+          _mf156 = true
+          _mres157 = Some (Action.MruAdvance { direction: MruDirection.Forward, scope: None, filter: None })
+      if not _mf156
+        if (_ms155 == Action.FocusColumnOrMonitorRight)
+          _mf156 = true
+          _mres157 = Some (Action.MruAdvance { direction: MruDirection.Forward, scope: None, filter: None })
+      if not _mf156
+        if (_ms155 == Action.FocusWindowDownOrColumnRight)
+          _mf156 = true
+          _mres157 = Some (Action.MruAdvance { direction: MruDirection.Forward, scope: None, filter: None })
+      if not _mf156
+        if (_ms155 == Action.FocusColumnLeft)
+          _mf156 = true
+          _mres157 = Some (Action.MruAdvance { direction: MruDirection.Backward, scope: None, filter: None })
+      if not _mf156
+        if (_ms155 == Action.FocusColumnLeftOrLast)
+          _mf156 = true
+          _mres157 = Some (Action.MruAdvance { direction: MruDirection.Backward, scope: None, filter: None })
+      if not _mf156
+        if (_ms155 == Action.FocusColumnOrMonitorLeft)
+          _mf156 = true
+          _mres157 = Some (Action.MruAdvance { direction: MruDirection.Backward, scope: None, filter: None })
+      if not _mf156
+        if (_ms155 == Action.FocusWindowUpOrColumnLeft)
+          _mf156 = true
+          _mres157 = Some (Action.MruAdvance { direction: MruDirection.Backward, scope: None, filter: None })
+      if not _mf156
+        if (_ms155 == Action.FocusColumnFirst)
+          _mf156 = true
+          _mres157 = Some (Action.MruFirst)
+      if not _mf156
+        if (_ms155 == Action.FocusColumnLast)
+          _mf156 = true
+          _mres157 = Some (Action.MruLast)
+      if not _mf156
+        if (_ms155 == Action.CloseWindow)
+          _mf156 = true
+          _mres157 = Some (Action.MruCloseCurrentWindow)
+      if not _mf156
+        mut x = _ms155
+        match _ms155
+          Action.Screenshot(_, _) ->
+            _mf156 = true
+            _mres157 = Some (x)
+          _ -> ()
+      if not _mf156
+        _mf156 = true
+        continue
+      _mres157.unwrap
+    action = _mv158
+    mut _su159 = bind
+    _su159.action = action
+    (binds.entry bind.key.trigger).or_default.push _su159
+  mut rv: Array[Bind] = []
+  for binds in binds.into_values
+    mut bind = (binds.min_by_key (fn (bind) = bind.key.modifiers.length)).unwrap
+    mut _su160 = bind
+    _su160.key = Key { trigger: bind.key.trigger, modifiers: 0 }
+    rv.push _su160
+  rv
+
+
+## @generated arbor_render_elements
+@derive(Debug)
+pub enum ThumbnailRenderElement[R: ArborRenderer]
+  LayoutElement(LayoutElementRenderElement[R])
+  ClippedSurface(ClippedSurfaceRenderElement[R])
+  Border(BorderRenderElement)
+
+impl[R: ArborRenderer] From[LayoutElementRenderElement[R]] for ThumbnailRenderElement[R]
+  def r_from x:LayoutElementRenderElement[R] -> ThumbnailRenderElement[R]
+    ThumbnailRenderElement.LayoutElement x
+
+impl[R: ArborRenderer] From[ClippedSurfaceRenderElement[R]] for ThumbnailRenderElement[R]
+  def r_from x:ClippedSurfaceRenderElement[R] -> ThumbnailRenderElement[R]
+    ThumbnailRenderElement.ClippedSurface x
+
+impl[R: ArborRenderer] From[BorderRenderElement] for ThumbnailRenderElement[R]
+  def r_from x:BorderRenderElement -> ThumbnailRenderElement[R]
+    ThumbnailRenderElement.Border x
+
+impl[R: ArborRenderer] Element for ThumbnailRenderElement[R]
+  def id self -> Id
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        x.id
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        x.id
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        x.id
+  def current_commit self -> CommitCounter
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        x.current_commit
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        x.current_commit
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        x.current_commit
+  def geometry self scale:Scale[f64] -> Rectangle[i32, Physical]
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        x.geometry scale
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        x.geometry scale
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        x.geometry scale
+  def transform self -> Transform
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        x.transform
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        x.transform
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        x.transform
+  def src self -> Rectangle[f64, Buffer]
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        x.src
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        x.src
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        x.src
+  def damage_since self scale:Scale[f64] commit:Option[CommitCounter] -> DamageSet[i32, Physical]
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        x.damage_since scale commit
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        x.damage_since scale commit
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        x.damage_since scale commit
+  def opaque_regions self scale:Scale[f64] -> OpaqueRegions[i32, Physical]
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        x.opaque_regions scale
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        x.opaque_regions scale
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        x.opaque_regions scale
+  def alpha self -> f32
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        x.alpha
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        x.alpha
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        x.alpha
+  def kind self -> Kind
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        x.kind
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        x.kind
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        x.kind
+  def is_framebuffer_effect self -> bool
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        x.is_framebuffer_effect
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        x.is_framebuffer_effect
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        x.is_framebuffer_effect
+
+impl RenderElement[GlesRenderer] for ThumbnailRenderElement[GlesRenderer]
+  def capture_framebuffer self inout frame:GlesFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] cache:UserDataMap -> Result[(), GlesError]
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[GlesRenderer] x frame src dst cache
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[GlesRenderer] x frame src dst cache
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[GlesRenderer] x frame src dst cache
+  def draw self inout frame:GlesFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] damage:Array[Rectangle[i32, Physical]] opaque_regions:Array[Rectangle[i32, Physical]] cache:Option[UserDataMap] -> Result[(), GlesError]
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        RenderElement__draw[GlesRenderer] x frame src dst damage opaque_regions cache
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        RenderElement__draw[GlesRenderer] x frame src dst damage opaque_regions cache
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        RenderElement__draw[GlesRenderer] x frame src dst damage opaque_regions cache
+  def underlying_storage self inout renderer:GlesRenderer -> Option[UnderlyingStorage]
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        RenderElement__underlying_storage[GlesRenderer] x renderer
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        RenderElement__underlying_storage[GlesRenderer] x renderer
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        RenderElement__underlying_storage[GlesRenderer] x renderer
+
+impl RenderElement[TtyRenderer] for ThumbnailRenderElement[TtyRenderer]
+  def capture_framebuffer self inout frame:TtyFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] cache:UserDataMap -> Result[(), TtyRendererError]
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[TtyRenderer] x frame src dst cache
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[TtyRenderer] x frame src dst cache
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[TtyRenderer] x frame src dst cache
+  def draw self inout frame:TtyFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] damage:Array[Rectangle[i32, Physical]] opaque_regions:Array[Rectangle[i32, Physical]] cache:Option[UserDataMap] -> Result[(), TtyRendererError]
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        RenderElement__draw[TtyRenderer] x frame src dst damage opaque_regions cache
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        RenderElement__draw[TtyRenderer] x frame src dst damage opaque_regions cache
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        RenderElement__draw[TtyRenderer] x frame src dst damage opaque_regions cache
+  def underlying_storage self inout renderer:TtyRenderer -> Option[UnderlyingStorage]
+    match self
+      ThumbnailRenderElement.LayoutElement(x) ->
+        mut x = x
+        RenderElement__underlying_storage[TtyRenderer] x renderer
+      ThumbnailRenderElement.ClippedSurface(x) ->
+        mut x = x
+        RenderElement__underlying_storage[TtyRenderer] x renderer
+      ThumbnailRenderElement.Border(x) ->
+        mut x = x
+        RenderElement__underlying_storage[TtyRenderer] x renderer
+
+@derive(Debug)
+pub enum WindowMruUiRenderElement[R: ArborRenderer]
+  SolidColor(SolidColorRenderElement)
+  TextureElement(PrimaryGpuTextureRenderElement)
+  GradientFadeElem(GradientFadeTextureRenderElement)
+  FocusRing(FocusRingRenderElement)
+  Offscreen(OffscreenRenderElement)
+  Thumbnail(RelocateRenderElement[RescaleRenderElement[ThumbnailRenderElement[R]]])
+
+impl[R: ArborRenderer] From[SolidColorRenderElement] for WindowMruUiRenderElement[R]
+  def r_from x:SolidColorRenderElement -> WindowMruUiRenderElement[R]
+    WindowMruUiRenderElement.SolidColor x
+
+impl[R: ArborRenderer] From[PrimaryGpuTextureRenderElement] for WindowMruUiRenderElement[R]
+  def r_from x:PrimaryGpuTextureRenderElement -> WindowMruUiRenderElement[R]
+    WindowMruUiRenderElement.TextureElement x
+
+impl[R: ArborRenderer] From[GradientFadeTextureRenderElement] for WindowMruUiRenderElement[R]
+  def r_from x:GradientFadeTextureRenderElement -> WindowMruUiRenderElement[R]
+    WindowMruUiRenderElement.GradientFadeElem x
+
+impl[R: ArborRenderer] From[FocusRingRenderElement] for WindowMruUiRenderElement[R]
+  def r_from x:FocusRingRenderElement -> WindowMruUiRenderElement[R]
+    WindowMruUiRenderElement.FocusRing x
+
+impl[R: ArborRenderer] From[OffscreenRenderElement] for WindowMruUiRenderElement[R]
+  def r_from x:OffscreenRenderElement -> WindowMruUiRenderElement[R]
+    WindowMruUiRenderElement.Offscreen x
+
+impl[R: ArborRenderer] From[RelocateRenderElement[RescaleRenderElement[ThumbnailRenderElement[R]]]] for WindowMruUiRenderElement[R]
+  def r_from x:RelocateRenderElement[RescaleRenderElement[ThumbnailRenderElement[R]]] -> WindowMruUiRenderElement[R]
+    WindowMruUiRenderElement.Thumbnail x
+
+impl[R: ArborRenderer] Element for WindowMruUiRenderElement[R]
+  def id self -> Id
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        x.id
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        x.id
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        x.id
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        x.id
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        x.id
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        x.id
+  def current_commit self -> CommitCounter
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        x.current_commit
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        x.current_commit
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        x.current_commit
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        x.current_commit
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        x.current_commit
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        x.current_commit
+  def geometry self scale:Scale[f64] -> Rectangle[i32, Physical]
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        x.geometry scale
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        x.geometry scale
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        x.geometry scale
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        x.geometry scale
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        x.geometry scale
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        x.geometry scale
+  def transform self -> Transform
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        x.transform
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        x.transform
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        x.transform
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        x.transform
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        x.transform
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        x.transform
+  def src self -> Rectangle[f64, Buffer]
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        x.src
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        x.src
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        x.src
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        x.src
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        x.src
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        x.src
+  def damage_since self scale:Scale[f64] commit:Option[CommitCounter] -> DamageSet[i32, Physical]
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        x.damage_since scale commit
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        x.damage_since scale commit
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        x.damage_since scale commit
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        x.damage_since scale commit
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        x.damage_since scale commit
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        x.damage_since scale commit
+  def opaque_regions self scale:Scale[f64] -> OpaqueRegions[i32, Physical]
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        x.opaque_regions scale
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        x.opaque_regions scale
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        x.opaque_regions scale
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        x.opaque_regions scale
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        x.opaque_regions scale
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        x.opaque_regions scale
+  def alpha self -> f32
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        x.alpha
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        x.alpha
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        x.alpha
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        x.alpha
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        x.alpha
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        x.alpha
+  def kind self -> Kind
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        x.kind
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        x.kind
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        x.kind
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        x.kind
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        x.kind
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        x.kind
+  def is_framebuffer_effect self -> bool
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        x.is_framebuffer_effect
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        x.is_framebuffer_effect
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        x.is_framebuffer_effect
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        x.is_framebuffer_effect
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        x.is_framebuffer_effect
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        x.is_framebuffer_effect
+
+impl RenderElement[GlesRenderer] for WindowMruUiRenderElement[GlesRenderer]
+  def capture_framebuffer self inout frame:GlesFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] cache:UserDataMap -> Result[(), GlesError]
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[GlesRenderer] x frame src dst cache
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[GlesRenderer] x frame src dst cache
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[GlesRenderer] x frame src dst cache
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[GlesRenderer] x frame src dst cache
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[GlesRenderer] x frame src dst cache
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[GlesRenderer] x frame src dst cache
+  def draw self inout frame:GlesFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] damage:Array[Rectangle[i32, Physical]] opaque_regions:Array[Rectangle[i32, Physical]] cache:Option[UserDataMap] -> Result[(), GlesError]
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        RenderElement__draw[GlesRenderer] x frame src dst damage opaque_regions cache
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        RenderElement__draw[GlesRenderer] x frame src dst damage opaque_regions cache
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        RenderElement__draw[GlesRenderer] x frame src dst damage opaque_regions cache
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        RenderElement__draw[GlesRenderer] x frame src dst damage opaque_regions cache
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        RenderElement__draw[GlesRenderer] x frame src dst damage opaque_regions cache
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        RenderElement__draw[GlesRenderer] x frame src dst damage opaque_regions cache
+  def underlying_storage self inout renderer:GlesRenderer -> Option[UnderlyingStorage]
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        RenderElement__underlying_storage[GlesRenderer] x renderer
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        RenderElement__underlying_storage[GlesRenderer] x renderer
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        RenderElement__underlying_storage[GlesRenderer] x renderer
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        RenderElement__underlying_storage[GlesRenderer] x renderer
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        RenderElement__underlying_storage[GlesRenderer] x renderer
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        RenderElement__underlying_storage[GlesRenderer] x renderer
+
+impl RenderElement[TtyRenderer] for WindowMruUiRenderElement[TtyRenderer]
+  def capture_framebuffer self inout frame:TtyFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] cache:UserDataMap -> Result[(), TtyRendererError]
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[TtyRenderer] x frame src dst cache
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[TtyRenderer] x frame src dst cache
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[TtyRenderer] x frame src dst cache
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[TtyRenderer] x frame src dst cache
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[TtyRenderer] x frame src dst cache
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        RenderElement__capture_framebuffer[TtyRenderer] x frame src dst cache
+  def draw self inout frame:TtyFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] damage:Array[Rectangle[i32, Physical]] opaque_regions:Array[Rectangle[i32, Physical]] cache:Option[UserDataMap] -> Result[(), TtyRendererError]
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        RenderElement__draw[TtyRenderer] x frame src dst damage opaque_regions cache
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        RenderElement__draw[TtyRenderer] x frame src dst damage opaque_regions cache
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        RenderElement__draw[TtyRenderer] x frame src dst damage opaque_regions cache
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        RenderElement__draw[TtyRenderer] x frame src dst damage opaque_regions cache
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        RenderElement__draw[TtyRenderer] x frame src dst damage opaque_regions cache
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        RenderElement__draw[TtyRenderer] x frame src dst damage opaque_regions cache
+  def underlying_storage self inout renderer:TtyRenderer -> Option[UnderlyingStorage]
+    match self
+      WindowMruUiRenderElement.SolidColor(x) ->
+        mut x = x
+        RenderElement__underlying_storage[TtyRenderer] x renderer
+      WindowMruUiRenderElement.TextureElement(x) ->
+        mut x = x
+        RenderElement__underlying_storage[TtyRenderer] x renderer
+      WindowMruUiRenderElement.GradientFadeElem(x) ->
+        mut x = x
+        RenderElement__underlying_storage[TtyRenderer] x renderer
+      WindowMruUiRenderElement.FocusRing(x) ->
+        mut x = x
+        RenderElement__underlying_storage[TtyRenderer] x renderer
+      WindowMruUiRenderElement.Offscreen(x) ->
+        mut x = x
+        RenderElement__underlying_storage[TtyRenderer] x renderer
+      WindowMruUiRenderElement.Thumbnail(x) ->
+        mut x = x
+        RenderElement__underlying_storage[TtyRenderer] x renderer
+
