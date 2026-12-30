@@ -2344,6 +2344,27 @@ impl<W: LayoutElement> Layout<W> {
         mon.active_window().map(|win| (win, &mon.output))
     }
 
+    /// arbor: returns whether `window` is hidden behind another window, on an inactive workspace,
+    /// or clipped outside the visible viewport of its output.
+    pub fn is_window_behind(&self, window: &W::Id) -> bool {
+        let MonitorSet::Normal { monitors, .. } = &self.monitor_set else {
+            return true;
+        };
+
+        let Some((mon, ws_idx)) = monitors.iter().find_map(|mon| {
+            let idx = mon.workspaces.iter().position(|ws| ws.has_window(window))?;
+            Some((mon, idx))
+        }) else {
+            return false;
+        };
+
+        if ws_idx != mon.active_workspace_idx {
+            return true;
+        }
+
+        mon.workspaces[ws_idx].is_window_behind(window)
+    }
+
     pub fn interactive_moved_window_under(
         &self,
         output: &Output,

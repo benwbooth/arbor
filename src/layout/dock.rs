@@ -2567,6 +2567,59 @@ impl<W: LayoutElement> DockSpace<W> {
         })
     }
 
+    /// Returns visible (non-minimized, active-tab) docked tiles in top-to-bottom render order
+    /// along with their static logical rectangles in workspace view coordinates.
+    pub fn visible_tile_rects(&self) -> Vec<(&W::Id, Rect)> {
+        let active = self.active;
+        let cam = self.camera.target;
+        let mut leaves = self.visible_leaves();
+        leaves.sort_by_key(|leaf| {
+            if Some(leaf.id) == active {
+                0u8
+            } else if !leaf.tile().sizing_mode().is_normal()
+                || !leaf.pending_sizing_mode().is_normal()
+            {
+                1
+            } else {
+                2
+            }
+        });
+        leaves
+            .into_iter()
+            .map(|leaf| (leaf.tile().window().id(), self.leaf_view_rect(leaf, cam)))
+            .collect()
+    }
+
+    fn leaf_view_rect(&self, leaf: &DockLeaf<W>, cam: CameraView) -> Rect {
+        let tile = leaf.tile();
+        let mode = if !leaf.pending_sizing_mode().is_normal() {
+            leaf.pending_sizing_mode()
+        } else {
+            tile.sizing_mode()
+        };
+        match mode {
+            SizingMode::Fullscreen => Rect::from_size(self.view_size),
+            SizingMode::Maximized => self.parent_area,
+            SizingMode::Normal => {
+                let tiles_rect = leaf.tiles_rect();
+                let expected = tile.tile_expected_or_current_size();
+                let size = if expected.w > 0. && expected.h > 0. {
+                    expected
+                } else {
+                    tiles_rect.size
+                };
+                let mut loc = tiles_rect.loc;
+                if leaf.anchor_end.0 {
+                    loc.x += tiles_rect.size.w - size.w;
+                }
+                if leaf.anchor_end.1 {
+                    loc.y += tiles_rect.size.h - size.h;
+                }
+                cam.rect_to_view(Rect::new(loc, size))
+            }
+        }
+    }
+
     /// Returns the geometry of the active tile relative to and clamped to the view.
     pub fn active_tile_visual_rectangle(&self) -> Option<Rect> {
         let leaf = self.active_leaf()?;

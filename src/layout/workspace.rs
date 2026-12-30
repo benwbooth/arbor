@@ -1598,6 +1598,57 @@ impl<W: LayoutElement> Workspace<W> {
         self.floating_is_active == FloatingActive::No && !self.dock.is_empty()
     }
 
+    /// arbor: returns whether `window` on this workspace is hidden (minimized, inactive tab,
+    /// desktop hidden, or behind a fullscreen window), clipped outside the visible viewport, or
+    /// geometrically occluded by another visible window stacked above it.
+    pub fn is_window_behind(&self, window: &W::Id) -> bool {
+        if !self.has_window(window) {
+            return false;
+        }
+        let is_floating = self.floating.has_window(window);
+
+        let floating_visible = self.is_floating_visible()
+            && !(self.floating_is_active == FloatingActive::No
+                && self.dock.is_active_pending_fullscreen());
+
+        if is_floating && !floating_visible {
+            return true;
+        }
+
+        let dock_rects = self.dock.visible_tile_rects();
+        let floating_rects: Vec<_> = if floating_visible {
+            self.floating.visible_tile_rects().collect()
+        } else {
+            Vec::new()
+        };
+
+        // Topmost first, matching render_workspaces() / tiles_with_render_positions().
+        let stack: Vec<(&W::Id, Rectangle<f64, Logical>)> = if self.dock_on_top() {
+            dock_rects.into_iter().chain(floating_rects).collect()
+        } else {
+            floating_rects.into_iter().chain(dock_rects).collect()
+        };
+
+        // Not in the visible stack (minimized or hidden behind another tab in a tab group).
+        let Some(target_idx) = stack.iter().position(|(id, _)| *id == window) else {
+            return true;
+        };
+        let target_rect = stack[target_idx].1;
+        let viewport = Rectangle::from_size(self.view_size);
+
+        if is_floating {
+            if !rect_overlaps_or_contains_point(target_rect, viewport) {
+                return true;
+            }
+        } else if !rect_within_viewport(target_rect, viewport) {
+            return true;
+        }
+
+        stack[..target_idx]
+            .iter()
+            .any(|(_, above_rect)| rect_occludes(target_rect, *above_rect))
+    }
+
     pub fn tiles_with_render_positions(
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {
@@ -2296,6 +2347,54 @@ fn compute_workspace_shadow_config(
     config.offset.y.0 *= norm;
 
     config
+}
+
+/// Minimum overlap (in logical pixels) along both axes to count as genuine occlusion rather than
+/// touching edges or 1px integer/fractional-scale zone rounding at a shared seam.
+const OVERLAP_EPS: f64 = 1.0;
+
+/// Tolerance (in logical pixels) when checking whether a docked tile fits inside the viewport.
+const VIEWPORT_EPS: f64 = 1.0;
+
+fn rects_overlap(a: Rectangle<f64, Logical>, b: Rectangle<f64, Logical>) -> bool {
+    let left = f64::max(a.loc.x, b.loc.x);
+    let right = f64::min(a.loc.x + a.size.w, b.loc.x + b.size.w);
+    let top = f64::max(a.loc.y, b.loc.y);
+    let bottom = f64::min(a.loc.y + a.size.h, b.loc.y + b.size.h);
+    (right - left) > OVERLAP_EPS && (bottom - top) > OVERLAP_EPS
+}
+
+fn rect_occludes(target: Rectangle<f64, Logical>, above: Rectangle<f64, Logical>) -> bool {
+    if above.size.w <= 0. || above.size.h <= 0. {
+        return false;
+    }
+    if target.size.w <= 0. || target.size.h <= 0. {
+        return above.contains(target.loc);
+    }
+    rects_overlap(target, above)
+}
+
+fn rect_overlaps_or_contains_point(
+    target: Rectangle<f64, Logical>,
+    viewport: Rectangle<f64, Logical>,
+) -> bool {
+    if target.size.w <= 0. || target.size.h <= 0. {
+        return viewport.contains(target.loc);
+    }
+    rects_overlap(target, viewport)
+}
+
+fn rect_within_viewport(
+    inner: Rectangle<f64, Logical>,
+    viewport: Rectangle<f64, Logical>,
+) -> bool {
+    if inner.size.w <= 0. || inner.size.h <= 0. {
+        return viewport.contains(inner.loc);
+    }
+    inner.loc.x >= viewport.loc.x - VIEWPORT_EPS
+        && inner.loc.y >= viewport.loc.y - VIEWPORT_EPS
+        && inner.loc.x + inner.size.w <= viewport.loc.x + viewport.size.w + VIEWPORT_EPS
+        && inner.loc.y + inner.size.h <= viewport.loc.y + viewport.size.h + VIEWPORT_EPS
 }
 
 /// arbor: how far outside a floating window's frame its edges can be grabbed to resize it, and

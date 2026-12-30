@@ -357,8 +357,8 @@ impl CompositorHandler for State {
                             // We activated the newly opened window.
                             self.maybe_warp_cursor_to_focus();
                             self.arbor.layer_shell_on_demand_focus = None;
-                        } else if !quiet_if_behind {
-                            // arbor: it opened behind the window in use: the shell can say so.
+                        } else if !quiet_if_behind && self.arbor.layout.is_window_behind(&window) {
+                            // arbor: it opened behind another window or off-screen: the shell can say so.
                             if let Some((mapped, _)) = self.arbor.layout.find_window_and_output(surface) {
                                 let id = mapped.id().get();
                                 self.ipc_window_opened_behind(id);
