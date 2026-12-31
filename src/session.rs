@@ -1318,36 +1318,70 @@ impl State {
     /// `reload-binary`: restarts arbor in place under its supervisor, with `path` or the binary
     /// the session started with.
     pub fn reload_binary(&mut self, path: Option<PathBuf>) {
-        if !crate::supervisor::is_supervised() {
-            warn!(
-                "reload-binary: arbor isn't running under its supervisor \
-                 (it starts with `arbor --session` or `arbor --supervise`)"
-            );
-            return;
-        }
-        if self.arbor.is_locked() {
-            warn!("reload-binary: not while the screen is locked");
-            return;
-        }
-        if let Some(path) = &path {
-            if !path.is_file() {
+        match decide_reload_binary(
+            crate::supervisor::is_supervised(),
+            self.arbor.is_locked(),
+            path,
+            &mut self.arbor.pending_reload_binary,
+        ) {
+            ReloadDecision::Unsupervised => {
+                warn!(
+                    "reload-binary: arbor isn't running under its supervisor \
+                     (it starts with `arbor --session` or `arbor --supervise`)"
+                );
+            }
+            ReloadDecision::NotAFile(path) => {
                 warn!("reload-binary: {} is not a file", path.display());
-                return;
+            }
+            ReloadDecision::Deferred => {
+                info!("reload-binary: session is locked; deferring reload until unlock");
+            }
+            ReloadDecision::Proceed(path) => {
+                info!("reloading in place");
+                // A moment later, so the reply to an IPC request still goes out.
+                let _ = self.arbor.event_loop.insert_source(
+                    Timer::from_duration(Duration::from_millis(100)),
+                    move |_, _, state| {
+                        state.restart_save();
+                        crate::utils::xwayland::satellite::stop_for_restart();
+                        crate::supervisor::request_reload(path.as_deref());
+                        state.arbor.stop_signal.stop();
+                        TimeoutAction::Drop
+                    },
+                );
             }
         }
-        info!("reloading in place");
-        // A moment later, so the reply to an IPC request still goes out.
-        let _ = self.arbor.event_loop.insert_source(
-            Timer::from_duration(Duration::from_millis(100)),
-            move |_, _, state| {
-                state.restart_save();
-                crate::utils::xwayland::satellite::stop_for_restart();
-                crate::supervisor::request_reload(path.as_deref());
-                state.arbor.stop_signal.stop();
-                TimeoutAction::Drop
-            },
-        );
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReloadDecision {
+    Unsupervised,
+    NotAFile(PathBuf),
+    Deferred,
+    Proceed(Option<PathBuf>),
+}
+
+fn decide_reload_binary(
+    supervised: bool,
+    locked: bool,
+    path: Option<PathBuf>,
+    pending: &mut Option<Option<PathBuf>>,
+) -> ReloadDecision {
+    if !supervised {
+        return ReloadDecision::Unsupervised;
+    }
+    if let Some(p) = &path {
+        if !p.is_file() {
+            return ReloadDecision::NotAFile(path.unwrap());
+        }
+    }
+    if locked {
+        *pending = Some(path);
+        return ReloadDecision::Deferred;
+    }
+    *pending = None;
+    ReloadDecision::Proceed(path)
 }
 
 #[cfg(test)]
@@ -1458,6 +1492,81 @@ mod tests {
             Some(("org.kde.dolphin".to_owned(), vec!["dolphin".to_owned()]))
         );
         assert_eq!(desktop_entry_for("nope", std::slice::from_ref(&dir)), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reload_binary_deferred_while_locked_and_latest_wins() {
+        let dir = std::env::temp_dir().join(format!(
+            "arbor-reload-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin_a = dir.join("arbor-a");
+        let bin_b = dir.join("arbor-b");
+        let missing = dir.join("does-not-exist");
+        std::fs::write(&bin_a, b"a").unwrap();
+        std::fs::write(&bin_b, b"b").unwrap();
+
+        let mut pending: Option<Option<PathBuf>> = None;
+
+        // Unsupervised rejects before checking lock or storing pending.
+        assert_eq!(
+            decide_reload_binary(false, true, Some(bin_a.clone()), &mut pending),
+            ReloadDecision::Unsupervised
+        );
+        assert_eq!(pending, None);
+
+        // Invalid path rejects before checking lock and does not defer.
+        assert_eq!(
+            decide_reload_binary(true, true, Some(missing.clone()), &mut pending),
+            ReloadDecision::NotAFile(missing.clone())
+        );
+        assert_eq!(pending, None);
+
+        // Valid path while locked is deferred.
+        assert_eq!(
+            decide_reload_binary(true, true, Some(bin_a.clone()), &mut pending),
+            ReloadDecision::Deferred
+        );
+        assert_eq!(pending, Some(Some(bin_a.clone())));
+
+        // An invalid path while locked does not clobber the already-deferred valid path.
+        assert_eq!(
+            decide_reload_binary(true, true, Some(missing.clone()), &mut pending),
+            ReloadDecision::NotAFile(missing)
+        );
+        assert_eq!(pending, Some(Some(bin_a)));
+
+        // A second valid reload while locked overwrites the first; latest path wins.
+        assert_eq!(
+            decide_reload_binary(true, true, Some(bin_b.clone()), &mut pending),
+            ReloadDecision::Deferred
+        );
+        assert_eq!(pending, Some(Some(bin_b.clone())));
+
+        // Taking on unlock yields the latest path and clears pending; running unlocked proceeds.
+        let taken = pending.take().unwrap();
+        assert_eq!(pending, None);
+        assert_eq!(taken, Some(bin_b.clone()));
+        assert_eq!(
+            decide_reload_binary(true, false, taken, &mut pending),
+            ReloadDecision::Proceed(Some(bin_b))
+        );
+
+        // Default-path (None) reload while locked is also deferred and taken cleanly.
+        assert_eq!(
+            decide_reload_binary(true, true, None, &mut pending),
+            ReloadDecision::Deferred
+        );
+        assert_eq!(pending, Some(None));
+        let taken_none = pending.take().unwrap();
+        assert_eq!(pending, None);
+        assert_eq!(
+            decide_reload_binary(true, false, taken_none, &mut pending),
+            ReloadDecision::Proceed(None)
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

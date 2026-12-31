@@ -508,6 +508,9 @@ pub struct Arbor {
 
     pub lock_state: LockState,
 
+    // Deferred `reload-binary` requested while the session was locked; executed on unlock.
+    pub pending_reload_binary: Option<Option<PathBuf>>,
+
     // State that we last sent to the logind LockedHint.
     pub locked_hint: Option<bool>,
 
@@ -3072,6 +3075,7 @@ impl Arbor {
             } else {
                 LockState::Unlocked
             },
+            pending_reload_binary: None,
             locked_hint: None,
 
             screenshot_ui,
@@ -6766,6 +6770,13 @@ impl Arbor {
             output_state.lock_surface = None;
         }
         self.queue_redraw_all();
+
+        if let Some(path) = self.pending_reload_binary.take() {
+            info!("reload-binary: session unlocked; executing deferred reload");
+            self.event_loop.insert_idle(move |state| {
+                state.reload_binary(path);
+            });
+        }
     }
 
     #[cfg(feature = "dbus")]

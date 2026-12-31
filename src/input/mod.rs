@@ -5291,6 +5291,8 @@ fn allowed_when_locked(action: &Action) -> bool {
             | Action::ZoomIn
             | Action::ZoomOut
             | Action::ZoomReset
+            | Action::ReloadBinary
+            | Action::ReloadBinaryPath(_)
     )
 }
 
@@ -6315,5 +6317,14 @@ mod send_keys_tests {
         assert_eq!(parse_key_chord("Ctrl+,"), Some((vec![Keysym::Control_L], Keysym::comma)));
         assert_eq!(parse_key_chord("Del"), Some((vec![], Keysym::Delete)));
         assert_eq!(parse_key_chord("Hyper+X"), None);
+    }
+
+    #[test]
+    fn reload_binary_allowed_when_locked() {
+        assert!(allowed_when_locked(&Action::ReloadBinary));
+        assert!(allowed_when_locked(&Action::ReloadBinaryPath(
+            "/tmp/arbor-new".to_owned(),
+        )));
+        assert!(!allowed_when_locked(&Action::SessionSave));
     }
 }
