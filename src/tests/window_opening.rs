@@ -315,3 +315,199 @@ post-map configures:
     let _guard = settings.bind_to_scope();
     assert_snapshot!(snapshot);
 }
+
+fn map_independent_window(
+    f: &mut Fixture,
+    app_id: &str,
+    size: (u16, u16),
+    maximized: bool,
+) -> (
+    client::ClientId,
+    wayland_client::protocol::wl_surface::WlSurface,
+) {
+    let id = f.add_independent_client();
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.xdg_toplevel.set_app_id(app_id.to_owned());
+    if maximized {
+        window.set_maximized();
+    }
+    window.commit();
+    f.roundtrip(id);
+
+    let window = f.client(id).window(&surface);
+    window.attach_new_buffer();
+    window.set_size(size.0, size.1);
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+    (id, surface)
+}
+
+#[test]
+fn focused_app_restart_reclaims_focus_across_clients() {
+    let mut f = Fixture::new();
+    f.add_output(1, (3840, 1620));
+
+    // Client 1 ("earshot") opens and gets focus.
+    let (_earshot_id, _earshot_surface) = map_independent_window(&mut f, "earshot", (960, 1593), false);
+    assert_eq!(
+        f.arbor().layout.focus().and_then(|m| m.app_id()).as_deref(),
+        Some("earshot")
+    );
+
+    // Client 2 ("kog") opens in the background (no activation token), then user focuses it.
+    let (kog1_id, kog1_surface) = map_independent_window(&mut f, "kog", (960, 1593), false);
+    let kog1_win = f
+        .arbor()
+        .layout
+        .windows()
+        .find(|(_, m)| m.app_id().as_deref() == Some("kog"))
+        .unwrap()
+        .1
+        .window
+        .clone();
+    f.arbor_state().focus_window(&kog1_win);
+    assert_eq!(
+        f.arbor().layout.focus().and_then(|m| m.app_id()).as_deref(),
+        Some("kog")
+    );
+
+    // Old kog exits (e.g. `ben dev` SIGTERM): focus falls back to earshot automatically.
+    f.client(kog1_id)
+        .window(&kog1_surface)
+        .xdg_toplevel
+        .destroy();
+    f.double_roundtrip(kog1_id);
+    assert_eq!(
+        f.arbor().layout.focus().and_then(|m| m.app_id()).as_deref(),
+        Some("earshot")
+    );
+
+    // Unrelated app mapping in the background does NOT steal focus or consume the restart slot.
+    let (_other_id, _other_surface) = map_independent_window(&mut f, "other", (400, 400), false);
+    assert_eq!(
+        f.arbor().layout.focus().and_then(|m| m.app_id()).as_deref(),
+        Some("earshot")
+    );
+
+    // New kog process maps without an activation token: reclaims focus and is not urgent.
+    let (_kog2_id, _kog2_surface) = map_independent_window(&mut f, "kog", (960, 1593), false);
+    let focused = f.arbor().layout.focus().unwrap();
+    assert_eq!(focused.app_id().as_deref(), Some("kog"));
+    assert!(!focused.is_urgent());
+}
+
+#[test]
+fn background_urgency_gated_on_being_behind() {
+    let config = Config::parse_mem(
+        r#"
+        window-rule {
+            match app-id="^center$"
+            open-floating true
+            default-floating-position x=960 y=0 relative-to="top-left"
+        }
+        window-rule {
+            match app-id="^side$"
+            open-floating true
+            default-floating-position x=2880 y=0 relative-to="top-left"
+        }
+        window-rule {
+            match app-id="^covered$"
+            open-floating true
+            default-floating-position x=960 y=0 relative-to="top-left"
+        }
+        layout {
+            border { off; }
+            title-bars { off; }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, (3840, 1620));
+
+    let (_c1, _) = map_independent_window(&mut f, "center", (1920, 1620), false);
+    assert_eq!(
+        f.arbor().layout.focus().and_then(|m| m.app_id()).as_deref(),
+        Some("center")
+    );
+
+    // Visible side-by-side floating window opens unfocused, NOT behind -> must NOT be urgent.
+    let (_c2, _) = map_independent_window(&mut f, "side", (960, 1620), false);
+    assert_eq!(
+        f.arbor().layout.focus().and_then(|m| m.app_id()).as_deref(),
+        Some("center")
+    );
+    let side_urgent = f
+        .arbor()
+        .layout
+        .windows()
+        .find(|(_, m)| m.app_id().as_deref() == Some("side"))
+        .unwrap()
+        .1
+        .is_urgent();
+    assert!(
+        !side_urgent,
+        "visible side-by-side background window must not be marked urgent"
+    );
+
+    // Occluded floating window opens behind `center` -> MUST be marked urgent.
+    let (_c3, _) = map_independent_window(&mut f, "covered", (1920, 1620), false);
+    let covered = f
+        .arbor()
+        .layout
+        .windows()
+        .find(|(_, m)| m.app_id().as_deref() == Some("covered"))
+        .unwrap()
+        .1;
+    assert!(
+        covered.is_urgent(),
+        "occluded background window must be marked urgent"
+    );
+}
+
+#[test]
+fn background_maximized_window_moves_to_own_workspace_without_stealing_focus() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+
+    let (_c1, _) = map_independent_window(&mut f, "app1", (800, 600), false);
+    let home_ws = f.arbor().layout.active_workspace().unwrap().id();
+    assert_eq!(
+        f.arbor().layout.focus().and_then(|m| m.app_id()).as_deref(),
+        Some("app1")
+    );
+
+    // Background maximized app maps without an activation token.
+    let (_c2, _) = map_independent_window(&mut f, "app2", (1920, 1080), true);
+    let active_ws = f.arbor().layout.active_workspace().unwrap().id();
+    assert_eq!(
+        active_ws, home_ws,
+        "background maximized window must not switch away from the active workspace"
+    );
+    assert_eq!(
+        f.arbor().layout.focus().and_then(|m| m.app_id()).as_deref(),
+        Some("app1")
+    );
+
+    let app2_ws = f
+        .arbor()
+        .layout
+        .workspaces()
+        .find(|(_, _, ws)| ws.windows().any(|m| m.app_id().as_deref() == Some("app2")))
+        .map(|(_, _, ws)| ws.id())
+        .unwrap();
+    assert_ne!(app2_ws, home_ws, "background maximized window gets its own workspace");
+
+    let app2 = f
+        .arbor()
+        .layout
+        .windows()
+        .find(|(_, m)| m.app_id().as_deref() == Some("app2"))
+        .unwrap()
+        .1;
+    assert!(
+        app2.is_urgent(),
+        "background maximized window placed on an inactive own workspace must be marked urgent"
+    );
+}

@@ -51,7 +51,7 @@ impl<W: LayoutElement> Layout<W> {
     pub(super) fn own_space_before_sizing(&mut self, window: &W::Id, big_after: bool) -> bool {
         let big_now = self.own_space_is_big(window);
         if !big_now && big_after {
-            self.own_space_enter(window);
+            self.own_space_enter(window, ActivateWindow::Yes);
         }
         big_now
     }
@@ -65,13 +65,16 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     /// A window just mapped already maximized or fullscreen: give it its own workspace too.
-    pub fn own_space_on_map(&mut self, window: &W::Id) {
+    ///
+    /// Pass `ActivateWindow::No` when the window opened in the background so it gets its own
+    /// workspace without switching away from the user's active workspace.
+    pub fn own_space_on_map(&mut self, window: &W::Id, activate: ActivateWindow) {
         if !self.own_space_is_big(window) {
             return;
         }
         // Maximized is a dock column property and doesn't move with the window.
         let maximized = self.own_space_is_maximized(window);
-        self.own_space_enter(window);
+        self.own_space_enter(window, activate);
         if maximized && !self.own_space_is_maximized(window) {
             if let Some(ws) = self.workspaces_mut().find(|ws| ws.has_window(window)) {
                 ws.set_maximized(window, true);
@@ -79,7 +82,7 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
-    fn own_space_enter(&mut self, window: &W::Id) {
+    fn own_space_enter(&mut self, window: &W::Id, activate: ActivateWindow) {
         if !self.options.layout.fullscreen_own_workspace
             || self.own_spaces.iter().any(|s| &s.window == window)
         {
@@ -108,7 +111,7 @@ impl<W: LayoutElement> Layout<W> {
 
         mon.add_workspace_at(ws_idx + 1);
         let own = mon.workspaces[ws_idx + 1].id();
-        mon.move_to_workspace(Some(window), ws_idx + 1, ActivateWindow::Yes);
+        mon.move_to_workspace(Some(window), ws_idx + 1, activate);
 
         self.own_spaces.push(OwnSpace {
             window: window.clone(),

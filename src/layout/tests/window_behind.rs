@@ -758,3 +758,139 @@ fn inactive_tab_in_dock_tab_group_is_behind() {
     assert!(!layout.is_window_behind(&2), "active tab must be visible");
     assert!(layout.is_window_behind(&1), "hidden tab must be behind");
 }
+
+#[test]
+fn three_column_floating_unfocused_right_above_older_right_not_behind() {
+    // 3-column ultrawide floating layout:
+    // - left [0..960]
+    // - center [960..2880] (focused, idx 0)
+    // - older right [2880..3840] (below)
+    // When a new unfocused window opens in [2880..3840] at idx 1 (below focused center, above
+    // older right at idx 2), it does not overlap the focused center window so it is fully visible.
+    let (mut layout, _) = layout_with_output((3840, 1620), no_border_options());
+
+    let older_right = floating_window(1, 2880., 27., 960, 1593);
+    layout.add_window(
+        older_right.clone(),
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        true,
+        ActivateWindow::Yes,
+    );
+    older_right.communicate();
+    layout.update_window(&1, None);
+
+    let left = floating_window(2, 0., 27., 960, 1593);
+    layout.add_window(
+        left.clone(),
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        true,
+        ActivateWindow::Yes,
+    );
+    left.communicate();
+    layout.update_window(&2, None);
+
+    let center = floating_window(3, 960., 27., 1920, 1593);
+    layout.add_window(
+        center.clone(),
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        true,
+        ActivateWindow::Yes,
+    );
+    center.communicate();
+    layout.update_window(&3, None);
+
+    // New unfocused right-column window is inserted at idx 1 (above older_right at idx 2).
+    let new_right = floating_window(4, 2880., 27., 960, 1593);
+    layout.add_window(
+        new_right,
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        true,
+        ActivateWindow::No,
+    );
+
+    assert_eq!(layout.focus().unwrap().id(), &3);
+    assert!(
+        !layout.is_window_behind(&4),
+        "new right-column window at idx 1 above older right-column window must not be behind"
+    );
+    assert!(
+        layout.is_window_behind(&1),
+        "older right-column window covered by new right-column window must be behind"
+    );
+}
+
+#[test]
+fn three_column_floating_unfocused_right_behind_focused_right_is_behind() {
+    // Same 3-column ultrawide layout, except the right column [2880..3840] is focused (idx 0).
+    // An unfocused window opening in [2880..3840] at idx 1 sits directly behind the focused
+    // right-column window and must be reported as behind.
+    let (mut layout, _) = layout_with_output((3840, 1620), no_border_options());
+
+    let left = floating_window(1, 0., 27., 960, 1593);
+    layout.add_window(
+        left.clone(),
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        true,
+        ActivateWindow::Yes,
+    );
+    left.communicate();
+    layout.update_window(&1, None);
+
+    let center = floating_window(2, 960., 27., 1920, 1593);
+    layout.add_window(
+        center.clone(),
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        true,
+        ActivateWindow::Yes,
+    );
+    center.communicate();
+    layout.update_window(&2, None);
+
+    let focused_right = floating_window(3, 2880., 27., 960, 1593);
+    layout.add_window(
+        focused_right.clone(),
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        true,
+        ActivateWindow::Yes,
+    );
+    focused_right.communicate();
+    layout.update_window(&3, None);
+
+    let new_right = floating_window(4, 2880., 27., 960, 1593);
+    layout.add_window(
+        new_right,
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        true,
+        ActivateWindow::No,
+    );
+
+    assert_eq!(layout.focus().unwrap().id(), &3);
+    assert!(
+        layout.is_window_behind(&4),
+        "new right-column window at idx 1 behind focused right-column window at idx 0 must be behind"
+    );
+}

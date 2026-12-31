@@ -401,6 +401,7 @@ impl State {
         }
 
         if pressed {
+            self.arbor.recently_closed_focused_app.clear();
             self.hide_cursor_if_needed();
         }
 
@@ -747,6 +748,10 @@ impl State {
     pub fn do_action(&mut self, action: Action, allow_when_locked: bool) {
         if self.arbor.is_locked() && !(allow_when_locked || allowed_when_locked(&action)) {
             return;
+        }
+
+        if action_clears_recently_closed_focused_app(&action) {
+            self.arbor.recently_closed_focused_app.clear();
         }
 
         if let Some(touch) = self.arbor.seat.get_touch() {
@@ -3450,6 +3455,10 @@ impl State {
 
         let button_state = event.state();
 
+        if ButtonState::Pressed == button_state {
+            self.arbor.recently_closed_focused_app.clear();
+        }
+
         let mod_key = self.backend.mod_key(&self.arbor.config.borrow());
 
         // Ignore release events for mouse clicks that triggered a bind.
@@ -4279,6 +4288,7 @@ impl State {
 
         match tip_state {
             TabletToolTipState::Down => {
+                self.arbor.recently_closed_focused_app.clear();
                 let serial = SERIAL_COUNTER.next_serial();
                 tool.tip_down(serial, event.time_msec());
 
@@ -4742,6 +4752,7 @@ impl State {
     fn on_touch_down<I: InputBackend>(&mut self, evt: I::TouchDownEvent) {
         // arbor: Super used with the mouse, touchpad or touch is no tap.
         self.arbor.mod_tap = None;
+        self.arbor.recently_closed_focused_app.clear();
         let Some(handle) = self.arbor.seat.get_touch() else {
             return;
         };
@@ -6223,6 +6234,69 @@ pub fn parse_key_chord(chord: &str) -> Option<(Vec<Keysym>, Keysym)> {
         sym
     };
     Some((mods, sym))
+}
+
+fn action_clears_recently_closed_focused_app(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::FocusWindow(_)
+            | Action::FocusWindowPrevious
+            | Action::FocusColumnLeft
+            | Action::FocusColumnLeftUnderMouse
+            | Action::FocusColumnRight
+            | Action::FocusColumnRightUnderMouse
+            | Action::FocusColumnFirst
+            | Action::FocusColumnLast
+            | Action::FocusColumnRightOrFirst
+            | Action::FocusColumnLeftOrLast
+            | Action::FocusColumn(_)
+            | Action::FocusWindowOrMonitorUp
+            | Action::FocusWindowOrMonitorDown
+            | Action::FocusColumnOrMonitorLeft
+            | Action::FocusColumnOrMonitorRight
+            | Action::FocusWindowDown
+            | Action::FocusWindowUp
+            | Action::FocusWindowDownOrColumnLeft
+            | Action::FocusWindowDownOrColumnRight
+            | Action::FocusWindowUpOrColumnLeft
+            | Action::FocusWindowUpOrColumnRight
+            | Action::FocusWindowOrWorkspaceDown
+            | Action::FocusWindowOrWorkspaceUp
+            | Action::FocusWindowTop
+            | Action::FocusWindowBottom
+            | Action::FocusWindowDownOrTop
+            | Action::FocusWindowUpOrBottom
+            | Action::FocusWorkspaceDown
+            | Action::FocusWorkspaceDownUnderMouse
+            | Action::FocusWorkspaceUp
+            | Action::FocusWorkspaceUpUnderMouse
+            | Action::FocusWorkspace(_)
+            | Action::FocusWorkspacePrevious
+            | Action::FocusMonitorLeft
+            | Action::FocusMonitorRight
+            | Action::FocusMonitorDown
+            | Action::FocusMonitorUp
+            | Action::FocusMonitorPrevious
+            | Action::FocusMonitorNext
+            | Action::FocusMonitor(_)
+            | Action::FocusFloating
+            | Action::FocusTiling
+            | Action::SwitchFocusBetweenFloatingAndTiling
+            | Action::FocusTabNext
+            | Action::FocusTabPrev
+            | Action::ToggleOverview
+            | Action::OpenOverview
+            | Action::CloseOverview
+            | Action::MruConfirm
+            | Action::MruAdvance { .. }
+            | Action::MruFirst
+            | Action::MruLast
+            | Action::ClickWindow(..)
+            | Action::SendKeys(..)
+            | Action::RestoreWindow
+            | Action::RestoreWindowById(_)
+            | Action::ToggleDesktop
+    )
 }
 
 #[cfg(test)]

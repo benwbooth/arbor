@@ -96,11 +96,22 @@ impl Fixture {
     }
 
     pub fn add_client(&mut self) -> ClientId {
+        self.add_client_inner(false)
+    }
+
+    /// Adds a Wayland client treated as an independent process (unknown credentials, so
+    /// focus-stealing prevention does not treat it as spawned by another test client in this
+    /// process).
+    pub fn add_independent_client(&mut self) -> ClientId {
+        self.add_client_inner(true)
+    }
+
+    fn add_client_inner(&mut self, credentials_unknown: bool) -> ClientId {
         let (sock1, sock2) = UnixStream::pair().unwrap();
         self.arbor().insert_client(NewClient {
             client: sock1,
             restricted: false,
-            credentials_unknown: false,
+            credentials_unknown,
             credentials: None,
             restored: false,
         });

@@ -894,6 +894,9 @@ impl XdgShellHandler for State {
 
         let active_window = self.arbor.layout.focus().map(|m| &m.window);
         let was_active = active_window == Some(&window);
+        if was_active {
+            self.arbor.record_closed_focused_window(&window);
+        }
 
         self.arbor.window_mru_ui.remove_window(id);
         self.arbor
