@@ -160,6 +160,12 @@ struct WlSurface
   layout_h: i64
   tile_id: i64
 
+struct WlIdleNotification
+  id: i64
+  timeout_ms: i64
+  started_ms: i64
+  idled: bool
+
 struct WlSrvClient
   id: i64
   fd: i64
@@ -169,6 +175,7 @@ struct WlSrvClient
   recv_len: i64
   recv_fds: Array[i64]
   objs: Array[WlObj]
+  idle_notifications: Array[WlIdleNotification]
   pools: Array[WlShmPool]
   buffers: Array[WlBuffer]
   dmabuf_params: Array[WlDmabufParams]
@@ -210,6 +217,7 @@ struct WlLibc
   fn_free: i64
 
 struct WlServer
+  input_pending: bool = false
   listen_fd: i64
   lock_fd: i64
   socket_ino: i64
@@ -1285,6 +1293,7 @@ def wl_accept_clients inout srv:WlServer -> i64
       recv_len: 0,
       recv_fds: [],
       objs,
+      idle_notifications: [],
       pools: [],
       buffers: [],
       dmabuf_params: [],
@@ -1307,6 +1316,7 @@ def _disconnect_client inout srv:WlServer ci:i64 -> ()
   if not c.alive
     return ()
   c.alive = false
+  c.idle_notifications = []
   unsafe
     if c.fd >= 0
       _ = ffi.call1 srv.libc.fn_close c.fd
@@ -1405,6 +1415,7 @@ def _handle_client_msg inout srv:WlServer ci:i64 obj_id:i64 op:i64 msg_ptr:i64 m
       wl_send_registry_global srv.libc fd reg_id 13 "ext_session_lock_manager_v1" 1
       wl_send_registry_global srv.libc fd reg_id 14 "wp_cursor_shape_manager_v1" 1
       wl_send_registry_global srv.libc fd reg_id 15 "zwp_linux_dmabuf_v1" 3
+      wl_send_registry_global srv.libc fd reg_id 16 "ext_idle_notifier_v1" 2
     return ()
 
   if iface == "wl_registry"
@@ -1435,6 +1446,32 @@ def _handle_client_msg inout srv:WlServer ci:i64 obj_id:i64 op:i64 msg_ptr:i64 m
           wl_send_seat_caps srv.libc fd new_id bver
         elif biface == "wl_output"
           wl_send_output_info srv fd new_id bver
+    return ()
+
+  if iface == "ext_idle_notifier_v1" or iface == "ext_idle_notification_v1"
+    if op == 0
+      ## Destroying the manager leaves its notifications alive.
+      if iface == "ext_idle_notification_v1"
+        mut remaining: Array[WlIdleNotification] = []
+        for watch in c.idle_notifications
+          if watch.id != obj_id
+            remaining.push watch
+        c.idle_notifications = remaining
+      _client_add_obj c obj_id "" 0
+      srv.clients.set ci c
+      wl_send_delete_id srv.libc fd obj_id
+    elif iface == "ext_idle_notifier_v1" and (op == 1 or op == 2) and msg_bytes >= 20
+      ## One seat and no idle inhibitors, so both requests track the same input.
+      nid = unsafe
+        ffi.read_u32 msg_ptr 8
+      timeout_ms = unsafe
+        ffi.read_u32 msg_ptr 12
+      seat = unsafe
+        ffi.read_u32 msg_ptr 16
+      if (_client_find_obj c seat).iface == "wl_seat"
+        _client_add_obj c nid "ext_idle_notification_v1" 0
+        c.idle_notifications.push (WlIdleNotification { id: nid, timeout_ms, started_ms: wl_now_ms srv.libc, idled: false })
+        srv.clients.set ci c
     return ()
 
   if iface == "wl_compositor"
@@ -2607,6 +2644,31 @@ def _read_client inout srv:WlServer ci:i64 -> ()
       c.recv_len = rem
       srv.clients.set ci c
 
+## Coalesce high-rate input into one reset per dispatch. A notification
+## alternates idled and resumed independently of every other timeout.
+def _dispatch_idle inout srv:WlServer ci:i64 -> ()
+  now = wl_now_ms srv.libc
+  mut c = srv.clients[ci]
+  mut changed = false
+  for i in 0..c.idle_notifications.length
+    mut watch = c.idle_notifications[i]
+    if srv.input_pending
+      watch.started_ms = now
+      if watch.idled
+        mut resumed = wl_msg_new watch.id 1
+        _ = wl_send_msg srv.libc c.fd resumed
+        watch.idled = false
+    elif not watch.idled and now - watch.started_ms >= watch.timeout_ms
+      mut idled = wl_msg_new watch.id 0
+      _ = wl_send_msg srv.libc c.fd idled
+      watch.idled = true
+    else
+      continue
+    c.idle_notifications.set i watch
+    changed = true
+  if changed
+    srv.clients.set ci c
+
 ## Pump all Wayland server sockets (accept + read all clients)
 def wl_server_dispatch inout srv:WlServer -> ()
   _ = wl_accept_clients srv
@@ -2614,7 +2676,10 @@ def wl_server_dispatch inout srv:WlServer -> ()
   while i < srv.clients.length
     if srv.clients[i].alive
       _read_client srv i
+      if srv.clients[i].alive and not srv.clients[i].idle_notifications.is_empty
+        _dispatch_idle srv i
     i += 1
+  srv.input_pending = false
 
 ## Notify clients after compositing a frame: send wl_callback.done + wl_buffer.release
 def wl_server_finish_frame inout srv:WlServer -> ()

@@ -1,0 +1,219 @@
+## Hearth sends output-local or layer-local minimize slots. Keep logical coordinates
+## until paint time so output scaling and layer placement apply exactly once.
+import json
+import wl_server
+
+struct DockSlot
+  id: i64 = 0
+  x: f64 = 0.0
+  y: f64 = 0.0
+  w: f64 = 0.0
+  h: f64 = 0.0
+  edge: String = ""
+
+struct OutputSlots
+  output: String
+  layer: String
+  slots: Array[DockSlot]
+
+struct DockMotion
+  id: i64
+  start: i64
+  minimize: bool
+  target: DockSlot
+
+struct DockTargets
+  outputs: Array[OutputSlots] = []
+  minimized: Array[i64] = []
+  motions: Array[DockMotion] = []
+
+def set_targets inout state:DockTargets raw:String -> bool
+  root = json.parse raw
+  req = root["SetDockTargets"]
+  if not req.is_object or not req["output"].is_string
+    return false
+  output = req["output"].as_str ?? ""
+  layer = req["namespace"].as_str ?? ""
+  edge = req["edge"].as_str ?? ""
+  for key in ["namespace", "edge"]
+    val = req[key]
+    if val.found and not val.is_null and not val.is_string
+      return false
+  entries = req["targets"]
+  if entries.found and not entries.is_array
+    return false
+  mut slots: Array[DockSlot] = []
+  for item in entries.items
+    if not item.is_object
+      return false
+    id = item["window_id"].as_i64 ?? -1
+    if id < 0
+      return false
+    for key in ["x", "y", "width", "height"]
+      if item[key].found and not item[key].is_number
+        return false
+    x = item["x"].as_f64 ?? 0.0
+    y = item["y"].as_f64 ?? 0.0
+    w = item["width"].as_f64 ?? 0.0
+    h = item["height"].as_f64 ?? 0.0
+    ## Also keep coordinates in range for integer rasterization.
+    if id > 0 and x >= -1000000.0 and x <= 1000000.0 and y >= -1000000.0 and y <= 1000000.0 and w > 0.0 and w <= 4096.0 and h > 0.0 and h <= 4096.0
+      slots.push (DockSlot { id, x, y, w, h, edge })
+  mut outputs: Array[OutputSlots] = []
+  for old in state.outputs
+    if old.output != output
+      outputs.push old
+  if not slots.is_empty
+    outputs.push (OutputSlots { output, layer, slots })
+  state.outputs = outputs
+  true
+
+def lookup state:DockTargets srv:WlServer id:i64 -> DockSlot
+  for group in state.outputs
+    if group.output != srv.output_name
+      continue
+    mut target = DockSlot {}
+    for slot in group.slots
+      if slot.id == id
+        target = slot
+    if target.id == 0
+      return target
+    if not group.layer.is_empty
+      mut found = false
+      for sf in srv.surfaces
+        if sf.role == "layer_surface" and sf.mapped and not sf.closed and sf.namespace_str == group.layer
+          target.x += sf.layout_x as f64
+          target.y += sf.layout_y as f64
+          found = true
+          break
+      if not found
+        return DockSlot {}
+    if target.edge != "left" and target.edge != "right" and target.edge != "top" and target.edge != "bottom"
+      cx = target.x + target.w / 2.0
+      cy = target.y + target.h / 2.0
+      mut nearest = (srv.logical_h as f64) - cy
+      target.edge = "bottom"
+      if cy < nearest
+        target.edge = "top"
+        nearest = cy
+      if cx < nearest
+        target.edge = "left"
+        nearest = cx
+      if (srv.logical_w as f64) - cx < nearest
+        target.edge = "right"
+    return target
+  DockSlot {}
+
+## Observe both xdg_toplevel.set_minimized and IPC. Follow moving slots on
+## minimize and retain the starting slot on restore, even if Hearth clears it.
+def update inout state:DockTargets srv:WlServer workspace:i64 now:i64 enabled:bool -> ()
+  mut minimized: Array[i64] = []
+  mut motions: Array[DockMotion] = []
+  for sf in srv.surfaces
+    if sf.role != "xdg_toplevel" or sf.closed or not sf.mapped
+      continue
+    id = sf.global_id
+    if sf.minimized
+      minimized.push id
+    if not enabled or srv.session_locked or sf.workspace_id != workspace or sf.layout_w <= 0 or sf.layout_h <= 0
+      continue
+    mut previous = false
+    for old in state.minimized
+      if old == id
+        previous = true
+        break
+    mut start = now
+    mut target = DockSlot {}
+    mut active = previous != sf.minimized
+    for motion in state.motions
+      if motion.id == id
+        target = motion.target
+        elapsed = now - motion.start
+        if motion.minimize == sf.minimized
+          start = motion.start
+          active = elapsed < 300
+        elif elapsed < 300
+          start = now - (300 - elapsed)
+        break
+    if active
+      if sf.minimized or target.id == 0
+        current = lookup state srv id
+        if current.id > 0
+          target = current
+      motions.push (DockMotion { id, start, minimize: sf.minimized, target })
+  state.minimized = minimized
+  state.motions = motions
+
+def _rounded v:f64 -> i64
+  if v < 0.0
+    return (trunc_i32 (v - 0.5)) as i64
+  (trunc_i32 (v + 0.5)) as i64
+
+## A GTK dialog may draw a smaller viewport than the compositor's tile.
+## Start from the actual blit size to avoid a jump on the first frame.
+def _paint_size inout sf:WlSurface scale:i64 -> ()
+  if sf.vp_dst_w > 0 and sf.vp_dst_h > 0
+    sf.layout_w = sf.vp_dst_w
+    sf.layout_h = sf.vp_dst_h
+  elif scale == 120 and sf.buffer_scale <= 1
+    if sf.buf_w > 0 and sf.buf_w < sf.layout_w
+      sf.layout_w = sf.buf_w
+    if sf.buf_h > 0 and sf.buf_h < sf.layout_h
+      sf.layout_h = sf.buf_h
+
+## Build a paint-only view shared by the GPU and software compositors. Never
+## change client configure sizes, hit testing, IPC geometry or input focus.
+def paint_view srv:WlServer state:DockTargets now:i64 -> WlServer
+  if state.motions.is_empty or srv.session_locked
+    return srv
+  mut view = srv
+  mut surfaces: Array[WlSurface] = []
+  for original in srv.surfaces
+    mut sf = original
+    mut root = original
+    for depth in 0..srv.surfaces.length
+      if root.role != "subsurface"
+        break
+      idx = wl_server.wl_find_surface_by_gid srv root.subsurface_parent_gid
+      if idx < 0
+        break
+      root = srv.surfaces[idx]
+    for motion in state.motions
+      if motion.id != root.global_id
+        continue
+      _paint_size root srv.scale_120
+      _paint_size sf srv.scale_120
+      mut slot = motion.target
+      if slot.id == 0
+        mut cx = root.layout_x + root.layout_w / 2
+        if cx < 0
+          cx = 0
+        if cx > srv.logical_w
+          cx = srv.logical_w
+        slot = DockSlot { x: (cx - 32) as f64, y: (srv.logical_h - 64) as f64, w: 64.0, h: 64.0, edge: "bottom" }
+      elapsed = ((now - motion.start) as f64) / 300.0
+      t = if motion.minimize then elapsed else 1.0 - elapsed
+      p = t * t * (3.0 - 2.0 * t)
+      ## Lead with the axis parallel to the dock before settling onto its edge.
+      along = p + 0.6 * p * (1.0 - p)
+      vertical = slot.edge == "left" or slot.edge == "right"
+      px = if vertical then p else along
+      py = if vertical then along else p
+      sx = 1.0 + p * (slot.w / (root.layout_w as f64) - 1.0)
+      sy = 1.0 + p * (slot.h / (root.layout_h as f64) - 1.0)
+      sf.layout_x = _rounded ((root.layout_x as f64) * (1.0 - px) + slot.x * px + ((sf.layout_x - root.layout_x) as f64) * sx)
+      sf.layout_y = _rounded ((root.layout_y as f64) * (1.0 - py) + slot.y * py + ((sf.layout_y - root.layout_y) as f64) * sy)
+      sf.layout_w = _rounded ((sf.layout_w as f64) * sx)
+      sf.layout_h = _rounded ((sf.layout_h as f64) * sy)
+      if sf.layout_w < 1
+        sf.layout_w = 1
+      if sf.layout_h < 1
+        sf.layout_h = 1
+      sf.vp_dst_w = sf.layout_w
+      sf.vp_dst_h = sf.layout_h
+      sf.minimized = false
+      sf.floating = true
+      break
+    surfaces.push sf
+  view.surfaces = surfaces
+  view
