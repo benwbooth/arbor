@@ -18,6 +18,10 @@ trap cleanup EXIT
 export WAYLAND_DISPLAY=$ARBOR_WAYLAND_DISPLAY
 for _ in {1..100}; do [[ -S $rt/$WAYLAND_DISPLAY ]] && break; sleep .02; done
 [[ -S $rt/$WAYLAND_DISPLAY ]]
+rc=0
+timeout 3 wl-paste --list-types >"$rt/types" 2>"$rt/error" || rc=$?
+[[ $rc == 1 && ! -s $rt/types ]]
+[[ $("$arbor" msg windows) == *'"Windows":[]'* ]]
 payload="Arbor clipboard $BASHPID"
 timeout 10 wl-copy --foreground "$payload" &
 owner=$!
