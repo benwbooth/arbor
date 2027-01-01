@@ -1,4 +1,5 @@
 use std::collections::hash_map::Entry;
+use std::time::Instant;
 
 use arbor_ipc::PositionChange;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
@@ -110,6 +111,7 @@ impl CompositorHandler for State {
                         is_full_width,
                         output,
                         workspace_name,
+                        remembered_workspace,
                         is_pending_maximized,
                     } = state
                     {
@@ -117,11 +119,19 @@ impl CompositorHandler for State {
                         let output =
                             output.filter(|o| self.arbor.layout.monitor_for_output(o).is_some());
 
-                        // Check that the workspace still exists.
+                        // Check that the workspace still exists (named workspace first, then
+                        // remembered workspace from window memory).
                         let workspace_id = workspace_name
                             .as_deref()
                             .and_then(|n| self.arbor.layout.find_workspace_by_name(n))
-                            .map(|(_, ws)| ws.id());
+                            .map(|(_, ws)| ws.id())
+                            .or_else(|| {
+                                remembered_workspace.and_then(|rem| {
+                                    self.arbor
+                                        .layout
+                                        .resolve_remembered_workspace_for_map(output.as_ref(), rem)
+                                })
+                            });
 
                         (
                             rules,
@@ -161,8 +171,11 @@ impl CompositorHandler for State {
                     }
 
                     // arbor: set when focus-stealing prevention opens the window in the
-                    // background; it's then marked urgent so the dock shows it.
+                    // background; it's then marked urgent if it is actually hidden/behind.
                     let mut opened_in_background = false;
+                    // arbor: set when a new window reclaims focus for an app that was focused and
+                    // closed/unmapped moments ago (e.g. `ben dev` restart).
+                    let mut reclaimed_closed_focus = false;
                     // arbor: a window the supervisor's proxy is putting back after arbor
                     // restarted in place isn't new: no urgency, no "opened behind" notice (every
                     // app was marked urgent after each swap).
@@ -228,9 +241,20 @@ impl CompositorHandler for State {
                                     };
                                 if other_app_in_use && !started_by_app_in_use {
                                     let app_id = crate::utils::with_toplevel_role(toplevel, |role| role.app_id.clone());
-                                    tracing::info!("new window {app_id:?} opens without focus: no activation token and another app is in use");
-                                    opened_in_background = !restored;
-                                    ActivateWindow::No
+                                    let reclaimed = app_id.as_deref().is_some_and(|id| {
+                                        self.arbor
+                                            .recently_closed_focused_app
+                                            .take_if_matching(id, Instant::now())
+                                    });
+                                    if reclaimed {
+                                        tracing::info!("new window {app_id:?} reclaims focus: same app_id as recently closed focused window");
+                                        reclaimed_closed_focus = true;
+                                        ActivateWindow::Smart
+                                    } else {
+                                        tracing::info!("new window {app_id:?} opens without focus: no activation token and another app is in use");
+                                        opened_in_background = !restored;
+                                        ActivateWindow::No
+                                    }
                                 } else {
                                     ActivateWindow::Smart
                                 }
@@ -241,9 +265,11 @@ impl CompositorHandler for State {
                     // arbor: a fullscreen window in front (a video) keeps the screen: a new
                     // window from anything else opens without focus, token or not (tessera's and
                     // latch's windows opening on a notification pulled away from a show every
-                    // time, 2026-11-27). A window rule asking for focus, or a dialog of the
-                    // fullscreen app itself, still gets it.
-                    let activate = if rules.open_focused.is_none() {
+                    // time, 2026-11-27). A window rule asking for focus, a dialog of the
+                    // fullscreen app itself, or a restarting app reclaiming focus from an
+                    // automatic close-fallback still gets it (explicit user input or focus
+                    // changes clear `recently_closed_focused_app`).
+                    let activate = if rules.open_focused.is_none() && !reclaimed_closed_focus {
                         let new_client = surface.client().map(|c| c.id());
                         match self.arbor.layout.focus_with_output() {
                             Some((focused, out)) => {
@@ -332,9 +358,18 @@ impl CompositorHandler for State {
                     }
 
                     self.session_restore_place(&window);
-                    self.arbor.layout.own_space_on_map(&window);
+                    let activate_own_space =
+                        if self.arbor.layout.focus().map(|m| &m.window) == Some(&window) {
+                            activate
+                        } else {
+                            ActivateWindow::No
+                        };
+                    self.arbor
+                        .layout
+                        .own_space_on_map(&window, activate_own_space);
 
-                    if opened_in_background {
+                    let behind = self.arbor.layout.is_window_behind(&window);
+                    if opened_in_background && !quiet_if_behind && behind {
                         if let Some((mapped, _)) = self.arbor.layout.find_window_and_output_mut(surface) {
                             mapped.set_urgent(true);
                         }
@@ -346,10 +381,11 @@ impl CompositorHandler for State {
                         let new_focus = self.arbor.layout.focus().map(|m| &m.window);
                         if new_focus == Some(&window) {
                             // We activated the newly opened window.
+                            self.arbor.recently_closed_focused_app.clear();
                             self.maybe_warp_cursor_to_focus();
                             self.arbor.layer_shell_on_demand_focus = None;
-                        } else if !quiet_if_behind {
-                            // arbor: it opened behind the window in use: the shell can say so.
+                        } else if !quiet_if_behind && behind {
+                            // arbor: it opened behind another window or off-screen: the shell can say so.
                             if let Some((mapped, _)) = self.arbor.layout.find_window_and_output(surface) {
                                 let id = mapped.id().get();
                                 self.ipc_window_opened_behind(id);
@@ -405,6 +441,9 @@ impl CompositorHandler for State {
 
                     let active_window = self.arbor.layout.focus().map(|m| &m.window);
                     let was_active = active_window == Some(&window);
+                    if was_active {
+                        self.arbor.record_closed_focused_window(&window);
+                    }
 
                     self.arbor
                         .stop_casts_for_target(CastTarget::Window { id: id.get() });

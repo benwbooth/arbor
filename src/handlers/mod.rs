@@ -389,6 +389,7 @@ impl DndGrabHandler for State {
             let root = self.arbor.find_root_shell_surface(target);
             if let Some((mapped, _)) = self.arbor.layout.find_window_and_output(&root) {
                 let window = mapped.window.clone();
+                self.arbor.recently_closed_focused_app.clear();
                 self.arbor.layout.activate_window(&window);
                 self.arbor.layer_shell_on_demand_focus = None;
                 activate_output = false;
@@ -399,6 +400,7 @@ impl DndGrabHandler for State {
             // Find the output from drop coordinates.
             if let Some((output, _)) = self.arbor.output_under(location) {
                 let output = output.clone();
+                self.arbor.recently_closed_focused_app.clear();
                 self.arbor.layout.focus_output(&output);
             }
         }
@@ -561,6 +563,7 @@ impl ForeignToplevelHandler for State {
     fn activate(&mut self, wl_surface: WlSurface) {
         if let Some((mapped, _)) = self.arbor.layout.find_window_and_output(&wl_surface) {
             let window = mapped.window.clone();
+            self.arbor.recently_closed_focused_app.clear();
             self.arbor.layout.activate_window(&window);
             self.arbor.layer_shell_on_demand_focus = None;
             self.arbor.queue_redraw_all();
@@ -922,6 +925,7 @@ impl XdgActivationHandler for State {
                         .toplevel()
                         .map(|t| crate::utils::with_toplevel_role(t, |role| role.app_id.clone()));
                     tracing::info!("xdg-activation: activating {app_id:?} at its own request");
+                    self.arbor.recently_closed_focused_app.clear();
                     self.arbor.layout.activate_window(&window);
                     self.arbor.layer_shell_on_demand_focus = None;
                     self.arbor.queue_redraw_all();

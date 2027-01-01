@@ -450,6 +450,17 @@ impl<W: LayoutElement> FloatingSpace<W> {
             .map(|(tile, data)| (tile, data.logical_pos))
     }
 
+    /// Returns visible (non-minimized) floating tiles in top-to-bottom stacking order along with
+    /// their static logical rectangles in workspace view coordinates.
+    pub fn visible_tile_rects(
+        &self,
+    ) -> impl Iterator<Item = (&W::Id, Rectangle<f64, Logical>)> + '_ {
+        self.visible_tiles_with_offsets().map(|(tile, pos)| {
+            let size = tile.tile_expected_or_current_size();
+            (tile.window().id(), Rectangle::new(pos, size))
+        })
+    }
+
     pub fn has_window(&self, id: &W::Id) -> bool {
         self.tiles.iter().any(|tile| tile.window().id() == id)
     }

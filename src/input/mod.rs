@@ -401,6 +401,7 @@ impl State {
         }
 
         if pressed {
+            self.arbor.recently_closed_focused_app.clear();
             self.hide_cursor_if_needed();
         }
 
@@ -747,6 +748,10 @@ impl State {
     pub fn do_action(&mut self, action: Action, allow_when_locked: bool) {
         if self.arbor.is_locked() && !(allow_when_locked || allowed_when_locked(&action)) {
             return;
+        }
+
+        if action_clears_recently_closed_focused_app(&action) {
+            self.arbor.recently_closed_focused_app.clear();
         }
 
         if let Some(touch) = self.arbor.seat.get_touch() {
@@ -3249,6 +3254,10 @@ impl State {
             return;
         }
         self.focus_window(&window);
+        // Apply keyboard focus synchronously so `keyboard.input()` below delivers
+        // to `window` rather than the previously focused surface (which would
+        // otherwise stay active until the next `refresh_and_flush_clients()`).
+        self.update_keyboard_focus();
         for (mods, key) in chords {
             let locked = keyboard.modifier_state().serialized.locked;
             let codes = keyboard.with_xkb_state(self, |ctx| {
@@ -3445,6 +3454,10 @@ impl State {
         let button_code = event.button_code();
 
         let button_state = event.state();
+
+        if ButtonState::Pressed == button_state {
+            self.arbor.recently_closed_focused_app.clear();
+        }
 
         let mod_key = self.backend.mod_key(&self.arbor.config.borrow());
 
@@ -4275,6 +4288,7 @@ impl State {
 
         match tip_state {
             TabletToolTipState::Down => {
+                self.arbor.recently_closed_focused_app.clear();
                 let serial = SERIAL_COUNTER.next_serial();
                 tool.tip_down(serial, event.time_msec());
 
@@ -4738,6 +4752,7 @@ impl State {
     fn on_touch_down<I: InputBackend>(&mut self, evt: I::TouchDownEvent) {
         // arbor: Super used with the mouse, touchpad or touch is no tap.
         self.arbor.mod_tap = None;
+        self.arbor.recently_closed_focused_app.clear();
         let Some(handle) = self.arbor.seat.get_touch() else {
             return;
         };
@@ -5276,6 +5291,8 @@ fn allowed_when_locked(action: &Action) -> bool {
             | Action::ZoomIn
             | Action::ZoomOut
             | Action::ZoomReset
+            | Action::ReloadBinary
+            | Action::ReloadBinaryPath(_)
     )
 }
 
@@ -6221,6 +6238,69 @@ pub fn parse_key_chord(chord: &str) -> Option<(Vec<Keysym>, Keysym)> {
     Some((mods, sym))
 }
 
+fn action_clears_recently_closed_focused_app(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::FocusWindow(_)
+            | Action::FocusWindowPrevious
+            | Action::FocusColumnLeft
+            | Action::FocusColumnLeftUnderMouse
+            | Action::FocusColumnRight
+            | Action::FocusColumnRightUnderMouse
+            | Action::FocusColumnFirst
+            | Action::FocusColumnLast
+            | Action::FocusColumnRightOrFirst
+            | Action::FocusColumnLeftOrLast
+            | Action::FocusColumn(_)
+            | Action::FocusWindowOrMonitorUp
+            | Action::FocusWindowOrMonitorDown
+            | Action::FocusColumnOrMonitorLeft
+            | Action::FocusColumnOrMonitorRight
+            | Action::FocusWindowDown
+            | Action::FocusWindowUp
+            | Action::FocusWindowDownOrColumnLeft
+            | Action::FocusWindowDownOrColumnRight
+            | Action::FocusWindowUpOrColumnLeft
+            | Action::FocusWindowUpOrColumnRight
+            | Action::FocusWindowOrWorkspaceDown
+            | Action::FocusWindowOrWorkspaceUp
+            | Action::FocusWindowTop
+            | Action::FocusWindowBottom
+            | Action::FocusWindowDownOrTop
+            | Action::FocusWindowUpOrBottom
+            | Action::FocusWorkspaceDown
+            | Action::FocusWorkspaceDownUnderMouse
+            | Action::FocusWorkspaceUp
+            | Action::FocusWorkspaceUpUnderMouse
+            | Action::FocusWorkspace(_)
+            | Action::FocusWorkspacePrevious
+            | Action::FocusMonitorLeft
+            | Action::FocusMonitorRight
+            | Action::FocusMonitorDown
+            | Action::FocusMonitorUp
+            | Action::FocusMonitorPrevious
+            | Action::FocusMonitorNext
+            | Action::FocusMonitor(_)
+            | Action::FocusFloating
+            | Action::FocusTiling
+            | Action::SwitchFocusBetweenFloatingAndTiling
+            | Action::FocusTabNext
+            | Action::FocusTabPrev
+            | Action::ToggleOverview
+            | Action::OpenOverview
+            | Action::CloseOverview
+            | Action::MruConfirm
+            | Action::MruAdvance { .. }
+            | Action::MruFirst
+            | Action::MruLast
+            | Action::ClickWindow(..)
+            | Action::SendKeys(..)
+            | Action::RestoreWindow
+            | Action::RestoreWindowById(_)
+            | Action::ToggleDesktop
+    )
+}
+
 #[cfg(test)]
 mod send_keys_tests {
     use super::*;
@@ -6237,5 +6317,14 @@ mod send_keys_tests {
         assert_eq!(parse_key_chord("Ctrl+,"), Some((vec![Keysym::Control_L], Keysym::comma)));
         assert_eq!(parse_key_chord("Del"), Some((vec![], Keysym::Delete)));
         assert_eq!(parse_key_chord("Hyper+X"), None);
+    }
+
+    #[test]
+    fn reload_binary_allowed_when_locked() {
+        assert!(allowed_when_locked(&Action::ReloadBinary));
+        assert!(allowed_when_locked(&Action::ReloadBinaryPath(
+            "/tmp/arbor-new".to_owned(),
+        )));
+        assert!(!allowed_when_locked(&Action::SessionSave));
     }
 }

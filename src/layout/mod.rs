@@ -1110,6 +1110,12 @@ impl<W: LayoutElement> Layout<W> {
                 let (ws_idx, _) = mon.resolve_add_window_target(target);
                 let ws = &mon.workspaces[ws_idx];
                 let scrolling_width = ws.resolve_scrolling_width(&window, width);
+                let explicit_dock_width = window
+                    .rules()
+                    .default_width
+                    .flatten()
+                    .map(SizeChange::from);
+                let is_normal = window.pending_sizing_mode().is_normal();
 
                 mon.add_window(
                     window,
@@ -1124,15 +1130,20 @@ impl<W: LayoutElement> Layout<W> {
                     *active_monitor_idx = mon_idx;
                 }
 
-                // Set the default height for scrolling windows.
-                if !is_floating {
-                    if let Some(change) = scrolling_height {
+                // Set the default width and height for docked windows.
+                if !is_floating && is_normal {
+                    if explicit_dock_width.is_some() || scrolling_height.is_some() {
                         let ws = mon
                             .workspaces
                             .iter_mut()
                             .find(|ws| ws.has_window(&id))
                             .unwrap();
-                        ws.set_window_height(Some(&id), change);
+                        if let Some(change) = explicit_dock_width {
+                            ws.set_window_width(Some(&id), change);
+                        }
+                        if let Some(change) = scrolling_height {
+                            ws.set_window_height(Some(&id), change);
+                        }
                     }
                 }
 
@@ -2331,6 +2342,27 @@ impl<W: LayoutElement> Layout<W> {
 
         let mon = &monitors[*active_monitor_idx];
         mon.active_window().map(|win| (win, &mon.output))
+    }
+
+    /// arbor: returns whether `window` is hidden behind another window, on an inactive workspace,
+    /// or clipped outside the visible viewport of its output.
+    pub fn is_window_behind(&self, window: &W::Id) -> bool {
+        let MonitorSet::Normal { monitors, .. } = &self.monitor_set else {
+            return true;
+        };
+
+        let Some((mon, ws_idx)) = monitors.iter().find_map(|mon| {
+            let idx = mon.workspaces.iter().position(|ws| ws.has_window(window))?;
+            Some((mon, idx))
+        }) else {
+            return false;
+        };
+
+        if ws_idx != mon.active_workspace_idx {
+            return true;
+        }
+
+        mon.workspaces[ws_idx].is_window_behind(window)
     }
 
     pub fn interactive_moved_window_under(

@@ -15,6 +15,7 @@ use super::*;
 mod dock;
 mod fullscreen;
 mod keep_aspect;
+mod window_behind;
 
 impl<W: LayoutElement> Default for Layout<W> {
     fn default() -> Self {
@@ -4135,4 +4136,118 @@ fn new_window_does_not_open_over_lone_maximized() {
     ];
     let layout = check_ops(ops);
     assert_ne!(own_space_ws_of(&layout, 2), own_space_ws_of(&layout, 1));
+}
+
+#[test]
+fn own_space_on_map_background_maximized_does_not_switch_workspace() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+    ]);
+    let home = own_space_ws_of(&layout, 1);
+    assert_eq!(layout.active_workspace().unwrap().id(), home);
+    assert_eq!(layout.focus().unwrap().id(), &1);
+
+    let win = TestWindow::new(TestWindowParams::new(2));
+    win.0.pending_sizing_mode.set(SizingMode::Maximized);
+    win.0.sizing_mode.set(SizingMode::Maximized);
+    layout.add_window(
+        win,
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        false,
+        ActivateWindow::No,
+    );
+    layout.own_space_on_map(&2, ActivateWindow::No);
+
+    let own = own_space_ws_of(&layout, 2);
+    assert_ne!(own, home, "maximized window gets its own workspace");
+    assert_eq!(
+        layout.active_workspace().unwrap().id(),
+        home,
+        "background own_space_on_map must not switch away from the active workspace"
+    );
+    assert_eq!(
+        layout.focus().unwrap().id(),
+        &1,
+        "previously focused window must keep focus"
+    );
+    assert!(
+        layout.is_window_behind(&2),
+        "window moved to an inactive own workspace must report as behind"
+    );
+}
+
+#[test]
+fn own_space_on_map_background_fullscreen_does_not_switch_workspace() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+    ]);
+    let home = own_space_ws_of(&layout, 1);
+
+    let win = TestWindow::new(TestWindowParams::new(2));
+    win.0.pending_sizing_mode.set(SizingMode::Fullscreen);
+    win.0.sizing_mode.set(SizingMode::Fullscreen);
+    layout.add_window(
+        win,
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        true,
+        ActivateWindow::No,
+    );
+    layout.own_space_on_map(&2, ActivateWindow::No);
+
+    let own = own_space_ws_of(&layout, 2);
+    assert_ne!(own, home, "fullscreen window gets its own workspace");
+    assert_eq!(
+        layout.active_workspace().unwrap().id(),
+        home,
+        "background fullscreen own_space_on_map must not switch away from the active workspace"
+    );
+    assert_eq!(layout.focus().unwrap().id(), &1);
+    assert!(layout.is_window_behind(&2));
+}
+
+#[test]
+fn own_space_on_map_activated_window_switches_to_own_workspace() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+    ]);
+    let home = own_space_ws_of(&layout, 1);
+
+    let win = TestWindow::new(TestWindowParams::new(2));
+    win.0.pending_sizing_mode.set(SizingMode::Fullscreen);
+    win.0.sizing_mode.set(SizingMode::Fullscreen);
+    layout.add_window(
+        win,
+        AddWindowTarget::Auto,
+        None,
+        None,
+        false,
+        false,
+        ActivateWindow::Yes,
+    );
+    layout.own_space_on_map(&2, ActivateWindow::Yes);
+
+    let own = own_space_ws_of(&layout, 2);
+    assert_ne!(own, home);
+    assert_eq!(
+        layout.active_workspace().unwrap().id(),
+        own,
+        "activated window should switch view to its own workspace"
+    );
+    assert_eq!(layout.focus().unwrap().id(), &2);
+    assert!(!layout.is_window_behind(&2));
 }

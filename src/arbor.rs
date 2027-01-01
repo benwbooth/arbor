@@ -205,6 +205,50 @@ const FRAME_CALLBACK_THROTTLE: Option<Duration> = Some(Duration::from_millis(995
 /// anyway.
 const PENDING_GLASS_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// arbor: remembers the `app_id` of a focused window that just closed/unmapped so a fast restart
+/// of the same app (e.g. `ben dev` live rebuild sending SIGTERM and re-launching without an
+/// `XDG_ACTIVATION_TOKEN`) reclaims focus instead of opening behind the automatic fallback window.
+/// Cleared on any explicit user input or focus change.
+#[derive(Debug, Default)]
+pub struct RecentlyClosedFocusedApp {
+    entry: Option<(String, Instant)>,
+}
+
+impl RecentlyClosedFocusedApp {
+    pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+    pub fn record(&mut self, app_id: String, now: Instant) {
+        if app_id.is_empty() {
+            self.entry = None;
+        } else {
+            self.entry = Some((app_id, now));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entry = None;
+    }
+
+    pub fn take_if_matching(&mut self, app_id: &str, now: Instant) -> bool {
+        if app_id.is_empty() {
+            return false;
+        }
+        let Some((recorded, closed_at)) = &self.entry else {
+            return false;
+        };
+        if now.saturating_duration_since(*closed_at) > Self::TIMEOUT {
+            self.entry = None;
+            return false;
+        }
+        if recorded == app_id {
+            self.entry = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct Arbor {
     pub config: Rc<RefCell<Config>>,
 
@@ -322,6 +366,9 @@ pub struct Arbor {
     /// arbor: `spawn-docked` armed this: the next new window (not a dialog) opening before
     /// then docks beside the focused window instead of floating.
     pub dock_next_window: Option<std::time::Instant>,
+    /// arbor: `app_id` of the focused window that just closed/unmapped, so a fast restart of the
+    /// same app reclaims focus unless the user explicitly interacts or focuses elsewhere.
+    pub recently_closed_focused_app: RecentlyClosedFocusedApp,
     /// Session lock state last sent to the supervisor (supervisor.rs).
     pub supervisor_locked: bool,
     /// The supervisor's Wayland socket, not accepting yet after a restart, and since when.
@@ -460,6 +507,9 @@ pub struct Arbor {
     pub mods_with_finger_scroll_binds: HashSet<Modifiers>,
 
     pub lock_state: LockState,
+
+    // Deferred `reload-binary` requested while the session was locked; executed on unlock.
+    pub pending_reload_binary: Option<Option<PathBuf>>,
 
     // State that we last sent to the logind LockedHint.
     pub locked_hint: Option<bool>,
@@ -1108,6 +1158,7 @@ impl State {
     /// Focus a specific window, taking care of a potential active output change and cursor
     /// warp.
     pub fn focus_window(&mut self, window: &Window) {
+        self.arbor.recently_closed_focused_app.clear();
         let active_output = self.arbor.layout.active_output().cloned();
 
         self.arbor.layout.activate_window(window);
@@ -2491,6 +2542,20 @@ impl Arbor {
             .is_some_and(|until| std::time::Instant::now() < until)
     }
 
+    /// arbor: remember the `app_id` of a focused window right before it closes or unmaps so a
+    /// fast restart of the same app can reclaim focus.
+    pub fn record_closed_focused_window(&mut self, window: &Window) {
+        if let Some(app_id) = window
+            .toplevel()
+            .and_then(|t| crate::utils::with_toplevel_role(t, |role| role.app_id.clone()))
+        {
+            self.recently_closed_focused_app
+                .record(app_id, Instant::now());
+        } else {
+            self.recently_closed_focused_app.clear();
+        }
+    }
+
     pub fn new(
         config: Rc<RefCell<Config>>,
         event_loop: LoopHandle<'static, State>,
@@ -2875,6 +2940,7 @@ impl Arbor {
             },
             session_restore: None,
             dock_next_window: None,
+            recently_closed_focused_app: RecentlyClosedFocusedApp::default(),
             window_memory: crate::window_memory::WindowMemory::load(if cfg!(test) {
                 None
             } else {
@@ -3009,6 +3075,7 @@ impl Arbor {
             } else {
                 LockState::Unlocked
             },
+            pending_reload_binary: None,
             locked_hint: None,
 
             screenshot_ui,
@@ -6703,6 +6770,13 @@ impl Arbor {
             output_state.lock_surface = None;
         }
         self.queue_redraw_all();
+
+        if let Some(path) = self.pending_reload_binary.take() {
+            info!("reload-binary: session unlocked; executing deferred reload");
+            self.event_loop.insert_idle(move |state| {
+                state.reload_binary(path);
+            });
+        }
     }
 
     #[cfg(feature = "dbus")]
@@ -7352,5 +7426,62 @@ mod screenshot_tests {
         let o = WindowScreenshotOptions::default();
         assert!(o.write_to_disk && o.shadow && o.clipboard);
         assert!(!o.show_pointer && !o.decorations && o.path.is_none());
+    }
+
+    #[test]
+    fn recently_closed_focused_app_reclaims_within_timeout() {
+        let mut tracker = RecentlyClosedFocusedApp::default();
+        let t0 = Instant::now();
+        tracker.record("kog".to_owned(), t0);
+
+        // Matching app within the timeout reclaims focus and consumes the entry.
+        assert!(tracker.take_if_matching("kog", t0 + Duration::from_millis(500)));
+        // Consumed: a second window cannot reclaim again.
+        assert!(!tracker.take_if_matching("kog", t0 + Duration::from_millis(600)));
+    }
+
+    #[test]
+    fn recently_closed_focused_app_mismatch_blocked_and_preserves_entry() {
+        let mut tracker = RecentlyClosedFocusedApp::default();
+        let t0 = Instant::now();
+        tracker.record("kog".to_owned(), t0);
+
+        // An unrelated app mapping in the background does not reclaim or consume the entry.
+        assert!(!tracker.take_if_matching("earshot", t0 + Duration::from_millis(200)));
+        // The restarting app itself still reclaims focus shortly after.
+        assert!(tracker.take_if_matching("kog", t0 + Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn recently_closed_focused_app_cleared_on_user_input() {
+        let mut tracker = RecentlyClosedFocusedApp::default();
+        let t0 = Instant::now();
+        tracker.record("kog".to_owned(), t0);
+
+        // Explicit user input or focus change clears the recorded app.
+        tracker.clear();
+        assert!(!tracker.take_if_matching("kog", t0 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn recently_closed_focused_app_expires_after_timeout() {
+        let mut tracker = RecentlyClosedFocusedApp::default();
+        let t0 = Instant::now();
+        tracker.record("kog".to_owned(), t0);
+
+        let expired = t0 + RecentlyClosedFocusedApp::TIMEOUT + Duration::from_millis(1);
+        assert!(!tracker.take_if_matching("kog", expired));
+        // Entry was cleared on expiry.
+        assert!(!tracker.take_if_matching("kog", t0 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn recently_closed_focused_app_ignores_empty_app_id() {
+        let mut tracker = RecentlyClosedFocusedApp::default();
+        let t0 = Instant::now();
+        tracker.record("kog".to_owned(), t0);
+        tracker.record(String::new(), t0 + Duration::from_millis(50));
+        assert!(!tracker.take_if_matching("", t0 + Duration::from_millis(100)));
+        assert!(!tracker.take_if_matching("kog", t0 + Duration::from_millis(100)));
     }
 }
