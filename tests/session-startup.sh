@@ -21,4 +21,9 @@ rm direct shell
 run -c "$rt/config.kdl" --screenshot "$rt/frame.png"
 [[ -s frame.png && ! -e direct && ! -e shell ]]
 if run --session -c "$rt/missing.kdl"; then exit 1; fi
+[[ $(ARBOR_DRM_DEVICE="$rt/no-card" "$arbor" --print-drm-device) == "$rt/no-card" ]]
+rc=0
+env -i HOME="$rt" PATH="$PATH" XDG_RUNTIME_DIR="$rt" ARBOR_DRM_DEVICE="$rt/no-card" \
+    timeout 3 "$arbor" --session -c "$rt/config.kdl" || rc=$?
+[[ $rc == 1 && ! -e direct ]]
 echo "Session startup checks passed"
