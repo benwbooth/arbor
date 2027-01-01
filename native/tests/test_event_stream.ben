@@ -1,0 +1,164 @@
+## Run against an isolated headless compositor with a matching HOME and XDG_RUNTIME_DIR.
+## The second argument is an absolute path to a real GTK zenity binary.
+import env
+import ffi
+import fs
+import json
+import net
+import process
+import string
+import time
+
+pub def check condition:bool description:String -> ()
+  if not condition
+    eprint "FAILED $description"
+    process.exit 1
+
+pub def read_events fd:i64 expected:String -> String
+  mut data = ""
+  for i in 0..16
+    chunk = net.unix_read fd 65536
+    data += chunk
+    if chunk.is_empty or data.contains "{\"Err\":"
+      break
+    if data.contains expected and data.ends_with "\n"
+      break
+  check (data.contains expected) "missing $expected in $data"
+  for line in data.split "\n"
+    if not line.is_empty
+      check (json.parse line).found "invalid frame $line"
+  data
+
+pub def exchange sock:String command:String expected:String -> String
+  fd = net.unix_connect sock 1200
+  check (fd >= 0) "connect"
+  check ((net.unix_write fd "$command\n") > 0) "send $command"
+  reply = read_events fd expected
+  net.unix_close fd
+  reply
+
+def main -> ()
+  rt = env.get_env_or "XDG_RUNTIME_DIR" ""
+  args = env.args
+  check (args.length == 3 and not rt.is_empty and rt == (env.get_env_or "HOME" "") and (env.get_env_or "DBUS_SESSION_BUS_ADDRESS" "").is_empty) "isolated environment required"
+  sock = "$rt/arbor.sock"
+  check (not (fs.path_exists sock)) "private socket already exists"
+  env.remove_env "WAYLAND_DISPLAY"
+  env.remove_env "WAYLAND_SOCKET"
+  env.remove_env "DISPLAY"
+  env.set_env "ARBOR_SOCKET" sock
+  env.set_env "ARBOR_WAYLAND_DISPLAY" "wayland-test"
+  env.set_env "ARBOR_SCALE" "1.25"
+  env.set_env "ARBOR_MAX_MS" "12000"
+  _ = fs.write_text "$rt/test.kdl" "layout { gaps 8; }"
+  pid = process.spawn_detached args[1] ["--headless", "-c", "$rt/test.kdl"]
+  check (pid > 0) "compositor start"
+  for i in 0..100
+    if fs.path_exists sock
+      break
+    process.sleep_ms 20
+  stream = net.unix_connect sock 300
+  check (stream >= 0) "event connection"
+  _ = net.unix_write stream "\"Event"
+  process.sleep_ms 100
+  _ = net.unix_write stream "Stream\"\n"
+  ## The Rust client closes its write half after subscribing.
+  unsafe
+    fn_shutdown = ffi.dlsym (ffi.dlopen "") "shutdown"
+    check ((ffi.call2 fn_shutdown stream 1) == 0) "shutdown write half"
+  initial = read_events stream "DockingChanged"
+  for name in ["\"Ok\":\"Handled\"", "WindowsChanged", "WorkspacesChanged", "OverviewOpenedOrClosed", "KeyboardLayoutsChanged", "ModifiersChanged"]
+    check (initial.contains name) "missing initial $name"
+  mut requests = ""
+  for i in 0..20
+    requests += "\"Version\"\n"
+  pipe = net.unix_connect sock 1200
+  check (pipe >= 0) "pipeline connection"
+  check ((net.unix_write pipe (requests + "\"Outputs\"\n")) > 0) "pipeline write"
+  unsafe
+    fn_shutdown = ffi.dlsym (ffi.dlopen "") "shutdown"
+    check ((ffi.call2 fn_shutdown pipe 1) == 0) "pipeline write shutdown"
+  piped = read_events pipe "\"scale\":"
+  net.unix_close pipe
+  check ((piped.split "\"Version\"").length == 21) "pipelined requests"
+  check (piped.contains "\"scale\":1.25" and piped.contains "\"scale_120\":150") "fractional output scale"
+  mut idle: Array[i64] = []
+  for i in 0..12
+    fd = net.unix_connect sock 1000
+    check (fd >= 0) "pending connection"
+    idle.push fd
+  start = (time.now_millis).value
+  _ = exchange sock "{\"Action\":{\"ToggleOverview\":{}}}" "Handled"
+  check (((time.now_millis).value - start) < 450) "idle clients stalled the compositor"
+  for fd in idle
+    net.unix_close fd
+  delta = read_events stream "\"is_open\":true"
+  check (not (delta.contains "WindowsChanged")) "repeated initial state"
+  _ = exchange sock "{\"Action\":{\"FocusWorkspaceDown\":{}}}" "Handled"
+  _ = read_events stream "WorkspaceActivated"
+  _ = exchange sock "{\"Action\":{\"ToggleOverview\":{}}}" "Handled"
+  _ = read_events stream "\"is_open\":false"
+  env.set_env "WAYLAND_DISPLAY" "wayland-test"
+  env.set_env "GDK_BACKEND" "wayland"
+  env.set_env "GSK_RENDERER" "cairo"
+  env.set_env "GTK_A11Y" "none"
+  client = process.spawn_detached args[2] ["--info", "--title=ArborStreamProbe", "--text=IPC", "--timeout=4"]
+  check (client > 0) "GTK launch"
+  added = read_events stream "ArborStreamProbe"
+  check (added.contains "WindowOpenedOrChanged" and added.contains "\"is_focused\":true") "GTK map and focus"
+  second = net.unix_connect sock 500
+  _ = net.unix_write second "\"EventStream\"\n"
+  second_state = read_events second "DockingChanged"
+  check (second_state.contains "ArborStreamProbe") "new subscriber did not get mapped window"
+  net.unix_close second
+  focused = json.parse (exchange sock "\"FocusedWindow\"" "ArborStreamProbe")
+  id = focused["Ok"]["FocusedWindow"]["id"].as_i64 ?? 0
+  check (id > 0) "GTK window id"
+  _ = exchange sock "{\"SetDockTargets\":{\"output\":\"headless-1\",\"edge\":\"left\",\"targets\":[{\"window_id\":$id,\"x\":8.5,\"y\":200,\"width\":48,\"height\":48}]}}" "Handled"
+  _ = exchange sock "{\"Action\":{\"MinimizeWindow\":{\"id\":$id}}}" "Handled"
+  _ = read_events stream "\"is_minimized\":true"
+  _ = exchange sock "\"FocusedWindow\"" "\"FocusedWindow\":null"
+  process.sleep_ms 360
+  _ = exchange sock "{\"Action\":{\"FocusWindow\":{\"id\":$id}}}" "Handled"
+  _ = read_events stream "\"is_minimized\":false"
+  _ = exchange sock "\"FocusedWindow\"" "ArborStreamProbe"
+  _ = exchange sock "{\"SetDockTargets\":{\"output\":\"headless-1\",\"targets\":[]}}" "Handled"
+  process.sleep_ms 360
+  _ = exchange sock "{\"Action\":{\"FocusWorkspaceDown\":{}}}" "Handled"
+  _ = read_events stream "WorkspaceActivated"
+  other = process.spawn_detached args[2] ["--info", "--title=ArborSecondProbe", "--text=Other workspace", "--timeout=4"]
+  check (other > 0) "second GTK launch"
+  _ = read_events stream "ArborSecondProbe"
+  _ = exchange sock "\"FocusedWindow\"" "ArborSecondProbe"
+  _ = exchange sock "{\"Action\":{\"FocusWindow\":{\"id\":$id}}}" "Handled"
+  _ = read_events stream "\"WorkspaceActivated\":{\"id\":2"
+  _ = exchange sock "\"FocusedWindow\"" "ArborStreamProbe"
+  _ = exchange sock "{\"Action\":{\"FocusWorkspaceDown\":{}}}" "Handled"
+  _ = read_events stream "WorkspaceActivated"
+  _ = exchange sock "{\"Action\":{\"MinimizeWindow\":{\"id\":$id}}}" "Handled"
+  _ = read_events stream "\"is_minimized\":true"
+  _ = exchange sock "\"FocusedWindow\"" "ArborSecondProbe"
+  _ = exchange sock "{\"Action\":{\"FocusWorkspaceUp\":{}}}" "Handled"
+  _ = read_events stream "WorkspaceActivated"
+  _ = exchange sock "\"FocusedWindow\"" "\"FocusedWindow\":null"
+  _ = exchange sock "{\"Action\":{\"FocusWorkspaceDown\":{}}}" "Handled"
+  _ = read_events stream "WorkspaceActivated"
+  _ = exchange sock "\"FocusedWindow\"" "ArborSecondProbe"
+  _ = exchange sock "{\"Action\":{\"CloseWindow\":{}}}" "Handled"
+  _ = read_events stream "WindowClosed"
+  _ = exchange sock "{\"Action\":{\"FocusWindow\":{\"id\":$id}}}" "Handled"
+  _ = read_events stream "\"WorkspaceActivated\":{\"id\":2"
+  _ = exchange sock "\"FocusedWindow\"" "ArborStreamProbe"
+  _ = exchange sock "{\"Action\":{\"CloseWindow\":{}}}" "Handled"
+  removed = read_events stream "WindowClosed"
+  check (not (removed.contains "WindowsChanged")) "duplicate stream bootstrap"
+  net.unix_close stream
+  _ = exchange sock "{\"Action\":{\"Quit\":{}}}" "Handled"
+  for i in 0..40
+    if not (fs.path_exists sock)
+      print "EventStream handshake, split requests, concurrent clients, workspace, overview, GTK map, minimize, restore, focus, close and teardown passed"
+      return ()
+    process.sleep_ms 25
+  check false "compositor failed to shut down"
+
+main

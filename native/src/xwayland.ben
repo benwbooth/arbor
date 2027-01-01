@@ -1,0 +1,155 @@
+## Reserve both Linux X sockets before advertising DISPLAY. X clients can queue
+## immediately while the compositor services the satellite's Wayland handshake.
+import env
+import ffi
+import fs
+import os
+import process
+import wl_server
+
+pub struct X11Session
+  pub pid: i64 = -1
+  pub display: String = ""
+  pub socket_path: String = ""
+  pub lock_path: String = ""
+  pub socket_ino: i64 = -1
+  pub lock_ino: i64 = -1
+
+pub def _x11_dir_ok -> bool
+  ## Require the real sticky X socket directory, never follow a symlink.
+  unsafe
+    h = ffi.dlopen ""
+    stat = ffi.dlsym h "lstat"
+    uid = ffi.dlsym h "getuid"
+    if stat == 0 or uid == 0
+      return false
+    buf = ffi.alloc 160
+    ffi.memset buf 0 160
+    path = ffi.cstr "/tmp/.X11-unix"
+    rc = ffi.call2 stat path buf
+    ffi.free path
+    ## Linux x86_64 struct stat
+    mode = ffi.read_u32 buf 24
+    owner = ffi.read_u32 buf 28
+    ffi.free buf
+    rc == 0 and (mode & 0xf200) == 0x4200 and (owner == 0 or owner == (ffi.call0 uid))
+
+pub def _x11_listen libc:WlLibc path:String abstract_socket:bool -> i64
+  unsafe
+    ## AF_UNIX, SOCK_STREAM. Only the satellite inherits these descriptors.
+    fd = ffi.call3 libc.fn_socket 1 1 0
+    if fd < 0 or fd > 2147483647
+      return -1
+    addr = ffi.alloc 110
+    ffi.memset addr 0 110
+    ffi.write_u8 addr 0 1
+    raw = ffi.cstr path
+    offset = if abstract_socket then 3 else 2
+    ffi.memcpy (addr + offset) raw path.length
+    ffi.free raw
+    rc = ffi.call3 libc.fn_bind fd addr (path.length + 3)
+    ffi.free addr
+    if rc != 0
+      _ = ffi.call1 libc.fn_close fd
+      return -1
+    if (ffi.call2 libc.fn_listen fd 64) != 0
+      _ = ffi.call1 libc.fn_close fd
+      if not abstract_socket
+        _ = fs.remove_file path
+      return -1
+    fd
+
+pub def _x11_claim libc:WlLibc path:String -> bool
+  unsafe
+    raw = ffi.cstr path
+    ## O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode 0444
+    fd = ffi.call3 libc.fn_open raw 524481 292
+    ffi.free raw
+    if fd < 0 or fd > 2147483647
+      return false
+    mut line = "${os.getpid}\n"
+    while line.length < 11
+      line = " " + line
+    data = ffi.cstr line
+    count = ffi.call3 libc.fn_write fd data line.length
+    ffi.free data
+    _ = ffi.call1 libc.fn_close fd
+    if count != line.length
+      _ = fs.remove_file path
+      return false
+    true
+
+pub def release libc:WlLibc session:X11Session -> ()
+  if session.display.is_empty
+    return ()
+  if session.socket_ino >= 0 and (wl_server.wl_stat_ino libc session.socket_path) == session.socket_ino
+    _ = fs.remove_file session.socket_path
+  if session.lock_ino >= 0 and (wl_server.wl_stat_ino libc session.lock_path) == session.lock_ino
+    _ = fs.remove_file session.lock_path
+  env.remove_env "DISPLAY"
+
+pub def start libc:WlLibc program:String headless:bool -> X11Session
+  exe = process.which program
+  if exe.is_empty or not _x11_dir_ok
+    eprint "X11 unavailable: check $program and /tmp/.X11-unix"
+    return X11Session {}
+  for n in 0..128
+    lock_path = "/tmp/.X$n-lock"
+    path = "/tmp/.X11-unix/X$n"
+    if not (_x11_claim libc lock_path)
+      continue
+    ## Never unlink or probe a socket already owned by another display.
+    abs_fd = _x11_listen libc path true
+    if abs_fd < 0
+      _ = fs.remove_file lock_path
+      continue
+    fd = _x11_listen libc path false
+    if fd < 0
+      unsafe
+        _ = ffi.call1 libc.fn_close abs_fd
+      _ = fs.remove_file lock_path
+      continue
+    name = ":$n"
+    mut args = [name, "-listenfd", "$fd", "-listenfd", "$abs_fd", "-nolisten", "tcp"]
+    if headless
+      args.push "-glamor"
+      args.push "none"
+    pid = process.spawn_detached exe args
+    unsafe
+      _ = ffi.call1 libc.fn_close abs_fd
+      _ = ffi.call1 libc.fn_close fd
+    owned = X11Session {
+      pid: pid,
+      display: name,
+      socket_path: path,
+      lock_path: lock_path,
+      socket_ino: wl_server.wl_stat_ino libc path,
+      lock_ino: wl_server.wl_stat_ino libc lock_path
+    }
+    if pid <= 0
+      release libc owned
+      break
+    env.set_env "DISPLAY" name
+    print "INFO arbor-ben: X11 display $name via $exe"
+    return owned
+  eprint "X11 unavailable: failed to reserve and launch a display"
+  X11Session {}
+
+pub def stop libc:WlLibc session:X11Session wait_fn:i64 -> ()
+  if session.pid <= 0
+    return ()
+  ## Closing Wayland first gives satellite a chance to remove its private
+  ## socket and reap Xwayland. A stuck child cannot stall logout indefinitely.
+  if wait_fn != 0
+    unsafe
+      for i in 0..60
+        if (ffi.call3 wait_fn session.pid 0 1) != 0
+          break
+        if i == 30
+          _ = process.kill_pid session.pid 15
+        elif i == 50
+          _ = process.kill_pid session.pid 9
+        process.sleep_ms 10
+  else
+    _ = process.kill_pid session.pid 15
+  release libc session

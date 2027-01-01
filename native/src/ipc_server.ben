@@ -1,0 +1,693 @@
+## Pure-BenLang ARBOR_SOCKET Unix IPC Server (`src/ipc_server.ben`)
+## Ported from ported/src/ipc/server.ben & ported/arbor-ipc/src/lib.ben
+## Handles real JSON IPC over $ARBOR_SOCKET in the compositor's non-blocking poll() loop.
+import ffi
+import env
+import json
+import string
+import config
+import layout
+import glass
+import dock_targets
+import drm_backend
+import wl_server
+import input_backend
+
+pub struct IpcClient
+  pub fd: i64
+  pub incoming: String = ""
+  pub outgoing: String = ""
+  pub streaming: bool = false
+  pub initial: bool = false
+  pub expires: i64 = 0
+
+pub struct IpcWindow
+  pub id: i64
+  pub payload: String
+
+pub struct IpcSnapshot
+  pub windows: Array[IpcWindow] = []
+  pub workspaces: String = ""
+  pub workspace: i64 = 0
+  pub focus: i64 = 0
+  pub overview: String = ""
+  pub modifiers: String = ""
+  pub docking: String = ""
+
+pub struct IpcServerState
+  pub power: DisplayPower = DisplayPower {}
+  pub listen_fd: i64
+  pub socket_path: String
+  pub glass_reg: GlassRegistry
+  pub targets: DockTargets
+  pub clients: Array[IpcClient] = []
+  pub snapshot: IpcSnapshot
+  pub fn_recv: i64
+  pub fn_errno: i64
+
+pub def _ipc_i32_sext v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+pub def ipc_server_start libc:WlLibc display_name:String -> IpcServerState
+  mut sp = env.get_env_or "ARBOR_SOCKET" ""
+  if sp.is_empty
+    rt = env.get_env_or "XDG_RUNTIME_DIR" "/tmp"
+    sp = "${rt}/arbor.${display_name}.sock"
+    env.set_env "ARBOR_SOCKET" sp
+  env.set_env "NIRI_SOCKET" sp
+  lfd = wl_server.wl_unix_listen libc sp
+  sys = unsafe
+    ffi.open ""
+  IpcServerState {
+    listen_fd: lfd,
+    socket_path: sp,
+    snapshot: IpcSnapshot {},
+    targets: DockTargets {},
+    fn_recv: sys.sym "recv",
+    fn_errno: sys.sym "__errno_location",
+    glass_reg: glass.glass_registry_new
+  }
+
+pub def _json_str_or_null s:String -> String
+  if s.is_empty
+    return "null"
+  json.quote s
+
+pub def _format_window_json sf:WlSurface ws_id:i64 is_focused:bool is_floating:bool -> String
+  title_v = _json_str_or_null sf.title
+  app_v = _json_str_or_null sf.app_id
+  layout_obj = json.obj [
+    "\"window_size\":[${sf.layout_w},${sf.layout_h}]",
+    "\"window_offset_in_tile\":[0,0]",
+    "\"tile_size\":[${sf.layout_w},${sf.layout_h}]",
+    "\"tile_pos_in_workspace_view\":[${sf.layout_x},${sf.layout_y}]"
+  ]
+  json.obj [
+    json.kv_int "id" sf.global_id,
+    "\"title\":${title_v}",
+    "\"app_id\":${app_v}",
+    "\"pid\":null",
+    json.kv_int "workspace_id" ws_id,
+    json.kv_bool "is_focused" is_focused,
+    json.kv_bool "is_floating" is_floating,
+    json.kv_bool "is_minimized" sf.minimized,
+    json.kv_bool "is_urgent" false,
+    "\"layout\":${layout_obj}"
+  ]
+
+pub def _format_windows_reply srv:WlServer active_ws_id:i64 -> String
+  mut items: Array[String] = []
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.role == "xdg_toplevel" and sf.mapped
+      is_foc = srv.focused_surface_gid == sf.global_id
+      mut wid = sf.workspace_id
+      if wid <= 0
+        wid = active_ws_id
+      items.push (_format_window_json sf wid is_foc sf.floating)
+  "{\"Ok\":{\"Windows\":${json.arr items}}}"
+
+pub def _format_focused_window_reply srv:WlServer active_ws_id:i64 -> String
+  if srv.focused_surface_gid > 0
+    si = wl_server.wl_find_surface_by_gid srv srv.focused_surface_gid
+    if si >= 0
+      sf = srv.surfaces[si]
+      if (not sf.closed) and sf.role == "xdg_toplevel" and sf.mapped
+        mut wid = sf.workspace_id
+        if wid <= 0
+          wid = active_ws_id
+        return "{\"Ok\":{\"FocusedWindow\":${_format_window_json sf wid true sf.floating}}}"
+  "{\"Ok\":{\"FocusedWindow\":null}}"
+
+pub def _focused_window_id srv:WlServer -> i64
+  if srv.focused_surface_gid > 0
+    idx = wl_server.wl_find_surface_by_gid srv srv.focused_surface_gid
+    if idx >= 0
+      sf = srv.surfaces[idx]
+      if sf.mapped and not sf.closed and sf.role == "xdg_toplevel"
+        return sf.global_id
+  0
+
+pub def _workspaces_json srv:WlServer workspaces:Array[WorkspaceState] active_ws_idx:i64 -> String
+  mut items: Array[String] = []
+  focus = _focused_window_id srv
+  mut idx: i64 = 0
+  while idx < workspaces.length
+    ws = workspaces[idx]
+    is_act = idx == active_ws_idx
+    mut active_win = "null"
+    if is_act and focus > 0
+      active_win = "$focus"
+    items.push (json.obj [
+      json.kv_int "id" ws.id,
+      json.kv_int "idx" (idx + 1),
+      "\"name\":${_json_str_or_null ws.name}",
+      "\"output\":${_json_str_or_null srv.output_name}",
+      json.kv_bool "is_urgent" false,
+      json.kv_bool "is_active" is_act,
+      json.kv_bool "is_focused" is_act,
+      "\"active_window_id\":${active_win}"
+    ])
+    idx += 1
+  json.arr items
+
+pub def _docking_json srv:WlServer cfg:ArborConfig ws:WorkspaceState -> String
+  mut docked = 0
+  mut floating = 0
+  for sf in srv.surfaces
+    if sf.mapped and not sf.closed and sf.role == "xdg_toplevel" and (sf.workspace_id <= 0 or sf.workspace_id == ws.id)
+      if sf.floating
+        floating += 1
+      else
+        docked += 1
+  mut views: Array[String] = []
+  for i in 0..ws.camera.saved_views.length
+    views.push "${i + 1}"
+  json.obj [
+    json.kv_bool "enabled" cfg.docking_enabled,
+    json.kv_int "docked" docked,
+    json.kv_int "floating" floating,
+    json.kv_bool "zoomed" (ws.camera.zoom_pct != 100),
+    json.kv_bool "showing_all" (ws.camera.mode == "show-all"),
+    "\"can_go_back\":false", "\"can_go_forward\":false", "\"desktop_hidden\":false",
+    "\"saved_views\":${json.arr views}",
+    json.kv "camera_mode" ws.camera.mode,
+    json.kv_int "zoom_pct" ws.camera.zoom_pct,
+    json.kv "next_split_dir" ws.next_split_dir,
+    json.kv_int "focused_tile" (_focused_window_id srv)
+  ]
+
+pub def _keyboard_json srv:WlServer -> String
+  mut names: Array[String] = []
+  for line in srv.keymap_str.split "\n"
+    if line.trim.to_lower.starts_with "name["
+      parts = line.split "\""
+      if parts.length >= 3
+        names.push (json.quote parts[1])
+  "{\"names\":${json.arr names},\"current_idx\":0}"
+
+pub def _format_outputs_reply srv:WlServer cfg:ArborConfig -> String
+  mut items: Array[String] = []
+  out_name = srv.output_name
+  logical_obj = json.obj [
+    json.kv_int "x" 0,
+    json.kv_int "y" 0,
+    json.kv_int "width" srv.logical_w,
+    json.kv_int "height" srv.logical_h,
+    json.kv_int "scale_120" srv.scale_120,
+    "\"scale\":${(srv.scale_120 as f64) / 120.0}",
+    json.kv "transform" "Normal"
+  ]
+  mode_obj = json.obj [
+    json.kv_int "width" srv.output_w,
+    json.kv_int "height" srv.output_h,
+    json.kv_int "refresh_rate" srv.refresh_mhz,
+    json.kv_bool "is_preferred" srv.preferred
+  ]
+  out_obj = json.obj [
+    json.kv "name" out_name,
+    json.kv "make" "Arbor",
+    json.kv "model" srv.output_model,
+    "\"modes\":[${mode_obj}]",
+    json.kv_int "current_mode" 0,
+    "\"logical\":${logical_obj}"
+  ]
+  items.push "${json.quote out_name}:${out_obj}"
+  "{\"Ok\":{\"Outputs\":{${items[0]}}}}"
+
+pub def _format_layers_reply srv:WlServer -> String
+  mut items: Array[String] = []
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.role == "layer_surface"
+      mut lname = "Top"
+      if sf.layer == 0
+        lname = "Background"
+      elif sf.layer == 1
+        lname = "Bottom"
+      elif sf.layer == 3
+        lname = "Overlay"
+      items.push (json.obj [
+        json.kv "namespace" sf.namespace_str,
+        json.kv "output" srv.output_name,
+        json.kv "layer" lname,
+        json.kv_int "exclusive_zone" sf.exclusive_zone,
+        json.kv_int "width" sf.layout_w,
+        json.kv_int "height" sf.layout_h
+      ])
+  "{\"Ok\":{\"Layers\":${json.arr items}}}"
+
+pub def _extract_str_after text:String key:String fallback:String -> String
+  pos = str_index_of text key
+  if pos < 0
+    return fallback
+  mut i = pos + key.length
+  while i < text.length and (str_byte_at text i) != 34
+    i += 1
+  if i >= text.length
+    return fallback
+  i += 1
+  start = i
+  while i < text.length and (str_byte_at text i) != 34
+    i += 1
+  if i <= start
+    return fallback
+  text[start:i]
+
+pub def _extract_int_after text:String key:String -> i64
+  pos = str_index_of text key
+  if pos < 0
+    return -1
+  mut i = pos + key.length
+  mut neg = false
+  while i < text.length
+    b = str_byte_at text i
+    if b == 45
+      neg = true
+      i += 1
+      break
+    if b >= 48 and b <= 57
+      break
+    i += 1
+  if i >= text.length
+    return -1
+  mut val: i64 = 0
+  mut digits: i64 = 0
+  while i < text.length
+    b = str_byte_at text i
+    if b < 48 or b > 57
+      break
+    val = (val * 10) + (b - 48)
+    digits += 1
+    i += 1
+  if digits == 0
+    return -1
+  if neg
+    return 0 - val
+  val
+
+pub def ipc_handle_request inout ipc_st:IpcServerState inout srv:WlServer inout inp:InputBackend cfg:ArborConfig inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool req_raw:String -> String
+  req = req_raw.trim
+  active_ws_id = workspaces[active_ws_idx].id
+
+  if req == "\"Version\"" or req == "\"version\""
+    return "{\"Ok\":{\"Version\":\"26.04 (arbor-ben)\"}}"
+  elif req == "\"Workspaces\"" or req == "\"workspaces\""
+    return "{\"Ok\":{\"Workspaces\":${_workspaces_json srv workspaces active_ws_idx}}}"
+  elif req == "\"KeyboardLayouts\"" or req == "\"keyboard-layouts\""
+    return "{\"Ok\":{\"KeyboardLayouts\":${_keyboard_json srv}}}"
+  elif req == "\"Windows\"" or req == "\"windows\""
+    return _format_windows_reply srv active_ws_id
+  elif req == "\"FocusedWindow\"" or req == "\"focused-window\""
+    return _format_focused_window_reply srv active_ws_id
+  elif req == "\"Outputs\"" or req == "\"outputs\""
+    return _format_outputs_reply srv cfg
+  elif req == "\"FocusedOutput\"" or req == "\"focused-output\""
+    output = json.obj [json.kv "name" srv.output_name, json.kv "make" "Arbor", json.kv "model" srv.output_model]
+    return "{\"Ok\":{\"FocusedOutput\":$output}}"
+  elif req == "\"Layers\"" or req == "\"layers\""
+    return _format_layers_reply srv
+  elif req == "\"OverviewState\"" or req == "\"overview-state\""
+    return "{\"Ok\":{\"OverviewState\":{\"is_open\":${overview_open}}}}"
+  elif req == "\"Docking\"" or req == "\"docking\""
+    ws = workspaces[active_ws_idx]
+    return "{\"Ok\":{\"Docking\":${_docking_json srv cfg ws}}}"
+  elif req == "\"DockTree\"" or req == "\"dock-tree\""
+    ws = workspaces[active_ws_idx]
+    tj = layout.dock_tree_to_json ws.dock_tree
+    return "{\"Ok\":{\"DockTree\":{\"workspace_id\":${ws.id},\"next_split_dir\":${json.quote ws.next_split_dir},\"tree\":${tj}}}}"
+  elif req == "\"ReturnError\""
+    return "{\"Err\":\"Requested error from arbor-ben\"}"
+  elif req.contains "\"SetDockTargets\""
+    if dock_targets.set_targets ipc_st.targets req
+      return "{\"Ok\":\"Handled\"}"
+    return "{\"Err\":\"Invalid dock targets\"}"
+  elif req.contains "SetGlass"
+    ns = _extract_str_after req "\"namespace\":" "hearth"
+    gx = _extract_int_after req "\"x\""
+    gy = _extract_int_after req "\"y\""
+    gw = _extract_int_after req "\"w\""
+    gh = _extract_int_after req "\"h\""
+    mut gr = _extract_int_after req "\"radius\""
+    if gr < 0
+      gr = 14
+    mut gblur = _extract_int_after req "\"blur_radius\""
+    if gblur < 0
+      gblur = cfg.glass.blur_radius
+    mut tr = _extract_int_after req "\"tint_r\""
+    mut tg = _extract_int_after req "\"tint_g\""
+    mut tb = _extract_int_after req "\"tint_b\""
+    mut ta = _extract_int_after req "\"tint_a\""
+    if tr < 0
+      tr = 28
+    if tg < 0
+      tg = 34
+    if tb < 0
+      tb = 52
+    if ta < 0
+      ta = 115
+    tgt = GlassTarget { namespace: ns, output: srv.output_name, popup: false, key: "default" }
+    mut shapes: Array[GlassShape] = []
+    if gw > 0 and gh > 0
+      mut rx = gx
+      if rx < 0
+        rx = 0
+      mut ry = gy
+      if ry < 0
+        ry = 0
+      shapes.push (GlassShape { x: rx, y: ry, w: gw, h: gh, radius: gr, tint_r: tr, tint_g: tg, tint_b: tb, tint_a: ta, blur_radius: gblur })
+    glass.glass_registry_set ipc_st.glass_reg tgt srv.logical_w srv.logical_h shapes
+    srv.needs_composite = true
+    return "{\"Ok\":\"Handled\"}"
+  elif req.contains "Action"
+    if (req.contains "PowerOffMonitors") or (req.contains "power-off-monitors") or (req.contains "PowerOnMonitors") or (req.contains "power-on-monitors")
+      on = (req.contains "PowerOnMonitors") or (req.contains "power-on-monitors")
+      if not (drm_backend.set_power ipc_st.power on)
+        return "{\"Err\":\"Display power control unavailable\"}"
+      if on
+        srv.needs_composite = true
+      return "{\"Ok\":\"Handled\"}"
+    if req.contains "CloseWindow" or req.contains "close-window"
+      mut tid = _extract_int_after req "\"id\""
+      if tid <= 0
+        tid = srv.focused_surface_gid
+      if tid > 0
+        wl_server.wl_close_surface srv tid
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "MinimizeWindow" or req.contains "minimize-window"
+      mut tid = _extract_int_after req "\"id\""
+      if tid <= 0
+        tid = srv.focused_surface_gid
+      si = wl_server.wl_find_surface_by_gid srv tid
+      if si < 0 or srv.surfaces[si].role != "xdg_toplevel" or srv.surfaces[si].closed
+        return "{\"Err\":\"Window not found\"}"
+      srv.surfaces[si].minimized = true
+      srv.needs_composite = true
+      if srv.focused_surface_gid == tid
+        wl_server.wl_restore_focus srv active_ws_id
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "FocusWindow" or req.contains "focus-window"
+      tid = _extract_int_after req "\"id\""
+      si = wl_server.wl_find_surface_by_gid srv tid
+      if si < 0 or srv.surfaces[si].role != "xdg_toplevel" or srv.surfaces[si].closed
+        return "{\"Err\":\"Window not found\"}"
+      if srv.surfaces[si].minimized
+        srv.surfaces[si].minimized = false
+        srv.needs_composite = true
+      for i in 0..workspaces.length
+        if workspaces[i].id == srv.surfaces[si].workspace_id and i != active_ws_idx
+          input_backend._inp_switch_workspace srv workspaces active_ws_idx i
+          break
+      wl_server.wl_set_keyboard_focus srv tid
+      mut ws = workspaces[active_ws_idx]
+      ws.dock_tree.focused_tile_id = tid
+      workspaces.set active_ws_idx ws
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "SetSplitDir" or req.contains "set-split-dir"
+      mut ws = workspaces[active_ws_idx]
+      if req.contains "\"v\"" or req.contains "vertical"
+        layout.dock_set_split_dir ws "v"
+      else
+        layout.dock_set_split_dir ws "h"
+      workspaces.set active_ws_idx ws
+      srv.needs_composite = true
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "ToggleSplit" or req.contains "toggle-split"
+      mut ws = workspaces[active_ws_idx]
+      _ = layout.dock_toggle_split_dir ws
+      workspaces.set active_ws_idx ws
+      srv.needs_composite = true
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "ToggleFloating" or req.contains "toggle-window-floating"
+      mut tid = _extract_int_after req "\"id\""
+      if tid <= 0
+        tid = srv.focused_surface_gid
+      if tid > 0
+        input_backend.input_toggle_floating srv workspaces active_ws_idx tid
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "ResizeFocused" or req.contains "resize-focused"
+      mut delta = _extract_int_after req "\"delta\""
+      if delta == -1 and (not req.contains "-1")
+        delta = 5
+      mut ws = workspaces[active_ws_idx]
+      _ = layout.dock_resize_focused_tile ws delta
+      workspaces.set active_ws_idx ws
+      srv.needs_composite = true
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "FocusWorkspaceDown" or req.contains "focus-workspace-down"
+      if active_ws_idx + 1 < workspaces.length
+        input_backend._inp_switch_workspace srv workspaces active_ws_idx (active_ws_idx + 1)
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "FocusWorkspaceUp" or req.contains "focus-workspace-up"
+      if active_ws_idx > 0
+        input_backend._inp_switch_workspace srv workspaces active_ws_idx (active_ws_idx - 1)
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "FocusWorkspace" or req.contains "focus-workspace"
+      widx = _extract_int_after req "reference"
+      if widx >= 1 and widx <= workspaces.length
+        input_backend._inp_switch_workspace srv workspaces active_ws_idx (widx - 1)
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "InjectPointer" or req.contains "inject-pointer"
+      ix = _extract_int_after req "\"x\""
+      iy = _extract_int_after req "\"y\""
+      if ix >= 0 and iy >= 0
+        input_backend.input_inject_pointer inp srv ix iy
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "InjectClick" or req.contains "inject-click"
+      ix = _extract_int_after req "\"x\""
+      iy = _extract_int_after req "\"y\""
+      if ix >= 0 and iy >= 0
+        input_backend.input_inject_click inp srv workspaces active_ws_idx overview_open should_quit ix iy
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "InjectKey" or req.contains "inject-key"
+      kc = _extract_int_after req "\"keycode\""
+      if kc > 0
+        input_backend.input_inject_key inp srv workspaces active_ws_idx overview_open should_quit kc
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "ToggleOverview" or req.contains "toggle-overview"
+      overview_open = not overview_open
+      srv.needs_composite = true
+      return "{\"Ok\":\"Handled\"}"
+    elif req.contains "Quit" or req.contains "quit"
+      should_quit = true
+      return "{\"Ok\":\"Handled\"}"
+    return "{\"Err\":\"Unsupported action\"}"
+
+  "{\"Err\":\"Unknown IPC request\"}"
+
+## Snapshot once for all subscribers. A complete WindowsChanged means a new
+## compositor to Hearth, so normal changes use per-window deltas exclusively.
+pub def _snapshot srv:WlServer inp:InputBackend cfg:ArborConfig workspaces:Array[WorkspaceState] active:i64 overview:bool -> IpcSnapshot
+  ws = workspaces[active]
+  mut windows: Array[IpcWindow] = []
+  for sf in srv.surfaces
+    if sf.role == "xdg_toplevel" and sf.mapped and not sf.closed
+      wid = if sf.workspace_id > 0 then sf.workspace_id else ws.id
+      payload = _format_window_json sf wid (sf.global_id == srv.focused_surface_gid) sf.floating
+      windows.push (IpcWindow { id: sf.global_id, payload })
+  mods = json.obj [
+    json.kv_bool "ctrl" inp.mod_ctrl, json.kv_bool "alt" inp.mod_alt,
+    json.kv_bool "shift" inp.mod_shift, json.kv_bool "super" inp.mod_super
+  ]
+  IpcSnapshot {
+    windows,
+    workspace: ws.id,
+    workspaces: _workspaces_json srv workspaces active,
+    focus: _focused_window_id srv,
+    overview: "{\"OverviewOpenedOrClosed\":{\"is_open\":$overview}}",
+    modifiers: "{\"ModifiersChanged\":$mods}",
+    docking: "{\"DockingChanged\":{\"state\":${_docking_json srv cfg ws}}}"
+  }
+
+pub def _events srv:WlServer prev:IpcSnapshot next:IpcSnapshot initial:bool -> String
+  mut lines: Array[String] = []
+  if initial or prev.workspaces != next.workspaces
+    lines.push "{\"WorkspacesChanged\":{\"workspaces\":${next.workspaces}}}"
+  if initial
+    mut payloads: Array[String] = []
+    for window in next.windows
+      payloads.push window.payload
+    lines.push "{\"WindowsChanged\":{\"windows\":${json.arr payloads}}}"
+    lines.push "{\"KeyboardLayoutsChanged\":{\"keyboard_layouts\":${_keyboard_json srv}}}"
+  else
+    if prev.workspace != next.workspace
+      lines.push "{\"WorkspaceActivated\":{\"id\":${next.workspace},\"focused\":true}}"
+    ## Surface IDs are allocated monotonically and kept in creation order.
+    mut i = 0
+    for window in next.windows
+      while i < prev.windows.length and prev.windows[i].id < window.id
+        lines.push "{\"WindowClosed\":{\"id\":${prev.windows[i].id}}}"
+        i += 1
+      known = i < prev.windows.length and prev.windows[i].id == window.id
+      if not known or prev.windows[i].payload != window.payload
+        lines.push "{\"WindowOpenedOrChanged\":{\"window\":${window.payload}}}"
+      if known
+        i += 1
+    while i < prev.windows.length
+      lines.push "{\"WindowClosed\":{\"id\":${prev.windows[i].id}}}"
+      i += 1
+    if prev.focus != next.focus
+      focused = if next.focus > 0 then "${next.focus}" else "null"
+      lines.push "{\"WindowFocusChanged\":{\"id\":$focused}}"
+  if initial or prev.overview != next.overview
+    lines.push next.overview
+  if initial or prev.modifiers != next.modifiers
+    lines.push next.modifiers
+  if initial or prev.docking != next.docking
+    lines.push next.docking
+  if lines.is_empty
+    return ""
+  (lines.join "\n") + "\n"
+
+pub def _retry_io fn_errno:i64 -> bool
+  unsafe
+    code = ffi.read_i32 (ffi.call0 fn_errno) 0
+    code == 11 or code == 4
+
+## Read at most one chunk per frame. Keep incomplete requests and queued
+## replies across dispatches, and stop a stalled client from growing unbounded.
+pub def _receive inout client:IpcClient fn_recv:i64 fn_errno:i64 buf:i64 -> bool
+  n = unsafe
+    _ipc_i32_sext (ffi.call4 fn_recv client.fd buf 16384 64)
+  if n < 0
+    return _retry_io fn_errno
+  if n == 0
+    ## A peer can half-close after pipelining more than a frame's budget.
+    return (client.incoming.contains "\n") or not client.outgoing.is_empty
+  unsafe
+    ffi.write_u8 buf n 0
+    client.incoming += ffi.read_cstr buf
+  client.incoming.length <= 262144
+
+pub def _flush inout client:IpcClient fn_send:i64 fn_errno:i64 -> bool
+  if client.outgoing.is_empty
+    return true
+  if client.outgoing.length > 1048576
+    return false
+  ## MSG_DONTWAIT | MSG_NOSIGNAL
+  unsafe
+    data = ffi.cstr client.outgoing
+    n = _ipc_i32_sext (ffi.call4 fn_send client.fd data client.outgoing.length 16448)
+    retry = n < 0 and (_retry_io fn_errno)
+    ffi.free data
+    if n <= 0
+      return retry
+    client.outgoing = client.outgoing[n:]
+  true
+
+pub def ipc_server_dispatch inout ipc_st:IpcServerState inout srv:WlServer inout inp:InputBackend cfg:ArborConfig inout workspaces:Array[WorkspaceState] inout active_ws_idx:i64 inout overview_open:bool inout should_quit:bool -> ()
+  if ipc_st.listen_fd < 0
+    return ()
+  now = wl_server.wl_now_ms srv.libc
+  for attempt in 0..16
+    cfd = unsafe
+      _ipc_i32_sext (ffi.call3 srv.libc.fn_accept ipc_st.listen_fd 0 0)
+    if cfd < 0
+      break
+    if ipc_st.clients.length >= 96
+      unsafe
+        _ = ffi.call1 srv.libc.fn_close cfd
+      continue
+    wl_server.wl_set_nonblock srv.libc cfd
+    ipc_st.clients.push (IpcClient { fd: cfd, expires: now + 5000 })
+  count = ipc_st.clients.length
+  if count == 0
+    return ()
+  ## POLLHUP still reports full disconnect when a subscriber deliberately
+  ## half-closes its write side, as the Rust IPC client does.
+  pollfds = unsafe
+    ffi.alloc (count * 8)
+  buf = unsafe
+    ffi.alloc 16385
+  unsafe
+    ffi.memset pollfds 0 (count * 8)
+    for i in 0..count
+      ffi.write_i32 pollfds (i * 8) ipc_st.clients[i].fd
+      if not ipc_st.clients[i].streaming
+        ffi.write_u8 pollfds (i * 8 + 4) 1
+    _ = ffi.call3 srv.libc.fn_poll pollfds count 0
+  mut need_initial = false
+  mut need_delta = false
+  for i in 0..count
+    mut client = ipc_st.clients[i]
+    ready = unsafe
+      ffi.read_u8 pollfds (i * 8 + 6)
+    mut alive = (ready & 56) == 0 and (client.expires == 0 or now < client.expires)
+    if alive and not client.streaming
+      if (ready & 1) != 0
+        alive = _receive client ipc_st.fn_recv ipc_st.fn_errno buf
+      for frame in 0..16
+        if not alive
+          break
+        pos = str_index_of client.incoming "\n"
+        if pos < 0
+          break
+        req = client.incoming[:pos].trim
+        client.incoming = client.incoming[pos + 1:]
+        client.expires = 0
+        if req == "\"EventStream\"" or req == "\"event-stream\""
+          client.streaming = true
+          client.initial = true
+          client.incoming = ""
+          client.outgoing += "{\"Ok\":\"Handled\"}\n"
+          break
+        reply = ipc_handle_request ipc_st srv inp cfg workspaces active_ws_idx overview_open should_quit req
+        client.outgoing += "$reply\n"
+        if client.outgoing.length > 1048576
+          alive = false
+          break
+    if not alive
+      unsafe
+        _ = ffi.call1 srv.libc.fn_close client.fd
+      client.fd = -1
+    elif client.streaming
+      if client.initial
+        need_initial = true
+      else
+        need_delta = true
+    ipc_st.clients[i] = client
+  unsafe
+    ffi.free buf
+    ffi.free pollfds
+
+  mut initial = ""
+  mut delta = ""
+  if need_initial or need_delta
+    current = _snapshot srv inp cfg workspaces active_ws_idx overview_open
+    if need_initial
+      initial = _events srv ipc_st.snapshot current true
+    if need_delta
+      delta = _events srv ipc_st.snapshot current false
+    ipc_st.snapshot = current
+
+  mut keep: Array[IpcClient] = []
+  for i in 0..count
+    mut client = ipc_st.clients[i]
+    if client.fd < 0
+      continue
+    if client.streaming
+      if client.initial
+        client.outgoing += initial
+        client.initial = false
+      elif not delta.is_empty
+        client.outgoing += delta
+    if _flush client srv.libc.fn_send ipc_st.fn_errno
+      keep.push client
+    else
+      unsafe
+        _ = ffi.call1 srv.libc.fn_close client.fd
+  ipc_st.clients = keep
+
+pub def ipc_server_shutdown inout ipc_st:IpcServerState libc:WlLibc -> ()
+  if ipc_st.listen_fd >= 0
+    unsafe
+      for client in ipc_st.clients
+        _ = ffi.call1 libc.fn_close client.fd
+      _ = ffi.call1 libc.fn_close ipc_st.listen_fd
+      if not ipc_st.socket_path.is_empty
+        path = ffi.cstr ipc_st.socket_path
+        _ = ffi.call1 libc.fn_unlink path
+        ffi.free path
+    ipc_st.clients = []
+    ipc_st.listen_fd = -1

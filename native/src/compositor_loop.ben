@@ -1,0 +1,1679 @@
+## Pure-BenLang Real Wayland Compositor Loop & Pixel Blitting Engine (`src/compositor_loop.ben`)
+## Integrates wl_server + ipc_server + layout.ben dock tree + spring.ben + glass.ben
+## Composites real client mmap'd wl_shm pixel buffers onto the output canvas,
+## supports --headless / ARBOR_HEADLESS=1 / ARBOR_SCREENSHOT=<path.png> and nested presentation.
+import ffi
+import env
+import process
+import xwayland
+import string
+import config
+import layout
+import spring
+import glass
+import wl_server
+import ipc_server
+import dock_targets
+import drm_backend
+import gpu_backend
+import input_backend
+import ui
+import ui_canvas
+
+pub struct CompositorCanvas
+  pub w: i64
+  pub h: i64
+  pub pixels: i64
+  pub bg_pixels: i64
+  pub ui_canvas_id: i64
+
+pub def _comp_i32_sext v:i64 -> i64
+  u = v & 4294967295
+  if u >= 2147483648
+    return u - 4294967296
+  u
+
+pub def _comp_is_ws b:i64 -> bool
+  b == 32 or b == 9 or b == 10 or b == 13
+
+pub def _comp_skip_ppm_ws buf:i64 start:i64 total:i64 -> i64
+  mut p = start
+  while p < total
+    b = unsafe
+      ffi.read_u8 buf p
+    if _comp_is_ws b
+      p += 1
+    elif b == 35
+      ## '#' comment until newline
+      while p < total
+        cb = unsafe
+          ffi.read_u8 buf p
+        p += 1
+        if cb == 10
+          break
+    else
+      break
+  p
+
+pub def _comp_parse_ppm_uint buf:i64 start:i64 total:i64 -> Array[i64]
+  mut p = _comp_skip_ppm_ws buf start total
+  mut val: i64 = 0
+  mut digits: i64 = 0
+  while p < total
+    b = unsafe
+      ffi.read_u8 buf p
+    if b >= 48 and b <= 57
+      val = (val * 10) + (b - 48)
+      digits += 1
+      p += 1
+    else
+      break
+  if digits == 0
+    return [-1, p]
+  [val, p]
+
+## Load a binary PPM (P6) wallpaper and bilinear-scale it once into `bg` (out_w x out_h ARGB8888)
+pub def _comp_load_ppm_wallpaper bg:i64 out_w:i64 out_h:i64 path:String -> bool
+  if bg == 0 or out_w <= 0 or out_h <= 0 or path.is_empty
+    return false
+  mut ok = false
+  unsafe
+    h = ffi.dlopen "libc.so.6"
+    if h == 0
+      return false
+    fn_open = ffi.dlsym h "open"
+    fn_lseek = ffi.dlsym h "lseek"
+    fn_read = ffi.dlsym h "read"
+    fn_close = ffi.dlsym h "close"
+    if fn_open == 0 or fn_lseek == 0 or fn_read == 0 or fn_close == 0
+      return false
+    ## O_RDONLY = 0
+    fd = _comp_i32_sext (ffi.call3 fn_open (ffi.cstr path) 0 0)
+    if fd < 0
+      return false
+    ## SEEK_END = 2, SEEK_SET = 0
+    fsize = ffi.call3 fn_lseek fd 0 2
+    _ = ffi.call3 fn_lseek fd 0 0
+    if fsize <= 11 or fsize > 134217728
+      _ = ffi.call1 fn_close fd
+      return false
+    buf = ffi.alloc fsize
+    if buf == 0
+      _ = ffi.call1 fn_close fd
+      return false
+    mut total: i64 = 0
+    while total < fsize
+      r = ffi.call3 fn_read fd (buf + total) (fsize - total)
+      if r <= 0
+        break
+      total += r
+    _ = ffi.call1 fn_close fd
+
+    if total >= 11
+      m0 = ffi.read_u8 buf 0
+      m1 = ffi.read_u8 buf 1
+      m2 = ffi.read_u8 buf 2
+      if m0 == 80 and m1 == 54 and (_comp_is_ws m2)
+        pw = _comp_parse_ppm_uint buf 3 total
+        img_w = pw[0]
+        ph = _comp_parse_ppm_uint buf pw[1] total
+        img_h = ph[0]
+        pm = _comp_parse_ppm_uint buf ph[1] total
+        maxval = pm[0]
+        mut data_off = pm[1]
+        if data_off < total and (_comp_is_ws (ffi.read_u8 buf data_off))
+          data_off += 1
+        need = img_w * img_h * 3
+        if img_w > 0 and img_h > 0 and maxval > 0 and maxval <= 255 and (data_off + need) <= total
+          mut denom_x = out_w - 1
+          if denom_x < 1
+            denom_x = 1
+          mut denom_y = out_h - 1
+          if denom_y < 1
+            denom_y = 1
+          src_base = buf + data_off
+          mut y: i64 = 0
+          while y < out_h
+            sy_fp = (y * (img_h - 1) * 256) / denom_y
+            y0 = sy_fp >> 8
+            fy = sy_fp & 255
+            mut y1 = y0 + 1
+            if y1 >= img_h
+              y1 = img_h - 1
+            row0 = y0 * img_w * 3
+            row1 = y1 * img_w * 3
+            inv_fy = 256 - fy
+            drow = y * out_w * 4
+            mut x: i64 = 0
+            while x < out_w
+              sx_fp = (x * (img_w - 1) * 256) / denom_x
+              x0 = sx_fp >> 8
+              fx = sx_fp & 255
+              mut x1 = x0 + 1
+              if x1 >= img_w
+                x1 = img_w - 1
+              inv_fx = 256 - fx
+              w00 = inv_fx * inv_fy
+              w10 = fx * inv_fy
+              w01 = inv_fx * fy
+              w11 = fx * fy
+              p00 = row0 + (x0 * 3)
+              p10 = row0 + (x1 * 3)
+              p01 = row1 + (x0 * 3)
+              p11 = row1 + (x1 * 3)
+              r00 = ffi.read_u8 src_base p00
+              g00 = ffi.read_u8 src_base (p00 + 1)
+              b00 = ffi.read_u8 src_base (p00 + 2)
+              r10 = ffi.read_u8 src_base p10
+              g10 = ffi.read_u8 src_base (p10 + 1)
+              b10 = ffi.read_u8 src_base (p10 + 2)
+              r01 = ffi.read_u8 src_base p01
+              g01 = ffi.read_u8 src_base (p01 + 1)
+              b01 = ffi.read_u8 src_base (p01 + 2)
+              r11 = ffi.read_u8 src_base p11
+              g11 = ffi.read_u8 src_base (p11 + 1)
+              b11 = ffi.read_u8 src_base (p11 + 2)
+              r = ((r00 * w00) + (r10 * w10) + (r01 * w01) + (r11 * w11)) >> 16
+              g = ((g00 * w00) + (g10 * w10) + (g01 * w01) + (g11 * w11)) >> 16
+              b = ((b00 * w00) + (b10 * w10) + (b01 * w01) + (b11 * w11)) >> 16
+              col = (255 << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+              ffi.write_i32 bg (drow + (x * 4)) col
+              x += 1
+            y += 1
+          ok = true
+          print "INFO arbor-ben: loaded wallpaper ${path} (${img_w}x${img_h} -> ${out_w}x${out_h})"
+    ffi.free buf
+  ok
+
+## Rich macOS-style deep twilight gradient fallback (rendered once into cached bg_pixels)
+pub def _comp_paint_twilight_gradient bg:i64 w:i64 h:i64 -> ()
+  if bg == 0 or w <= 0 or h <= 0
+    return ()
+  unsafe
+    mut y: i64 = 0
+    while y < h
+      ## Normalized vertical position t in 0..1024
+      ty = (y * 1024) / h
+      mut base_r: i64 = 0
+      mut base_g: i64 = 0
+      mut base_b: i64 = 0
+      if ty < 420
+        ## Top zenith (#090d1f) -> upper twilight indigo (#1b1d4a)
+        base_r = 9 + ((ty * 18) / 420)
+        base_g = 13 + ((ty * 16) / 420)
+        base_b = 31 + ((ty * 43) / 420)
+      elif ty < 760
+        ## Upper indigo (#1b1d4a) -> dusk plum-magenta horizon (#432354)
+        s = ty - 420
+        base_r = 27 + ((s * 40) / 340)
+        base_g = 29 + ((s * 6) / 340)
+        base_b = 74 + ((s * 10) / 340)
+      else
+        ## Dusk horizon (#432354) -> deep midnight ocean floor (#0f172a)
+        s = ty - 760
+        base_r = 67 - ((s * 52) / 264)
+        base_g = 35 - ((s * 12) / 264)
+        base_b = 84 - ((s * 42) / 264)
+      ## Subtle warm dusk band factor peaking near ty=640
+      mut dy_glow = ty - 640
+      if dy_glow < 0
+        dy_glow = 0 - dy_glow
+      mut vglow: i64 = 0
+      if dy_glow < 280
+        vglow = ((280 - dy_glow) * (280 - dy_glow)) / 1024
+      row_off = y * w * 4
+      mut x: i64 = 0
+      while x < w
+        tx = (x * 1024) / w
+        ## Diagonal aurora highlight: cool teal-indigo left -> warm rose-amber right
+        mut dx_glow = tx - 660
+        if dx_glow < 0
+          dx_glow = 0 - dx_glow
+        mut hglow: i64 = 0
+        if dx_glow < 420
+          hglow = (420 - dx_glow) / 4
+        glow = (vglow * hglow) / 256
+        mut r = base_r + ((tx * 14) / 1024) + glow
+        mut g = base_g + (((1024 - tx) * 10) / 1024) + (glow / 2)
+        mut b = base_b + (((1024 - tx) * 18) / 1024) + (glow / 3)
+        if r > 255
+          r = 255
+        if g > 255
+          g = 255
+        if b > 255
+          b = 255
+        col = (255 << 24) | (r << 16) | (g << 8) | b
+        ffi.write_i32 bg (row_off + (x * 4)) col
+        x += 1
+      y += 1
+
+pub def comp_init_wallpaper cc:CompositorCanvas -> ()
+  if cc.bg_pixels == 0 or cc.w <= 0 or cc.h <= 0
+    return ()
+  mut candidates: Array[String] = []
+  env_wp = env.get_env_or "ARBOR_WALLPAPER" ""
+  if not env_wp.is_empty
+    candidates.push env_wp
+  candidates.push "/etc/benos/wallpaper.ppm"
+  candidates.push "/usr/share/backgrounds/benos-wallpaper.ppm"
+  candidates.push "/home/ben/.cache/hearth/wallpaper.ppm"
+  for p in candidates
+    if _comp_load_ppm_wallpaper cc.bg_pixels cc.w cc.h p
+      return ()
+  _comp_paint_twilight_gradient cc.bg_pixels cc.w cc.h
+
+pub def comp_canvas_new w:i64 h:i64 nested:bool -> CompositorCanvas
+  bg = unsafe
+    b = ffi.alloc (w * h * 4)
+    ffi.memset b 0 (w * h * 4)
+    b
+  if nested
+    cid = ui.ui_canvas_new w h
+    px = ui_canvas.canvas_pixels_ptr cid
+    cc = CompositorCanvas { w, h, pixels: px, bg_pixels: bg, ui_canvas_id: cid }
+    comp_init_wallpaper cc
+    return cc
+  px = unsafe
+    p = ffi.alloc (w * h * 4)
+    ffi.memset p 0 (w * h * 4)
+    p
+  cc = CompositorCanvas { w, h, pixels: px, bg_pixels: bg, ui_canvas_id: 0 }
+  comp_init_wallpaper cc
+  cc
+
+pub def comp_canvas_free inout cc:CompositorCanvas -> ()
+  if cc.ui_canvas_id == 0 and cc.pixels != 0
+    unsafe
+      ffi.free cc.pixels
+    cc.pixels = 0
+  if cc.bg_pixels != 0
+    unsafe
+      ffi.free cc.bg_pixels
+    cc.bg_pixels = 0
+
+## Write ARGB32/XRGB32 pixel buffer to a real PNG file atomically using libcairo.so.2
+pub def comp_save_png cc:CompositorCanvas path:String -> bool
+  if path.is_empty or cc.pixels == 0 or cc.w <= 0 or cc.h <= 0
+    return false
+  tmp_path = "${path}.tmp"
+  mut ok = false
+  unsafe
+    cairo = ffi.dlopen "libcairo.so.2"
+    libc = ffi.dlopen "libc.so.6"
+    if cairo != 0
+      fn_create = ffi.dlsym cairo "cairo_image_surface_create_for_data"
+      fn_write_png = ffi.dlsym cairo "cairo_surface_write_to_png"
+      fn_destroy = ffi.dlsym cairo "cairo_surface_destroy"
+      if fn_create != 0 and fn_write_png != 0 and fn_destroy != 0
+        ## CAIRO_FORMAT_ARGB32 = 0
+        surf = ffi.call5 fn_create cc.pixels 0 cc.w cc.h (cc.w * 4)
+        if surf != 0
+          rc = ffi.call2 fn_write_png surf (ffi.cstr tmp_path)
+          _ = ffi.call1 fn_destroy surf
+          if rc == 0 and libc != 0
+            fn_rename = ffi.dlsym libc "rename"
+            if fn_rename != 0
+              ok = (ffi.call2 fn_rename (ffi.cstr tmp_path) (ffi.cstr path)) == 0
+  ok
+
+## Blit cached desktop wallpaper (PPM or macOS-style twilight gradient) onto the canvas via memcpy
+pub def comp_draw_wallpaper cc:CompositorCanvas -> ()
+  if cc.pixels == 0 or cc.bg_pixels == 0
+    return ()
+  unsafe
+    ffi.memcpy cc.pixels cc.bg_pixels (cc.w * cc.h * 4)
+
+## Draw a solid rectangle (for focus ring / border / shadow)
+pub def comp_fill_rect cc:CompositorCanvas rx:i64 ry:i64 rw:i64 rh:i64 r:i64 g:i64 b:i64 -> ()
+  if cc.pixels == 0 or rw <= 0 or rh <= 0
+    return ()
+  mut x0 = rx
+  mut y0 = ry
+  mut x1 = rx + rw
+  mut y1 = ry + rh
+  if x0 < 0
+    x0 = 0
+  if y0 < 0
+    y0 = 0
+  if x1 > cc.w
+    x1 = cc.w
+  if y1 > cc.h
+    y1 = cc.h
+  if x0 >= x1 or y0 >= y1
+    return ()
+  col = (255 << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+  px = cc.pixels
+  w = cc.w
+  unsafe
+    mut y = y0
+    while y < y1
+      row_off = y * w * 4
+      mut x = x0
+      while x < x1
+        ffi.write_i32 px (row_off + (x * 4)) col
+        x += 1
+      y += 1
+
+## Fast anti-aliased rounded corner coverage (0..255) for pixel (lx, ly) inside (w x h) with radius r
+pub def _comp_corner_alpha lx:i64 ly:i64 w:i64 h:i64 r:i64 -> i64
+  if r <= 0
+    return 255
+  mut cx: i64 = -1
+  mut cy: i64 = -1
+  if lx < r
+    cx = r
+  elif lx >= (w - r)
+    cx = w - r - 1
+  if ly < r
+    cy = r
+  elif ly >= (h - r)
+    cy = h - r - 1
+  if cx < 0 or cy < 0
+    return 255
+  dx = lx - cx
+  dy = ly - cy
+  d2 = (dx * dx) + (dy * dy)
+  r_in = r - 1
+  r_in2 = r_in * r_in
+  if d2 <= r_in2
+    return 255
+  r_out = r + 1
+  r_out2 = r_out * r_out
+  if d2 >= r_out2
+    return 0
+  span = r_out2 - r_in2
+  if span <= 0
+    return 255
+  ((r_out2 - d2) * 255) / span
+
+## Blend a single non-premultiplied RGBA color onto canvas pixel (x, y)
+pub def _comp_blend_px cc:CompositorCanvas x:i64 y:i64 sr:i64 sg:i64 sb:i64 sa:i64 -> ()
+  if x < 0 or x >= cc.w or y < 0 or y >= cc.h or sa <= 0
+    return ()
+  off = ((y * cc.w) + x) * 4
+  unsafe
+    if sa >= 255
+      col = (255 << 24) | ((sr & 255) << 16) | ((sg & 255) << 8) | (sb & 255)
+      ffi.write_i32 cc.pixels off col
+    else
+      dp = ffi.read_u32 cc.pixels off
+      dr = (dp >> 16) & 255
+      dg = (dp >> 8) & 255
+      db = dp & 255
+      inv = 255 - sa
+      tr = (sr * sa) + (dr * inv) + 128
+      tg = (sg * sa) + (dg * inv) + 128
+      tb = (sb * sa) + (db * inv) + 128
+      or_ = (tr + (tr >> 8)) >> 8
+      og = (tg + (tg >> 8)) >> 8
+      ob = (tb + (tb >> 8)) >> 8
+      col = (255 << 24) | (or_ << 16) | (og << 8) | ob
+      ffi.write_i32 cc.pixels off col
+
+## Draw a soft multi-layered rounded drop shadow behind a window (skips opaque interior for speed)
+pub def comp_draw_rounded_shadow cc:CompositorCanvas px:i64 py:i64 pw:i64 ph:i64 radius:i64 spread:i64 offset_y:i64 max_alpha:i64 -> ()
+  if cc.pixels == 0 or pw <= 0 or ph <= 0 or spread <= 0 or max_alpha <= 0
+    return ()
+  sx0 = px - spread
+  sy0 = py + offset_y - spread
+  sx1 = px + pw + spread
+  sy1 = py + offset_y + ph + spread
+  in_x0 = px + radius
+  in_x1 = px + pw - radius
+  in_y0 = py + radius
+  in_y1 = py + ph - radius
+  mut y = sy0
+  if y < 0
+    y = 0
+  mut y_end = sy1
+  if y_end > cc.h
+    y_end = cc.h
+  mut x_start = sx0
+  if x_start < 0
+    x_start = 0
+  mut x_end = sx1
+  if x_end > cc.w
+    x_end = cc.w
+  if x_start >= x_end or y >= y_end
+    return ()
+  cpx = cc.pixels
+  cw = cc.w
+  spread2 = spread * spread
+  py_off = py + offset_y
+  py_off_end = py_off + ph
+  px_end = px + pw
+  unsafe
+    while y < y_end
+      in_y_band = (y >= in_y0) and (y < in_y1)
+      mut dy_out: i64 = 0
+      if y < py_off
+        dy_out = py_off - y
+      elif y >= py_off_end
+        dy_out = y - (py_off_end - 1)
+      row_off = y * cw * 4
+      mut x = x_start
+      while x < x_end
+        if in_y_band and x >= in_x0 and x < in_x1
+          x = in_x1
+          continue
+        mut dx_out: i64 = 0
+        if x < px
+          dx_out = px - x
+        elif x >= px_end
+          dx_out = x - (px_end - 1)
+        mut dist = dx_out
+        if dy_out > dist
+          dist = dy_out
+        if dx_out > 0 and dy_out > 0
+          dist = ((dx_out * 7) + (dy_out * 7)) / 10
+        if dist < spread
+          rem = spread - dist
+          a = (max_alpha * rem * rem) / spread2
+          if a > 0
+            off = row_off + (x * 4)
+            dp = ffi.read_u32 cpx off
+            dr = (dp >> 16) & 255
+            dg = (dp >> 8) & 255
+            db = dp & 255
+            inv = 255 - a
+            tr = (4 * a) + (dr * inv) + 128
+            tg = (6 * a) + (dg * inv) + 128
+            tb = (14 * a) + (db * inv) + 128
+            or_ = (tr + (tr >> 8)) >> 8
+            og = (tg + (tg >> 8)) >> 8
+            ob = (tb + (tb >> 8)) >> 8
+            ffi.write_i32 cpx off ((255 << 24) | (or_ << 16) | (og << 8) | ob)
+        x += 1
+      y += 1
+
+## Draw a crisp anti-aliased rounded focus ring / hairline border around (px, py, pw, ph)
+pub def comp_draw_rounded_ring cc:CompositorCanvas px:i64 py:i64 pw:i64 ph:i64 radius:i64 thickness:i64 r:i64 g:i64 b:i64 alpha:i64 -> ()
+  if cc.pixels == 0 or pw <= 0 or ph <= 0 or thickness <= 0 or alpha <= 0
+    return ()
+  ox = px - thickness
+  oy = py - thickness
+  ow = pw + (thickness * 2)
+  oh = ph + (thickness * 2)
+  orad = radius + thickness
+  in_x0 = px + radius
+  in_x1 = px + pw - radius
+  in_y0 = py + radius
+  in_y1 = py + ph - radius
+  mut y = oy
+  if y < 0
+    y = 0
+  mut y_end = oy + oh
+  if y_end > cc.h
+    y_end = cc.h
+  mut x_start = ox
+  if x_start < 0
+    x_start = 0
+  mut x_end = ox + ow
+  if x_end > cc.w
+    x_end = cc.w
+  if x_start >= x_end or y >= y_end
+    return ()
+  cpx = cc.pixels
+  cw = cc.w
+  px_end = px + pw
+  py_end = py + ph
+  packed_full = (255 << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+  ra_full = (r * alpha) + 128
+  ga_full = (g * alpha) + 128
+  ba_full = (b * alpha) + 128
+  inv_full = 255 - alpha
+  unsafe
+    while y < y_end
+      in_inner_y = (y >= py) and (y < py_end)
+      in_mid_y = (y >= in_y0) and (y < in_y1)
+      row_off = y * cw * 4
+      mut x = x_start
+      while x < x_end
+        if in_inner_y and x >= in_x0 and x < in_x1
+          x = in_x1
+          continue
+        mut eff_a: i64 = 0
+        if (not in_inner_y) and x >= in_x0 and x < in_x1
+          ## Straight top/bottom edge: outer_a=255, inner_a=0 -> ring_a=255
+          eff_a = alpha
+        elif in_mid_y and (x < px or x >= px_end)
+          ## Straight left/right edge: outer_a=255, inner_a=0 -> ring_a=255
+          eff_a = alpha
+        else
+          outer_a = _comp_corner_alpha (x - ox) (y - oy) ow oh orad
+          if outer_a > 0
+            mut inner_a: i64 = 0
+            if in_inner_y and x >= px and x < px_end
+              inner_a = _comp_corner_alpha (x - px) (y - py) pw ph radius
+            ring_a = outer_a - inner_a
+            if ring_a > 0
+              eff_a = (ring_a * alpha) / 255
+        if eff_a > 0
+          off = row_off + (x * 4)
+          if eff_a >= 255
+            ffi.write_i32 cpx off packed_full
+          elif eff_a == alpha
+            dp = ffi.read_u32 cpx off
+            dr = (dp >> 16) & 255
+            dg = (dp >> 8) & 255
+            db = dp & 255
+            tr = ra_full + (dr * inv_full)
+            tg = ga_full + (dg * inv_full)
+            tb = ba_full + (db * inv_full)
+            or_ = (tr + (tr >> 8)) >> 8
+            og = (tg + (tg >> 8)) >> 8
+            ob = (tb + (tb >> 8)) >> 8
+            ffi.write_i32 cpx off ((255 << 24) | (or_ << 16) | (og << 8) | ob)
+          else
+            dp = ffi.read_u32 cpx off
+            dr = (dp >> 16) & 255
+            dg = (dp >> 8) & 255
+            db = dp & 255
+            inv = 255 - eff_a
+            tr = (r * eff_a) + (dr * inv) + 128
+            tg = (g * eff_a) + (dg * inv) + 128
+            tb = (b * eff_a) + (db * inv) + 128
+            or_ = (tr + (tr >> 8)) >> 8
+            og = (tg + (tg >> 8)) >> 8
+            ob = (tb + (tb >> 8)) >> 8
+            ffi.write_i32 cpx off ((255 << 24) | (or_ << 16) | (og << 8) | ob)
+        x += 1
+      y += 1
+
+## Render translucent Liquid Glass backdrop blur (separable 2-pass box blur + tint + top specular rim)
+pub def comp_draw_glass_backdrop cc:CompositorCanvas gx:i64 gy:i64 gw:i64 gh:i64 radius:i64 blur_r:i64 tr:i64 tg:i64 tb:i64 ta:i64 -> ()
+  if cc.pixels == 0 or gw <= 2 or gh <= 2
+    return ()
+  mut x0 = gx
+  mut y0 = gy
+  mut x1 = gx + gw
+  mut y1 = gy + gh
+  if x0 < 0
+    x0 = 0
+  if y0 < 0
+    y0 = 0
+  if x1 > cc.w
+    x1 = cc.w
+  if y1 > cc.h
+    y1 = cc.h
+  bw = x1 - x0
+  bh = y1 - y0
+  if bw <= 0 or bh <= 0
+    return ()
+  mut br = blur_r
+  if br < 1
+    br = 1
+  if br > 12
+    br = 12
+
+  cpx = cc.pixels
+  cw = cc.w
+  inv_t = 255 - ta
+  tr_a = (tr * ta) + 128
+  tg_a = (tg * ta) + 128
+  tb_a = (tb * ta) + 128
+  unsafe
+    tmp = ffi.alloc (bw * bh * 4)
+    if tmp == 0
+      return ()
+    ## Pass 1: Horizontal box blur from cc.pixels -> tmp
+    mut ry: i64 = 0
+    while ry < bh
+      srow = (y0 + ry) * cw * 4
+      trow = ry * bw * 4
+      mut rx: i64 = 0
+      while rx < bw
+        mut sr: i64 = 0
+        mut sg: i64 = 0
+        mut sb: i64 = 0
+        mut cnt: i64 = 0
+        mut k = 0 - br
+        while k <= br
+          mut sx = x0 + rx + k
+          if sx < 0
+            sx = 0
+          if sx >= cw
+            sx = cw - 1
+          p = ffi.read_u32 cpx (srow + (sx * 4))
+          sr += (p >> 16) & 255
+          sg += (p >> 8) & 255
+          sb += p & 255
+          cnt += 1
+          k += 2
+        if cnt < 1
+          cnt = 1
+        col = (255 << 24) | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt)
+        ffi.write_i32 tmp (trow + (rx * 4)) col
+        rx += 1
+      ry += 1
+    ## Pass 2: Vertical box blur from tmp + glass tint + top rim -> cc.pixels (clipped to rounded rect)
+    ry = 0
+    while ry < bh
+      drow = (y0 + ry) * cw * 4
+      gy_rel = (y0 + ry) - gy
+      in_corner_y = (radius > 0) and (gy_rel < radius or gy_rel >= (gh - radius))
+      mut rx: i64 = 0
+      while rx < bw
+        mut ca: i64 = 255
+        if in_corner_y
+          gx_rel = (x0 + rx) - gx
+          if gx_rel < radius or gx_rel >= (gw - radius)
+            ca = _comp_corner_alpha gx_rel gy_rel gw gh radius
+        if ca > 0
+          mut sr: i64 = 0
+          mut sg: i64 = 0
+          mut sb: i64 = 0
+          mut cnt: i64 = 0
+          mut k = 0 - br
+          while k <= br
+            mut sy = ry + k
+            if sy < 0
+              sy = 0
+            if sy >= bh
+              sy = bh - 1
+            p = ffi.read_u32 tmp (((sy * bw) + rx) * 4)
+            sr += (p >> 16) & 255
+            sg += (p >> 8) & 255
+            sb += p & 255
+            cnt += 1
+            k += 2
+          if cnt < 1
+            cnt = 1
+          br_c = sr / cnt
+          bg_c = sg / cnt
+          bb_c = sb / cnt
+          rt = (br_c * inv_t) + tr_a
+          gt = (bg_c * inv_t) + tg_a
+          bt = (bb_c * inv_t) + tb_a
+          mut fr = (rt + (rt >> 8)) >> 8
+          mut fg = (gt + (gt >> 8)) >> 8
+          mut fb = (bt + (bt >> 8)) >> 8
+          ## Subtle 1px top specular highlight rim
+          if ry == 0
+            fr = fr + 28
+            fg = fg + 30
+            fb = fb + 36
+            if fr > 255
+              fr = 255
+            if fg > 255
+              fg = 255
+            if fb > 255
+              fb = 255
+          off = drow + ((x0 + rx) * 4)
+          if ca >= 255
+            ffi.write_i32 cpx off ((255 << 24) | (fr << 16) | (fg << 8) | fb)
+          else
+            dp = ffi.read_u32 cpx off
+            dr = (dp >> 16) & 255
+            dg = (dp >> 8) & 255
+            db = dp & 255
+            inv = 255 - ca
+            cr_t = (fr * ca) + (dr * inv) + 128
+            cg_t = (fg * ca) + (dg * inv) + 128
+            cb_t = (fb * ca) + (db * inv) + 128
+            or_ = (cr_t + (cr_t >> 8)) >> 8
+            og = (cg_t + (cg_t >> 8)) >> 8
+            ob = (cb_t + (cb_t >> 8)) >> 8
+            ffi.write_i32 cpx off ((255 << 24) | (or_ << 16) | (og << 8) | ob)
+        rx += 1
+      ry += 1
+    ffi.free tmp
+
+## Blit a client's real mmap'd wl_shm pixel buffer onto the compositor canvas (supports HiDPI, fractional scale, wp_viewporter, and rounded corners)!
+pub def comp_blit_surface_rounded cc:CompositorCanvas sf:WlSurface scale_120:i64 corner_r:i64 -> ()
+  if cc.pixels == 0 or sf.committed_pixels == 0 or sf.buf_w <= 0 or sf.buf_h <= 0 or sf.buf_stride <= 0
+    return ()
+  dx = (sf.layout_x * scale_120) / 120
+  dy = (sf.layout_y * scale_120) / 120
+  mut lw = sf.layout_w
+  mut lh = sf.layout_h
+  if sf.vp_dst_w > 0 and sf.vp_dst_h > 0
+    lw = sf.vp_dst_w
+    lh = sf.vp_dst_h
+  if lw <= 0
+    lw = sf.buf_w
+  if lh <= 0
+    lh = sf.buf_h
+  mut phys_w = (lw * scale_120) / 120
+  mut phys_h = (lh * scale_120) / 120
+  if phys_w <= 0
+    phys_w = sf.buf_w
+  if phys_h <= 0
+    phys_h = sf.buf_h
+
+  dst_px = cc.pixels
+  src_px = sf.committed_pixels
+  dst_w = cc.w
+  dst_h = cc.h
+  src_stride = sf.buf_stride
+  is_xrgb = sf.buf_format == 1
+  one_to_one = (sf.buf_w == phys_w and sf.buf_h == phys_h) or (scale_120 == 120 and sf.buffer_scale <= 1 and sf.vp_dst_w <= 0)
+  mut cr = corner_r
+  if cr > (phys_w / 2)
+    cr = phys_w / 2
+  if cr > (phys_h / 2)
+    cr = phys_h / 2
+
+  if one_to_one
+    mut copy_w = sf.buf_w
+    mut copy_h = sf.buf_h
+    if copy_w > phys_w
+      copy_w = phys_w
+    if copy_h > phys_h
+      copy_h = phys_h
+    mut sx_start: i64 = 0
+    if dx < 0
+      sx_start = 0 - dx
+    mut sx_end = copy_w
+    if dx + sx_end > dst_w
+      sx_end = dst_w - dx
+    if sx_start >= sx_end
+      return ()
+    mut sy_start: i64 = 0
+    if dy < 0
+      sy_start = 0 - dy
+    mut sy_end = copy_h
+    if dy + sy_end > dst_h
+      sy_end = dst_h - dy
+    if sy_start >= sy_end
+      return ()
+    unsafe
+      mut sy = sy_start
+      while sy < sy_end
+        ty = dy + sy
+        in_corner_row = (cr > 0) and ((sy < cr) or (sy >= (copy_h - cr)))
+        srow = sy * src_stride
+        drow = ty * dst_w * 4
+        if is_xrgb and (not in_corner_row)
+          mut sx = sx_start
+          while sx < sx_end
+            sp = ffi.read_u32 src_px (srow + (sx * 4))
+            ffi.write_i32 dst_px (drow + ((dx + sx) * 4)) (sp | (-16777216))
+            sx += 1
+        else
+          mut sx = sx_start
+          while sx < sx_end
+            mut ca: i64 = 255
+            if in_corner_row and (sx < cr or sx >= (copy_w - cr))
+              ca = _comp_corner_alpha sx sy copy_w copy_h cr
+            if ca > 0
+              sp = ffi.read_u32 src_px (srow + (sx * 4))
+              mut sa: i64 = 255
+              if not is_xrgb
+                sa = (sp >> 24) & 255
+              tx = dx + sx
+              if sa == 255 and ca == 255
+                ffi.write_i32 dst_px (drow + (tx * 4)) (sp | (-16777216))
+              elif sa > 0
+                eff_a = (sa * ca) / 255
+                if eff_a > 0
+                  dp = ffi.read_u32 dst_px (drow + (tx * 4))
+                  inv = 255 - eff_a
+                  sr = (sp >> 16) & 255
+                  sg = (sp >> 8) & 255
+                  sb = sp & 255
+                  dr = (dp >> 16) & 255
+                  dg = (dp >> 8) & 255
+                  db = dp & 255
+                  mut out_r: i64 = 0
+                  mut out_g: i64 = 0
+                  mut out_b: i64 = 0
+                  if is_xrgb
+                    out_r = ((sr * eff_a) + (dr * inv)) / 255
+                    out_g = ((sg * eff_a) + (dg * inv)) / 255
+                    out_b = ((sb * eff_a) + (db * inv)) / 255
+                  else
+                    out_r = ((sr * ca) / 255) + ((dr * inv) / 255)
+                    out_g = ((sg * ca) / 255) + ((dg * inv) / 255)
+                    out_b = ((sb * ca) / 255) + ((db * inv) / 255)
+                  if out_r > 255
+                    out_r = 255
+                  if out_g > 255
+                    out_g = 255
+                  if out_b > 255
+                    out_b = 255
+                  out_p = (255 << 24) | (out_r << 16) | (out_g << 8) | out_b
+                  ffi.write_i32 dst_px (drow + (tx * 4)) out_p
+            sx += 1
+        sy += 1
+  else
+    ## Bilinear-filtered scaled blit from (sf.buf_w, sf.buf_h) -> (phys_w, phys_h) with rounded corners
+    mut denom_x = phys_w - 1
+    if denom_x < 1
+      denom_x = 1
+    mut denom_y = phys_h - 1
+    if denom_y < 1
+      denom_y = 1
+    max_sx = sf.buf_w - 1
+    max_sy = sf.buf_h - 1
+    unsafe
+      mut py: i64 = 0
+      while py < phys_h
+        ty = dy + py
+        if ty >= 0 and ty < dst_h
+          in_corner_row = (cr > 0) and ((py < cr) or (py >= (phys_h - cr)))
+          sy_fp = (py * max_sy * 256) / denom_y
+          sy0 = sy_fp >> 8
+          fy = sy_fp & 255
+          mut sy1 = sy0 + 1
+          if sy1 > max_sy
+            sy1 = max_sy
+          inv_fy = 256 - fy
+          srow0 = sy0 * src_stride
+          srow1 = sy1 * src_stride
+          drow = ty * dst_w * 4
+          mut px: i64 = 0
+          while px < phys_w
+            tx = dx + px
+            if tx >= 0 and tx < dst_w
+              mut ca: i64 = 255
+              if in_corner_row
+                ca = _comp_corner_alpha px py phys_w phys_h cr
+              if ca > 0
+                sx_fp = (px * max_sx * 256) / denom_x
+                sx0 = sx_fp >> 8
+                fx = sx_fp & 255
+                mut sx1 = sx0 + 1
+                if sx1 > max_sx
+                  sx1 = max_sx
+                inv_fx = 256 - fx
+                w00 = inv_fx * inv_fy
+                w10 = fx * inv_fy
+                w01 = inv_fx * fy
+                w11 = fx * fy
+                p00 = ffi.read_u32 src_px (srow0 + (sx0 * 4))
+                p10 = ffi.read_u32 src_px (srow0 + (sx1 * 4))
+                p01 = ffi.read_u32 src_px (srow1 + (sx0 * 4))
+                p11 = ffi.read_u32 src_px (srow1 + (sx1 * 4))
+                sr = ((((p00 >> 16) & 255) * w00) + (((p10 >> 16) & 255) * w10) + (((p01 >> 16) & 255) * w01) + (((p11 >> 16) & 255) * w11)) >> 16
+                sg = ((((p00 >> 8) & 255) * w00) + (((p10 >> 8) & 255) * w10) + (((p01 >> 8) & 255) * w01) + (((p11 >> 8) & 255) * w11)) >> 16
+                sb = (((p00 & 255) * w00) + ((p10 & 255) * w10) + ((p01 & 255) * w01) + ((p11 & 255) * w11)) >> 16
+                mut sa: i64 = 255
+                if not is_xrgb
+                  sa = ((((p00 >> 24) & 255) * w00) + (((p10 >> 24) & 255) * w10) + (((p01 >> 24) & 255) * w01) + (((p11 >> 24) & 255) * w11)) >> 16
+                if sa == 255 and ca == 255
+                  out_p = (255 << 24) | ((sr & 255) << 16) | ((sg & 255) << 8) | (sb & 255)
+                  ffi.write_i32 dst_px (drow + (tx * 4)) out_p
+                elif sa > 0
+                  eff_a = (sa * ca) / 255
+                  if eff_a > 0
+                    dp = ffi.read_u32 dst_px (drow + (tx * 4))
+                    inv = 255 - eff_a
+                    dr = (dp >> 16) & 255
+                    dg = (dp >> 8) & 255
+                    db = dp & 255
+                    mut out_r: i64 = 0
+                    mut out_g: i64 = 0
+                    mut out_b: i64 = 0
+                    if is_xrgb
+                      out_r = ((sr * eff_a) + (dr * inv)) / 255
+                      out_g = ((sg * eff_a) + (dg * inv)) / 255
+                      out_b = ((sb * eff_a) + (db * inv)) / 255
+                    else
+                      out_r = ((sr * ca) / 255) + ((dr * inv) / 255)
+                      out_g = ((sg * ca) / 255) + ((dg * inv) / 255)
+                      out_b = ((sb * ca) / 255) + ((db * inv) / 255)
+                    if out_r > 255
+                      out_r = 255
+                    if out_g > 255
+                      out_g = 255
+                    if out_b > 255
+                      out_b = 255
+                    out_p = (255 << 24) | (out_r << 16) | (out_g << 8) | out_b
+                    ffi.write_i32 dst_px (drow + (tx * 4)) out_p
+            px += 1
+        py += 1
+
+pub def comp_blit_surface cc:CompositorCanvas sf:WlSurface scale_120:i64 -> ()
+  comp_blit_surface_rounded cc sf scale_120 0
+
+## Compute layer-shell anchored positions + exclusive zones in logical coordinates, then lay out xdg_toplevels via layout.ben
+pub def comp_update_layout inout srv:WlServer inout workspaces:Array[WorkspaceState] active_ws_idx:i64 gap:i64 -> ()
+  out_w = srv.logical_w
+  out_h = srv.logical_h
+  mut work_x: i64 = 0
+  mut work_y: i64 = 0
+  mut work_w = out_w
+  mut work_h = out_h
+
+  ## 1. Position layer-shell surfaces and subtract exclusive zones
+  mut si: i64 = 0
+  while si < srv.surfaces.length
+    mut sf = srv.surfaces[si]
+    if (not sf.closed) and sf.role == "layer_surface"
+      mut lw = sf.req_w
+      mut lh = sf.req_h
+      mut bsc = sf.buffer_scale
+      if bsc < 1
+        bsc = 1
+      if lw <= 0
+        if sf.vp_dst_w > 0
+          lw = sf.vp_dst_w
+        elif sf.buf_w > 0
+          lw = sf.buf_w / bsc
+      if lh <= 0
+        if sf.vp_dst_h > 0
+          lh = sf.vp_dst_h
+        elif sf.buf_h > 0
+          lh = sf.buf_h / bsc
+      if lw <= 0
+        lw = out_w
+      if lh <= 0
+        lh = 36
+      mut lx: i64 = 0
+      mut ly: i64 = 0
+      anc = sf.anchor
+      ## Horizontal: LEFT=4, RIGHT=8
+      if (anc & 12) == 12
+        lx = sf.margin_left
+        lw = out_w - sf.margin_left - sf.margin_right
+        if lw <= 0
+          lw = out_w
+      elif (anc & 4) != 0
+        lx = sf.margin_left
+      elif (anc & 8) != 0
+        lx = out_w - lw - sf.margin_right
+      else
+        ## Centered horizontally (e.g. anchor == 2 bottom-only pill dock)
+        lx = (out_w - lw) / 2
+      ## Vertical: TOP=1, BOTTOM=2
+      if (anc & 3) == 3
+        ly = sf.margin_top
+        lh = out_h - sf.margin_top - sf.margin_bottom
+        if lh <= 0
+          lh = out_h
+      elif (anc & 1) != 0
+        ly = sf.margin_top
+      elif (anc & 2) != 0
+        ly = out_h - lh - sf.margin_bottom
+      else
+        ly = (out_h - lh) / 2
+      size_changed = (sf.layout_w != lw) or (sf.layout_h != lh)
+      sf.layout_x = lx
+      sf.layout_y = ly
+      sf.layout_w = lw
+      sf.layout_h = lh
+      srv.surfaces.set si sf
+      if size_changed and sf.configured_sent and sf.layer_surface_id > 0
+        wl_server.wl_configure_layer_size srv sf.global_id lw lh
+
+      if sf.exclusive_zone > 0
+        if (anc & 1) != 0 and (anc & 2) == 0
+          work_y += sf.exclusive_zone
+          work_h -= sf.exclusive_zone
+        elif (anc & 2) != 0 and (anc & 1) == 0
+          work_h -= sf.exclusive_zone
+        elif (anc & 4) != 0 and (anc & 8) == 0
+          work_x += sf.exclusive_zone
+          work_w -= sf.exclusive_zone
+        elif (anc & 8) != 0 and (anc & 4) == 0
+          work_w -= sf.exclusive_zone
+    si += 1
+
+  if work_w < 200
+    work_w = 200
+  if work_h < 200
+    work_h = 200
+
+  ## Update xdg_popup positions relative to their parent surface
+  mut pi: i64 = 0
+  while pi < srv.surfaces.length
+    mut psf = srv.surfaces[pi]
+    if (not psf.closed) and psf.role == "xdg_popup" and psf.popup_parent_gid > 0
+      par_i = wl_server.wl_find_surface_by_gid srv psf.popup_parent_gid
+      if par_i >= 0
+        par = srv.surfaces[par_i]
+        psf.layout_x = par.layout_x + psf.popup_rel_x
+        psf.layout_y = par.layout_y + psf.popup_rel_y
+        srv.surfaces.set pi psf
+    pi += 1
+
+  ## 2. Synchronize persistent per-workspace DockTrees (NEVER wipe ws.dock_tree!)
+  active_ws_id = workspaces[active_ws_idx].id
+  mut ti: i64 = 0
+  while ti < srv.surfaces.length
+    mut sf = srv.surfaces[ti]
+    if sf.role == "xdg_toplevel"
+      if sf.workspace_id <= 0
+        sf.workspace_id = active_ws_id
+        srv.surfaces.set ti sf
+      mut widx = sf.workspace_id - 1
+      if widx < 0 or widx >= workspaces.length
+        widx = active_ws_idx
+      mut ws = workspaces[widx]
+      if sf.closed or sf.minimized or sf.floating or not sf.mapped
+        _ = layout.dock_remove_tile ws sf.global_id
+      else
+        _ = layout.dock_insert_tile ws sf.global_id ws.next_split_dir
+      workspaces.set widx ws
+    ti += 1
+
+  ## Compute layout geometry for the active workspace's persistent DockTree
+  mut aws = workspaces[active_ws_idx]
+  vx = work_x + gap
+  vy = work_y + gap
+  vw = work_w - (gap * 2)
+  vh = work_h - (gap * 2)
+
+  mut max_gid: i64 = -1
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.role == "xdg_toplevel" and sf.workspace_id == active_ws_id and sf.maximized and (not sf.minimized) and (not sf.floating)
+      max_gid = sf.global_id
+      break
+
+  if max_gid > 0
+    wl_server.wl_configure_surface_size srv max_gid vx vy vw vh
+  elif aws.dock_tree.root_id >= 0
+    layout.dock_compute_tree_rects aws.dock_tree aws.dock_tree.root_id vx vy vw vh gap
+    workspaces.set active_ws_idx aws
+    mut si2: i64 = 0
+    while si2 < srv.surfaces.length
+      sf = srv.surfaces[si2]
+      if (not sf.closed) and sf.role == "xdg_toplevel" and sf.workspace_id == active_ws_id and (not sf.minimized) and (not sf.floating) and sf.mapped
+        rect = layout.dock_get_tile_rect aws.dock_tree sf.global_id
+        if rect[2] > 0 and rect[3] > 0
+          wl_server.wl_configure_surface_size srv sf.global_id rect[0] rect[1] rect[2] rect[3]
+      si2 += 1
+
+  ## Apply floating geometry for active-workspace floating windows
+  mut fi: i64 = 0
+  while fi < srv.surfaces.length
+    sf = srv.surfaces[fi]
+    if (not sf.closed) and sf.role == "xdg_toplevel" and sf.workspace_id == active_ws_id and sf.floating and (not sf.minimized) and sf.mapped
+      mut fw = sf.float_w
+      mut fh = sf.float_h
+      if fw <= 0 or fh <= 0
+        fw = (work_w * 55) / 100
+        fh = (work_h * 55) / 100
+      mut fx = sf.float_x
+      mut fy = sf.float_y
+      if fx <= 0 and fy <= 0
+        fx = work_x + ((work_w - fw) / 2)
+        fy = work_y + ((work_h - fh) / 2)
+      wl_server.wl_configure_surface_size srv sf.global_id fx fy fw fh
+    fi += 1
+
+  ## 3. Update subsurface positions relative to their parent surfaces (2 passes for nested subsurfaces)
+  mut pass: i64 = 0
+  while pass < 2
+    mut subi: i64 = 0
+    while subi < srv.surfaces.length
+      mut ssf = srv.surfaces[subi]
+      if (not ssf.closed) and ssf.role == "subsurface" and ssf.subsurface_parent_gid > 0
+        par_i = wl_server.wl_find_surface_by_gid srv ssf.subsurface_parent_gid
+        if par_i >= 0
+          par = srv.surfaces[par_i]
+          ssf.layout_x = par.layout_x + ssf.subsurface_x
+          ssf.layout_y = par.layout_y + ssf.subsurface_y
+          if ssf.vp_dst_w > 0 and ssf.vp_dst_h > 0
+            ssf.layout_w = ssf.vp_dst_w
+            ssf.layout_h = ssf.vp_dst_h
+          elif ssf.buf_w > 0 and ssf.buf_h > 0
+            mut sc = ssf.buffer_scale
+            if sc < 1
+              sc = 1
+            ssf.layout_w = ssf.buf_w / sc
+            ssf.layout_h = ssf.buf_h / sc
+          srv.surfaces.set subi ssf
+      subi += 1
+    pass += 1
+
+pub def _comp_blit_subsurfaces cc:CompositorCanvas srv:WlServer parent_gid:i64 s120:i64 above:bool -> ()
+  for sub in srv.surfaces
+    if (not sub.closed) and sub.mapped and sub.role == "subsurface" and sub.subsurface_parent_gid == parent_gid
+      if (above and sub.subsurface_z >= 0) or ((not above) and sub.subsurface_z < 0)
+        comp_blit_surface_rounded cc sub s120 0
+        _comp_blit_subsurfaces cc srv sub.global_id s120 true
+
+pub def _comp_draw_layer_with_glass cc:CompositorCanvas sf:WlSurface s120:i64 glass_reg:GlassRegistry cfg:ArborConfig output_name:String -> ()
+  if cfg.glass.enabled and (not sf.namespace_str.is_empty)
+    shapes = glass.glass_registry_resolve glass_reg sf.namespace_str output_name false
+    for gs in shapes
+      gx = ((sf.layout_x + gs.x) * s120) / 120
+      gy = ((sf.layout_y + gs.y) * s120) / 120
+      gw = (gs.w * s120) / 120
+      gh = (gs.h * s120) / 120
+      gr = (gs.radius * s120) / 120
+      comp_draw_glass_backdrop cc gx gy gw gh gr gs.blur_radius gs.tint_r gs.tint_g gs.tint_b gs.tint_a
+  comp_blit_surface cc sf s120
+
+pub def _comp_draw_toplevel cc:CompositorCanvas srv:WlServer sf:WlSurface s120:i64 is_focused:bool is_floating:bool cfg:ArborConfig ring_alpha:i64 -> ()
+  px = (sf.layout_x * s120) / 120
+  py = (sf.layout_y * s120) / 120
+  mut pw = (sf.layout_w * s120) / 120
+  mut ph = (sf.layout_h * s120) / 120
+  one_to_one = (sf.buf_w == pw and sf.buf_h == ph) or (s120 == 120 and sf.buffer_scale <= 1 and sf.vp_dst_w <= 0)
+  if one_to_one and sf.buf_w > 0 and sf.buf_h > 0
+    if sf.buf_w < pw
+      pw = sf.buf_w
+    if sf.buf_h < ph
+      ph = sf.buf_h
+  mut corner_r = (12 * s120) / 120
+  if sf.maximized
+    corner_r = 0
+
+  ## Soft multi-layered drop shadow
+  if cfg.shadow_enabled and (not sf.maximized)
+    mut spread = (14 * s120) / 120
+    mut off_y = (6 * s120) / 120
+    mut max_a: i64 = 78
+    if is_focused
+      spread = (20 * s120) / 120
+      off_y = (8 * s120) / 120
+      max_a = 112
+    if is_floating
+      spread = (26 * s120) / 120
+      off_y = (10 * s120) / 120
+      max_a = 135
+    comp_draw_rounded_shadow cc px py pw ph corner_r spread off_y max_a
+
+  ## Crisp rounded border / active focus ring
+  if is_focused and cfg.focus_ring_enabled and (not sf.maximized)
+    mut rw = (2 * s120) / 120
+    if rw < 2
+      rw = 2
+    comp_draw_rounded_ring cc px py pw ph corner_r rw 127 200 255 ring_alpha
+  elif not sf.maximized
+    comp_draw_rounded_ring cc px py pw ph corner_r 1 92 104 134 150
+
+  ## Subsurfaces below parent, then rounded parent surface, then subsurfaces above parent
+  _comp_blit_subsurfaces cc srv sf.global_id s120 false
+  comp_blit_surface_rounded cc sf s120 corner_r
+  _comp_blit_subsurfaces cc srv sf.global_id s120 true
+
+## Composite all layers + active workspace windows + subsurfaces + glass + popups onto the canvas in exact paint order
+pub def comp_render_frame cc:CompositorCanvas srv:WlServer active_ws_id:i64 glass_reg:GlassRegistry cfg:ArborConfig ring_alpha:i64 -> ()
+  s120 = srv.scale_120
+
+  ## Session lock isolation (ext_session_lock_v1): NEVER leak user windows while locked!
+  if srv.session_locked
+    comp_fill_rect cc 0 0 cc.w cc.h 10 14 26
+    for sf in srv.surfaces
+      if (not sf.closed) and sf.mapped and sf.role == "lock_surface"
+        comp_blit_surface cc sf s120
+    return ()
+
+  comp_draw_wallpaper cc
+
+  ## 1. Layer surfaces: Background (0), then Bottom (1)
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 0
+      _comp_draw_layer_with_glass cc sf s120 glass_reg cfg srv.output_name
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 1
+      _comp_draw_layer_with_glass cc sf s120 glass_reg cfg srv.output_name
+
+  ## 2. Tiled xdg_toplevel windows on the ACTIVE workspace only (unfocused first, then focused)
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and (not sf.floating) and sf.workspace_id == active_ws_id and sf.global_id != srv.focused_surface_gid
+      _comp_draw_toplevel cc srv sf s120 false false cfg ring_alpha
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and (not sf.floating) and sf.workspace_id == active_ws_id and sf.global_id == srv.focused_surface_gid
+      _comp_draw_toplevel cc srv sf s120 true false cfg ring_alpha
+
+  ## 3. Floating xdg_toplevel windows on the ACTIVE workspace on top of tiled windows
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and sf.floating and sf.workspace_id == active_ws_id and sf.global_id != srv.focused_surface_gid
+      _comp_draw_toplevel cc srv sf s120 false true cfg ring_alpha
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_toplevel" and (not sf.minimized) and sf.floating and sf.workspace_id == active_ws_id and sf.global_id == srv.focused_surface_gid
+      _comp_draw_toplevel cc srv sf s120 true true cfg ring_alpha
+
+  ## 4. XDG popups
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "xdg_popup"
+      px = (sf.layout_x * s120) / 120
+      py = (sf.layout_y * s120) / 120
+      pw = (sf.layout_w * s120) / 120
+      ph = (sf.layout_h * s120) / 120
+      pr = (8 * s120) / 120
+      comp_draw_rounded_shadow cc px py pw ph pr 12 4 95
+      comp_blit_surface_rounded cc sf s120 pr
+
+  ## 5. Layer surfaces: Top (2), then Overlay (3) with Liquid Glass backdrop blur
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 2
+      _comp_draw_layer_with_glass cc sf s120 glass_reg cfg srv.output_name
+  for sf in srv.surfaces
+    if (not sf.closed) and sf.mapped and sf.role == "layer_surface" and sf.layer == 3
+      _comp_draw_layer_with_glass cc sf s120 glass_reg cfg srv.output_name
+
+pub def _cursor_dist2_seg px:i64 py:i64 ax:i64 ay:i64 bx:i64 by:i64 -> i64
+  dx = bx - ax
+  dy = by - ay
+  len2 = (dx * dx) + (dy * dy)
+  if len2 == 0
+    ex = px - ax
+    ey = py - ay
+    return (ex * ex) + (ey * ey)
+  mut t = (((px - ax) * dx) + ((py - ay) * dy)) * 1024 / len2
+  if t < 0
+    t = 0
+  if t > 1024
+    t = 1024
+  qx = ax + ((dx * t) / 1024)
+  qy = ay + ((dy * t) / 1024)
+  ex = px - qx
+  ey = py - qy
+  (ex * ex) + (ey * ey)
+
+pub def _cursor_in_poly px:i64 py:i64 vx:Array[i64] vy:Array[i64] -> bool
+  mut inside = false
+  n = vx.length
+  mut i: i64 = 0
+  mut j: i64 = n - 1
+  while i < n
+    yi = vy[i]
+    yj = vy[j]
+    xi = vx[i]
+    xj = vx[j]
+    if ((yi > py) != (yj > py))
+      cross_x = xi + (((py - yi) * (xj - xi)) / (yj - yi))
+      if px < cross_x
+        inside = not inside
+    j = i
+    i += 1
+  inside
+
+pub def _cursor_blend_pixel cc:CompositorCanvas px:i64 py:i64 sr:i64 sg:i64 sb:i64 sa:i64 -> ()
+  if px < 0 or px >= cc.w or py < 0 or py >= cc.h or sa <= 0
+    return ()
+  off = ((py * cc.w) + px) * 4
+  unsafe
+    if sa >= 255
+      col = (255 << 24) | ((sr & 255) << 16) | ((sg & 255) << 8) | (sb & 255)
+      ffi.write_i32 cc.pixels off col
+    else
+      dp = ffi.read_u32 cc.pixels off
+      dr = (dp >> 16) & 255
+      dg = (dp >> 8) & 255
+      db = dp & 255
+      inv = 255 - sa
+      or_ = ((sr * sa) + (dr * inv)) / 255
+      og = ((sg * sa) + (dg * inv)) / 255
+      ob = ((sb * sa) + (db * inv)) / 255
+      col = (255 << 24) | ((or_ & 255) << 16) | ((og & 255) << 8) | (ob & 255)
+      ffi.write_i32 cc.pixels off col
+
+## Draw a crisp, HiDPI-scaled, anti-aliased macOS-style black arrow cursor with white outline (24px-32px at 130%/5K)
+pub def comp_draw_cursor cc:CompositorCanvas logical_x:i64 logical_y:i64 scale_120:i64 -> ()
+  if cc.pixels == 0
+    return ()
+  cx = (logical_x * scale_120) / 120
+  cy = (logical_y * scale_120) / 120
+  mut cur_h = (24 * scale_120) / 120
+  if cur_h < 22
+    cur_h = 22
+  if cur_h > 36
+    cur_h = 36
+  cur_w = (cur_h * 72) / 100
+
+  ## macOS arrow polygon in normalized 0..1000 space
+  vx = [40, 40, 255, 400, 515, 370, 620]
+  vy = [40, 800, 610, 935, 880, 560, 560]
+  ## Outline thickness ~ 1.65px in 0..1000 normalized units
+  border_u = (1650) / cur_h
+  border_u2 = border_u * border_u
+  shadow_u2 = ((border_u + (1200 / cur_h)) * (border_u + (1200 / cur_h)))
+
+  mut row: i64 = -2
+  while row < (cur_h + 4)
+    mut col: i64 = -2
+    while col < (cur_w + 4)
+      px = cx + col
+      py = cy + row
+      if px >= 0 and px < cc.w and py >= 0 and py < cc.h
+        ## 2x2 supersampling for crisp anti-aliased edges
+        mut sum_r: i64 = 0
+        mut sum_g: i64 = 0
+        mut sum_b: i64 = 0
+        mut sum_a: i64 = 0
+        mut sy: i64 = 0
+        while sy < 2
+          mut sx: i64 = 0
+          while sx < 2
+            ux = (((col * 4) + (sx * 2) + 1) * 1000) / (cur_h * 4)
+            uy = (((row * 4) + (sy * 2) + 1) * 1000) / (cur_h * 4)
+            inside = _cursor_in_poly ux uy vx vy
+            mut min_d2: i64 = 999999999
+            mut ei: i64 = 0
+            while ei < 7
+              ej = (ei + 1) % 7
+              d2 = _cursor_dist2_seg ux uy vx[ei] vy[ei] vx[ej] vy[ej]
+              if d2 < min_d2
+                min_d2 = d2
+              ei += 1
+            if inside
+              if min_d2 < (border_u2 / 4)
+                ## Crisp white inner border transition
+                sum_r += 245
+                sum_g += 245
+                sum_b += 248
+                sum_a += 255
+              else
+                ## Deep black interior
+                sum_r += 16
+                sum_g += 16
+                sum_b += 20
+                sum_a += 255
+            elif min_d2 <= border_u2
+              ## Crisp white outline
+              sum_r += 255
+              sum_g += 255
+              sum_b += 255
+              sum_a += 255
+            else
+              ## Subtle drop shadow offset (+1, +2)
+              sux = ux - (1000 / cur_h)
+              suy = uy - (2000 / cur_h)
+              if (_cursor_in_poly sux suy vx vy) or (min_d2 <= shadow_u2 and row > 0 and col > 0)
+                sum_a += 64
+            sx += 1
+          sy += 1
+        if sum_a > 0
+          avg_a = sum_a / 4
+          if avg_a > 0
+            avg_r = sum_r / 4
+            avg_g = sum_g / 4
+            avg_b = sum_b / 4
+            _cursor_blend_pixel cc px py avg_r avg_g avg_b avg_a
+      col += 1
+    row += 1
+
+## Poll all server + client + input fds together (16ms timeout for smooth 60 Hz compositing)
+pub def comp_poll_fds srv:WlServer ipc_st:IpcServerState inp:InputBackend timeout_ms:i64 -> ()
+  mut fds: Array[i64] = []
+  if srv.listen_fd >= 0
+    fds.push srv.listen_fd
+  if ipc_st.listen_fd >= 0
+    fds.push ipc_st.listen_fd
+  for c in srv.clients
+    if c.alive and c.fd >= 0
+      fds.push c.fd
+  for ifd in (input_backend.input_collect_fds inp)
+    fds.push ifd
+  if fds.is_empty
+    return ()
+  unsafe
+    n = fds.length
+    pfds = ffi.alloc (n * 8)
+    mut i: i64 = 0
+    while i < n
+      ffi.write_i32 pfds (i * 8) fds[i]
+      ## POLLIN = 1
+      ffi.write_u8 pfds (i * 8 + 4) 1
+      ffi.write_u8 pfds (i * 8 + 5) 0
+      ffi.write_u8 pfds (i * 8 + 6) 0
+      ffi.write_u8 pfds (i * 8 + 7) 0
+      i += 1
+    _ = ffi.call3 srv.libc.fn_poll pfds n timeout_ms
+    ffi.free pfds
+
+## Main real Wayland compositor event loop (DRM/KMS, headless, or nested)
+pub def compositor_run cfg:ArborConfig headless:bool drm_requested:bool screenshot_path:String out_w_req:i64 out_h_req:i64 run_startup:bool startup_cmd:Array[String] session_mode:bool -> i64
+  ## Determine backend: DRM/KMS (--drm or auto-detected when WAYLAND_DISPLAY & ARBOR_HEADLESS unset and /dev/dri/card0 accessible)
+  host_wdisp = env.get_env_or "WAYLAND_DISPLAY" ""
+  mut wdisp = env.get_env_or "ARBOR_WAYLAND_DISPLAY" ""
+  mut out_w = out_w_req
+  mut out_h = out_h_req
+  mut nested_host = false
+  mut drm = drm_backend._drm_empty_backend
+  mut inp = input_backend.input_empty out_w out_h
+
+  want_drm = drm_requested or ((not headless) and host_wdisp.is_empty and ((env.get_env_or "ARBOR_HEADLESS" "") != "1") and drm_backend.drm_is_available)
+  if want_drm
+    drm = drm_backend.drm_init ""
+    if drm.active
+      out_w = drm.width
+      out_h = drm.height
+      inp = input_backend.input_init out_w out_h
+      if wdisp.is_empty
+        wdisp = "wayland-0"
+    elif drm_requested
+      print "ERROR arbor-ben: --drm requested but DRM/KMS initialization failed"
+      return 1
+
+  if (not drm.active) and (not headless) and (not host_wdisp.is_empty)
+    ## In nested mode, open host window first before listening on a new child display
+    if ui.ui_window_open_app "Arbor Compositor" "io.github.benwbooth.Arbor" false
+      nested_host = true
+  if wdisp.is_empty or ((not host_wdisp.is_empty) and wdisp == host_wdisp)
+    wdisp = "wayland-arbor-0"
+
+  mut cfg_scale = ""
+  if drm.active
+    for o in cfg.outputs
+      if o.name == drm.connector_name and (not o.scale.is_empty)
+        cfg_scale = o.scale
+        break
+  mut srv = wl_server.wl_server_start_scaled wdisp out_w out_h cfg_scale
+  if drm.active
+    srv.output_name = drm.connector_name
+    srv.output_model = drm.connector_name
+    srv.refresh_mhz = drm.refresh_mhz
+    srv.mm_width = drm.mm_width
+    srv.mm_height = drm.mm_height
+    srv.preferred = drm.preferred
+  if srv.listen_fd < 0
+    print "ERROR arbor-ben: failed to bind Wayland socket at ${srv.socket_path}"
+    input_backend.input_shutdown inp
+    drm_backend.drm_shutdown drm
+    return 1
+
+  ## Keep pointer coordinates in logical output space & wire config.kdl keybinds
+  inp.out_w = srv.logical_w
+  inp.out_h = srv.logical_h
+  inp.ptr_x = srv.logical_w / 2
+  inp.ptr_y = srv.logical_h / 2
+  input_backend.input_set_binds inp cfg.binds
+
+  mut ipc_st = ipc_server.ipc_server_start srv.libc srv.display_name
+  ipc_st.power = drm_backend.display_power drm
+  mut workspaces = layout.dock_create_compositor_workspaces
+  mut active_ws_idx: i64 = 0
+  mut overview_open = false
+  mut should_quit = false
+  mut gap = cfg.gaps
+  if gap < 0 or gap > 48
+    gap = 8
+
+  mut cc = comp_canvas_new out_w out_h nested_host
+  mut gpu = gpu_backend.gpu_empty
+  if drm.active and (not headless) and ((env.get_env_or "ARBOR_FORCE_CPU" "") != "1")
+    gpu = gpu_backend.gpu_init_drm drm.fd out_w out_h
+
+  ## Initialize 64x64 DRM hardware cursor plane once at startup (0% CPU cursor motion)
+  if drm.active
+    init_px = (inp.ptr_x * srv.scale_120) / 120
+    init_py = (inp.ptr_y * srv.scale_120) / 120
+    _ = drm_backend.drm_init_hw_cursor drm srv.scale_120 init_px init_py
+
+  ## Focus ring damped harmonic spring animation state (spring.ben)
+  ring_spring_params = spring.spring_params_new 0.85 260.0 0.001
+  mut focus_spring = spring.spring_new 1.0 1.0 0.0 ring_spring_params
+  mut last_focused_gid: i64 = 0
+  mut focus_anim_start_ms: i64 = 0
+  mut focus_anim_active = false
+
+  if drm.active and gpu.active
+    bo0 = gpu_backend.gpu_render_frame gpu srv cc.bg_pixels workspaces[active_ws_idx].id ipc_st.glass_reg cfg 235
+    if bo0 != 0
+      fb0 = gpu_backend.gpu_get_or_create_fb gpu drm.fd bo0 drm.lib.fn_add_fb2 drm.lib.fn_add_fb
+      if fb0 != 0 and (drm_backend.drm_present_fb_id drm fb0)
+        gpu_backend.gpu_release_prev_bo gpu bo0
+      else
+        gpu_backend.gpu_release_prev_bo gpu bo0
+  else
+    comp_render_frame cc srv workspaces[active_ws_idx].id ipc_st.glass_reg cfg 235
+    if drm.active
+      if not drm.hw_cursor_active
+        comp_draw_cursor cc inp.ptr_x inp.ptr_y srv.scale_120
+      _ = drm_backend.drm_present drm cc.pixels cc.w cc.h
+  if not screenshot_path.is_empty
+    if drm.active and gpu.active
+      comp_render_frame cc srv workspaces[active_ws_idx].id ipc_st.glass_reg cfg 235
+    _ = comp_save_png cc screenshot_path
+
+  mut backend_tag = "headless"
+  if drm.active
+    if gpu.active
+      backend_tag = "drm-gpu:${drm.connector_name}"
+    else
+      backend_tag = "drm-cpu:${drm.connector_name}"
+  elif nested_host
+    backend_tag = "nested"
+  print "INFO arbor-ben: Wayland compositor ready (backend=${backend_tag}, gpu=${gpu.active}, hw_cursor=${drm.hw_cursor_active}, WAYLAND_DISPLAY=${srv.display_name}, socket=${srv.socket_path}, ARBOR_SOCKET=${ipc_st.socket_path}, ${out_w}x${out_h} logical=${srv.logical_w}x${srv.logical_h} scale_120=${srv.scale_120}, headless=${headless})"
+
+  ## Publish the new sockets before launching any desktop clients.
+  env.set_env "WAYLAND_DISPLAY" srv.display_name
+  mut x11 = X11Session {}
+  if session_mode
+    env.remove_env "DISPLAY"
+  if session_mode and screenshot_path.is_empty and (env.get_env_or "HEARTH_GREETER" "") != "1"
+    if cfg.xwayland_enabled and (not headless or cfg.xwayland_explicit)
+      x11 = xwayland.start srv.libc cfg.xwayland_path headless
+  if drm.active and run_startup and not (env.get_env_or "DBUS_SESSION_BUS_ADDRESS" "").is_empty
+    updater = process.which "dbus-update-activation-environment"
+    if not updater.is_empty
+      mut names = ["WAYLAND_DISPLAY", "ARBOR_SOCKET", "NIRI_SOCKET", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "PATH"]
+      if x11.pid > 0
+        names.push "DISPLAY"
+      if (env.get_env_or "HEARTH_GREETER" "") != "1"
+        names = ["--systemd"] + names
+      _ = process.run_cmd updater names
+  if run_startup and screenshot_path.is_empty
+    for command in cfg.spawn_at_startup
+      if (process.spawn_detached command.program command.args) < 0
+        eprint "Failed to start ${command.program}"
+  if not startup_cmd.is_empty
+    _ = process.spawn_detached startup_cmd[0] startup_cmd[1:]
+  mut wait_fn: i64 = 0
+  unsafe
+    wait_fn = ffi.dlsym (ffi.dlopen "") "waitpid"
+
+  mut max_ms_str = env.get_env_or "ARBOR_MAX_MS" ""
+  mut max_ms: i64 = 0
+  if not max_ms_str.is_empty
+    mut k: i64 = 0
+    while k < max_ms_str.length
+      b = str_byte_at max_ms_str k
+      if b >= 48 and b <= 57
+        max_ms = (max_ms * 10) + (b - 48)
+      k += 1
+  start_ms = wl_server.wl_now_ms srv.libc
+  mut last_input_rescan_ms = start_ms
+
+  while not should_quit
+    comp_poll_fds srv ipc_st inp 16
+    if wait_fn != 0
+      unsafe
+        while true
+          child = _comp_i32_sext (ffi.call3 wait_fn (-1) 0 1)
+          if child <= 0
+            break
+          if child == x11.pid
+            eprint "Xwayland satellite exited on ${x11.display}"
+            xwayland.release srv.libc x11
+            x11 = X11Session {}
+    now_loop_ms = wl_server.wl_now_ms srv.libc
+    if drm.active and inp.fn_open != 0
+      if (now_loop_ms - last_input_rescan_ms) >= 2000
+        last_input_rescan_ms = now_loop_ms
+        added_devs = input_backend.input_rescan inp
+        if added_devs > 0
+          print "INFO arbor-ben/input: hotplug opened ${added_devs} new evdev input device(s) (total=${inp.devices.length})"
+    if inp.active
+      input_backend.input_dispatch inp srv workspaces active_ws_idx overview_open should_quit
+    if ipc_st.power.asleep and srv.input_pending
+      if drm_backend.set_power ipc_st.power true
+        srv.needs_composite = true
+    wl_server.wl_server_dispatch srv
+    wl_server.wl_server_health_check srv
+    if srv.needs_composite
+      wl_server.wl_restore_focus srv workspaces[active_ws_idx].id
+    ipc_server.ipc_server_dispatch ipc_st srv inp cfg workspaces active_ws_idx overview_open should_quit
+
+    ## Hardware cursor plane fast-path: move cursor at 0% CPU cost WITHOUT full-screen 5K redraw!
+    if inp.cursor_dirty
+      inp.cursor_dirty = false
+      if drm.active and drm.hw_cursor_active
+        phys_cx = (inp.ptr_x * srv.scale_120) / 120
+        phys_cy = (inp.ptr_y * srv.scale_120) / 120
+        _ = drm_backend.drm_move_cursor drm phys_cx phys_cy
+      elif drm.active
+        srv.needs_composite = true
+
+    ## Trigger damped spring animation when active focus changes
+    if srv.focused_surface_gid != last_focused_gid
+      last_focused_gid = srv.focused_surface_gid
+      if cfg.animations_enabled and srv.focused_surface_gid > 0
+        focus_spring = spring.spring_new 0.35 1.0 0.0 ring_spring_params
+        focus_anim_start_ms = now_loop_ms
+        focus_anim_active = true
+        srv.needs_composite = true
+
+    mut ring_alpha: i64 = 235
+    if focus_anim_active
+      elapsed_ms = now_loop_ms - focus_anim_start_ms
+      if elapsed_ms >= 220
+        focus_anim_active = false
+        ring_alpha = 235
+      else
+        t_secs = (elapsed_ms as f64) / 1000.0
+        sv = spring.spring_value_at focus_spring t_secs
+        mut ra = (trunc_i32 (sv * 235.0)) as i64
+        if ra < 60
+          ra = 60
+        if ra > 255
+          ra = 255
+        ring_alpha = ra
+        srv.needs_composite = true
+
+    ## Damage-gated compositing: idle & HW-cursor-only frames NEVER re-copy the 5K wallpaper!
+    if srv.needs_composite and not ipc_st.power.asleep
+      srv.needs_composite = false
+      comp_update_layout srv workspaces active_ws_idx gap
+      dock_targets.update ipc_st.targets srv workspaces[active_ws_idx].id now_loop_ms cfg.animations_enabled
+      paint = dock_targets.paint_view srv ipc_st.targets now_loop_ms
+      if not ipc_st.targets.motions.is_empty
+        srv.needs_composite = true
+      mut gpu_presented = false
+      if drm.active and gpu.active
+        bo = gpu_backend.gpu_render_frame gpu paint cc.bg_pixels workspaces[active_ws_idx].id ipc_st.glass_reg cfg ring_alpha
+        if bo != 0
+          fb_id = gpu_backend.gpu_get_or_create_fb gpu drm.fd bo drm.lib.fn_add_fb2 drm.lib.fn_add_fb
+          if fb_id != 0 and (drm_backend.drm_present_fb_id drm fb_id)
+            gpu_presented = true
+          gpu_backend.gpu_release_prev_bo gpu bo
+      if not gpu_presented
+        comp_render_frame cc paint workspaces[active_ws_idx].id ipc_st.glass_reg cfg ring_alpha
+        if drm.active
+          if not drm.hw_cursor_active
+            comp_draw_cursor cc inp.ptr_x inp.ptr_y srv.scale_120
+          _ = drm_backend.drm_present drm cc.pixels cc.w cc.h
+      wl_server.wl_server_finish_frame srv
+      if not screenshot_path.is_empty
+        if gpu_presented
+          comp_render_frame cc paint workspaces[active_ws_idx].id ipc_st.glass_reg cfg ring_alpha
+        _ = comp_save_png cc screenshot_path
+      if nested_host and cc.ui_canvas_id > 0
+        _ = ui.ui_window_present cc.ui_canvas_id
+
+    if max_ms > 0
+      if (now_loop_ms - start_ms) >= max_ms
+        should_quit = true
+
+  if not screenshot_path.is_empty
+    comp_render_frame cc srv workspaces[active_ws_idx].id ipc_st.glass_reg cfg 235
+    _ = comp_save_png cc screenshot_path
+
+  comp_canvas_free cc
+  if ipc_st.power.asleep
+    _ = drm_backend.set_power ipc_st.power true
+  input_backend.input_shutdown inp
+  gpu_backend.gpu_shutdown gpu
+  drm_backend.drm_shutdown drm
+  ipc_server.ipc_server_shutdown ipc_st srv.libc
+  wl_server.wl_server_shutdown srv
+  xwayland.stop srv.libc x11 wait_fn
+  0
