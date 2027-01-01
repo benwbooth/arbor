@@ -1,0 +1,213 @@
+## Auto-ported from dir.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import rustix.io as io
+import backend
+pub from rustix.fd import AsFd
+pub from rustix.fd import BorrowedFd
+pub from rustix.fd import OwnedFd
+pub from rustix.app_ffi import CStr
+pub from rustix.app_ffi import CString
+pub from rustix.app_fs.fcntl import fcntl_getfl
+pub from rustix.app_fs.fd import fstat
+pub from rustix.app_fs.fd import fstatfs
+pub from rustix.app_fs.fd import fstatvfs
+pub from rustix.app_fs.at import openat
+pub from rustix.app_fs import FileType
+pub from rustix.app_fs import Mode
+pub from rustix.app_fs import OFlags
+pub from rustix.app_fs import Stat
+pub from rustix.app_fs import StatFs
+pub from rustix.app_fs import StatVfs
+pub from rustix.app_process import fchdir
+pub from rustix.utils import as_ptr
+pub from linux_raw_sys.general import linux_dirent64
+pub from linux_raw_sys.general import SEEK_SET
+
+## `DIR*`
+pub struct Dir
+  ## The `OwnedFd` that we read directory entries from.
+  pub fd: OwnedFd
+  ## Have we seen any errors in this iteration?
+  pub any_errors: bool
+  ## Should we rewind the stream on the next iteration?
+  pub rewind: bool
+  ## The buffer for `linux_dirent64` entries.
+  pub buf: Array[u8]
+  ## Where we are in the buffer.
+  pub pos: i64
+
+impl Dir
+  ## Take ownership of `fd` and construct a `Dir` that reads entries from
+  ## the given directory file descriptor.
+  pub def new[Fd] fd:Fd -> Result[Dir, String]
+    Dir._new fd
+
+  pub def _new fd:OwnedFd -> Result[Dir, String]
+    Ok (Dir { fd: fd, any_errors: false, rewind: false, buf: [], pos: 0 })
+
+  ## Returns the file descriptor associated with the directory stream.
+  ##
+  ## The file descriptor is used internally by the directory stream. As a result, it is useful
+  ## only for functions which do not depend or alter the file position.
+  ##
+  ## # References
+  ##
+  ## - [POSIX]
+  ##
+  ## [POSIX]: https://pubs.opengroup.org/onlinepubs/9799919799/functions/dirfd.html
+  pub def fd self -> Result[BorrowedFd, String]
+    Ok self.fd.as_fd
+
+  ## Borrow `fd` and construct a `Dir` that reads entries from the given
+  ## directory file descriptor.
+  pub def read_from[Fd: AsFd] fd:Fd -> Result[Dir, String]
+    Dir._read_from fd.as_fd
+
+  pub def _read_from fd:BorrowedFd -> Result[Dir, String]
+    flags = (fcntl_getfl fd)?
+    fd_for_dir = (openat fd (cstr ".") (flags | 0) 0)?
+    Ok (Dir { fd: fd_for_dir, any_errors: false, rewind: false, buf: [], pos: 0 })
+
+  ## `rewinddir(self)`
+  pub def rewind inout self -> ()
+    self.any_errors = false
+    self.rewind = true
+    self.pos = self.buf.length
+
+  ## `seekdir(self, offset)`
+  ##
+  ## This function is only available on 64-bit platforms because it's
+  ## implemented using [`libc::seekdir`] which only supports offsets that
+  ## fit in a `c_long`.
+  ##
+  ## [`libc::seekdir`]: https://docs.rs/libc/*/arm-unknown-linux-gnueabihf/libc/fn.seekdir.html
+  pub def seek inout self offset:i64 -> Result[(), String]
+    self.any_errors = false
+    self.rewind = false
+    self.pos = self.buf.length
+    call_res = io.retry_on_intr fn ()
+      backend.linux_raw.app_fs.syscalls._seek self.fd.as_fd offset SEEK_SET
+    match call_res
+      Ok(_) ->
+        Ok ()
+      Err(mut err) ->
+        self.any_errors = true
+        Err err
+
+  ## `readdir(self)`, where `None` means the end of the directory.
+  pub def read inout self -> Option[Result[DirEntry, String]]
+    if self.any_errors
+      return None
+    if self.rewind
+      self.rewind = false
+      call_res = io.retry_on_intr fn ()
+        backend.linux_raw.app_fs.syscalls._seek self.fd.as_fd 0 SEEK_SET
+      match call_res
+        Ok(_) ->
+          ()
+        Err(mut err) ->
+          self.any_errors = true
+          return Some (Err err)
+    mut z = linux_dirent64 { d_ino: 0, d_off: 0, d_type: 0, d_reclen: 0, d_name: () }
+    base = trunc_i64 (as_ptr z)
+    offsetof_d_reclen = (trunc_i64 (as_ptr z.d_reclen)) - base
+    offsetof_d_name = (trunc_i64 (as_ptr z.d_name)) - base
+    offsetof_d_ino = (trunc_i64 (as_ptr z.d_ino)) - base
+    offsetof_d_off = (trunc_i64 (as_ptr z.d_off)) - base
+    offsetof_d_type = (trunc_i64 (as_ptr z.d_type)) - base
+    if (self.buf.length - self.pos) < (sizeof linux_dirent64)
+      match self.read_more?
+        Ok(()) -> ()
+        Err(mut err) -> return Some (Err err)
+        _ -> ()
+    pos = self.pos
+    d_reclen = u16.from_ne_bytes [self.buf[pos + offsetof_d_reclen], self.buf[(pos + offsetof_d_reclen) + 1]]
+    assert ((self.buf.length - pos) >= (trunc_i64 d_reclen))
+    self.pos += trunc_i64 d_reclen
+    name_start = pos + offsetof_d_name
+    name_len = (self.buf[name_start:].position (fn (x) = x == 0)).unwrap
+    name = (CStr.from_bytes_with_nul self.buf[name_start:][:(name_len + 1)]).unwrap
+    assert (name.bytes.length <= (self.buf.length - name_start))
+    d_ino = u64.from_ne_bytes [self.buf[pos + offsetof_d_ino], self.buf[(pos + offsetof_d_ino) + 1], self.buf[(pos + offsetof_d_ino) + 2], self.buf[(pos + offsetof_d_ino) + 3], self.buf[(pos + offsetof_d_ino) + 4], self.buf[(pos + offsetof_d_ino) + 5], self.buf[(pos + offsetof_d_ino) + 6], self.buf[(pos + offsetof_d_ino) + 7]]
+    d_off = i64.from_ne_bytes [self.buf[pos + offsetof_d_off], self.buf[(pos + offsetof_d_off) + 1], self.buf[(pos + offsetof_d_off) + 2], self.buf[(pos + offsetof_d_off) + 3], self.buf[(pos + offsetof_d_off) + 4], self.buf[(pos + offsetof_d_off) + 5], self.buf[(pos + offsetof_d_off) + 6], self.buf[(pos + offsetof_d_off) + 7]]
+    d_type = self.buf[pos + offsetof_d_type]
+    linux_dirent64 { d_ino: d_ino, d_off: d_off, d_type: d_type, d_reclen: d_reclen, d_name: () }
+    Some (Ok (DirEntry { d_ino: d_ino, d_off: d_off, d_type: d_type, name: name }))
+
+  pub def read_more inout self -> Option[Result[(), String]]
+    if self.buf.length < (1024 * (sizeof linux_dirent64))
+      self.buf.reserve (32 * (sizeof linux_dirent64))
+    self.buf.resize self.buf.capacity 0
+    mut nread = do
+      call_res = io.retry_on_intr fn ()
+        backend.linux_raw.app_fs.syscalls.getdents self.fd.as_fd self.buf
+      match call_res
+        Ok(mut nread) -> nread
+        Err(io.Errno.NOENT) ->
+          self.any_errors = true
+          return None
+          ()
+        Err(mut err) ->
+          self.any_errors = true
+          return Some (Err err)
+          ()
+    self.buf.resize nread 0
+    self.pos = 0
+    if nread == 0
+      None
+    else
+      Some (Ok ())
+
+  ## `fstat(self)`
+  pub def stat self -> Result[Stat, String]
+    fstat self.fd
+
+  ## `fstatfs(self)`
+  pub def statfs self -> Result[StatFs, String]
+    fstatfs self.fd
+
+  ## `fstatvfs(self)`
+  pub def statvfs self -> Result[StatVfs, String]
+    fstatvfs self.fd
+
+  ## `fchdir(self)`
+  pub def chdir self -> Result[(), String]
+    fchdir self.fd
+
+
+impl Iterator for Dir
+  type Item = Result[DirEntry, String]
+  def next inout self -> Option[Self.Item]
+    Dir.read self
+
+impl fmt.Debug for Dir
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_struct "Dir").field "fd" self.fd).finish
+
+## `struct dirent`
+@derive(Debug)
+pub struct DirEntry
+  pub d_ino: u64
+  pub d_type: u8
+  pub d_off: i64
+  pub name: String
+
+impl DirEntry
+  ## Returns the file name of this directory entry.
+  pub def file_name self -> String
+    self.name
+
+  ## Returns the “offset” of this directory entry. This is not a true
+  ## numerical offset but an opaque cookie that identifies a position in the
+  ## given stream.
+  pub def offset self -> i64
+    self.d_off
+
+  ## Returns the type of this directory entry.
+  pub def file_type self -> FileType
+    FileType.from_dirent_d_type self.d_type
+
+  ## Return the inode number of this directory entry.
+  pub def ino self -> u64
+    self.d_ino

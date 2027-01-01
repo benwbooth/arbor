@@ -1,0 +1,224 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import env
+import cursor.find_cursor as find_cursor
+import cursor.parse_cursor as parse_cursor
+import errors
+pub from x11rb.connection import Connection
+pub from x11rb.cookie import Cookie as X11Cookie
+pub from x11rb.errors import ConnectionError
+pub from x11rb.errors import ReplyOrIdError
+import x11rb.r_protocol.render as render
+pub from x11rb.r_protocol.render import Pictformat
+import x11rb.r_protocol.xproto as xproto
+pub from x11rb.r_protocol.xproto import FontWrapper
+pub from x11rb.r_protocol.xproto import Window
+pub from x11rb.resource_manager import Database
+pub from lib import NONE
+pub from xcursor.parser import Image
+pub from errors import ParseError
+
+## The level of cursor support of the X11 server
+@derive(Debug, Eq)
+pub enum RenderSupport
+  ## Render extension not available
+  None
+  ## Static cursor support (CreateCursor added in RENDER 0.5)
+  StaticCursor
+  ## Animated cursor support (CreateAnimCursor added in RENDER 0.8)
+  AnimatedCursor
+
+## A cookie for creating a `Handle`
+@derive(Debug)
+pub struct Cookie[C: Connection]
+  pub screen: xproto.Screen
+  pub resource_database: Database
+  pub render_info: Option[(X11Cookie[C, render.QueryVersionReply], X11Cookie[C, render.QueryPictFormatsReply])]
+
+impl[C: Connection] Cookie[C]
+  ## Get the handle from the replies from the X11 server
+  pub def reply self -> Result[Handle, ReplyOrIdError]
+    mut render_version = (0, 0)
+    mut picture_format = NONE
+    if let Some((mut version, mut formats)) = self.render_info
+      version_val = version.reply?
+      render_version = (version_val.major_version, version_val.minor_version)
+      picture_format = find_format (formats.reply?)
+    Cookie.from_replies self.screen self.resource_database render_version picture_format
+
+  ## Get the handle from the replies from the X11 server
+  pub def reply_unchecked self -> Result[Option[Handle], ReplyOrIdError]
+    mut render_version = (0, 0)
+    mut picture_format = NONE
+    if let Some((mut version, mut formats)) = self.render_info
+      match (version.reply_unchecked?, formats.reply_unchecked?)
+        (Some(mut version), Some(mut formats)) ->
+          render_version = (version.major_version, version.minor_version)
+          picture_format = find_format formats
+        _ -> return Ok None
+    Ok (Some ((Cookie.from_replies self.screen self.resource_database render_version picture_format)?))
+
+  pub def from_replies screen:xproto.Screen resource_database:Database render_version:(u32, u32) picture_format:Pictformat -> Result[Handle, ReplyOrIdError]
+    render_support = do
+      if (render_version.0 >= 1) or (render_version.1 >= 8)
+        RenderSupport.AnimatedCursor
+      elif (render_version.0 >= 1) or (render_version.1 >= 5)
+        RenderSupport.StaticCursor
+      else
+        RenderSupport.None
+    theme = (env.var "XCURSOR_THEME").ok.or_else fn ()
+      (resource_database.get_string "Xcursor.theme" "").map (fn (theme) = "$theme")
+    mut cursor_size = match resource_database.get_value "Xcursor.size" ""
+      Ok(Some(mut value)) -> value
+      _ -> 0
+    mut xft_dpi = match resource_database.get_value "Xft.dpi" ""
+      Ok(Some(mut value)) -> value
+      _ -> 0
+    mut cursor_size = get_cursor_size cursor_size xft_dpi screen
+    Ok (Handle { root: screen.root, picture_format: picture_format, render_support: render_support, theme: theme, cursor_size: cursor_size })
+
+
+## A handle necessary for loading cursors
+@derive(Debug)
+pub struct Handle
+  pub root: Window
+  pub picture_format: Pictformat
+  pub render_support: RenderSupport
+  pub theme: Option[String]
+  pub cursor_size: u32
+
+impl Handle
+  ## Create a new cursor handle for creating cursors on the given screen.
+  ##
+  ## The `resource_database` is used to look up settings like the current cursor theme and the
+  ## cursor size to use.
+  ##
+  ## This function returns a cookie that can be used to later get the actual handle.
+  ##
+  ## If you want this function not to block, you should prefetch the RENDER extension's data on
+  ## the connection.
+  pub def new[C: Connection] conn:C screen:i64 resource_database:Database -> Result[Cookie[C], ConnectionError]
+    screen_val = conn.setup.roots[screen]
+    render_info = do
+      if ((conn.extension_information render.X11_EXTENSION_NAME)?).is_some
+        render_version = (render.query_version conn 0 8)?
+        render_pict_format = (render.query_pict_formats conn)?
+        Some (render_version, render_pict_format)
+      else
+        None
+    Ok (Cookie { screen: screen_val, resource_database: resource_database, render_info: render_info })
+
+  ## Loads the specified cursor, either from the cursor theme or by falling back to the X11
+  ## "cursor" font.
+  pub def load_cursor[C] self conn:C name:String -> Result[xproto.Cursor, ReplyOrIdError] where C: Connection
+    load_cursor conn self name
+
+
+pub def open_cursor theme:Option[String] name:String -> Option[find_cursor.Cursor]
+  call_res = theme.and_then fn (theme_in:String)
+    mut theme = theme_in
+    find_cursor.find_cursor theme name
+  call_res.or_else (fn () = find_cursor.find_cursor "default" name)
+
+pub def create_core_cursor[C: Connection] conn:C cursor:u16 -> Result[xproto.Cursor, ReplyOrIdError]
+  mut result = conn.generate_id?
+  cursor_font = (FontWrapper.open_font conn [99, 117, 114, 115, 111, 114])?
+  (xproto.create_glyph_cursor conn result cursor_font.font cursor_font.font cursor (cursor + 1) 0 0 0 65535 65535 65535)?
+  Ok result
+
+pub def create_render_cursor[C: Connection] conn:C handle:Handle image:Image inout storage:Option[(xproto.Pixmap, xproto.Gcontext, u16, u16)] -> Result[render.Animcursorelt, ReplyOrIdError]
+  helper = fn (input_in:u32)
+    mut input = input_in
+    (u16.try_from input).expect "xcursor-rs has a 16 bit limit on cursor size, but some number does not fit into u16?!"
+  arg_val = do
+    mut input: u32 = image.width
+    (u16.try_from input).expect "xcursor-rs has a 16 bit limit on cursor size, but some number does not fit into u16?!"
+  arg_val_2 = do
+    mut input: u32 = image.height
+    (u16.try_from input).expect "xcursor-rs has a 16 bit limit on cursor size, but some number does not fit into u16?!"
+  mut (width, height) = (arg_val, arg_val_2)
+  match_val = match storage
+    Some((mut pixmap, mut gc, mut w, mut h)) if (w, h) == (width, height) -> (pixmap, gc)
+    _ ->
+      branch_val = do
+        if let Some((mut pixmap, mut gc)) = storage
+          (xproto.free_gc conn gc)?
+          (xproto.free_pixmap conn pixmap)?
+          (pixmap, gc)
+        else
+          (conn.generate_id?, conn.generate_id?)
+      mut (pixmap, gc) = branch_val
+      (xproto.create_pixmap conn 32 pixmap handle.root width height)?
+      (xproto.create_gc conn gc pixmap ())?
+      storage = Some (pixmap, gc, width, height)
+      (pixmap, gc)
+  mut (pixmap, gc) = match_val
+  (xproto.put_image conn xproto.ImageFormat.Z_PIXMAP pixmap gc width height 0 0 0 32 image.pixels_rgba)?
+  picture = (render.PictureWrapper.create_picture conn pixmap handle.picture_format ())?
+  mut cursor = conn.generate_id?
+  arg_val_3 = do
+    mut input: u32 = image.xhot
+    (u16.try_from input).expect "xcursor-rs has a 16 bit limit on cursor size, but some number does not fit into u16?!"
+  arg_val_4 = do
+    mut input: u32 = image.yhot
+    (u16.try_from input).expect "xcursor-rs has a 16 bit limit on cursor size, but some number does not fit into u16?!"
+  (render.create_cursor conn cursor picture.picture arg_val_3 arg_val_4)?
+  Ok (render.Animcursorelt { cursor: cursor, delay: image.delay })
+
+pub def load_cursor[C: Connection] conn:C handle:Handle name:String -> Result[xproto.Cursor, ReplyOrIdError]
+  mut cursor_file = match open_cursor handle.theme name
+    None -> return Ok NONE
+    Some(find_cursor.Cursor.CoreChar(mut c)) -> return create_core_cursor conn c
+    Some(find_cursor.Cursor.File(f)) -> f
+    _ -> panic "non-exhaustive match"
+  if handle.render_support == RenderSupport.None
+    return Ok NONE
+  mut images = ((parse_cursor.parse_cursor cursor_file handle.cursor_size).or_else (fn () = (Err ParseError.InvalidValue)))?
+  mut images = images[:]
+  if handle.render_support == RenderSupport.StaticCursor
+    images = images[0:1]
+  mut storage = None
+  crs_val = images.map fn (image_in)
+    mut image = image_in
+    create_render_cursor conn handle image storage
+  crv_val = do
+    mut cro_val = []
+    mut cre_val: Option[String] = None
+    for crx_val in crs_val
+      if crx_val.is_err
+        cre_val = Some (crx_val.unwrap_err)
+        break
+      cro_val.push crx_val.unwrap
+    if (cre_val.is_some) == true then Err (cre_val.unwrap) else Ok cro_val
+  mut cursors = crv_val?
+  if let Some((mut pixmap, mut gc)) = storage
+    (xproto.free_gc conn gc)?
+    (xproto.free_pixmap conn pixmap)?
+  if cursors.length == 1
+    Ok cursors[0].cursor
+  else
+    mut result = conn.generate_id?
+    (render.create_anim_cursor conn result cursors)?
+    for _elem in cursors
+      mut elem = _elem
+      (xproto.free_cursor conn elem.cursor)?
+    Ok result
+
+pub def find_format reply:render.QueryPictFormatsReply -> Pictformat
+  call_res = reply.formats.filter fn (format)
+    (((((((((format.type_ == render.PictType.DIRECT) and (format.depth == 32)) and (format.direct.red_shift == 16)) and (format.direct.red_mask == 0xff)) and (format.direct.green_shift == 8)) and (format.direct.green_mask == 0xff)) and (format.direct.blue_shift == 0)) and (format.direct.blue_mask == 0xff)) and (format.direct.alpha_shift == 24)) and (format.direct.alpha_mask == 0xff)
+  (call_res.map (fn (format) = format.id)).next.expect "The X11 server is missing the RENDER ARGB_32 standard format!"
+
+pub def get_cursor_size rm_cursor_size:u32 rm_xft_dpi:u32 screen:xproto.Screen -> u32
+  call_res = (env.var "XCURSOR_SIZE").ok.and_then fn (s:String)
+    parsed = s.parse[i64]
+    (if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok
+  if let Some(mut size) = call_res
+    return size
+  if rm_cursor_size > 0
+    return rm_cursor_size
+  if rm_xft_dpi > 0
+    return (rm_xft_dpi * 16) / 72
+  min_val = screen.height_in_pixels
+  min_val_2 = screen.width_in_pixels
+  u32.r_from ((if (min_val < min_val_2) == true then min_val else min_val_2) / 48)

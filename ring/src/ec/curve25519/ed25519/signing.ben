@@ -1,0 +1,186 @@
+## Auto-ported from signing.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import ec.curve25519.ops
+import ring.cpu as cpu
+import ring.digest as digest
+import ring.pkcs8 as pkcs8
+import ring.signature as signature
+import untrusted
+pub from ec.curve25519.ed25519 import eddsa_digest
+pub from ec.curve25519.ed25519 import ED25519_PUBLIC_KEY_LEN
+pub from lib import app_error
+import ring.io.der as der
+pub from lib import app_rand
+pub from ring.signature import KeyPair as SigningKeyPair
+pub from untrusted import Input
+
+## An Ed25519 key pair, for signing.
+pub struct Ed25519KeyPair
+  pub private_scalar: Scalar
+  pub private_prefix: Prefix
+  pub public_key: PublicKey
+
+impl Ed25519KeyPair
+  ## Generates a new key pair and returns the key pair serialized as a
+  ## PKCS#8 document.
+  ##
+  ## The PKCS#8 document will be a v2 `OneAsymmetricKey` with the public key,
+  ## as described in [RFC 5958 Section 2]; see [RFC 8410 Section 10.3] for an
+  ## example.
+  ##
+  ## [RFC 5958 Section 2]: https://tools.ietf.org/html/rfc5958#section-2
+  ## [RFC 8410 Section 10.3]: https://tools.ietf.org/html/rfc8410#section-10.3
+  pub def generate_pkcs8 rng:dyn SecureRandom -> Result[pkcs8.Document, error.Unspecified]
+    mut cpu_features = cpu.features
+    mut seed: Array[u8] = ((rand.generate rng)?).expose
+    key_pair = Ed25519KeyPair.from_seed_ seed cpu_features
+    Ok (pkcs8.wrap_key PKCS8_TEMPLATE seed[:] key_pair.public_key)
+
+  ## Constructs an Ed25519 key pair by parsing an unencrypted PKCS#8 v2
+  ## Ed25519 private key.
+  ##
+  ## `openssl genpkey -algorithm ED25519` generates PKCS# v1 keys, which
+  ## require the use of `Ed25519KeyPair::from_pkcs8_maybe_unchecked()`
+  ## instead of `Ed25519KeyPair::from_pkcs8()`.
+  ##
+  ## The input must be in PKCS#8 v2 format, and in particular it must contain
+  ## the public key in addition to the private key. `from_pkcs8()` will
+  ## verify that the public key and the private key are consistent with each
+  ## other.
+  ##
+  ## Some early implementations of PKCS#8 v2, including earlier versions of
+  ## *ring* and other implementations, wrapped the public key in the wrong
+  ## ASN.1 tags. Both that incorrect form and the standardized form are
+  ## accepted.
+  ##
+  ## If you need to parse PKCS#8 v1 files (without the public key) then use
+  ## `Ed25519KeyPair::from_pkcs8_maybe_unchecked()` instead.
+  pub def from_pkcs8 pkcs8:Array[u8] -> Result[Ed25519KeyPair, error.KeyRejected]
+    mut version = pkcs8.Version.V2Only (pkcs8.PublicKeyOptions { accept_legacy_ed25519_public_key_tag: true })
+    (seed, public_key) = (unwrap_pkcs8 version (untrusted.Input.r_from pkcs8))?
+    Ed25519KeyPair.from_seed_and_public_key seed.as_slice_less_safe public_key.unwrap.as_slice_less_safe
+
+  ## Constructs an Ed25519 key pair by parsing an unencrypted PKCS#8 v1 or v2
+  ## Ed25519 private key.
+  ##
+  ## `openssl genpkey -algorithm ED25519` generates PKCS# v1 keys.
+  ##
+  ## It is recommended to use `Ed25519KeyPair::from_pkcs8()`, which accepts
+  ## only PKCS#8 v2 files that contain the public key.
+  ## `from_pkcs8_maybe_unchecked()` parses PKCS#2 files exactly like
+  ## `from_pkcs8()`. It also accepts v1 files. PKCS#8 v1 files do not contain
+  ## the public key, so when a v1 file is parsed the public key will be
+  ## computed from the private key, and there will be no consistency check
+  ## between the public key and the private key.
+  ##
+  ## Some early implementations of PKCS#8 v2, including earlier versions of
+  ## *ring* and other implementations, wrapped the public key in the wrong
+  ## ASN.1 tags. Both that incorrect form and the standardized form are
+  ## accepted.
+  ##
+  ## PKCS#8 v2 files are parsed exactly like `Ed25519KeyPair::from_pkcs8()`.
+  pub def from_pkcs8_maybe_unchecked pkcs8:Array[u8] -> Result[Ed25519KeyPair, error.KeyRejected]
+    mut version = pkcs8.Version.V1OrV2 (pkcs8.PublicKeyOptions { accept_legacy_ed25519_public_key_tag: true })
+    (seed, public_key) = (unwrap_pkcs8 version (Input.r_from pkcs8))?
+    if let Some(mut public_key) = public_key
+      Ed25519KeyPair.from_seed_and_public_key seed.as_slice_less_safe public_key.as_slice_less_safe
+    else
+      Ed25519KeyPair.from_seed_unchecked seed.as_slice_less_safe
+
+  ## Constructs an Ed25519 key pair from the private key seed `seed` and its
+  ## public key `public_key`.
+  ##
+  ## It is recommended to use `Ed25519KeyPair::from_pkcs8()` instead.
+  ##
+  ## The private and public keys will be verified to be consistent with each
+  ## other. This helps avoid misuse of the key (e.g. accidentally swapping
+  ## the private key and public key, or using the wrong private key for the
+  ## public key). This also detects any corruption of the public or private
+  ## key.
+  pub def from_seed_and_public_key seed:Array[u8] public_key:Array[u8] -> Result[Ed25519KeyPair, error.KeyRejected]
+    mut pair = (Ed25519KeyPair.from_seed_unchecked seed)?
+    if public_key != pair.public_key
+      mut err = if (public_key.length != pair.public_key.length) == true then app_error.KeyRejected.invalid_encoding else app_error.KeyRejected.inconsistent_components
+      return Err err
+    Ok pair
+
+  ## Constructs a Ed25519 key pair from the private key seed `seed`.
+  ##
+  ## It is recommended to use `Ed25519KeyPair::from_pkcs8()` instead. When
+  ## that is not practical, it is recommended to use
+  ## `Ed25519KeyPair::from_seed_and_public_key()` instead.
+  ##
+  ## Since the public key is not given, the public key will be computed from
+  ## the private key. It is not possible to detect misuse or corruption of
+  ## the private key since the public key isn't given as input.
+  pub def from_seed_unchecked seed:Array[u8] -> Result[Ed25519KeyPair, error.KeyRejected]
+    mut seed = ((Ed25519KeyPair.try_from seed).map_err (fn (_) = app_error.KeyRejected.invalid_encoding))?
+    Ok (Ed25519KeyPair.from_seed_ seed cpu.features)
+
+  pub def from_seed_ seed:Seed cpu_features:cpu.Features -> Ed25519KeyPair
+    h = digest.digest digest.SHA512 seed
+    mut (private_scalar, private_prefix) = h.split_at SCALAR_LEN
+    mut private_scalar = MaskedScalar.from_bytes_masked private_scalar.try_into.unwrap
+    a = ExtPoint.from_scalarmult_base private_scalar cpu_features
+    Ed25519KeyPair { private_scalar: private_scalar, private_prefix: (Prefix.try_from private_prefix).unwrap, public_key: PublicKey (a.into_encoded_point cpu_features) }
+
+  ## Returns the signature of the message `msg`.
+  pub def sign self msg:Array[u8] -> signature.Signature
+    mut cpu_features = cpu.features
+    signature.Signature.new fn (signature_bytes)
+      prefixed_extern r_fn
+      x25519_sc_muladd s
+      () & r_mut[u8]
+      SCALAR_LEN
+      a
+      () & Scalar
+      b
+      () & Scalar
+      c
+      () & Scalar
+      ()
+    (signature_bytes, _unused) = signature_bytes.split_at_mut (ELEM_LEN + SCALAR_LEN)
+    mut (signature_r, signature_s) = signature_bytes.split_at_mut ELEM_LEN
+    mut nonce = do
+      mut ctx = digest.Context.new digest.SHA512
+      ctx.update self.private_prefix
+      ctx.update msg
+      ctx.finish
+    mut nonce = Scalar.from_sha512_digest_reduced nonce
+    r = ExtPoint.from_scalarmult_base nonce cpu_features
+    signature_r.copy_from_slice (r.into_encoded_point cpu_features)
+    mut hram_digest = eddsa_digest signature_r self.public_key msg
+    mut hram = Scalar.from_sha512_digest_reduced hram_digest
+    x25519_sc_muladd signature_s.try_into.unwrap hram self.private_scalar nonce
+    SIGNATURE_LEN
+
+
+impl signature.KeyPair for Ed25519KeyPair
+  type PublicKey = PublicKey
+  def public_key self -> Self.PublicKey
+    self.public_key
+
+pub struct PublicKey
+  pub _0: Array[u8]
+
+pub def PublicKey _0:Array[u8] -> PublicKey
+  PublicKey { _0 }
+
+impl AsRef[Array[u8]] for PublicKey
+  def as_ref self -> Array[u8]
+    self._0
+
+pub def unwrap_pkcs8 version:pkcs8.Version input:untrusted.Input -> Result[(untrusted.Input, Option[untrusted.Input]), error.KeyRejected]
+  (private_key, public_key) = (pkcs8.unwrap_key PKCS8_TEMPLATE version input)?
+  call_res = private_key.read_all error.Unspecified fn (input_in)
+    mut input = input_in
+    der.expect_tag_and_get_value input der.Tag.OctetString
+  _private_key3 = (call_res.map_err (fn (pair:error.Unspecified) = app_error.KeyRejected.invalid_encoding))?
+  Ok (_private_key3, public_key)
+
+pub type Prefix = Array[u8]
+pub const PREFIX_LEN: i64 = digest.SHA512_OUTPUT_LEN - SCALAR_LEN
+pub const SIGNATURE_LEN: i64 = ELEM_LEN + SCALAR_LEN
+pub type Seed = Array[u8]
+pub const SEED_LEN: i64 = 32
+pub static mut PKCS8_TEMPLATE: pkcs8.Template = pkcs8.Template { bytes: @embed_bytes("ed25519_pkcs8_v2_template.der"), alg_id_range: ops.Range { start: 7, r_end: 12 }, curve_id_index: 0, private_key_index: 0x10 }

@@ -1,0 +1,199 @@
+## Auto-ported from cache.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import downcast_rs
+import appendlist
+import tracing.__macro_support
+pub from downcast_rs import Downcast
+pub from downcast_rs import impl_downcast
+pub from wayland_server import DisplayHandle
+pub from smithay.utils import Serial
+
+## Trait representing a value that can be used in double-buffered storage
+##
+## The type needs to implement the [`Default`] trait, which will be used
+## to initialize. You further need to provide two methods:
+## [`Cacheable::commit`] and [`Cacheable::merge_into`].
+##
+## Double-buffered state works by having a "pending" instance of your type,
+## into which new values provided by the client are inserted. When the client
+## sends `wl_surface.commit`, the [`Cacheable::commit`] method will be
+## invoked on your value. This method is expected to produce a new instance of
+## your type, that will be stored in the cache, and eventually merged into the
+## current state.
+##
+## In most cases, this method will simply produce a copy of the pending state,
+## but you might need additional logic in some cases, such as for handling
+## non-cloneable resources (which thus need to be moved into the produce value).
+##
+## Then at some point the [`Cacheable::merge_into`] method of your type will be
+## invoked. In this method, `self` acts as the update that should be merged into
+## the current state provided as argument. In simple cases, the action would just
+## be to copy `self` into the current state, but more complex cases require
+## additional logic.
+pub protocol Cacheable
+  ## Produce a new state to be cached from the pending state
+  def commit inout self dh:DisplayHandle -> Cacheable
+  ## Merge a state update into the current state
+  def merge_into self inout into:Cacheable dh:DisplayHandle -> ()
+
+## Double buffered cached state of type `T`
+pub struct CachedState[T]
+  pub pending: T
+  pub cache: Array[(Serial, T)]
+  pub current: T
+
+impl[T] Debug for CachedState[T]
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field3_finish f "CachedState" "pending" self.pending "cache" self.cache "current" self.current
+
+impl[T] CachedState
+  pub def default -> CachedState[T]
+    CachedState { pending: T.default_val, cache: [], current: T.default_val }
+
+
+impl[T] CachedState[T]
+  ## Access the current state for `T`
+  pub def current inout self -> T
+    self.current
+
+  ## Access the pending state for `T`
+  pub def pending inout self -> T
+    self.pending
+
+
+## Supertraits: Downcast
+pub protocol Cache
+  def commit self commit_id:Option[Serial] dh:DisplayHandle -> ()
+  def apply_state self commit_id:Serial dh:DisplayHandle -> ()
+
+impl dyn Cache
+  ## Returns true if the trait object wraps an object of type `__T`.
+  pub def is[__T: Cache] self -> bool
+    (downcast_rs.Downcast.as_any self).is
+
+  ## Returns a boxed object from a boxed trait object if the underlying object is of type
+  ## `__T`. Returns the original boxed trait if it isn't.
+  pub def downcast[__T: Cache] self -> Result[__T, dyn Cache]
+    if self.is
+      Ok (downcast_ref[__T] (Downcast.into_any self)).unwrap
+    else
+      Err self
+
+  ## Returns an `Rc`-ed object from an `Rc`-ed trait object if the underlying object is of
+  ## type `__T`. Returns the original `Rc`-ed trait if it isn't.
+  pub def downcast_rc[__T: Cache] self -> Result[__T, dyn Cache]
+    if self.is
+      Ok (downcast_ref[__T] (Downcast.into_any_rc self)).unwrap
+    else
+      Err self
+
+  ## Returns a reference to the object within the trait object if it is of type `__T`, or
+  ## `None` if it isn't.
+  pub def downcast_ref[__T: Cache] self -> Option[__T]
+    (downcast_ref[__T] (Downcast.as_any self))
+
+  ## Returns a mutable reference to the object within the trait object if it is of type
+  ## `__T`, or `None` if it isn't.
+  pub def downcast_mut[__T: Cache] inout self -> Option[__T]
+    (downcast_mut[__T] (Downcast.as_any_mut self))
+
+
+impl[T: Cacheable] Cache for Mutex[CachedState[T]]
+  def commit self commit_id:Option[Serial] dh:DisplayHandle -> ()
+    lock = self
+    mut guard = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store guard
+        lock.unlock
+    mut me = guard
+    new_state = me.pending.commit dh
+    if let Some(id) = commit_id
+      match me.cache.back_mut
+        Some((mut cid, mut state)) if cid == id -> new_state.merge_into state dh
+        _ -> me.cache.push_back (id, new_state)
+    else
+      for entry in me.cache.drain (0..9223372036854775807)
+        mut state = entry.1
+        state.merge_into me.current dh
+      new_state.merge_into me.current dh
+  def apply_state self commit_id:Serial dh:DisplayHandle -> ()
+    lock = self
+    mut me = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store me
+        lock.unlock
+    while true
+      if (me.cache.front.map (fn (pair) = pair.0 > commit_id)) ?? true
+        break
+      me.cache.pop_front.unwrap.1.merge_into me.current dh
+
+## A typemap-like container for double-buffered values
+##
+## All values inserted into this container must implement the [`Cacheable`] trait,
+## which defines their buffering semantics. They furthermore must be [`Send`] as the surface state
+## can be accessed from multiple threads (but [`Sync`] is not required, the surface internally synchronizes
+## access to its state).
+##
+## [`MultiCache::get`] provides access to the [`CachedState`] associated with a particular type.
+##
+## Consumers of surface state (like compositor applications using Smithay) will mostly be concerned
+## with the [`CachedState::current`] method, which gives access to the current state of the surface for
+## a particular type.
+##
+## Writers of protocol extensions logic will mostly be concerned with the [`CachedState::pending`] method,
+## which provides access to the pending state of the surface, in which new state from clients will be
+## stored.
+##
+## This contained has [`Mutex`]-like semantics: values of multiple stored types can be accessed at the
+## same time, but accessing the same value multiple times will cause a deadlock.
+## The stored values are initialized lazily the first time [`get`][Self::get] is invoked with this type as argument.
+pub struct MultiCache
+  pub caches: AppendList[dyn Cache]
+
+impl Debug for MultiCache
+  def fmt self inout f:Formatter -> Result
+    (f.debug_struct "MultiCache").finish_non_exhaustive
+
+impl MultiCache
+  pub def new -> MultiCache
+    MultiCache { caches: appendlist.AppendList.new }
+
+  pub def find_or_insert[T: Cacheable] self -> Mutex[CachedState[T]]
+    for cache in self.caches
+      if let Some(v) = downcast_ref[Mutex[CachedState[T]]] cache.as_any
+        return v
+    self.caches.push (Mutex.new CachedState__default[T])
+    (downcast_ref[Mutex[CachedState[T]]] self.caches[self.caches.length - 1].as_any).unwrap
+
+  ## Access the [`CachedState`] associated with type `T`
+  pub def get[T: Cacheable] self -> MutexGuard[CachedState[T]]
+    self.find_or_insert.get
+
+  ## Check if the container currently contains values for type `T`
+  pub def has[T: Cacheable] self -> bool
+    self.caches.any (fn (c) = c.as_any.is)
+
+  ## Commits the pending state, invoking Cacheable::commit()
+  ##
+  ## If commit_id is None, then the pending state is directly merged
+  ## into the current state. Otherwise, this id is used to store the
+  ## cached state. An id ca no longer be re-used as soon as not new id
+  ## has been used in between. Provided IDs are expected to be provided
+  ## in increasing order according to `Serial` semantics.
+  ##
+  ## If a None commit is given but there are some cached states, they'll
+  ## all be merged into the current state before merging the pending one.
+  pub def commit inout self commit_id:Option[Serial] dh:DisplayHandle -> ()
+    for cache in self.caches
+      cache.commit commit_id dh
+
+  ## Apply given identified cached state to the current one
+  ##
+  ## All other preceding states are applied as well, to preserve commit ordering
+  pub def apply_state self commit_id:Serial dh:DisplayHandle -> ()
+    for cache in self.caches
+      cache.apply_state commit_id dh

@@ -1,0 +1,320 @@
+## Auto-ported from title_bar.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import tracing
+import pangocairo.functions
+import pangocairo.pango
+pub from arbor_config import Color
+pub from arbor_config import CornerRadius
+pub from arbor_config import TitleBars
+pub from pangocairo import cairo
+pub from pangocairo.cairo import ImageSurface
+pub from pangocairo.pango import Alignment
+pub from pangocairo.pango import EllipsizeMode
+pub from pangocairo.pango import FontDescription
+pub from smithay.backend.allocator import Fourcc
+pub from smithay.backend.renderer.element import Kind
+pub from smithay.backend.renderer.gles import GlesTexture
+pub from smithay.utils import Logical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Size
+pub from smithay.utils import Transform
+pub from arbor.render_helpers.memory import MemoryBuffer
+pub from arbor.render_helpers.primary_gpu_texture import PrimaryGpuTextureRenderElement
+pub from arbor.render_helpers.renderer import ArborRenderer
+pub from arbor.render_helpers.texture import TextureBuffer
+pub from arbor.render_helpers.texture import TextureRenderElement
+pub from arbor.utils import to_physical_precise_round
+
+## Diameter of a button (and of its hover highlight).
+pub const BUTTON_DIAMETER: f64 = 18.0
+## Distance between button centers.
+pub const BUTTON_SPACING: f64 = 24.0
+## Distance from the right edge of the bar to the center of the last (close) button.
+pub const BUTTON_MARGIN: f64 = 15.0
+## Extra hit radius around a button.
+pub const BUTTON_HIT_SLACK: f64 = 3.0
+## macOS's window title: the system font at 13 pt, semibold (Inter, hearth's UI font, standing
+## in for SF Pro). Sizes here are logical pixels.
+pub const FONT: String = "Inter, sans Semi-Bold 13"
+## Breeze's "negative" color, used for the close button highlight.
+pub const CLOSE_HOVER: u32 = 0xda4453
+## Part of a title bar under a point.
+@derive(Debug, Eq)
+pub enum TitleBarHit
+  Minimize
+  Maximize
+  Close
+  ## The rest of the bar: drag to move, double-click to maximize.
+  Bar
+
+impl TitleBarHit
+  pub def is_button self -> bool
+    self != TitleBarHit.Bar
+
+
+## Buttons from left to right, as in Breeze's default layout.
+pub const BUTTONS: Array[TitleBarHit] = [TitleBarHit.Minimize, TitleBarHit.Maximize, TitleBarHit.Close]
+pub def button_center idx:i64 bar_size:Size[f64, Logical] -> Point[f64, Logical]
+  from_right = ((BUTTONS.length - 1) - idx) as f64
+  Point.r_from ((bar_size.w - BUTTON_MARGIN) - (BUTTON_SPACING * from_right), bar_size.h / 2.0)
+
+## Width taken by the button group at the right edge.
+pub def buttons_width -> f64
+  (BUTTON_MARGIN + (BUTTON_SPACING * ((BUTTONS.length - 1) as f64))) + (BUTTON_DIAMETER / 2.0)
+
+## Hit-tests a point relative to the top-left corner of a bar of `size`.
+pub def hit size:Size[f64, Logical] point:Point[f64, Logical] -> Option[TitleBarHit]
+  if not ((Rectangle.from_size size).contains point)
+    return None
+  for (mut idx, button) in BUTTONS.enumerate
+    mut d = point - (button_center idx size)
+    if (d.x.hypot d.y) <= ((BUTTON_DIAMETER / 2.0) + BUTTON_HIT_SLACK)
+      return Some button
+  Some TitleBarHit.Bar
+
+@derive(Debug, Eq)
+pub struct Key
+  pub size: Size[i32, utils.Physical]
+  pub scale: f64
+  pub title: String
+  pub is_active: bool
+  pub is_maximized: bool
+  pub hovered: Option[TitleBarHit]
+  pub config: TitleBars
+  pub radius: CornerRadius
+
+## A title bar's cached rendering.
+@derive(Default)
+pub struct TitleBar
+  pub key: Option[Key]
+  pub buffer: Option[MemoryBuffer]
+  pub texture: Option[TextureBuffer[GlesTexture]]
+  ## The button under the pointer.
+  pub hovered: Option[TitleBarHit]
+
+impl TitleBar
+  pub def default -> TitleBar
+    TitleBar
+      key: None
+      buffer: None
+      texture: None
+      hovered: None
+  pub def default_val -> TitleBar = TitleBar.default
+
+impl Debug for TitleBar
+  def fmt self inout f:Formatter -> Result
+    (((f.debug_struct "TitleBar").field "key" self.key).field "hovered" self.hovered).finish_non_exhaustive
+
+impl TitleBar
+  ## Re-renders the bar if anything it shows changed.
+  pub def update inout self size:Size[f64, Logical] scale:f64 title:String is_active:bool is_maximized:bool config:TitleBars radius:CornerRadius -> ()
+    size_px = Size.r_from (to_physical_precise_round[i32] scale size.w, to_physical_precise_round[i32] scale size.h)
+    mut key = Key { size: size_px, scale: scale, title: title, is_active: is_active, is_maximized: is_maximized, hovered: self.hovered, config: config, radius: radius }
+    if self.key == (Some key)
+      return ()
+    branch_val = if (size_px.w > 0) and (size_px.h > 0)
+      match draw key
+        Ok(buffer) -> Some buffer
+        Err(err) ->
+          log.warn "error drawing title bar: $err"
+          None
+    else
+      None
+    self.buffer = branch_val
+    self.texture.take
+    self.key = Some key
+
+  pub def render[R: ArborRenderer] self inout renderer:R location:Point[f64, Logical] -> Option[PrimaryGpuTextureRenderElement]
+    mut buffer = self.buffer?
+    mut texture = self.texture
+    if texture.is_none
+      match TextureBuffer.from_memory_buffer renderer.as_gles_renderer buffer
+        Ok(buffer) -> texture = Some buffer
+        Err(err) ->
+          log.warn "error uploading title bar texture: $err"
+          return None
+    elem = TextureRenderElement.from_texture_buffer (texture?) location 1.0 None None Kind.Unspecified
+    Some (PrimaryGpuTextureRenderElement elem)
+
+
+pub def set_color cr:cairo.Context color:Color -> ()
+  let [r, g, b, a] = color.to_array_unpremul
+  cr.set_source_rgba r g b a
+
+pub def rgb cr:cairo.Context hex:u32 -> ()
+  mut r = (f64.r_from ((hex >> 16) & 0xff)) / 255.0
+  mut g = (f64.r_from ((hex >> 8) & 0xff)) / 255.0
+  mut b = (f64.r_from (hex & 0xff)) / 255.0
+  cr.set_source_rgb r g b
+
+pub def draw key:Key -> Result[MemoryBuffer, String]
+  _span = tracing.span "title_bar::draw"
+  mut s = key.scale
+  let (mut w, mut h) = (key.size.w, key.size.h)
+  let (mut wf, mut hf) = (f64.r_from w, f64.r_from h)
+  mut surface = (ImageSurface.create cairo.Format.ARgb32 w h)?
+  mut cr = (cairo.Context.new surface)?
+  _mn0 = (f64.r_from key.radius.top_left) * s
+  _mn1 = if (_mn0 < hf) == true then _mn0 else hf
+  _mn2 = wf / 2.0
+  mut rtl = if (_mn1 < _mn2) == true then _mn1 else _mn2
+  _mn3 = (f64.r_from key.radius.top_right) * s
+  _mn4 = if (_mn3 < hf) == true then _mn3 else hf
+  _mn5 = wf / 2.0
+  mut rtr = if (_mn4 < _mn5) == true then _mn4 else _mn5
+  cr.new_path
+  cr.move_to 0.0 hf
+  cr.line_to 0.0 rtl
+  if rtl > 0.0
+    cr.arc rtl rtl rtl PI (1.5 * PI)
+  cr.line_to (wf - rtr) 0.0
+  if rtr > 0.0
+    cr.arc (wf - rtr) rtr rtr (1.5 * PI) (2.0 * PI)
+  cr.line_to wf hf
+  cr.close_path
+  config = key.config
+  set_color cr (if (key.is_active) == true then config.active_color else config.inactive_color)
+  cr.fill?
+  mut text_color = if (key.is_active) == true then config.active_text_color else config.inactive_text_color
+  mut bar_color = if (key.is_active) == true then config.active_color else config.inactive_color
+  mut bar_size = Size.r_from (wf / s, hf / s)
+  for (mut idx, button) in BUTTONS.enumerate
+    c = button_center idx bar_size
+    let (mut cx, mut cy) = (c.x * s, c.y * s)
+    mut r = (BUTTON_DIAMETER / 2.0) * s
+    hovered = key.hovered == (Some button)
+    if (hovered and true)
+      cr.new_path
+      cr.arc cx cy r 0.0 (2.0 * PI)
+      if button == TitleBarHit.Close
+        rgb cr CLOSE_HOVER
+      else
+        set_color cr text_color
+      cr.fill?
+    if not hovered
+      set_color cr text_color
+    elif button == TitleBarHit.Close
+      cr.set_source_rgb 1.0 1.0 1.0
+    else
+      set_color cr bar_color
+    u = (BUTTON_DIAMETER * s) / 18.0
+    _mx6 = 1.1 * s
+    _mx7 = 1.0
+    cr.set_line_width (if (_mx6 > _mx7) == true then _mx6 else _mx7)
+    cr.set_line_cap cairo.LineCap.Round
+    cr.set_line_join cairo.LineJoin.Miter
+    cr.new_path
+    match button
+      TitleBarHit.Minimize ->
+        call_res_3 = do
+          mut points: Array[(f64, f64)] = [(4.0, 7.0), (9.0, 12.0), (14.0, 7.0)]
+          call_res = do
+            x: f64 = points[0].0
+            y: f64 = points[0].1
+            (cx + ((x - 9.0) * u), cy + ((y - 9.0) * u))
+          let (mut x, mut y) = call_res
+          cr.move_to x y
+          for (mut px, mut py) in points[1:]
+            call_res_2 = do
+              x_2: f64 = px
+              y_2: f64 = py
+              (cx + ((x_2 - 9.0) * u), cy + ((y_2 - 9.0) * u))
+            let (mut x, mut y) = call_res_2
+            cr.line_to x y
+          ()
+        call_res_3
+      TitleBarHit.Maximize if key.is_maximized ->
+        call_res_6 = do
+          mut points: Array[(f64, f64)] = [(4.0, 9.0), (9.0, 4.0), (14.0, 9.0), (9.0, 14.0)]
+          call_res_4 = do
+            x: f64 = points[0].0
+            y: f64 = points[0].1
+            (cx + ((x - 9.0) * u), cy + ((y - 9.0) * u))
+          let (mut x, mut y) = call_res_4
+          cr.move_to x y
+          for (mut px, mut py) in points[1:]
+            call_res_5 = do
+              x_3: f64 = px
+              y_3: f64 = py
+              (cx + ((x_3 - 9.0) * u), cy + ((y_3 - 9.0) * u))
+            let (mut x, mut y) = call_res_5
+            cr.line_to x y
+          ()
+        call_res_6
+        cr.close_path
+      TitleBarHit.Maximize ->
+        call_res_9 = do
+          mut points: Array[(f64, f64)] = [(4.0, 11.0), (9.0, 6.0), (14.0, 11.0)]
+          call_res_7 = do
+            x: f64 = points[0].0
+            y: f64 = points[0].1
+            (cx + ((x - 9.0) * u), cy + ((y - 9.0) * u))
+          let (mut x, mut y) = call_res_7
+          cr.move_to x y
+          for (mut px, mut py) in points[1:]
+            call_res_8 = do
+              x_4: f64 = px
+              y_4: f64 = py
+              (cx + ((x_4 - 9.0) * u), cy + ((y_4 - 9.0) * u))
+            let (mut x, mut y) = call_res_8
+            cr.line_to x y
+          ()
+        call_res_9
+      TitleBarHit.Close ->
+        call_res_12 = do
+          mut points: Array[(f64, f64)] = [(5.0, 5.0), (13.0, 13.0)]
+          call_res_10 = do
+            x: f64 = points[0].0
+            y: f64 = points[0].1
+            (cx + ((x - 9.0) * u), cy + ((y - 9.0) * u))
+          let (mut x, mut y) = call_res_10
+          cr.move_to x y
+          for (mut px, mut py) in points[1:]
+            call_res_11 = do
+              x_5: f64 = px
+              y_5: f64 = py
+              (cx + ((x_5 - 9.0) * u), cy + ((y_5 - 9.0) * u))
+            let (mut x, mut y) = call_res_11
+            cr.line_to x y
+          ()
+        call_res_12
+        call_res_15 = do
+          mut points: Array[(f64, f64)] = [(13.0, 5.0), (5.0, 13.0)]
+          call_res_13 = do
+            x: f64 = points[0].0
+            y: f64 = points[0].1
+            (cx + ((x - 9.0) * u), cy + ((y - 9.0) * u))
+          let (mut x, mut y) = call_res_13
+          cr.move_to x y
+          for (mut px, mut py) in points[1:]
+            call_res_14 = do
+              x_6: f64 = px
+              y_6: f64 = py
+              (cx + ((x_6 - 9.0) * u), cy + ((y_6 - 9.0) * u))
+            let (mut x, mut y) = call_res_14
+            cr.line_to x y
+          ()
+        call_res_15
+      TitleBarHit.Bar -> ()
+    cr.stroke?
+  mut reserved = (buttons_width + 8.0) * s
+  text_w = wf - (reserved * 2.0)
+  if (text_w > 0.0) and (not key.title.is_empty)
+    mut font = FontDescription.from_string FONT
+    font.set_absolute_size (to_physical_precise_round s font.size)
+    mut layout = pangocairo.functions.create_layout cr
+    layout.context.set_round_glyph_positions false
+    layout.set_font_description (Some font)
+    layout.set_alignment Alignment.Center
+    layout.set_ellipsize EllipsizeMode.End
+    layout.set_width (trunc_i32 (text_w * (f64.r_from pangocairo.pango.SCALE)))
+    layout.set_single_paragraph_mode true
+    layout.set_text key.title
+    let (_, text_h) = layout.pixel_size
+    cr.move_to reserved (math_round ((hf - (f64.r_from text_h)) / 2.0))
+    set_color cr text_color
+    pangocairo.functions.show_layout cr layout
+  data = surface.take_data.unwrap
+  Ok (MemoryBuffer.new data.to_vec Fourcc.Argb8888 (w, h) s Transform.Normal)

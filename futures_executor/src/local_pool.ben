@@ -1,0 +1,316 @@
+## Auto-ported from local_pool.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import futures_executor.enter as enter
+pub from futures_core.future import Future
+pub from futures_core.stream import Stream
+pub from futures_core.task import Context
+pub from futures_core.task import Poll
+pub from futures_task import waker_ref
+pub from futures_task import ArcWake
+pub from futures_task import FutureObj
+pub from futures_task import LocalFutureObj
+pub from futures_task import LocalSpawn
+pub from futures_task import Spawn
+pub from futures_task import SpawnError
+pub from sync import AtomicBool
+pub from sync import Ordering
+
+## A single-threaded task pool for polling futures to completion.
+##
+## This executor allows you to multiplex any number of tasks onto a single
+## thread. It's appropriate to poll strictly I/O-bound futures that do very
+## little work in between I/O actions.
+##
+## To get a handle to the pool that implements
+## [`Spawn`](futures_task::Spawn), use the
+## [`spawner()`](LocalPool::spawner) method. Because the executor is
+## single-threaded, it supports a special form of task spawning for non-`Send`
+## futures, via [`spawn_local_obj`](futures_task::LocalSpawn::spawn_local_obj).
+@derive(Debug)
+pub struct LocalPool
+  pub pool: FuturesUnordered[LocalFutureObj[()]]
+  pub incoming: Incoming
+
+## A handle to a [`LocalPool`] that implements [`Spawn`](futures_task::Spawn).
+@derive(Debug)
+pub struct LocalSpawner
+  pub incoming: Weak[Incoming]
+
+pub type Incoming = Array[LocalFutureObj[()]]
+pub struct ThreadNotify
+  ## The (single) executor thread.
+  pub thread: Thread
+  ## A flag to ensure a wakeup (i.e. `unpark()`) is not "forgotten"
+  ## before the next `park()`, which may otherwise happen if the code
+  ## being executed as part of the future(s) being polled makes use of
+  ## park / unpark calls of its own, i.e. we cannot assume that no other
+  ## code uses park / unpark on the executing `thread`.
+  pub unparked: sync.AtomicBool
+
+impl ArcWake for ThreadNotify
+  def wake_by_ref arc_self:ThreadNotify -> ()
+    unparked = arc_self.unparked.swap true 0
+    if not unparked
+      arc_self.thread.unpark
+
+pub def run_executor[T, F] f_in:F -> T
+  mut f = f_in
+  _enter = enter.expect "cannot execute `LocalPool` executor from within another executor"
+  callback = fn (thread_notify_in)
+    mut thread_notify = thread_notify_in
+    waker = waker_ref thread_notify
+    mut cx = Context.from_waker waker
+    while true
+      if let Poll.Ready(t) = f cx
+        return t
+      while not (thread_notify.unparked.swap false 0)
+        thread.park
+    ()
+  callback CURRENT_THREAD_NOTIFY
+
+## Check for a wakeup, but don't consume it.
+pub def woken -> bool
+  callback = (fn (thread_notify) = thread_notify.unparked.load 0)
+  callback CURRENT_THREAD_NOTIFY
+
+impl LocalPool
+  ## Create a new, empty pool of tasks.
+  pub def new -> LocalPool
+    LocalPool { pool: FuturesUnordered.new, incoming: [] }
+
+  ## Get a clonable handle to the pool as a [`Spawn`].
+  pub def spawner self -> LocalSpawner
+    LocalSpawner { incoming: Rc.downgrade self.incoming }
+
+  ## Run all tasks in the pool to completion.
+  ##
+  ## ```
+  ## use futures::executor::LocalPool;
+  ##
+  ## let mut pool = LocalPool::new();
+  ##
+  ## // ... spawn some initial tasks using `spawn.spawn()` or `spawn.spawn_local()`
+  ##
+  ## // run *all* tasks in the pool to completion, including any newly-spawned ones.
+  ## pool.run();
+  ## ```
+  ##
+  ## The function will block the calling thread until *all* tasks in the pool
+  ## are complete, including any spawned while running existing tasks.
+  pub def run inout self -> ()
+    run_executor fn (cx_in)
+      mut cx = cx_in
+      self.poll_pool cx
+
+  ## Runs all the tasks in the pool until the given future completes.
+  ##
+  ## ```
+  ## use futures::executor::LocalPool;
+  ##
+  ## let mut pool = LocalPool::new();
+  ## # let my_app  = async {};
+  ##
+  ## // run tasks in the pool until `my_app` completes
+  ## pool.run_until(my_app);
+  ## ```
+  ##
+  ## The function will block the calling thread *only* until the future `f`
+  ## completes; there may still be incomplete tasks in the pool, which will
+  ## be inert after the call completes, but can continue with further use of
+  ## one of the pool's run or poll methods. While the function is running,
+  ## however, all tasks in the pool will try to make progress.
+  pub def run_until[F] inout self future:F -> Output
+    mut future = pin future
+    run_executor fn (cx_in)
+      mut cx = cx_in
+      result = future.poll cx
+      if let Poll.Ready(mut output) = result
+        return Poll.Ready output
+      self.poll_pool cx
+      Poll.Pending
+
+  ## Runs all tasks and returns after completing one future or until no more progress
+  ## can be made. Returns `true` if one future was completed, `false` otherwise.
+  ##
+  ## ```
+  ## use futures::executor::LocalPool;
+  ## use futures::task::LocalSpawnExt;
+  ## use futures::future::{ready, pending};
+  ##
+  ## let mut pool = LocalPool::new();
+  ## let spawner = pool.spawner();
+  ##
+  ## spawner.spawn_local(ready(())).unwrap();
+  ## spawner.spawn_local(ready(())).unwrap();
+  ## spawner.spawn_local(pending()).unwrap();
+  ##
+  ## // Run the two ready tasks and return true for them.
+  ## pool.try_run_one(); // returns true after completing one of the ready futures
+  ## pool.try_run_one(); // returns true after completing the other ready future
+  ##
+  ## // the remaining task can not be completed
+  ## assert!(!pool.try_run_one()); // returns false
+  ## ```
+  ##
+  ## This function will not block the calling thread and will return the moment
+  ## that there are no tasks left for which progress can be made or after exactly one
+  ## task was completed; Remaining incomplete tasks in the pool can continue with
+  ## further use of one of the pool's run or poll methods.
+  ## Though only one task will be completed, progress may be made on multiple tasks.
+  pub def try_run_one inout self -> bool
+    run_executor fn (cx_in)
+      mut cx = cx_in
+      while true
+        self.drain_incoming
+        match self.pool.poll_next_unpin cx
+          Poll.Ready(Some(())) -> return Poll.Ready true
+          Poll.Ready(None) -> return Poll.Ready false
+          Poll.Pending -> ()
+          _ -> ()
+        if not self.incoming.is_empty
+          continue
+        elif (woken and true)
+          return Poll.Pending
+        else
+          return Poll.Ready false
+      ()
+
+  ## Runs all tasks in the pool and returns if no more progress can be made
+  ## on any task.
+  ##
+  ## ```
+  ## use futures::executor::LocalPool;
+  ## use futures::task::LocalSpawnExt;
+  ## use futures::future::{ready, pending};
+  ##
+  ## let mut pool = LocalPool::new();
+  ## let spawner = pool.spawner();
+  ##
+  ## spawner.spawn_local(ready(())).unwrap();
+  ## spawner.spawn_local(ready(())).unwrap();
+  ## spawner.spawn_local(pending()).unwrap();
+  ##
+  ## // Runs the two ready task and returns.
+  ## // The empty task remains in the pool.
+  ## pool.run_until_stalled();
+  ## ```
+  ##
+  ## This function will not block the calling thread and will return the moment
+  ## that there are no tasks left for which progress can be made;
+  ## remaining incomplete tasks in the pool can continue with further use of one
+  ## of the pool's run or poll methods. While the function is running, all tasks
+  ## in the pool will try to make progress.
+  pub def run_until_stalled inout self -> ()
+    run_executor fn (cx_in)
+      mut cx = cx_in
+      match self.poll_pool cx
+        Poll.Ready(()) -> Poll.Ready ()
+        Poll.Pending ->
+          if (woken) == true then Poll.Pending else (Poll.Ready ())
+        _ -> panic "non-exhaustive match"
+
+  ## Poll `self.pool`, re-filling it with any newly-spawned tasks.
+  ## Repeat until either the pool is empty, or it returns `Pending`.
+  ##
+  ## Returns `Ready` if the pool was empty, and `Pending` otherwise.
+  ##
+  ## NOTE: the pool may call `wake`, so `Pending` doesn't necessarily
+  ## mean that the pool can't make progress.
+  pub def poll_pool inout self inout cx:Context -> Poll[()]
+    while true
+      self.drain_incoming
+      pool_ret = self.pool.poll_next_unpin cx
+      if not self.incoming.is_empty
+        continue
+      match pool_ret
+        Poll.Ready(Some(())) -> continue
+        Poll.Ready(None) -> return Poll.Ready ()
+        Poll.Pending -> return Poll.Pending
+        _ -> ()
+    ()
+
+  ## Empty the incoming queue of newly-spawned tasks.
+  pub def drain_incoming inout self -> ()
+    mut incoming = self.incoming
+    for _task in incoming.drain (0..9223372036854775807)
+      mut task = _task
+      self.pool.push task
+
+
+impl LocalPool
+  pub def default -> LocalPool
+    LocalPool.new
+
+  pub def default_val -> LocalPool = LocalPool.default
+
+## Run a future to completion on the current thread.
+##
+## This function will block the caller until the given future has completed.
+##
+## Use a [`LocalPool`] if you need finer-grained control over spawned tasks.
+pub def block_on[F] f:F -> Output
+  mut f = pin f
+  run_executor fn (cx_in)
+    mut cx = cx_in
+    f.poll cx
+
+## Turn a stream into a blocking iterator.
+##
+## When `next` is called on the resulting `BlockingStream`, the caller
+## will be blocked until the next element of the `Stream` becomes available.
+pub def block_on_stream[S] stream:S -> BlockingStream[S]
+  BlockingStream { stream: stream }
+
+## An iterator which blocks on values from a stream until they become available.
+@derive(Debug)
+pub struct BlockingStream[S]
+  pub stream: S
+
+impl[S] Deref for BlockingStream[S]
+  type Target = S
+  def deref self -> Self.Target
+    self.stream
+
+impl[S] DerefMut for BlockingStream[S]
+  def deref_mut inout self -> Self.Target
+    self.stream
+
+impl[S] BlockingStream[S]
+  ## Convert this `BlockingStream` into the inner `Stream` type.
+  pub def into_inner self -> S
+    self.stream
+
+
+impl[S] Iterator for BlockingStream[S]
+  type Item = Item
+  def next inout self -> Option[Self.Item]
+    LocalPool.new.run_until self.stream.next
+  def size_hint self -> (i64, Option[i64])
+    self.stream.size_hint
+
+impl Spawn for LocalSpawner
+  def spawn_obj self future:FutureObj[()] -> Result[(), SpawnError]
+    if let Some(incoming) = self.incoming.upgrade
+      incoming.push future
+      Ok ()
+    else
+      Err SpawnError.shutdown
+  def status self -> Result[(), SpawnError]
+    if self.incoming.upgrade.is_some
+      Ok ()
+    else
+      Err SpawnError.shutdown
+
+impl LocalSpawn for LocalSpawner
+  def spawn_local_obj self future:LocalFutureObj[()] -> Result[(), SpawnError]
+    if let Some(incoming) = self.incoming.upgrade
+      incoming.push future
+      Ok ()
+    else
+      Err SpawnError.shutdown
+  def status_local self -> Result[(), SpawnError]
+    if self.incoming.upgrade.is_some
+      Ok ()
+    else
+      Err SpawnError.shutdown

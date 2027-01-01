@@ -1,0 +1,1364 @@
+## Auto-ported from atomic.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import sync
+import atomic.Ordering
+pub from crossbeam_epoch.guard import Guard
+pub from crossbeam_epoch.primitive.app_sync.atomic import AtomicUsize
+pub from crossbeam_epoch.primitive.app_sync.atomic import Ordering
+pub from crossbeam_utils.atomic import AtomicConsume
+
+## Given ordering for the success case in a compare-exchange operation, returns the strongest
+## appropriate ordering for the failure case.
+pub def strongest_failure_ordering ord:Ordering -> Ordering
+  match ord
+    Relaxed ->
+      Relaxed
+    Release ->
+      Relaxed
+    Acquire ->
+      Acquire
+    AcqRel ->
+      Acquire
+    _ ->
+      SeqCst
+
+## The error returned on failed compare-and-set operation.
+pub type CompareAndSetError[T, P] = CompareExchangeError[T, P]
+## The error returned on failed compare-and-swap operation.
+pub struct CompareExchangeError[T: Pointable, P]
+  ## The value in the atomic pointer at the time of the failed operation.
+  pub current: Shared[T]
+  ## The new value, which the operation failed to store.
+  pub new: P
+
+impl[T, P] fmt.Debug for CompareExchangeError[T, P]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "CompareExchangeError").field "current" self.current).field "new" self.new).finish
+
+## Memory orderings for compare-and-set operations.
+##
+## A compare-and-set operation can have different memory orderings depending on whether it
+## succeeds or fails. This trait generalizes different ways of specifying memory orderings.
+##
+## The two ways of specifying orderings for compare-and-set are:
+##
+## 1. Just one `Ordering` for the success case. In case of failure, the strongest appropriate
+## ordering is chosen.
+## 2. A pair of `Ordering`s. The first one is for the success case, while the second one is
+## for the failure case.
+pub protocol CompareAndSetOrdering
+  ## The ordering of the operation when it succeeds.
+  def success self -> Ordering
+  ## The ordering of the operation when it fails.
+  ##
+  ## The failure ordering can't be `Release` or `AcqRel` and must be equivalent or weaker than
+  ## the success ordering.
+  def failure self -> Ordering
+
+impl CompareAndSetOrdering for Ordering
+  def success self -> Ordering
+    self
+  def failure self -> Ordering
+    strongest_failure_ordering self
+
+impl CompareAndSetOrdering for (Ordering, Ordering)
+  def success self -> Ordering
+    self.0
+  def failure self -> Ordering
+    self.1
+
+## Returns a bitmask containing the unused least significant bits of an aligned pointer to `T`.
+pub def low_bits[T: Pointable] -> i64
+  (1 << T.ALIGN.trailing_zeros) - 1
+
+## Panics if the pointer is not properly unaligned.
+pub def ensure_aligned[T: Pointable] raw:i64 -> ()
+  assert_eq (raw & low_bits[T]) 0
+
+## Given a tagged pointer `data`, returns the same pointer, but tagged with `tag`.
+##
+## `tag` is truncated to fit into the unused bits of the pointer to `T`.
+pub def compose_tag[T: Pointable] data:i64 tag:i64 -> i64
+  (data & (~low_bits[T])) | (tag & low_bits[T])
+
+## Decomposes a tagged pointer `data` into the pointer and the tag.
+pub def decompose_tag[T: Pointable] data:i64 -> (i64, i64)
+  (data & (~low_bits[T]), data & low_bits[T])
+
+## Types that are pointed to by a single word.
+##
+## In concurrent programming, it is necessary to represent an object within a word because atomic
+## operations (e.g., reads, writes, read-modify-writes) support only single words.  This trait
+## qualifies such types that are pointed to by a single word.
+##
+## The trait generalizes `Box<T>` for a sized type `T`.  In a box, an object of type `T` is
+## allocated in heap and it is owned by a single-word pointer.  This trait is also implemented for
+## `[MaybeUninit<T>]` by storing its size along with its elements and pointing to the pair of array
+## size and elements.
+##
+## Pointers to `Pointable` types can be stored in [`Atomic`], [`Owned`], and [`Shared`].  In
+## particular, Crossbeam supports dynamically sized slices as follows.
+##
+## ```
+## use std::mem::MaybeUninit;
+## use crossbeam_epoch::Owned;
+##
+## let o = Owned::<[MaybeUninit<i32>]>::init(10); // allocating [i32; 10]
+## ```
+pub protocol Pointable
+  ## The alignment of pointer.
+  const ALIGN: i64 = 0
+  type Init
+  ## Initializes a with the given initializer.
+  ##
+  ## # Safety
+  ##
+  ## The result should be a multiple of `ALIGN`.
+  def init init:Self.Init -> i64
+  ## Dereferences the given pointer.
+  ##
+  ## # Safety
+  ##
+  ## - The given `ptr` should have been initialized with [`Pointable::init`].
+  ## - `ptr` should not have yet been dropped by [`Pointable::drop`].
+  ## - `ptr` should not be mutably dereferenced by [`Pointable::deref_mut`] concurrently.
+  def deref ptr:i64 -> Pointable
+  ## Mutably dereferences the given pointer.
+  ##
+  ## # Safety
+  ##
+  ## - The given `ptr` should have been initialized with [`Pointable::init`].
+  ## - `ptr` should not have yet been dropped by [`Pointable::drop`].
+  ## - `ptr` should not be dereferenced by [`Pointable::deref`] or [`Pointable::deref_mut`]
+  ## concurrently.
+  def deref_mut ptr:i64 -> Pointable
+  ## Drops the object pointed to by the given pointer.
+  ##
+  ## # Safety
+  ##
+  ## - The given `ptr` should have been initialized with [`Pointable::init`].
+  ## - `ptr` should not have yet been dropped by [`Pointable::drop`].
+  ## - `ptr` should not be dereferenced by [`Pointable::deref`] or [`Pointable::deref_mut`]
+  ## concurrently.
+  def drop ptr:i64 -> ()
+
+impl[T] Pointable for T
+  pub def ALIGN -> i64
+    return alignof T
+  type Init = T
+  def init init:Self.Init -> i64
+    trunc_i64 0
+  def deref ptr:i64 -> T
+    ptr as Ptr[T]
+  def deref_mut ptr:i64 -> T
+    ptr as Ptr[T]
+  def drop ptr:i64 -> ()
+
+## Array with size.
+##
+## # Memory layout
+##
+## An array consisting of size and elements:
+##
+## ```text
+## elements
+## |
+## |
+## ------------------------------------
+## | size | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+## ------------------------------------
+## ```
+##
+## Its memory layout is different from that of `Box<[T]>` in that size is in the allocation (not
+## along with pointer as in `Box<[T]>`).
+##
+## Elements are not present in the type, but they will be in the allocation.
+## ```
+@repr(C)
+pub struct Array[T]
+  ## The number of elements (not the number of bytes).
+  pub len: i64
+  pub elements: Array[T]
+
+impl[T] Array[T]
+  pub def layout len:i64 -> Layout
+    (Layout__new[Array[T]].extend (Layout__array[T] len).unwrap).unwrap.0.pad_to_align
+
+
+impl[T] Pointable for Array[T]
+  pub def ALIGN -> i64
+    return alignof Array[T]
+  type Init = i64
+  def init len:Self.Init -> i64
+    mut layout = Array__layout[T] len
+    ptr = alloc.alloc layout
+    if ptr == 0
+      alloc.handle_alloc_error layout
+    (ffi.addr_of ptr.len).write len
+    trunc_i64 ptr
+  def deref ptr:i64 -> Array[T]
+    mut array = trunc_i64 ptr
+    slice.from_raw_parts (trunc_i64 array.elements) array.len
+  def deref_mut ptr:i64 -> Array[T]
+    mut array = trunc_i64 ptr
+    slice.from_raw_parts_mut (trunc_i64 array.elements) array.len
+  def drop ptr:i64 -> ()
+    mut len = (trunc_i64 ptr).len
+    mut layout = Array__layout[T] len
+    alloc.dealloc (trunc_i64 ptr) layout
+
+## An atomic pointer that can be safely shared between threads.
+##
+## The pointer must be properly aligned. Since it is aligned, a tag can be stored into the unused
+## least significant bits of the address. For example, the tag for a pointer to a sized type `T`
+## should be less than `(1 << mem::align_of::<T>().trailing_zeros())`.
+##
+## Any method that loads the pointer must be passed a reference to a [`Guard`].
+##
+## Crossbeam supports dynamically sized types.  See [`Pointable`] for details.
+pub struct Atomic[T: Pointable]
+  pub data: sync.AtomicUsize
+  pub _marker: ()
+
+impl[T: Pointable] Send for Atomic[T]
+
+impl[T: Pointable] Sync for Atomic[T]
+
+impl[T] Atomic[T]
+  ## Allocates `value` on the heap and returns a new atomic pointer pointing to it.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Atomic;
+  ##
+  ## let a = Atomic::new(1234);
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def new init:T -> Atomic[T]
+    Atomic.init init
+
+
+impl[T: Pointable] Atomic[T]
+  ## Allocates `value` on the heap and returns a new atomic pointer pointing to it.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Atomic;
+  ##
+  ## let a = Atomic::<i32>::init(1234);
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def init init:Init -> Atomic[T]
+    Atomic.r_from (Owned.init init)
+
+  ## Returns a new atomic pointer pointing to the tagged pointer `data`.
+  pub def from_usize data:i64 -> Atomic[T]
+    Atomic { data: sync.AtomicUsize.new data, _marker: () }
+
+  ## Returns a new null atomic pointer.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Atomic;
+  ##
+  ## let a = Atomic::<i32>::null();
+  ## ```
+  pub def null -> Atomic[T]
+    Atomic { data: sync.AtomicUsize.new 0, _marker: () }
+
+  ## Loads a `Shared` from the atomic pointer.
+  ##
+  ## This method takes an [`Ordering`] argument which describes the memory ordering of this
+  ## operation.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ## let guard = &epoch::pin();
+  ## let p = a.load(SeqCst, guard);
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def load self ord:Ordering unused:Guard -> Shared[T]
+    Shared.from_usize (self.data.load ord)
+
+  ## Loads a `Shared` from the atomic pointer using a "consume" memory ordering.
+  ##
+  ## This is similar to the "acquire" ordering, except that an ordering is
+  ## only guaranteed with operations that "depend on" the result of the load.
+  ## However consume loads are usually much faster than acquire loads on
+  ## architectures with a weak memory model since they don't require memory
+  ## fence instructions.
+  ##
+  ## The exact definition of "depend on" is a bit vague, but it works as you
+  ## would expect in practice since a lot of software, especially the Linux
+  ## kernel, rely on this behavior.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic};
+  ##
+  ## let a = Atomic::new(1234);
+  ## let guard = &epoch::pin();
+  ## let p = a.load_consume(guard);
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def load_consume self unused:Guard -> Shared[T]
+    Shared.from_usize self.data.load_consume
+
+  ## Stores a `Shared` or `Owned` pointer into the atomic pointer.
+  ##
+  ## This method takes an [`Ordering`] argument which describes the memory ordering of this
+  ## operation.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{Atomic, Owned, Shared};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ## # unsafe { drop(a.load(SeqCst, &crossbeam_epoch::pin()).into_owned()); } // avoid leak
+  ## a.store(Shared::null(), SeqCst);
+  ## a.store(Owned::new(1234), SeqCst);
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def store[P] self new:P ord:Ordering -> ()
+    self.data.store new.into_usize ord
+
+  ## Stores a `Shared` or `Owned` pointer into the atomic pointer, returning the previous
+  ## `Shared`.
+  ##
+  ## This method takes an [`Ordering`] argument which describes the memory ordering of this
+  ## operation.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic, Shared};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ## let guard = &epoch::pin();
+  ## let p = a.swap(Shared::null(), SeqCst, guard);
+  ## # unsafe { drop(p.into_owned()); } // avoid leak
+  ## ```
+  pub def swap[P] self new:P ord:Ordering unused:Guard -> Shared[T]
+    Shared.from_usize (self.data.swap new.into_usize ord)
+
+  ## Stores the pointer `new` (either `Shared` or `Owned`) into the atomic pointer if the current
+  ## value is the same as `current`. The tag is also taken into account, so two pointers to the
+  ## same object, but with different tags, will not be considered equal.
+  ##
+  ## The return value is a result indicating whether the new pointer was written. On success the
+  ## pointer that was written is returned. On failure the actual current value and `new` are
+  ## returned.
+  ##
+  ## This method takes two `Ordering` arguments to describe the memory
+  ## ordering of this operation. `success` describes the required ordering for the
+  ## read-modify-write operation that takes place if the comparison with `current` succeeds.
+  ## `failure` describes the required ordering for the load operation that takes place when
+  ## the comparison fails. Using `Acquire` as success ordering makes the store part
+  ## of this operation `Relaxed`, and using `Release` makes the successful load
+  ## `Relaxed`. The failure ordering can only be `SeqCst`, `Acquire` or `Relaxed`
+  ## and must be equivalent to or weaker than the success ordering.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic, Owned, Shared};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ##
+  ## let guard = &epoch::pin();
+  ## let curr = a.load(SeqCst, guard);
+  ## let res1 = a.compare_exchange(curr, Shared::null(), SeqCst, SeqCst, guard);
+  ## let res2 = a.compare_exchange(curr, Owned::new(5678), SeqCst, SeqCst, guard);
+  ## # unsafe { drop(curr.into_owned()); } // avoid leak
+  ## ```
+  pub def compare_exchange[P] self current:Shared[T] new:P success:Ordering failure:Ordering unused:Guard -> Result[Shared[T], CompareExchangeError[T, P]]
+    mut new = new.into_usize
+    call_res = (self.data.compare_exchange current.into_usize new success failure).map fn (_)
+      Shared.from_usize new
+    call_res.map_err fn (current_in)
+      mut current = current_in
+      CompareExchangeError { current: Shared.from_usize current, new: P.from_usize new }
+
+  ## Stores the pointer `new` (either `Shared` or `Owned`) into the atomic pointer if the current
+  ## value is the same as `current`. The tag is also taken into account, so two pointers to the
+  ## same object, but with different tags, will not be considered equal.
+  ##
+  ## Unlike [`compare_exchange`], this method is allowed to spuriously fail even when comparison
+  ## succeeds, which can result in more efficient code on some platforms.  The return value is a
+  ## result indicating whether the new pointer was written. On success the pointer that was
+  ## written is returned. On failure the actual current value and `new` are returned.
+  ##
+  ## This method takes two `Ordering` arguments to describe the memory
+  ## ordering of this operation. `success` describes the required ordering for the
+  ## read-modify-write operation that takes place if the comparison with `current` succeeds.
+  ## `failure` describes the required ordering for the load operation that takes place when
+  ## the comparison fails. Using `Acquire` as success ordering makes the store part
+  ## of this operation `Relaxed`, and using `Release` makes the successful load
+  ## `Relaxed`. The failure ordering can only be `SeqCst`, `Acquire` or `Relaxed`
+  ## and must be equivalent to or weaker than the success ordering.
+  ##
+  ## [`compare_exchange`]: Atomic::compare_exchange
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic, Owned, Shared};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ## let guard = &epoch::pin();
+  ##
+  ## let mut new = Owned::new(5678);
+  ## let mut ptr = a.load(SeqCst, guard);
+  ## # unsafe { drop(a.load(SeqCst, guard).into_owned()); } // avoid leak
+  ## loop {
+  ## match a.compare_exchange_weak(ptr, new, SeqCst, SeqCst, guard) {
+  ## Ok(p) => {
+  ## ptr = p;
+  ## break;
+  ## }
+  ## Err(err) => {
+  ## ptr = err.current;
+  ## new = err.new;
+  ## }
+  ## }
+  ## }
+  ##
+  ## let mut curr = a.load(SeqCst, guard);
+  ## loop {
+  ## match a.compare_exchange_weak(curr, Shared::null(), SeqCst, SeqCst, guard) {
+  ## Ok(_) => break,
+  ## Err(err) => curr = err.current,
+  ## }
+  ## }
+  ## # unsafe { drop(curr.into_owned()); } // avoid leak
+  ## ```
+  pub def compare_exchange_weak[P] self current:Shared[T] new:P success:Ordering failure:Ordering unused:Guard -> Result[Shared[T], CompareExchangeError[T, P]]
+    mut new = new.into_usize
+    call_res = (self.data.compare_exchange_weak current.into_usize new success failure).map fn (_)
+      Shared.from_usize new
+    call_res.map_err fn (current_in)
+      mut current = current_in
+      CompareExchangeError { current: Shared.from_usize current, new: P.from_usize new }
+
+  ## Fetches the pointer, and then applies a function to it that returns a new value.
+  ## Returns a `Result` of `Ok(previous_value)` if the function returned `Some`, else `Err(_)`.
+  ##
+  ## Note that the given function may be called multiple times if the value has been changed by
+  ## other threads in the meantime, as long as the function returns `Some(_)`, but the function
+  ## will have been applied only once to the stored value.
+  ##
+  ## `fetch_update` takes two [`Ordering`] arguments to describe the memory
+  ## ordering of this operation. The first describes the required ordering for
+  ## when the operation finally succeeds while the second describes the
+  ## required ordering for loads. These correspond to the success and failure
+  ## orderings of [`Atomic::compare_exchange`] respectively.
+  ##
+  ## Using [`Acquire`] as success ordering makes the store part of this
+  ## operation [`Relaxed`], and using [`Release`] makes the final successful
+  ## load [`Relaxed`]. The (failed) load ordering can only be [`SeqCst`],
+  ## [`Acquire`] or [`Relaxed`] and must be equivalent to or weaker than the
+  ## success ordering.
+  ##
+  ## [`Relaxed`]: Ordering::Relaxed
+  ## [`Acquire`]: Ordering::Acquire
+  ## [`Release`]: Ordering::Release
+  ## [`SeqCst`]: Ordering::SeqCst
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ## let guard = &epoch::pin();
+  ##
+  ## let res1 = a.fetch_update(SeqCst, SeqCst, guard, |x| Some(x.with_tag(1)));
+  ## assert!(res1.is_ok());
+  ##
+  ## let res2 = a.fetch_update(SeqCst, SeqCst, guard, |x| None);
+  ## assert!(res2.is_err());
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def fetch_update[F] self set_order:Ordering fail_order:Ordering guard:Guard func_in:F -> Result[Shared[T], Shared[T]]
+    mut func = func_in
+    mut prev = self.load fail_order guard
+    while let Some(next) = func prev
+      match self.compare_exchange_weak prev next set_order fail_order guard
+        Ok(mut shared) ->
+          return Ok shared
+        Err(next_prev) ->
+          prev = next_prev.current
+    Err prev
+
+  ## Stores the pointer `new` (either `Shared` or `Owned`) into the atomic pointer if the current
+  ## value is the same as `current`. The tag is also taken into account, so two pointers to the
+  ## same object, but with different tags, will not be considered equal.
+  ##
+  ## The return value is a result indicating whether the new pointer was written. On success the
+  ## pointer that was written is returned. On failure the actual current value and `new` are
+  ## returned.
+  ##
+  ## This method takes a [`CompareAndSetOrdering`] argument which describes the memory
+  ## ordering of this operation.
+  ##
+  ## # Migrating to `compare_exchange`
+  ##
+  ## `compare_and_set` is equivalent to `compare_exchange` with the following mapping for
+  ## memory orderings:
+  ##
+  ## Original | Success | Failure
+  ## -------- | ------- | -------
+  ## Relaxed  | Relaxed | Relaxed
+  ## Acquire  | Acquire | Acquire
+  ## Release  | Release | Relaxed
+  ## AcqRel   | AcqRel  | Acquire
+  ## SeqCst   | SeqCst  | SeqCst
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # #![allow(deprecated)]
+  ## use crossbeam_epoch::{self as epoch, Atomic, Owned, Shared};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ##
+  ## let guard = &epoch::pin();
+  ## let curr = a.load(SeqCst, guard);
+  ## let res1 = a.compare_and_set(curr, Shared::null(), SeqCst, guard);
+  ## let res2 = a.compare_and_set(curr, Owned::new(5678), SeqCst, guard);
+  ## # unsafe { drop(curr.into_owned()); } // avoid leak
+  ## ```
+  pub def compare_and_set[O, P] self current:Shared[T] new:P ord:O guard:Guard -> Result[Shared[T], CompareAndSetError[T, P]] where O: CompareAndSetOrdering
+    self.compare_exchange current new ord.success ord.failure guard
+
+  ## Stores the pointer `new` (either `Shared` or `Owned`) into the atomic pointer if the current
+  ## value is the same as `current`. The tag is also taken into account, so two pointers to the
+  ## same object, but with different tags, will not be considered equal.
+  ##
+  ## Unlike [`compare_and_set`], this method is allowed to spuriously fail even when comparison
+  ## succeeds, which can result in more efficient code on some platforms.  The return value is a
+  ## result indicating whether the new pointer was written. On success the pointer that was
+  ## written is returned. On failure the actual current value and `new` are returned.
+  ##
+  ## This method takes a [`CompareAndSetOrdering`] argument which describes the memory
+  ## ordering of this operation.
+  ##
+  ## [`compare_and_set`]: Atomic::compare_and_set
+  ##
+  ## # Migrating to `compare_exchange_weak`
+  ##
+  ## `compare_and_set_weak` is equivalent to `compare_exchange_weak` with the following mapping for
+  ## memory orderings:
+  ##
+  ## Original | Success | Failure
+  ## -------- | ------- | -------
+  ## Relaxed  | Relaxed | Relaxed
+  ## Acquire  | Acquire | Acquire
+  ## Release  | Release | Relaxed
+  ## AcqRel   | AcqRel  | Acquire
+  ## SeqCst   | SeqCst  | SeqCst
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # #![allow(deprecated)]
+  ## use crossbeam_epoch::{self as epoch, Atomic, Owned, Shared};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ## let guard = &epoch::pin();
+  ##
+  ## let mut new = Owned::new(5678);
+  ## let mut ptr = a.load(SeqCst, guard);
+  ## # unsafe { drop(a.load(SeqCst, guard).into_owned()); } // avoid leak
+  ## loop {
+  ## match a.compare_and_set_weak(ptr, new, SeqCst, guard) {
+  ## Ok(p) => {
+  ## ptr = p;
+  ## break;
+  ## }
+  ## Err(err) => {
+  ## ptr = err.current;
+  ## new = err.new;
+  ## }
+  ## }
+  ## }
+  ##
+  ## let mut curr = a.load(SeqCst, guard);
+  ## loop {
+  ## match a.compare_and_set_weak(curr, Shared::null(), SeqCst, guard) {
+  ## Ok(_) => break,
+  ## Err(err) => curr = err.current,
+  ## }
+  ## }
+  ## # unsafe { drop(curr.into_owned()); } // avoid leak
+  ## ```
+  pub def compare_and_set_weak[O, P] self current:Shared[T] new:P ord:O guard:Guard -> Result[Shared[T], CompareAndSetError[T, P]] where O: CompareAndSetOrdering
+    self.compare_exchange_weak current new ord.success ord.failure guard
+
+  ## Bitwise "and" with the current tag.
+  ##
+  ## Performs a bitwise "and" operation on the current tag and the argument `val`, and sets the
+  ## new tag to the result. Returns the previous pointer.
+  ##
+  ## This method takes an [`Ordering`] argument which describes the memory ordering of this
+  ## operation.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic, Shared};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::<i32>::from(Shared::null().with_tag(3));
+  ## let guard = &epoch::pin();
+  ## assert_eq!(a.fetch_and(2, SeqCst, guard).tag(), 3);
+  ## assert_eq!(a.load(SeqCst, guard).tag(), 2);
+  ## ```
+  pub def fetch_and self val:i64 ord:Ordering unused:Guard -> Shared[T]
+    Shared.from_usize (self.data.fetch_and (val | (~low_bits[T])) ord)
+
+  ## Bitwise "or" with the current tag.
+  ##
+  ## Performs a bitwise "or" operation on the current tag and the argument `val`, and sets the
+  ## new tag to the result. Returns the previous pointer.
+  ##
+  ## This method takes an [`Ordering`] argument which describes the memory ordering of this
+  ## operation.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic, Shared};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::<i32>::from(Shared::null().with_tag(1));
+  ## let guard = &epoch::pin();
+  ## assert_eq!(a.fetch_or(2, SeqCst, guard).tag(), 1);
+  ## assert_eq!(a.load(SeqCst, guard).tag(), 3);
+  ## ```
+  pub def fetch_or self val:i64 ord:Ordering unused:Guard -> Shared[T]
+    Shared.from_usize (self.data.fetch_or (val & low_bits[T]) ord)
+
+  ## Bitwise "xor" with the current tag.
+  ##
+  ## Performs a bitwise "xor" operation on the current tag and the argument `val`, and sets the
+  ## new tag to the result. Returns the previous pointer.
+  ##
+  ## This method takes an [`Ordering`] argument which describes the memory ordering of this
+  ## operation.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic, Shared};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::<i32>::from(Shared::null().with_tag(1));
+  ## let guard = &epoch::pin();
+  ## assert_eq!(a.fetch_xor(3, SeqCst, guard).tag(), 1);
+  ## assert_eq!(a.load(SeqCst, guard).tag(), 2);
+  ## ```
+  pub def fetch_xor self val:i64 ord:Ordering unused:Guard -> Shared[T]
+    Shared.from_usize (self.data.fetch_xor (val & low_bits[T]) ord)
+
+  ## Takes ownership of the pointee.
+  ##
+  ## This consumes the atomic and converts it into [`Owned`]. As [`Atomic`] doesn't have a
+  ## destructor and doesn't drop the pointee while [`Owned`] does, this is suitable for
+  ## destructors of data structures.
+  ##
+  ## # Panics
+  ##
+  ## Panics if this pointer is null, but only in debug mode.
+  ##
+  ## # Safety
+  ##
+  ## This method may be called only if the pointer is valid and nobody else is holding a
+  ## reference to the same object.
+  ##
+  ## # Examples
+  ##
+  ## ```rust
+  ## # use std::mem;
+  ## # use crossbeam_epoch::Atomic;
+  ## struct DataStructure {
+  ## ptr: Atomic<usize>,
+  ## }
+  ##
+  ## impl Drop for DataStructure {
+  ## fn drop(&mut self) {
+  ## // By now the DataStructure lives only in our thread and we are sure we don't hold
+  ## // any Shared or & to it ourselves.
+  ## unsafe {
+  ## drop(mem::replace(&mut self.ptr, Atomic::null()).into_owned());
+  ## }
+  ## }
+  ## }
+  ## ```
+  pub def into_owned self -> Owned[T]
+    Owned.from_usize self.data.into_inner
+
+  ## Takes ownership of the pointee if it is non-null.
+  ##
+  ## This consumes the atomic and converts it into [`Owned`]. As [`Atomic`] doesn't have a
+  ## destructor and doesn't drop the pointee while [`Owned`] does, this is suitable for
+  ## destructors of data structures.
+  ##
+  ## # Safety
+  ##
+  ## This method may be called only if the pointer is valid and nobody else is holding a
+  ## reference to the same object, or the pointer is null.
+  ##
+  ## # Examples
+  ##
+  ## ```rust
+  ## # use std::mem;
+  ## # use crossbeam_epoch::Atomic;
+  ## struct DataStructure {
+  ## ptr: Atomic<usize>,
+  ## }
+  ##
+  ## impl Drop for DataStructure {
+  ## fn drop(&mut self) {
+  ## // By now the DataStructure lives only in our thread and we are sure we don't hold
+  ## // any Shared or & to it ourselves, but it may be null, so we have to be careful.
+  ## let old = mem::replace(&mut self.ptr, Atomic::null());
+  ## unsafe {
+  ## if let Some(x) = old.try_into_owned() {
+  ## drop(x)
+  ## }
+  ## }
+  ## }
+  ## }
+  ## ```
+  pub def try_into_owned self -> Option[Owned[T]]
+    mut data = self.data.into_inner
+    if (decompose_tag[T] data).0 == 0
+      None
+    else
+      Some (Owned.from_usize data)
+
+
+impl[T: Pointable] fmt.Debug for Atomic[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut data = self.data.load 0
+    mut (raw, tag) = decompose_tag[T] data
+    (((f.debug_struct "Atomic").field "raw" raw).field "tag" tag).finish
+
+impl[T: Pointable] fmt.Pointer for Atomic[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut data = self.data.load 0
+    mut (raw, _) = decompose_tag[T] data
+    fmt.Pointer.fmt (trunc_i64 (T.deref raw)) f
+
+impl[T: Pointable] Atomic[T]
+  ## Returns a copy of the atomic value.
+  ##
+  ## Note that a `Relaxed` load is used here. If you need synchronization, use it with other
+  ## atomics or fences.
+  pub def clone self -> Atomic[T]
+    mut data = self.data.load 0
+    Atomic.from_usize data
+
+impl[T: Pointable] Atomic
+  pub def default -> Atomic[T]
+    Atomic.null
+
+
+impl[T: Pointable] From[Owned[T]] for Atomic[T]
+  ## Returns a new atomic pointer pointing to `owned`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{Atomic, Owned};
+  ##
+  ## let a = Atomic::<i32>::from(Owned::new(1234));
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  def r_from owned:Owned[T] -> Atomic[T]
+    mut data = owned.data
+    Atomic.from_usize data
+
+impl[T] From[T] for Atomic[T]
+  def r_from b:T -> Atomic[T]
+    Atomic.r_from (Owned.r_from b)
+
+impl[T: Pointable] From[Shared[T]] for Atomic[T]
+  ## Returns a new atomic pointer pointing to `ptr`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{Atomic, Shared};
+  ##
+  ## let a = Atomic::<i32>::from(Shared::<i32>::null());
+  ## ```
+  def r_from ptr:Shared[T] -> Atomic[T]
+    Atomic.from_usize ptr.data
+
+impl[T] From[Ptr[T]] for Atomic[T]
+  ## Returns a new atomic pointer pointing to `raw`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use std::ptr;
+  ## use crossbeam_epoch::Atomic;
+  ##
+  ## let a = Atomic::<i32>::from(ptr::null::<i32>());
+  ## ```
+  def r_from raw:Ptr[T] -> Atomic[T]
+    Atomic.from_usize (trunc_i64 raw)
+
+## A trait for either `Owned` or `Shared` pointers.
+pub protocol Pointer[T: Pointable]
+  ## Returns the machine representation of the pointer.
+  def into_usize self -> i64
+  ## Returns a new pointer pointing to the tagged pointer `data`.
+  ##
+  ## # Safety
+  ##
+  ## The given `data` should have been created by `Pointer::into_usize()`, and one `data` should
+  ## not be converted back by `Pointer::from_usize()` multiple times.
+  def from_usize data:i64 -> Pointer
+
+## An owned heap-allocated object.
+##
+## This type is very similar to `Box<T>`.
+##
+## The pointer must be properly aligned. Since it is aligned, a tag can be stored into the unused
+## least significant bits of the address.
+pub struct Owned[T: Pointable]
+  pub data: i64
+  pub _marker: ()
+
+impl[T: Pointable] Pointer[T] for Owned[T]
+  def into_usize self -> i64
+    data = self.data
+    data
+  ## Returns a new pointer pointing to the tagged pointer `data`.
+  ##
+  ## # Panics
+  ##
+  ## Panics if the data is zero in debug mode.
+  def from_usize data:i64 -> Owned[T]
+    assert (data != 0)
+    Owned { data: data, _marker: () }
+
+impl[T] Owned[T]
+  ## Returns a new owned pointer pointing to `raw`.
+  ##
+  ## This function is unsafe because improper use may lead to memory problems. Argument `raw`
+  ## must be a valid pointer. Also, a double-free may occur if the function is called twice on
+  ## the same raw pointer.
+  ##
+  ## # Panics
+  ##
+  ## Panics if `raw` is not properly aligned.
+  ##
+  ## # Safety
+  ##
+  ## The given `raw` should have been derived from `Owned`, and one `raw` should not be converted
+  ## back by `Owned::from_raw()` multiple times.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Owned;
+  ##
+  ## let o = unsafe { Owned::from_raw(Box::into_raw(Box::new(1234))) };
+  ## ```
+  pub def from_raw raw:Ptr[T] -> Owned[T]
+    mut raw = trunc_i64 raw
+    ensure_aligned[T] raw
+    Owned.from_usize raw
+
+  ## Converts the owned pointer into a `Box`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Owned;
+  ##
+  ## let o = Owned::new(1234);
+  ## let b: Box<i32> = o.into_box();
+  ## assert_eq!(*b, 1234);
+  ## ```
+  pub def into_box self -> T
+    (raw, _) = decompose_tag[T] self.data
+    Box.from_raw (trunc_i64 raw)
+
+  ## Allocates `value` on the heap and returns a new owned pointer pointing to it.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Owned;
+  ##
+  ## let o = Owned::new(1234);
+  ## ```
+  pub def new init:T -> Owned[T]
+    Owned.init init
+
+
+impl[T: Pointable] Owned[T]
+  ## Allocates `value` on the heap and returns a new owned pointer pointing to it.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Owned;
+  ##
+  ## let o = Owned::<i32>::init(1234);
+  ## ```
+  pub def init init:Init -> Owned[T]
+    Owned.from_usize (T.init init)
+
+  ## Converts the owned pointer into a [`Shared`].
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Owned};
+  ##
+  ## let o = Owned::new(1234);
+  ## let guard = &epoch::pin();
+  ## let p = o.into_shared(guard);
+  ## # unsafe { drop(p.into_owned()); } // avoid leak
+  ## ```
+  pub def into_shared self unused:Guard -> Shared[T]
+    Shared.from_usize self.into_usize
+
+  ## Returns the tag stored within the pointer.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Owned;
+  ##
+  ## assert_eq!(Owned::new(1234).tag(), 0);
+  ## ```
+  pub def tag self -> i64
+    (_, tag) = decompose_tag[T] self.data
+    tag
+
+  ## Returns the same pointer, but tagged with `tag`. `tag` is truncated to be fit into the
+  ## unused bits of the pointer to `T`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Owned;
+  ##
+  ## let o = Owned::new(0u64);
+  ## assert_eq!(o.tag(), 0);
+  ## let o = o.with_tag(2);
+  ## assert_eq!(o.tag(), 2);
+  ## ```
+  pub def with_tag self tag:i64 -> Owned[T]
+    mut data = self.into_usize
+    Owned.from_usize (compose_tag[T] data tag)
+
+
+impl[T: Pointable] Owned[T]
+  pub def drop inout self -> ()
+    mut (raw, _) = decompose_tag[T] self.data
+    T.drop raw
+
+impl[T: Pointable] fmt.Debug for Owned[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut (raw, tag) = decompose_tag[T] self.data
+    (((f.debug_struct "Owned").field "raw" raw).field "tag" tag).finish
+
+impl[T] Owned[T]
+  pub def clone self -> Owned[T]
+    (Owned.new self).with_tag self.tag
+
+impl[T: Pointable] Deref for Owned[T]
+  type Target = T
+  def deref self -> T
+    mut (raw, _) = decompose_tag[T] self.data
+    T.deref raw
+
+impl[T: Pointable] DerefMut for Owned[T]
+  def deref_mut inout self -> T
+    mut (raw, _) = decompose_tag[T] self.data
+    T.deref_mut raw
+
+impl[T] From[T] for Owned[T]
+  def r_from t:T -> Owned[T]
+    Owned.new t
+
+impl[T: Pointable] Borrow[T] for Owned[T]
+  def borrow self -> T
+    self
+
+impl[T: Pointable] BorrowMut[T] for Owned[T]
+  def borrow_mut inout self -> T
+    self
+
+impl[T: Pointable] AsRef[T] for Owned[T]
+  def as_ref self -> T
+    self
+
+impl[T: Pointable] AsMut[T] for Owned[T]
+  def as_mut inout self -> T
+    self
+
+## A pointer to an object protected by the epoch GC.
+##
+## The pointer is valid for use only during the lifetime `'g`.
+##
+## The pointer must be properly aligned. Since it is aligned, a tag can be stored into the unused
+## least significant bits of the address.
+pub struct Shared[T: Pointable]
+  pub data: i64
+  pub _marker: ()
+
+impl[T: Pointable] Shared[T]
+  pub def clone self -> Shared[T]
+    self
+
+impl[T: Pointable] Copy for Shared[T]
+
+impl[T: Pointable] Pointer[T] for Shared[T]
+  def into_usize self -> i64
+    self.data
+  def from_usize data:i64 -> Shared[T]
+    Shared { data: data, _marker: () }
+
+impl[T] Shared[T]
+  ## Converts the pointer to a raw pointer (without the tag).
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic, Owned};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let o = Owned::new(1234);
+  ## let raw = &*o as *const _;
+  ## let a = Atomic::from(o);
+  ##
+  ## let guard = &epoch::pin();
+  ## let p = a.load(SeqCst, guard);
+  ## assert_eq!(p.as_raw(), raw);
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def as_raw self -> Ptr[T]
+    (raw, _) = decompose_tag[T] self.data
+    trunc_i64 raw
+
+
+impl[T: Pointable] Shared[T]
+  ## Returns a new null pointer.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Shared;
+  ##
+  ## let p = Shared::<i32>::null();
+  ## assert!(p.is_null());
+  ## ```
+  pub def null -> Shared[T]
+    Shared { data: 0, _marker: () }
+
+  ## Returns `true` if the pointer is null.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic, Owned};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::null();
+  ## let guard = &epoch::pin();
+  ## assert!(a.load(SeqCst, guard).is_null());
+  ## a.store(Owned::new(1234), SeqCst);
+  ## assert!(!a.load(SeqCst, guard).is_null());
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def is_null self -> bool
+    (raw, _) = decompose_tag[T] self.data
+    raw == 0
+
+  ## Dereferences the pointer.
+  ##
+  ## Returns a reference to the pointee that is valid during the lifetime `'g`.
+  ##
+  ## # Safety
+  ##
+  ## Dereferencing a pointer is unsafe because it could be pointing to invalid memory.
+  ##
+  ## Another concern is the possibility of data races due to lack of proper synchronization.
+  ## For example, consider the following scenario:
+  ##
+  ## 1. A thread creates a new object: `a.store(Owned::new(10), Relaxed)`
+  ## 2. Another thread reads it: `*a.load(Relaxed, guard).as_ref().unwrap()`
+  ##
+  ## The problem is that relaxed orderings don't synchronize initialization of the object with
+  ## the read from the second thread. This is a data race. A possible solution would be to use
+  ## `Release` and `Acquire` orderings.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ## let guard = &epoch::pin();
+  ## let p = a.load(SeqCst, guard);
+  ## unsafe {
+  ## assert_eq!(p.deref(), &1234);
+  ## }
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def deref self -> T
+    mut (raw, _) = decompose_tag[T] self.data
+    T.deref raw
+
+  ## Dereferences the pointer.
+  ##
+  ## Returns a mutable reference to the pointee that is valid during the lifetime `'g`.
+  ##
+  ## # Safety
+  ##
+  ## * There is no guarantee that there are no more threads attempting to read/write from/to the
+  ## actual object at the same time.
+  ##
+  ## The user must know that there are no concurrent accesses towards the object itself.
+  ##
+  ## * Other than the above, all safety concerns of `deref()` applies here.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(vec![1, 2, 3, 4]);
+  ## let guard = &epoch::pin();
+  ##
+  ## let mut p = a.load(SeqCst, guard);
+  ## unsafe {
+  ## assert!(!p.is_null());
+  ## let b = p.deref_mut();
+  ## assert_eq!(b, &vec![1, 2, 3, 4]);
+  ## b.push(5);
+  ## assert_eq!(b, &vec![1, 2, 3, 4, 5]);
+  ## }
+  ##
+  ## let p = a.load(SeqCst, guard);
+  ## unsafe {
+  ## assert_eq!(p.deref(), &vec![1, 2, 3, 4, 5]);
+  ## }
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def deref_mut inout self -> T
+    mut (raw, _) = decompose_tag[T] self.data
+    T.deref_mut raw
+
+  ## Converts the pointer to a reference.
+  ##
+  ## Returns `None` if the pointer is null, or else a reference to the object wrapped in `Some`.
+  ##
+  ## # Safety
+  ##
+  ## Dereferencing a pointer is unsafe because it could be pointing to invalid memory.
+  ##
+  ## Another concern is the possibility of data races due to lack of proper synchronization.
+  ## For example, consider the following scenario:
+  ##
+  ## 1. A thread creates a new object: `a.store(Owned::new(10), Relaxed)`
+  ## 2. Another thread reads it: `*a.load(Relaxed, guard).as_ref().unwrap()`
+  ##
+  ## The problem is that relaxed orderings don't synchronize initialization of the object with
+  ## the read from the second thread. This is a data race. A possible solution would be to use
+  ## `Release` and `Acquire` orderings.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ## let guard = &epoch::pin();
+  ## let p = a.load(SeqCst, guard);
+  ## unsafe {
+  ## assert_eq!(p.as_ref(), Some(&1234));
+  ## }
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def as_ref self -> Option[T]
+    mut (raw, _) = decompose_tag[T] self.data
+    if raw == 0
+      None
+    else
+      Some (T.deref raw)
+
+  ## Takes ownership of the pointee.
+  ##
+  ## # Panics
+  ##
+  ## Panics if this pointer is null, but only in debug mode.
+  ##
+  ## # Safety
+  ##
+  ## This method may be called only if the pointer is valid and nobody else is holding a
+  ## reference to the same object.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ## unsafe {
+  ## let guard = &epoch::unprotected();
+  ## let p = a.load(SeqCst, guard);
+  ## drop(p.into_owned());
+  ## }
+  ## ```
+  pub def into_owned self -> Owned[T]
+    assert (not (self == 0))
+    Owned.from_usize self.data
+
+  ## Takes ownership of the pointee if it is not null.
+  ##
+  ## # Safety
+  ##
+  ## This method may be called only if the pointer is valid and nobody else is holding a
+  ## reference to the same object, or if the pointer is null.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(1234);
+  ## unsafe {
+  ## let guard = &epoch::unprotected();
+  ## let p = a.load(SeqCst, guard);
+  ## if let Some(x) = p.try_into_owned() {
+  ## drop(x);
+  ## }
+  ## }
+  ## ```
+  pub def try_into_owned self -> Option[Owned[T]]
+    if self == 0
+      None
+    else
+      Some (Owned.from_usize self.data)
+
+  ## Returns the tag stored within the pointer.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic, Owned};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::<u64>::from(Owned::new(0u64).with_tag(2));
+  ## let guard = &epoch::pin();
+  ## let p = a.load(SeqCst, guard);
+  ## assert_eq!(p.tag(), 2);
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def tag self -> i64
+    (_, tag) = decompose_tag[T] self.data
+    tag
+
+  ## Returns the same pointer, but tagged with `tag`. `tag` is truncated to be fit into the
+  ## unused bits of the pointer to `T`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::{self as epoch, Atomic};
+  ## use std::sync::atomic::Ordering::SeqCst;
+  ##
+  ## let a = Atomic::new(0u64);
+  ## let guard = &epoch::pin();
+  ## let p1 = a.load(SeqCst, guard);
+  ## let p2 = p1.with_tag(2);
+  ##
+  ## assert_eq!(p1.tag(), 0);
+  ## assert_eq!(p2.tag(), 2);
+  ## assert_eq!(p1.as_raw(), p2.as_raw());
+  ## # unsafe { drop(a.into_owned()); } // avoid leak
+  ## ```
+  pub def with_tag self tag:i64 -> Shared[T]
+    Shared.from_usize (compose_tag[T] self.data tag)
+
+
+impl[T] From[Ptr[T]] for Shared[T]
+  ## Returns a new pointer pointing to `raw`.
+  ##
+  ## # Panics
+  ##
+  ## Panics if `raw` is not properly aligned.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_epoch::Shared;
+  ##
+  ## let p = Shared::from(Box::into_raw(Box::new(1234)) as *const _);
+  ## assert!(!p.is_null());
+  ## # unsafe { drop(p.into_owned()); } // avoid leak
+  ## ```
+  def r_from raw:Ptr[T] -> Shared[T]
+    mut raw = trunc_i64 raw
+    ensure_aligned[T] raw
+    Shared.from_usize raw
+
+impl[T: Pointable] PartialEq[Shared[T]] for Shared[T]
+  def eq self other:Shared[T] -> bool
+    self.data == other.data
+
+impl[T: Pointable] Eq for Shared[T]
+
+impl[T: Pointable] PartialOrd[Shared[T]] for Shared[T]
+  def partial_cmp self other:Shared[T] -> Option[cmp.Ordering]
+    Some (if (self.data < other.data) == true then -1 else (if (self.data > other.data) == true then 1 else 0))
+
+impl[T: Pointable] Ord for Shared[T]
+  def cmp self other:Shared[T] -> cmp.Ordering
+    if (self.data < other.data) == true then -1 else (if (self.data > other.data) == true then 1 else 0)
+
+impl[T: Pointable] fmt.Debug for Shared[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut (raw, tag) = decompose_tag[T] self.data
+    (((f.debug_struct "Shared").field "raw" raw).field "tag" tag).finish
+
+impl[T: Pointable] fmt.Pointer for Shared[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    fmt.Pointer.fmt (trunc_i64 self) f
+
+impl[T: Pointable] Shared
+  pub def default -> Shared[T]
+    Shared.null

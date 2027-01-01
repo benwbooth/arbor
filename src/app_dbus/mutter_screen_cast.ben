@@ -1,0 +1,218 @@
+## Auto-ported from mutter_screen_cast.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import sync
+import log
+import dbus
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from app_dbus import Start
+pub from arbor.backend import IpcOutputMap
+pub from arbor.utils import CastSessionId
+pub from arbor.utils import CastStreamId
+pub from dbus import serve_at, build, request_name_with_flags, RequestNameFlags, RequestNameReply
+
+pub type OwnedObjectPath = String
+pub struct ScreenCast
+  pub ipc_outputs: Mutex[IpcOutputMap]
+  pub to_arbor: Channel[ScreenCastToArbor]
+  pub sessions: Mutex[Array[(Session, InterfaceRef[Session])]]
+
+pub struct Session
+  pub id: CastSessionId
+  pub ipc_outputs: Mutex[IpcOutputMap]
+  pub to_arbor: Channel[ScreenCastToArbor]
+  pub streams: Mutex[Array[(Stream, InterfaceRef[Stream])]]
+  pub stopped: sync.AtomicBool
+
+@derive(Debug, Default, FromJson, Eq)
+pub enum CursorMode
+  Hidden = 0
+  Embedded = 1
+  Metadata = 2
+
+impl CursorMode
+  pub def to_i64 self -> i64
+    match self
+      CursorMode.Hidden -> 0
+      CursorMode.Embedded -> 1
+      CursorMode.Metadata -> 2
+
+@derive(Debug)
+pub struct RecordMonitorProperties
+  pub cursor_mode: Option[CursorMode]
+  pub _is_recording: Option[bool]
+
+@derive(Debug)
+pub struct RecordWindowProperties
+  pub window_id: u64
+  pub cursor_mode: Option[CursorMode]
+  pub _is_recording: Option[bool]
+
+pub struct Stream
+  pub id: CastStreamId
+  pub session_id: CastSessionId
+  pub target: StreamTarget
+  pub cursor_mode: CursorMode
+  pub was_started: sync.AtomicBool
+  pub to_arbor: Channel[ScreenCastToArbor]
+
+pub enum StreamTarget
+  Output(arbor_ipc.Output)
+  Window(id: u64)
+
+@derive(Debug)
+pub enum StreamTargetId
+  Output(name: String)
+  Window(id: u64)
+
+@derive(Debug)
+pub struct StreamParameters
+  ## Position of the stream in logical coordinates.
+  pub position: (i32, i32)
+  ## Size of the stream in logical coordinates.
+  pub size: (i32, i32)
+
+pub enum ScreenCastToArbor
+  StartCast(session_id: CastSessionId, stream_id: CastStreamId, target: StreamTargetId, cursor_mode: CursorMode, signal_ctx: SignalEmitter)
+  StopCast(session_id: CastSessionId)
+
+impl ScreenCast
+  pub def create_session self server:ObjectServer properties:Dict[String, Value] -> Result[String, String]
+    if properties.contains_key "remote-desktop-session-id"
+      return Err (fdo.Error.Failed "there are no remote desktop sessions")
+    mut session_id = CastSessionId.next
+    mut path = "/org/gnome/Mutter/ScreenCast/Session/u${session_id.get}"
+    mut path_2 = (OwnedObjectPath.try_from path).unwrap
+    session = Session.new session_id self.ipc_outputs self.to_arbor
+    match server.at path_2 session
+      Ok(true) ->
+        iface = (server.interface path_2).unwrap
+        self.sessions.with_lock (fn (_mg0) = _mg0.push (session, iface))
+      Ok(false) -> return Err (fdo.Error.Failed "session path already exists")
+      Err(err) ->
+        return Err (fdo.Error.Failed "error creating session object: $err")
+    Ok path_2
+
+  pub def version self -> i32
+    4
+
+
+impl Session
+  pub def start self -> ()
+    log.debug "start"
+    for (mut stream, mut iface) in self.streams.get
+      stream.start iface.signal_emitter
+
+  pub def stop self server:ObjectServer ctxt:SignalEmitter -> ()
+    log.debug "stop"
+    if self.stopped.swap true 0
+      return ()
+    (Session.closed ctxt).unwrap
+    if let Err(err) = if (self.to_arbor.send (ScreenCastToArbor.StopCast self.id)) == true then Ok () else Err "closed"
+      log.warn "error sending StopCast to the compositor: $err"
+    streams = self.streams.get
+    for (_, mut iface) in streams
+      (server.remove iface.signal_emitter.path).unwrap
+    (server.remove ctxt.path).unwrap
+
+  pub def record_monitor inout self server:ObjectServer connector:String properties:RecordMonitorProperties -> Result[String, String]
+    log.debug ("connector=$connector properties=$properties " + "record_monitor")
+    mut block_val = do
+      lock_mtx = self.ipc_outputs
+      mut ipc_outputs = lock_mtx.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock_mtx.raw_store ipc_outputs
+          lock_mtx.unlock
+      ipc_outputs.values.find (fn (o) = o.name == connector)
+    output = block_val
+    let Some(output) = output else
+      return Err (fdo.Error.Failed "no such monitor")
+    if output.logical.is_none
+      return Err (fdo.Error.Failed "monitor is disabled")
+    mut stream_id = CastStreamId.next
+    mut path = "/org/gnome/Mutter/ScreenCast/Stream/u${stream_id.get}"
+    mut path_2 = (OwnedObjectPath.try_from path).unwrap
+    mut cursor_mode = properties.cursor_mode ?? CursorMode.default_val
+    mut target = StreamTarget.Output output
+    stream = Stream.new stream_id self.id target cursor_mode self.to_arbor
+    match server.at path_2 stream
+      Ok(true) ->
+        iface = (server.interface path_2).unwrap
+        self.streams.with_lock (fn (_mg1) = _mg1.push (stream, iface))
+      Ok(false) -> return Err (fdo.Error.Failed "stream path already exists")
+      Err(err) ->
+        return Err (fdo.Error.Failed "error creating stream object: $err")
+    Ok path_2
+
+  pub def record_window inout self server:ObjectServer properties:RecordWindowProperties -> Result[String, String]
+    log.debug ("properties=$properties " + "record_window")
+    mut stream_id = CastStreamId.next
+    mut path = "/org/gnome/Mutter/ScreenCast/Stream/u${stream_id.get}"
+    mut path_2 = (OwnedObjectPath.try_from path).unwrap
+    mut cursor_mode = properties.cursor_mode ?? CursorMode.default_val
+    mut target = StreamTarget.Window properties.window_id
+    stream = Stream.new stream_id self.id target cursor_mode self.to_arbor
+    match server.at path_2 stream
+      Ok(true) ->
+        iface = (server.interface path_2).unwrap
+        self.streams.with_lock (fn (_mg2) = _mg2.push (stream, iface))
+      Ok(false) -> return Err (fdo.Error.Failed "stream path already exists")
+      Err(err) ->
+        return Err (fdo.Error.Failed "error creating stream object: $err")
+    Ok path_2
+
+  pub def closed ctxt:SignalEmitter -> Result[(), String]
+
+impl Stream
+  pub def pipe_wire_stream_added ctxt:SignalEmitter node_id:u32 -> Result[(), String]
+  pub def parameters self -> StreamParameters
+    match self.target
+      StreamTarget.Output(output) ->
+        logical = output.logical.unwrap
+        StreamParameters { position: (logical.x, logical.y), size: (trunc_i32 logical.width, trunc_i32 logical.height) }
+      StreamTarget.Window { .. } ->
+        StreamParameters { position: (0, 0), size: (1, 1) }
+
+
+impl ScreenCast
+  pub def new ipc_outputs:Mutex[IpcOutputMap] to_arbor:Channel[ScreenCastToArbor] -> ScreenCast
+    ScreenCast { ipc_outputs: ipc_outputs, to_arbor: to_arbor, sessions: Mutex.new [] }
+
+
+impl Start for ScreenCast
+  def start self -> Result[dbus.ZbusConn, String]
+    mut conn = dbus.zbus_session?
+    mut flags = (RequestNameFlags.AllowReplacement | RequestNameFlags.ReplaceExisting) | RequestNameFlags.DoNotQueue
+    (conn.object_server.at "/org/gnome/Mutter/ScreenCast" self)?
+    (conn.request_name_with_flags "org.gnome.Mutter.ScreenCast" flags)?
+    Ok conn
+
+impl Session
+  pub def new id:CastSessionId ipc_outputs:Mutex[IpcOutputMap] to_arbor:Channel[ScreenCastToArbor] -> Session
+    Session { id: id, ipc_outputs: ipc_outputs, streams: Mutex.new [], to_arbor: to_arbor, stopped: sync.AtomicBool.new false }
+
+
+impl Session
+  pub def drop inout self -> ()
+    if (self.to_arbor.send (ScreenCastToArbor.StopCast self.id)) == true then Ok () else Err "closed"
+
+impl Stream
+  pub def new id:CastStreamId session_id:CastSessionId target:StreamTarget cursor_mode:CursorMode to_arbor:Channel[ScreenCastToArbor] -> Stream
+    Stream { id: id, session_id: session_id, target: target, cursor_mode: cursor_mode, was_started: sync.AtomicBool.new false, to_arbor: to_arbor }
+
+  pub def start self ctxt:SignalEmitter -> ()
+    if self.was_started.load 0
+      return ()
+    mut msg = ScreenCastToArbor.StartCast self.session_id self.id self.target.make_id self.cursor_mode ctxt
+    if let Err(err) = if (self.to_arbor.send msg) == true then Ok () else Err "closed"
+      log.warn "error sending StartCast to the compositor: $err"
+
+
+impl StreamTarget
+  pub def make_id self -> StreamTargetId
+    match self
+      StreamTarget.Output(output) -> StreamTargetId.Output output.name
+      StreamTarget.Window { id } -> StreamTargetId.Window id

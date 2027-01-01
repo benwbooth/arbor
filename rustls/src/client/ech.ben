@@ -1,0 +1,410 @@
+## Auto-ported from ech.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+pub from pki_types import DnsName
+pub from pki_types import EchConfigListBytes
+pub from pki_types import ServerName
+pub from subtle import ConstantTimeEq
+pub from rustls.CipherSuite import TLS_EMPTY_RENEGOTIATION_INFO_SCSV
+import rustls.client.tls13 as tls13
+pub from rustls.app_crypto import SecureRandom
+pub from rustls.app_crypto.app_hash import Hash
+pub from rustls.app_crypto.hpke import EncapsulatedSecret
+pub from rustls.app_crypto.hpke import Hpke
+pub from rustls.app_crypto.hpke import HpkePublicKey
+pub from rustls.app_crypto.hpke import HpkeSealer
+pub from rustls.app_crypto.hpke import HpkeSuite
+pub from rustls.hash_hs import HandshakeHash
+pub from rustls.hash_hs import HandshakeHashBuffer
+pub from rustls.app_log import debug
+pub from rustls.app_log import trace
+pub from rustls.app_log import warn
+pub from rustls.msgs.base import Payload
+pub from rustls.msgs.base import PayloadU16
+pub from rustls.msgs.codec import Codec
+pub from rustls.msgs.codec import Reader
+pub from rustls.msgs.enums import ExtensionType
+pub from rustls.msgs.enums import HpkeKem
+pub from rustls.msgs.handshake import ClientExtensions
+pub from rustls.msgs.handshake import ClientHelloPayload
+pub from rustls.msgs.handshake import EchConfigContents
+pub from rustls.msgs.handshake import EchConfigPayload
+pub from rustls.msgs.handshake import Encoding
+pub from rustls.msgs.handshake import EncryptedClientHello
+pub from rustls.msgs.handshake import EncryptedClientHelloOuter
+pub from rustls.msgs.handshake import HandshakeMessagePayload
+pub from rustls.msgs.handshake import HandshakePayload
+pub from rustls.msgs.handshake import HelloRetryRequest
+pub from rustls.msgs.handshake import HpkeKeyConfig
+pub from rustls.msgs.handshake import HpkeSymmetricCipherSuite
+pub from rustls.msgs.handshake import PresharedKeyBinder
+pub from rustls.msgs.handshake import PresharedKeyOffer
+pub from rustls.msgs.handshake import Random
+pub from rustls.msgs.handshake import ServerHelloPayload
+pub from rustls.msgs.handshake import ServerNamePayload
+pub from rustls.msgs.message import Message
+pub from rustls.msgs.message import MessagePayload
+import rustls.msgs.persist as persist
+pub from rustls.msgs.persist import Retrieved
+pub from rustls.tls13.key_schedule import KeyScheduleEarly
+pub from rustls.tls13.key_schedule import KeyScheduleHandshakeStart
+pub from rustls.tls13.key_schedule import server_ech_hrr_confirmation_secret
+pub from lib import AlertDescription
+pub from lib import ClientConfig
+pub from lib import CommonState
+pub from lib import EncryptedClientHelloError
+pub from lib import Error
+pub from lib import PeerIncompatible
+pub from lib import PeerMisbehaved
+pub from lib import ProtocolVersion
+pub from lib import Tls13CipherSuite
+
+pub def outer_hello_ext ctx:EchState enc:Array[u8] payload:Array[u8] -> EncryptedClientHello
+  EncryptedClientHello.Outer (EncryptedClientHelloOuter { cipher_suite: ctx.cipher_suite, config_id: ctx.config_id, enc: PayloadU16.new enc, payload: PayloadU16.new payload })
+
+
+## Controls how Encrypted Client Hello (ECH) is used in a client handshake.
+@derive(Debug)
+pub enum EchMode
+  ## ECH is enabled and the ClientHello will be encrypted based on the provided
+  ## configuration.
+  Enable(EchConfig)
+  ## No ECH configuration is available but the client should act as though it were.
+  ##
+  ## This is an anti-ossification measure, sometimes referred to as "GREASE"[^0].
+  ## [^0]: <https://www.rfc-editor.org/rfc/rfc8701>
+  Grease(EchGreaseConfig)
+
+impl EchMode
+  ## Returns true if the ECH mode will use a FIPS approved HPKE suite.
+  pub def fips self -> bool
+    match self
+      EchMode.Enable(ech_config) ->
+        ech_config.suite.fips
+      EchMode.Grease(grease_config) ->
+        grease_config.suite.fips
+
+
+impl From[EchConfig] for EchMode
+  def r_from config:EchConfig -> EchMode
+    EchMode.Enable config
+
+impl From[EchGreaseConfig] for EchMode
+  def r_from config:EchGreaseConfig -> EchMode
+    EchMode.Grease config
+
+## Configuration for performing encrypted client hello.
+##
+## Note: differs from the protocol-encoded EchConfig (`EchConfigMsg`).
+@derive(Debug)
+pub struct EchConfig
+  ## The selected EchConfig.
+  pub config: EchConfigPayload
+  ## An HPKE instance corresponding to a suite from the `config` we have selected as
+  ## a compatible choice.
+  pub suite: dyn Hpke
+
+impl EchConfig
+  ## Construct an EchConfig by selecting a ECH config from the provided bytes that is compatible
+  ## with one of the given HPKE suites.
+  ##
+  ## The config list bytes should be sourced from a DNS-over-HTTPS lookup resolving the `HTTPS`
+  ## resource record for the host name of the server you wish to connect via ECH,
+  ## and extracting the ECH configuration from the `ech` parameter. The extracted bytes should
+  ## be base64 decoded to yield the `EchConfigListBytes` you provide to rustls.
+  ##
+  ## One of the provided ECH configurations must be compatible with the HPKE provider's supported
+  ## suites or an error will be returned.
+  ##
+  ## See the [`ech-client.rs`] example for a complete example of fetching ECH configs from DNS.
+  ##
+  ## [`ech-client.rs`]: https://github.com/rustls/rustls/blob/main/examples/src/bin/ech-client.rs
+  pub def new ech_config_list:EchConfigListBytes hpke_suites:Array[dyn Hpke] -> Result[EchConfig, Error]
+    call_res = (Vec__read[EchConfigPayload] (Reader.init ech_config_list)).map_err fn (_)
+      Error.InvalidEncryptedClientHello EncryptedClientHelloError.InvalidConfigList
+    ech_configs = call_res?
+    for (mut _i, mut config) in ech_configs.enumerate
+      contents = match config
+        EchConfigPayload.V18(contents) -> contents
+        EchConfigPayload.Unknown(_version, _) ->
+          log.warn "ECH config ${_i + 1} has unsupported version $_version"
+          continue
+          ()
+        _ -> panic "non-exhaustive match"
+      if contents.has_unknown_mandatory_extension or contents.has_duplicate_extension
+        log.warn "ECH config has duplicate, or unknown mandatory extensions: $contents"
+        continue
+      key_config = contents.key_config
+      for cipher_suite in key_config.symmetric_cipher_suites
+        if cipher_suite.aead_id.tag_len.is_none
+          continue
+        suite = HpkeSuite { kem: key_config.kem_id, sym: cipher_suite }
+        if let Some(mut hpke) = hpke_suites.find (fn (hpke) = hpke.suite == suite)
+          log.debug "selected ECH config ID ${key_config.config_id} suite $suite public_name ${contents.public_name}"
+          return Ok (EchConfig { config: config, suite: hpke })
+    Err EncryptedClientHelloError.NoCompatibleConfig
+
+  pub def state self server_name:ServerName config:ClientConfig -> Result[EchState, Error]
+    EchState.new self server_name config.client_auth_cert_resolver.has_certs config.provider.secure_random config.enable_sni
+
+  ## Compute the HPKE `SetupBaseS` `info` parameter for this ECH configuration.
+  ##
+  ## See <https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-17#section-6.1>.
+  pub def hpke_info self -> Array[u8]
+    mut info = []
+    info.extend_from_slice [116, 108, 115, 32, 101, 99, 104, 0]
+    self.config.encode info
+    info
+
+
+## Configuration for GREASE Encrypted Client Hello.
+@derive(Debug)
+pub struct EchGreaseConfig
+  pub suite: dyn Hpke
+  pub placeholder_key: HpkePublicKey
+
+impl EchGreaseConfig
+  ## Construct a GREASE ECH configuration.
+  ##
+  ## This configuration is used when the client wishes to offer ECH to prevent ossification,
+  ## but doesn't have a real ECH configuration to use for the remote server. In this case
+  ## a placeholder or "GREASE"[^0] extension is used.
+  ##
+  ## Returns an error if the HPKE provider does not support the given suite.
+  ##
+  ## [^0]: <https://www.rfc-editor.org/rfc/rfc8701>
+  pub def new suite:dyn Hpke placeholder_key:HpkePublicKey -> EchGreaseConfig
+    EchGreaseConfig { suite: suite, placeholder_key: placeholder_key }
+
+  ## Build a GREASE ECH extension based on the placeholder configuration.
+  ##
+  ## See <https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#name-grease-ech> for
+  ## more information.
+  pub def grease_ext self secure_random:dyn SecureRandom inner_name:ServerName outer_hello:ClientHelloPayload -> Result[EncryptedClientHello, Error]
+    log.trace "Preparing GREASE ECH extension"
+    mut config_id: Array[u8] = [0; 1]
+    (secure_random.fill config_id[:])?
+    suite = self.suite.suite
+    mut grease_state = (EchState.new (EchConfig { config: EchConfigPayload.V18 (EchConfigContents { key_config: HpkeKeyConfig { config_id: config_id[0], kem_id: HpkeKem.DHKEM_P256_HKDF_SHA256, public_key: PayloadU16.new self.placeholder_key.0, symmetric_cipher_suites: [suite.sym] }, maximum_name_length: 0, public_name: (DnsName.try_from "filler").unwrap, extensions: [] }), suite: self.suite }) inner_name false secure_random false)?
+    encoded_inner_hello = grease_state.encode_inner_hello outer_hello None None
+    payload_len = encoded_inner_hello.length + suite.sym.aead_id.tag_len.unwrap
+    mut payload = [0; payload_len]
+    (secure_random.fill payload)?
+    Ok (EncryptedClientHello.Outer (EncryptedClientHelloOuter { cipher_suite: suite.sym, config_id: config_id[0], enc: PayloadU16.new grease_state.enc.0, payload: PayloadU16.new payload }))
+
+
+## An enum representing ECH offer status.
+@derive(Debug, Eq)
+pub enum EchStatus
+  ## ECH was not offered - it is a normal TLS handshake.
+  NotOffered
+  ## GREASE ECH was sent. This is not considered offering ECH.
+  Grease
+  ## ECH was offered but we do not yet know whether the offer was accepted or rejected.
+  Offered
+  ## ECH was offered and the server accepted.
+  Accepted
+  ## ECH was offered and the server rejected.
+  Rejected
+
+## Contextual data for a TLS client handshake that has offered encrypted client hello (ECH).
+pub struct EchState
+  pub outer_name: DnsName
+  pub early_data_key_schedule: Option[KeyScheduleEarly]
+  pub inner_hello_random: Random
+  pub inner_hello_transcript: HandshakeHashBuffer
+  pub secure_random: dyn SecureRandom
+  pub sender: dyn HpkeSealer
+  pub config_id: u8
+  pub inner_name: ServerName
+  pub maximum_name_length: u8
+  pub cipher_suite: HpkeSymmetricCipherSuite
+  pub enc: EncapsulatedSecret
+  pub enable_sni: bool
+  pub sent_extensions: Array[ExtensionType]
+  pub accepted_by_hello_retry_request: Option[bool]
+
+impl EchState
+  pub def new config:EchConfig inner_name:ServerName client_auth_enabled:bool secure_random:dyn SecureRandom enable_sni:bool -> Result[EchState, Error]
+    let EchConfigPayload.V18(mut config_contents) = config.config else
+      panic "ECH config version mismatch"
+    key_config = config_contents.key_config
+    (enc, sender) = (config.suite.setup_sealer config.hpke_info (HpkePublicKey key_config.public_key.0))?
+    mut inner_hello_transcript = HandshakeHashBuffer.new
+    if (client_auth_enabled and true)
+      inner_hello_transcript.set_client_auth_enabled
+    Ok (EchState { secure_random: secure_random, sender: sender, config_id: key_config.config_id, inner_name: inner_name, outer_name: config_contents.public_name, maximum_name_length: config_contents.maximum_name_length, cipher_suite: config.suite.suite.sym, enc: enc, inner_hello_random: (Random.new secure_random)?, inner_hello_transcript: inner_hello_transcript, early_data_key_schedule: None, enable_sni: enable_sni, sent_extensions: [], accepted_by_hello_retry_request: None })
+
+  ## Construct a ClientHelloPayload offering ECH.
+  ##
+  ## An outer hello, with a protected inner hello for the `inner_name` will be returned, and the
+  ## ECH context will be updated to reflect the inner hello that was offered.
+  ##
+  ## If `retry_req` is `Some`, then the outer hello will be constructed for a hello retry request.
+  ##
+  ## If `resuming` is `Some`, then the inner hello will be constructed for a resumption handshake.
+  pub def ech_hello inout self outer_hello_in:ClientHelloPayload retry_req:Option[HelloRetryRequest] resuming:Option[Retrieved[persist.Tls13ClientSessionValue]] -> Result[ClientHelloPayload, Error]
+    mut outer_hello = outer_hello_in
+    formatted = if (retry_req.is_some) == true then "for retry" else ""
+    log.trace "Preparing ECH offer $formatted"
+    mut encoded_inner_hello = self.encode_inner_hello outer_hello retry_req resuming
+    payload_len = encoded_inner_hello.length + self.cipher_suite.aead_id.tag_len.unwrap
+    mut enc = match retry_req.is_some
+      true -> []
+      false -> self.enc.0
+    if let Some(mut psk_offer) = outer_hello.preshared_key_offer
+      (self.grease_psk psk_offer)?
+    outer_hello.encrypted_client_hello = Some (outer_hello_ext self enc [0; payload_len])
+    mut payload = (self.sender.seal outer_hello.get_encoding encoded_inner_hello)?
+    outer_hello.encrypted_client_hello = Some (outer_hello_ext self enc payload)
+    Ok outer_hello
+
+  ## Confirm whether an ECH offer was accepted based on examining the server hello.
+  pub def confirm_acceptance self inout ks:KeyScheduleHandshakeStart server_hello:ServerHelloPayload server_hello_encoded:Payload hash:dyn Hash inout server_name:ServerName inout common:CommonState -> Result[Option[EchAccepted], Error]
+    if self.accepted_by_hello_retry_request == (Some false)
+      log.trace "ECH rejected by server in hello retry request"
+      server_name = ServerName.DnsName self.outer_name
+      return Ok None
+    inner_transcript = self.inner_hello_transcript.start_hash hash
+    mut confirmation_transcript = inner_transcript
+    confirmation_transcript.add_message (EchState.server_hello_conf server_hello server_hello_encoded)
+    derived = ks.server_ech_confirmation_secret self.inner_hello_random.0 confirmation_transcript.current_hash
+    match ConstantTimeEq.ct_eq derived server_hello.random.0[24:]
+      true ->
+        log.trace "ECH accepted by server"
+        Ok (Some (EchAccepted { transcript: inner_transcript, random: self.inner_hello_random, sent_extensions: self.sent_extensions }))
+      false if self.accepted_by_hello_retry_request == (Some true) ->
+        Err (common.send_fatal_alert AlertDescription.IllegalParameter PeerMisbehaved.EchAcceptanceVariedAfterRetry)
+      false ->
+        log.trace "ECH rejected by server"
+        server_name = ServerName.DnsName self.outer_name
+        Ok None
+
+  pub def confirm_hrr_acceptance inout self hrr:HelloRetryRequest cs:Tls13CipherSuite inout common:CommonState -> Result[bool, Error]
+    ech_conf = match hrr.encrypted_client_hello
+      None ->
+        self.accepted_by_hello_retry_request = Some false
+        return Ok false
+        ()
+      Some(mut ech_conf) if ech_conf.bytes.length != 8 ->
+        return Err (common.send_fatal_alert AlertDescription.DecodeError PeerMisbehaved.IllegalHelloRetryRequestWithInvalidEch)
+        ()
+      Some(mut ech_conf) -> ech_conf
+    confirmation_transcript = self.inner_hello_transcript
+    mut confirmation_transcript = confirmation_transcript.start_hash cs.common.hash_provider
+    confirmation_transcript.rollup_for_hrr
+    confirmation_transcript.add_message (EchState.hello_retry_request_conf hrr)
+    derived = server_ech_hrr_confirmation_secret cs.hkdf_provider self.inner_hello_random.0 confirmation_transcript.current_hash
+    mut accepted = match ConstantTimeEq.ct_eq derived ech_conf.bytes
+      true ->
+        log.trace "ECH accepted by server in hello retry request"
+        true
+      false ->
+        log.trace "ECH rejected by server in hello retry request"
+        false
+    self.accepted_by_hello_retry_request = Some accepted
+    Ok accepted
+
+  ## Update the ECH context inner hello transcript based on a received hello retry request message.
+  ##
+  ## This will start the in-progress transcript using the given `hash`, convert it into an HRR
+  ## buffer, and then add the hello retry message `m`.
+  pub def transcript_hrr_update inout self hash:dyn Hash m:Message -> ()
+    log.trace "Updating ECH inner transcript for HRR"
+    inner_transcript = self.inner_hello_transcript.start_hash hash
+    mut inner_transcript_buffer = inner_transcript.into_hrr_buffer
+    inner_transcript_buffer.add_message m
+    self.inner_hello_transcript = inner_transcript_buffer
+
+  pub def encode_inner_hello inout self outer_hello:ClientHelloPayload retryreq:Option[HelloRetryRequest] resuming:Option[Retrieved[persist.Tls13ClientSessionValue]] -> Array[u8]
+    mut inner_hello = ClientHelloPayload { client_version: outer_hello.client_version, session_id: outer_hello.session_id, compression_methods: outer_hello.compression_methods, extensions: ClientExtensions.default_val, random: self.inner_hello_random, cipher_suites: outer_hello.cipher_suites.filter (fn (cs) = cs != TLS_EMPTY_RENEGOTIATION_INFO_SCSV) }
+    inner_hello.order_seed = outer_hello.order_seed
+    inner_hello.encrypted_client_hello = Some EncryptedClientHello.Inner
+    inner_sni = match self.inner_name
+      ServerName.DnsName(mut dns_name) if self.enable_sni -> Some dns_name
+      _ -> None
+    outer_extensions = outer_hello.used_extensions_in_encoding_order
+    mut compressed_exts = []
+    for _ext in outer_extensions
+      mut ext = _ext
+      if (ext == ExtensionType.ExtendedMasterSecret) or (ext == ExtensionType.SessionTicket) or (ext == ExtensionType.ECPointFormats)
+        continue
+      if ext == ExtensionType.ServerName
+        if let Some(mut sni_value) = inner_sni
+          inner_hello.server_name = Some (ServerNamePayload.r_from sni_value)
+        continue
+      if ext.ech_compress
+        compressed_exts.push ext
+      inner_hello.clone_one outer_hello ext
+    inner_hello.contiguous_extensions = compressed_exts
+    self.sent_extensions = inner_hello.collect_used
+    if let Some(mut resuming) = resuming
+      mut chp = HandshakeMessagePayload (HandshakePayload.ClientHello inner_hello)
+      self.early_data_key_schedule = Some (tls13.fill_in_psk_binder resuming self.inner_hello_transcript chp)
+      inner_hello = match chp.0
+        HandshakePayload.ClientHello(chp) -> chp
+        _ -> panic "unreachable"
+    log.trace "ECH Inner Hello: $inner_hello"
+    mut encoded_hello = inner_hello.ech_inner_encoding compressed_exts
+    max_name_len = usize.r_from self.maximum_name_length
+    _max_name_len33 = if (max_name_len > 0) == true then max_name_len else 255
+    mut name_padding_len = match inner_hello.server_name
+      Some(ServerNamePayload.SingleDnsName(name)) ->
+        lhs_val = name.length
+        Ord.max 0 (if (_max_name_len33 > lhs_val) == true then (_max_name_len33 - lhs_val) else 0)
+      _ -> _max_name_len33 + 9
+    encoded_hello.extend ((iter.repeat 0).take name_padding_len)
+    mut padding_len = 31 - ((encoded_hello.length - 1) % 32)
+    encoded_hello.extend ((iter.repeat 0).take padding_len)
+    match_val = match retryreq
+      Some(_) -> ProtocolVersion.TLSv1_2
+      None -> ProtocolVersion.TLSv1_0
+    mut inner_hello_msg = Message { version: match_val, payload: MessagePayload.handshake (HandshakeMessagePayload (HandshakePayload.ClientHello inner_hello)) }
+    self.inner_hello_transcript.add_message inner_hello_msg
+    encoded_hello
+
+  pub def grease_psk self inout psk_offer:PresharedKeyOffer -> Result[(), Error]
+    for found_idx in 0..psk_offer.identities.length
+      (self.secure_random.fill psk_offer.identities[found_idx].identity.0)?
+      mut ticket_age = [0; 4]
+      (self.secure_random.fill ticket_age)?
+      psk_offer.identities[found_idx].obfuscated_ticket_age = u32.from_be_bytes ticket_age
+    call_res = psk_offer.binders.map fn (old_binder)
+      mut new_binder = [0; old_binder.length]
+      (self.secure_random.fill new_binder)?
+      Ok[PresharedKeyBinder, Error] (PresharedKeyBinder.r_from new_binder)
+    psk_offer.binders = call_res?
+    Ok ()
+
+  pub def server_hello_conf server_hello:ServerHelloPayload server_hello_encoded:Payload -> Message
+    mut encoded = server_hello_encoded.into_vec
+    encoded[SERVER_HELLO_ECH_CONFIRMATION_SPAN].fill 0x00
+    Message { version: ProtocolVersion.TLSv1_3, payload: MessagePayload.Handshake { encoded: Payload.Owned encoded, parsed: HandshakeMessagePayload (HandshakePayload.ServerHello server_hello) } }
+
+  pub def hello_retry_request_conf retry_req:HelloRetryRequest -> Message
+    EchState.ech_conf_message (HandshakeMessagePayload (HandshakePayload.HelloRetryRequest retry_req))
+
+  pub def ech_conf_message hmp:HandshakeMessagePayload -> Message
+    mut hmp_encoded = []
+    hmp.payload_encode hmp_encoded Encoding.EchConfirmation
+    Message { version: ProtocolVersion.TLSv1_3, payload: MessagePayload.Handshake { encoded: Payload.new hmp_encoded, parsed: hmp } }
+
+
+## The last eight bytes of the ServerHello's random, taken from a Handshake message containing it.
+##
+## This has:
+## - a HandshakeType (1 byte),
+## - an exterior length (3 bytes),
+## - the legacy_version (2 bytes), and
+## - the balance of the random field (24 bytes).
+pub const SERVER_HELLO_ECH_CONFIRMATION_SPAN: Range[i64] = (((1 + 3) + 2) + 24)..(((1 + 3) + 2) + 32)
+## Returned from EchState::check_acceptance when the server has accepted the ECH offer.
+##
+## Holds the state required to continue the handshake with the inner hello from the ECH offer.
+pub struct EchAccepted
+  pub transcript: HandshakeHash
+  pub random: Random
+  pub sent_extensions: Array[ExtensionType]
+
+pub def fatal_alert_required retry_configs:Option[Array[EchConfigPayload]] inout common:CommonState -> Error
+  common.send_fatal_alert AlertDescription.EncryptedClientHelloRequired (PeerIncompatible.ServerRejectedEncryptedClientHello retry_configs)

@@ -1,0 +1,442 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import libc
+import block
+import impls
+import le
+import app_os as os
+pub from app_os import OsError
+pub from app_os import OsRng
+
+pub def _ben_getrandom_fill inout buf:Array[u8] -> Result[(), String]
+  fd = libc.open "/dev/urandom" libc.O_RDONLY 0
+  if fd < 0
+    return Err "urandom open failed"
+  got = libc.read_bytes fd buf.length
+  _ = libc.close fd
+  mut i: i64 = 0
+  while i < buf.length and i < got.length
+    buf[i] = got[i]
+    i += 1
+  Ok ()
+pub def pcg32 inout state:u64 -> Array[u8]
+  MUL: u64 = 6364136223846793005
+  INC: u64 = 11634580027462260723
+  state = (state * MUL) + INC
+  xorshifted = trunc_u32 (((state >> 18) ^ state) >> 27)
+  mut rot = trunc_u32 (state >> 59)
+  x = xorshifted.rotate_right rot
+  leb_val = x
+  [trunc_u8 (leb_val & 255), trunc_u8 ((leb_val >> 8) & 255), trunc_u8 ((leb_val >> 16) & 255), trunc_u8 ((leb_val >> 24) & 255)]
+
+
+## Implementation-level interface for RNGs
+##
+## This trait encapsulates the low-level functionality common to all
+## generators, and is the "back end", to be implemented by generators.
+## End users should normally use the [`rand::Rng`] trait
+## which is automatically implemented for every type implementing `RngCore`.
+##
+## Three different methods for generating random data are provided since the
+## optimal implementation of each is dependent on the type of generator. There
+## is no required relationship between the output of each; e.g. many
+## implementations of [`fill_bytes`] consume a whole number of `u32` or `u64`
+## values and drop any remaining unused bytes. The same can happen with the
+## [`next_u32`] and [`next_u64`] methods, implementations may discard some
+## random bits for efficiency.
+##
+## Implementers should produce bits uniformly. Pathological RNGs (e.g. always
+## returning the same value, or never setting certain bits) can break rejection
+## sampling used by random distributions, and also break other RNGs when
+## seeding them via [`SeedableRng::from_rng`].
+##
+## Algorithmic generators implementing [`SeedableRng`] should normally have
+## *portable, reproducible* output, i.e. fix Endianness when converting values
+## to avoid platform differences, and avoid making any changes which affect
+## output (except by communicating that the release has breaking changes).
+##
+## Typically an RNG will implement only one of the methods available
+## in this trait directly, then use the helper functions from the
+## [`impls`] module to implement the other methods.
+##
+## Note that implementors of [`RngCore`] also automatically implement
+## the [`TryRngCore`] trait with the `Error` associated type being
+## equal to [`Infallible`].
+##
+## It is recommended that implementations also implement:
+##
+## - `Debug` with a custom implementation which *does not* print any internal
+## state (at least, [`CryptoRng`]s should not risk leaking state through
+## `Debug`).
+## - `Serialize` and `Deserialize` (from Serde), preferably making Serde
+## support optional at the crate level in PRNG libs.
+## - `Clone`, if possible.
+## - *never* implement `Copy` (accidental copies may cause repeated values).
+## - *do not* implement `Default` for pseudorandom generators, but instead
+## implement [`SeedableRng`], to guide users towards proper seeding.
+## External / hardware RNGs can choose to implement `Default`.
+## - `Eq` and `PartialEq` could be implemented, but are probably not useful.
+##
+## # Example
+##
+## A simple example, obviously not generating very *random* output:
+##
+## ```
+## #![allow(dead_code)]
+## use rand_core::{RngCore, impls};
+##
+## struct CountingRng(u64);
+##
+## impl RngCore for CountingRng {
+## fn next_u32(&mut self) -> u32 {
+## self.next_u64() as u32
+## }
+##
+## fn next_u64(&mut self) -> u64 {
+## self.0 += 1;
+## self.0
+## }
+##
+## fn fill_bytes(&mut self, dst: &mut [u8]) {
+## impls::fill_bytes_via_next(self, dst)
+## }
+## }
+## ```
+##
+## [`rand::Rng`]: https://docs.rs/rand/latest/rand/trait.Rng.html
+## [`fill_bytes`]: RngCore::fill_bytes
+## [`next_u32`]: RngCore::next_u32
+## [`next_u64`]: RngCore::next_u64
+## [`Infallible`]: core::convert::Infallible
+pub protocol RngCore
+  ## Return the next random `u32`.
+  ##
+  ## RNGs must implement at least one method from this trait directly. In
+  ## the case this method is not implemented directly, it can be implemented
+  ## using `self.next_u64() as u32` or via [`impls::next_u32_via_fill`].
+  def next_u32 inout self -> u32
+  ## Return the next random `u64`.
+  ##
+  ## RNGs must implement at least one method from this trait directly. In
+  ## the case this method is not implemented directly, it can be implemented
+  ## via [`impls::next_u64_via_u32`] or via [`impls::next_u64_via_fill`].
+  def next_u64 inout self -> u64
+  ## Fill `dest` with random data.
+  ##
+  ## RNGs must implement at least one method from this trait directly. In
+  ## the case this method is not implemented directly, it can be implemented
+  ## via [`impls::fill_bytes_via_next`].
+  ##
+  ## This method should guarantee that `dest` is entirely filled
+  ## with new data, and may panic if this is impossible
+  ## (e.g. reading past the end of a file that is being used as the
+  ## source of randomness).
+  def fill_bytes inout self inout dst:Array[u8] -> ()
+
+impl[T] RngCore for T where Target: RngCore
+  def next_u32 inout self -> u32
+    self.next_u32
+  def next_u64 inout self -> u64
+    self.next_u64
+  def fill_bytes inout self inout dst:Array[u8] -> ()
+    self.fill_bytes dst
+
+## A marker trait over [`RngCore`] for securely unpredictable RNGs
+##
+## This marker trait indicates that the implementing generator is intended,
+## when correctly seeded and protected from side-channel attacks such as a
+## leaking of state, to be a cryptographically secure generator. This trait is
+## provided as a tool to aid review of cryptographic code, but does not by
+## itself guarantee suitability for cryptographic applications.
+##
+## Implementors of `CryptoRng` automatically implement the [`TryCryptoRng`]
+## trait.
+##
+## Implementors of `CryptoRng` should only implement [`Default`] if the
+## `default()` instances are themselves secure generators: for example if the
+## implementing type is a stateless interface over a secure external generator
+## (like [`OsRng`]) or if the `default()` instance uses a strong, fresh seed.
+##
+## Formally, a CSPRNG (Cryptographically Secure Pseudo-Random Number Generator)
+## should satisfy an additional property over other generators: assuming that
+## the generator has been appropriately seeded and has unknown state, then
+## given the first *k* bits of an algorithm's output
+## sequence, it should not be possible using polynomial-time algorithms to
+## predict the next bit with probability significantly greater than 50%.
+##
+## An optional property of CSPRNGs is backtracking resistance: if the CSPRNG's
+## state is revealed, it will not be computationally-feasible to reconstruct
+## prior output values. This property is not required by `CryptoRng`.
+## Supertraits: RngCore
+pub protocol CryptoRng
+
+impl[T] CryptoRng for T where Target: CryptoRng
+
+## A potentially fallible variant of [`RngCore`]
+##
+## This trait is a generalization of [`RngCore`] to support potentially-
+## fallible IO-based generators such as [`OsRng`].
+##
+## All implementations of [`RngCore`] automatically support this `TryRngCore`
+## trait, using [`Infallible`][core::convert::Infallible] as the associated
+## `Error` type.
+##
+## An implementation of this trait may be made compatible with code requiring
+## an [`RngCore`] through [`TryRngCore::unwrap_err`]. The resulting RNG will
+## panic in case the underlying fallible RNG yields an error.
+pub protocol TryRngCore
+  type Error
+  ## Return the next random `u32`.
+  def try_next_u32 inout self -> Result[u32, Self.Error]
+  ## Return the next random `u64`.
+  def try_next_u64 inout self -> Result[u64, Self.Error]
+  ## Fill `dest` entirely with random data.
+  def try_fill_bytes inout self inout dst:Array[u8] -> Result[(), Self.Error]
+  ## Wrap RNG with the [`UnwrapErr`] wrapper.
+  def unwrap_err self -> UnwrapErr[TryRngCore]
+    UnwrapErr self
+  ## Wrap RNG with the [`UnwrapMut`] wrapper.
+  def unwrap_mut inout self -> UnwrapMut[TryRngCore]
+    UnwrapMut self
+  ## Convert an [`RngCore`] to a [`RngReadAdapter`].
+  def read_adapter inout self -> RngReadAdapter[TryRngCore]
+    RngReadAdapter { inner: self }
+
+impl[R: RngCore] TryRngCore for R
+  type Error = Infallible
+  def try_next_u32 inout self -> Result[u32, Self.Error]
+    Ok self.next_u32
+  def try_next_u64 inout self -> Result[u64, Self.Error]
+    Ok self.next_u64
+  def try_fill_bytes inout self inout dst:Array[u8] -> Result[(), Self.Error]
+    self.fill_bytes dst
+    Ok ()
+
+## A marker trait over [`TryRngCore`] for securely unpredictable RNGs
+##
+## This trait is like [`CryptoRng`] but for the trait [`TryRngCore`].
+##
+## This marker trait indicates that the implementing generator is intended,
+## when correctly seeded and protected from side-channel attacks such as a
+## leaking of state, to be a cryptographically secure generator. This trait is
+## provided as a tool to aid review of cryptographic code, but does not by
+## itself guarantee suitability for cryptographic applications.
+##
+## Implementors of `TryCryptoRng` should only implement [`Default`] if the
+## `default()` instances are themselves secure generators: for example if the
+## implementing type is a stateless interface over a secure external generator
+## (like [`OsRng`]) or if the `default()` instance uses a strong, fresh seed.
+## Supertraits: TryRngCore
+pub protocol TryCryptoRng
+
+impl[R: CryptoRng] TryCryptoRng for R
+
+## Wrapper around [`TryRngCore`] implementation which implements [`RngCore`]
+## by panicking on potential errors.
+@derive(Debug, Default, Eq, Hash)
+pub struct UnwrapErr[R: TryRngCore]
+  pub _0: R
+
+pub def UnwrapErr[R: TryRngCore] _0:R -> UnwrapErr[R]
+  UnwrapErr { _0 }
+
+impl[R: TryRngCore] RngCore for UnwrapErr[R]
+  def next_u32 inout self -> u32
+    self._0.try_next_u32.unwrap
+  def next_u64 inout self -> u64
+    self._0.try_next_u64.unwrap
+  def fill_bytes inout self inout dst:Array[u8] -> ()
+    (self._0.try_fill_bytes dst).unwrap
+
+impl[R: TryCryptoRng] CryptoRng for UnwrapErr[R]
+
+## Wrapper around [`TryRngCore`] implementation which implements [`RngCore`]
+## by panicking on potential errors.
+@derive(Debug, Eq, Hash)
+pub struct UnwrapMut[R: TryRngCore]
+  pub _0: R
+
+pub def UnwrapMut[R: TryRngCore] _0:R -> UnwrapMut[R]
+  UnwrapMut { _0 }
+
+impl[R: TryRngCore] UnwrapMut[R]
+  ## Reborrow with a new lifetime
+  ##
+  ## Rust allows references like `&T` or `&mut T` to be "reborrowed" through
+  ## coercion: essentially, the pointer is copied under a new, shorter, lifetime.
+  ## Until rfcs#1403 lands, reborrows on user types require a method call.
+  pub def re inout self -> UnwrapMut[R]
+    UnwrapMut self._0
+
+
+impl[R: TryRngCore] RngCore for UnwrapMut[R]
+  def next_u32 inout self -> u32
+    self._0.try_next_u32.unwrap
+  def next_u64 inout self -> u64
+    self._0.try_next_u64.unwrap
+  def fill_bytes inout self inout dst:Array[u8] -> ()
+    (self._0.try_fill_bytes dst).unwrap
+
+impl[R: TryCryptoRng] CryptoRng for UnwrapMut[R]
+
+## A random number generator that can be explicitly seeded.
+##
+## This trait encapsulates the low-level functionality common to all
+## pseudo-random number generators (PRNGs, or algorithmic generators).
+##
+## A generator implementing `SeedableRng` will usually be deterministic, but
+## beware that portability and reproducibility of results **is not implied**.
+## Refer to documentation of the generator, noting that generators named after
+## a specific algorithm are usually tested for reproducibility against a
+## reference vector, while `SmallRng` and `StdRng` specifically opt out of
+## reproducibility guarantees.
+##
+## [`rand`]: https://docs.rs/rand
+pub protocol SeedableRng
+  type Seed
+  ## Create a new PRNG using the given seed.
+  ##
+  ## PRNG implementations are allowed to assume that bits in the seed are
+  ## well distributed. That means usually that the number of one and zero
+  ## bits are roughly equal, and values like 0, 1 and (size - 1) are unlikely.
+  ## Note that many non-cryptographic PRNGs will show poor quality output
+  ## if this is not adhered to. If you wish to seed from simple numbers, use
+  ## `seed_from_u64` instead.
+  ##
+  ## All PRNG implementations should be reproducible unless otherwise noted:
+  ## given a fixed `seed`, the same sequence of output should be produced
+  ## on all runs, library versions and architectures (e.g. check endianness).
+  ## Any "value-breaking" changes to the generator should require bumping at
+  ## least the minor version and documentation of the change.
+  ##
+  ## It is not required that this function yield the same state as a
+  ## reference implementation of the PRNG given equivalent seed; if necessary
+  ## another constructor replicating behaviour from a reference
+  ## implementation can be added.
+  ##
+  ## PRNG implementations should make sure `from_seed` never panics. In the
+  ## case that some special values (like an all zero seed) are not viable
+  ## seeds it is preferable to map these to alternative constant value(s),
+  ## for example `0xBAD5EEDu32` or `0x0DDB1A5E5BAD5EEDu64` ("odd biases? bad
+  ## seed"). This is assuming only a small number of values must be rejected.
+  def from_seed seed:Self.Seed -> SeedableRng
+  ## Create a new PRNG using a `u64` seed.
+  ##
+  ## This is a convenience-wrapper around `from_seed` to allow construction
+  ## of any `SeedableRng` from a simple `u64` value. It is designed such that
+  ## low Hamming Weight numbers like 0 and 1 can be used and should still
+  ## result in good, independent seeds to the PRNG which is returned.
+  ##
+  ## This **is not suitable for cryptography**, as should be clear given that
+  ## the input size is only 64 bits.
+  ##
+  ## Implementations for PRNGs *may* provide their own implementations of
+  ## this function, but the default implementation should be good enough for
+  ## all purposes. *Changing* the implementation of this function should be
+  ## considered a value-breaking change.
+  def seed_from_u64 state:u64 -> SeedableRng
+    mut seed = Self.Seed.default_val
+    mut iter = seed.chunks_exact_mut 4
+    for chunk in iter
+      chunk.copy_from_slice (pcg32 state)
+    rem = iter.into_remainder
+    if not rem.is_empty
+      rem.copy_from_slice (pcg32 state)[:rem.length]
+    Self.from_seed seed
+  ## Create a new PRNG seeded from an infallible `Rng`.
+  ##
+  ## This may be useful when needing to rapidly seed many PRNGs from a master
+  ## PRNG, and to allow forking of PRNGs. It may be considered deterministic.
+  ##
+  ## The master PRNG should be at least as high quality as the child PRNGs.
+  ## When seeding non-cryptographic child PRNGs, we recommend using a
+  ## different algorithm for the master PRNG (ideally a CSPRNG) to avoid
+  ## correlations between the child PRNGs. If this is not possible (e.g.
+  ## forking using small non-crypto PRNGs) ensure that your PRNG has a good
+  ## mixing function on the output or consider use of a hash function with
+  ## `from_seed`.
+  ##
+  ## Note that seeding `XorShiftRng` from another `XorShiftRng` provides an
+  ## extreme example of what can go wrong: the new PRNG will be a clone
+  ## of the parent.
+  ##
+  ## PRNG implementations are allowed to assume that a good RNG is provided
+  ## for seeding, and that it is cryptographically secure when appropriate.
+  ## As of `rand` 0.7 / `rand_core` 0.5, implementations overriding this
+  ## method should ensure the implementation satisfies reproducibility
+  ## (in prior versions this was not required).
+  ##
+  ## [`rand`]: https://docs.rs/rand
+  def from_rng inout rng:RngCore -> SeedableRng
+    mut seed = Self.Seed.default_val
+    rng.fill_bytes seed
+    Self.from_seed seed
+  ## Create a new PRNG seeded from a potentially fallible `Rng`.
+  ##
+  ## See [`from_rng`][SeedableRng::from_rng] docs for more information.
+  def try_from_rng[R: TryRngCore] inout rng:R -> Result[SeedableRng, Error]
+    mut seed = Self.Seed.default_val
+    (rng.try_fill_bytes seed)?
+    Ok (Self.from_seed seed)
+  ## Creates a new instance of the RNG seeded via [`getrandom`].
+  ##
+  ## This method is the recommended way to construct non-deterministic PRNGs
+  ## since it is convenient and secure.
+  ##
+  ## Note that this method may panic on (extremely unlikely) [`getrandom`] errors.
+  ## If it's not desirable, use the [`try_from_os_rng`] method instead.
+  ##
+  ## In case the overhead of using [`getrandom`] to seed *many* PRNGs is an
+  ## issue, one may prefer to seed from a local PRNG, e.g.
+  ## `from_rng(rand::rng()).unwrap()`.
+  ##
+  ## # Panics
+  ##
+  ## If [`getrandom`] is unable to provide secure entropy this method will panic.
+  ##
+  ## [`getrandom`]: https://docs.rs/getrandom
+  ## [`try_from_os_rng`]: SeedableRng::try_from_os_rng
+  def from_os_rng -> SeedableRng
+    match Self.try_from_os_rng
+      Ok(res) ->
+        res
+      Err(err) ->
+        panic "from_os_rng failed: $err"
+  ## Creates a new instance of the RNG seeded via [`getrandom`] without unwrapping
+  ## potential [`getrandom`] errors.
+  ##
+  ## In case the overhead of using [`getrandom`] to seed *many* PRNGs is an
+  ## issue, one may prefer to seed from a local PRNG, e.g.
+  ## `from_rng(&mut rand::rng()).unwrap()`.
+  ##
+  ## [`getrandom`]: https://docs.rs/getrandom
+  def try_from_os_rng -> Result[SeedableRng, getrandom.Error]
+    mut seed = Self.Seed.default_val
+    (_ben_getrandom_fill seed)?
+    mut res = Self.from_seed seed
+    Ok res
+
+## Adapter that enables reading through a [`io::Read`](std::io::Read) from a [`RngCore`].
+##
+## # Examples
+##
+## ```no_run
+## # use std::{io, io::Read};
+## # use std::fs::File;
+## # use rand_core::{OsRng, TryRngCore};
+##
+## io::copy(&mut OsRng.read_adapter().take(100), &mut File::create("/tmp/random.bytes").unwrap()).unwrap();
+## ```
+pub struct RngReadAdapter[R: TryRngCore]
+  pub inner: R
+
+impl[R: TryRngCore] RngReadAdapter[R]
+  pub def read inout self inout buf:Array[u8] -> Result[i64, String]
+    call_res = (self.inner.try_fill_bytes buf).map_err fn (err)
+      "RNG error: $err"
+    call_res?
+    Ok buf.length
+
+impl[R: TryRngCore] Debug for RngReadAdapter[R]
+  def fmt self inout f:Formatter -> Result
+    (f.debug_struct "ReadAdapter").finish

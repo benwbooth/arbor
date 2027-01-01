@@ -1,0 +1,203 @@
+## Auto-ported from sendreq.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import encoding
+import axum
+pub from encoding import STANDARD as BASE64_STANDARD
+pub from axum import HeaderMap
+pub from axum import HeaderValue
+pub from axum import Method
+pub from lib import Error
+pub from ureq_proto.client.amended import AmendedRequest
+pub from ureq_proto.ext import AuthorityExt
+pub from ureq_proto.ext import MethodExt
+pub from ureq_proto.ext import SchemeExt
+pub from ureq_proto.util import Writer
+pub from client.state import SendRequest
+pub from client import BodyState
+pub from client import Call
+pub from client import RequestPhase
+pub from client import SendRequestResult
+
+pub def from_str src:String -> Result[HeaderValue, Error]
+  (HeaderValue.from_str src).map_err (fn (e) = Error.BadHeader "$e")
+
+
+impl Call[SendRequest]
+  ## Write the request to the buffer.
+  ##
+  ## Writes incrementally, it can be called repeatedly in situations where the output
+  ## buffer is small.
+  ##
+  ## This includes the first row, i.e. `GET / HTTP/1.1` and all headers.
+  ## The output buffer needs to be large enough for the longest row.
+  ##
+  ## Example:
+  ##
+  ## ```text
+  ## POST /bar HTTP/1.1\r\n
+  ## Host: my.server.test\r\n
+  ## User-Agent: myspecialthing\r\n
+  ## \r\n
+  ## <body data>
+  ## ```
+  ##
+  ## The buffer would need to be at least 28 bytes big, since the `User-Agent` row is
+  ## 28 bytes long.
+  ##
+  ## If the output is too small for the longest line, the result is an `OutputOverflow` error.
+  ##
+  ## The `Ok(usize)` is the number of bytes of the `output` buffer that was used.
+  pub def write inout self inout output:Array[u8] -> Result[i64, Error]
+    self.maybe_analyze_request?
+    mut w = Writer.new output
+    (try_write_prelude self.inner.request self.inner.state w)?
+    mut output_used = w.length
+    Ok output_used
+
+  ## The configured method.
+  pub def method self -> Method
+    self.inner.request.method
+
+  ## The uri being requested.
+  pub def uri self -> Uri
+    self.inner.request.uri
+
+  ## Version of the request.
+  ##
+  ## This can only be 1.0 or 1.1.
+  pub def version self -> Version
+    self.inner.request.version
+
+  ## The configured headers.
+  pub def headers_map inout self -> Result[HeaderMap, Error]
+    self.maybe_analyze_request?
+    mut map = HeaderMap.new
+    for (mut k, mut v) in self.inner.request.headers
+      map.insert k v
+    Ok map
+
+  ## Check whether the entire request has been sent.
+  ##
+  ## This is useful when the output buffer is small and we need to repeatedly
+  ## call `write()` to send the entire request.
+  pub def can_proceed self -> bool
+    not self.inner.state.phase.is_prelude
+
+  ## Attempt to proceed from this state to the next.
+  ##
+  ## Returns `None` if the entire request has not been sent. It is guaranteed that if
+  ## `can_proceed()` returns `true`, this will return `Some`.
+  pub def proceed self_in:Call -> Result[Option[SendRequestResult], Error]
+    mut self = self_in
+    if not self.can_proceed
+      return Ok None
+    if self.inner.state.writer.has_body
+      if self.inner.await_100_continue
+        Ok (Some (SendRequestResult.Await100 (Call.wrap self.inner)))
+      else
+        self.maybe_analyze_request?
+        mut call = Call.wrap self.inner
+        Ok (Some (SendRequestResult.SendBody call))
+    else
+      mut call = Call.wrap self.inner
+      Ok (Some (SendRequestResult.RecvResponse call))
+
+  pub def maybe_analyze_request inout self -> Result[(), Error]
+    if self.inner.analyzed
+      return Ok ()
+    info = (self.inner.request.analyze self.inner.state.writer self.inner.state.allow_non_standard_methods)?
+    method = self.inner.request.method
+    send_body = (method.allow_request_body or self.inner.force_send_body) and info.body_mode.has_body
+    if (not send_body) and info.body_mode.has_body
+      return Err Error.BodyNotAllowed
+    if (not info.req_host_header) and (method != Method.CONNECT)
+      if let Some(mut host) = self.inner.request.uri.host
+        mut value = (maybe_with_port host self.inner.request.uri)?
+        (self.inner.request.set_header "host" value)?
+    if let Some(mut auth) = self.inner.request.uri.authority
+      if self.inner.request.method != Method.CONNECT
+        if auth.userinfo.is_some and (not info.req_auth_header)
+          user = auth.username ?? ""
+          pass = auth.password ?? ""
+          creds = BASE64_STANDARD.encode "$user:$pass"
+          mut auth = "Basic $creds"
+          (self.inner.request.set_header "authorization" auth)?
+      elif not info.req_host_header
+        (self.inner.request.set_header "host" auth)?
+    if (not info.req_body_header) and info.body_mode.has_body
+      mut r_header = info.body_mode.body_header
+      (self.inner.request.set_header r_header.0 r_header.1)?
+    self.inner.state.writer = info.body_mode
+    self.inner.analyzed = true
+    Ok ()
+
+
+pub def maybe_with_port host:String uri:Uri -> Result[HeaderValue, Error]
+  if let Some(port) = uri.port
+    scheme = uri.scheme ?? Scheme.HTTP
+    if let Some(scheme_default) = scheme.default_port
+      if port != scheme_default
+        mut host_port = "$host:$port"
+        return from_str host_port
+  from_str host
+
+pub def try_write_prelude request:AmendedRequest inout state:BodyState inout w:Writer -> Result[(), Error]
+  at_start = w.length
+  while true
+    if try_write_prelude_part request state w
+      continue
+    written = w.length - at_start
+    if (written > 0) or state.phase.is_body
+      return Ok ()
+    else
+      return Err Error.OutputOverflow
+  ()
+
+pub def try_write_prelude_part request:AmendedRequest inout state:BodyState inout w:Writer -> bool
+  match state.phase
+    RequestPhase.Line ->
+      success = do_write_send_line request.prelude w
+      if (success and true)
+        state.phase = RequestPhase.Headers 0
+      success
+    RequestPhase.Headers(mut index) ->
+      header_count = request.headers_len
+      if header_count > 0
+        mut headers = request.all_headers.skip index
+        do_write_headers headers index (header_count - 1) w
+      if index == header_count
+        state.phase = RequestPhase.Body
+      false
+    _ ->
+      false
+
+pub def do_write_send_line line:(Method, String, Version) inout w:Writer -> bool
+  need_initial_slash = line.1.starts_with "?"
+  slash = if (need_initial_slash) == true then "/" else ""
+  helper = fn (w)
+    _ = w.write_str ("${line.0} $slash${line.1} ${line.2}\r\n")
+  w.try_write fn (w)
+    _ = w.write_str ("${line.0} $slash${line.1} ${line.2}\r\n")
+
+pub def do_write_headers[I] headers:I inout index:i64 last_index:i64 inout w:Writer -> ()
+  for h in headers
+    helper = fn (w_in)
+      mut w = w_in
+      _ = w.write_str ("${h.0}: ")
+      (w.write_all h.1.as_bytes)?
+      _ = w.write_str ("\r\n")
+      if index == last_index
+        _ = w.write_str ("\r\n")
+      Ok ()
+    success = w.try_write fn (w_in)
+      mut w = w_in
+      _ = w.write_str ("${h.0}: ")
+      (w.write_all h.1.as_bytes)?
+      _ = w.write_str ("\r\n")
+      if index == last_index
+        _ = w.write_str ("\r\n")
+      Ok ()
+    if (success and true)
+      index += 1
+    else
+      break

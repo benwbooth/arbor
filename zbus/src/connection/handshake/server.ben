@@ -1,0 +1,167 @@
+## Auto-ported from server.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+pub from async_trait import async_trait
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from zbus.names import OwnedUniqueName
+pub from connection.handshake import AuthMechanism
+pub from connection.handshake import Authenticated
+pub from connection.handshake import BoxedSplit
+pub from connection.handshake import Command
+pub from connection.handshake import Common
+pub from connection.handshake import Error
+pub from connection.handshake import Handshake
+pub from connection.handshake import OwnedGuid
+pub from connection.handshake import Result
+
+@derive(Debug, Eq)
+pub enum ServerHandshakeStep
+  WaitingForAuth
+  WaitingForData(AuthMechanism)
+  WaitingForBegin
+  Done
+
+## A representation of an in-progress handshake, server-side
+##
+## This would typically be used to implement a D-Bus broker, or in the context of a P2P connection.
+@derive(Debug)
+pub struct Server
+  pub common: Common
+  pub step: ServerHandshakeStep
+  pub guid: OwnedGuid
+  pub client_uid: Option[u32]
+  pub unique_name: Option[OwnedUniqueName]
+
+impl Server
+  pub def new socket:BoxedSplit guid:OwnedGuid client_uid:Option[u32] client_sid:Option[String] mechanism:Option[AuthMechanism] unique_name:Option[OwnedUniqueName] -> Result[Server, String]
+    helper = fn ()
+      socket.with_lock (fn (guard) = guard.auth_mechanism)
+    mut mechanism = mechanism ?? (socket.with_lock (fn (guard_2) = guard_2.auth_mechanism))
+    Ok (Server { common: Common.new socket mechanism, step: ServerHandshakeStep.WaitingForAuth, client_uid: client_uid, guid: guid, unique_name: unique_name })
+
+  pub def auth_ok inout self -> Result[(), String]
+    mut guid = self.guid
+    mut cmd = Command.Ok guid
+    log.trace "Sending authentication OK"
+    (self.common.write_command cmd)?
+    self.step = ServerHandshakeStep.WaitingForBegin
+    Ok ()
+
+  pub def check_external_auth inout self sasl_id:Array[u8] -> Result[(), String]
+    auth_ok = do
+      id = ((Ok sasl_id).map_err (fn (e) = Error.Handshake "Invalid ID: $e"))?
+      parsed = id.parse[u32]
+      uid = ((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").map_err (fn (e) = Error.Handshake "Invalid UID: $e"))?
+      (self.client_uid.map (fn (u:u32) = u == uid)) ?? false
+    if (auth_ok and true)
+      self.auth_ok
+    else
+      self.rejected_error
+
+  pub def unsupported_command_error inout self -> Result[(), String]
+    mut cmd = Command.Error "Unsupported or misplaced command"
+    (self.common.write_command cmd)?
+    Ok ()
+
+  pub def rejected_error inout self -> Result[(), String]
+    mut cmd = Command.Rejected self.common.mechanism
+    log.trace "Sending authentication error"
+    (self.common.write_command cmd)?
+    self.step = ServerHandshakeStep.WaitingForAuth
+    Ok ()
+
+  ## Perform the next step in the handshake.
+  pub def next_step inout self -> Result[bool, String]
+    match self.step
+      ServerHandshakeStep.WaitingForAuth ->
+        self.handle_auth?
+      ServerHandshakeStep.WaitingForData(mut mech) ->
+        (self.handle_auth_data mech)?
+      ServerHandshakeStep.WaitingForBegin ->
+        self.finalize?
+      ServerHandshakeStep.Done ->
+        return Ok true
+    Ok false
+
+  ## Handle the authentication step of the handshake.
+  pub def handle_auth inout self -> Result[(), String]
+    assert_eq self.step ServerHandshakeStep.WaitingForAuth
+    log.trace "Waiting for authentication"
+    reply = self.common.read_command?
+    match reply
+      Command.Auth(requested_mech, resp) ->
+        mut mech = self.common.mechanism
+        if requested_mech != (Some mech)
+          self.rejected_error?
+          return Ok ()
+        match resp
+          None ->
+            log.trace "Sending data request"
+            (self.common.write_command (Command.Data None))?
+            self.step = ServerHandshakeStep.WaitingForData mech
+          Some(mut sasl_id) ->
+            match mech
+              AuthMechanism.Anonymous ->
+                self.auth_ok?
+              AuthMechanism.External ->
+                (self.check_external_auth sasl_id)?
+      Command.Cancel ->
+        log.trace "Received CANCEL or ERROR command from the client"
+        self.rejected_error?
+      Command.Error(_) ->
+        log.trace "Received CANCEL or ERROR command from the client"
+        self.rejected_error?
+      _ ->
+        self.unsupported_command_error?
+    Ok ()
+
+  ## Handle the authentication data receiving step of the handshake.
+  pub def handle_auth_data inout self mech:AuthMechanism -> Result[(), String]
+    assert (self.step is ServerHandshakeStep.WaitingForData(_))
+    log.trace "Waiting for authentication data"
+    reply = self.common.read_command?
+    match (mech, reply)
+      (AuthMechanism.External, Command.Data(None)) -> self.auth_ok?
+      (AuthMechanism.External, Command.Data(Some(mut data))) -> (self.check_external_auth data)?
+      (AuthMechanism.Anonymous, Command.Data(_)) -> self.auth_ok?
+      _ -> self.unsupported_command_error?
+    Ok ()
+
+  ## Finalize the handshake.
+  pub def finalize inout self -> Result[(), String]
+    assert_eq self.step ServerHandshakeStep.WaitingForBegin
+    log.trace "Waiting for Begin command from the client"
+    reply = self.common.read_command?
+    match reply
+      Command.Begin ->
+        log.trace "Received Begin command from the client"
+        self.step = ServerHandshakeStep.Done
+      Command.Cancel ->
+        log.trace "Received CANCEL or ERROR command from the client"
+        self.rejected_error?
+      Command.Error(_) ->
+        log.trace "Received CANCEL or ERROR command from the client"
+        self.rejected_error?
+      Command.NegotiateUnixFD ->
+        log.trace "Received NEGOTIATE_UNIX_FD command from the client"
+        if self.common.socket.with_lock (fn (guard) = guard.can_pass_unix_fd)
+          self.common.set_cap_unix_fd true
+          log.trace "Sending AGREE_UNIX_FD to the client"
+          (self.common.write_command Command.AgreeUnixFD)?
+        else
+          log.trace ("FD transmission not possible on this socket type. Rejecting..")
+          mut cmd = Command.Error "FD-passing not possible on this socket type"
+          (self.common.write_command cmd)?
+      _ ->
+        self.unsupported_command_error?
+    Ok ()
+
+
+impl Handshake for Server
+  def perform self -> Result[Authenticated, String]
+    while not (self.next_step?)
+      ()
+    log.trace "Handshake done"
+    (socket, recv_buffer, received_fds, cap_unix_fd, _) = self.common.into_components
+    mut (read, write) = socket.take
+    Ok (Authenticated { socket_write: write, socket_read: Some read, server_guid: self.guid, cap_unix_fd: cap_unix_fd, already_received_bytes: recv_buffer, already_received_fds: received_fds, unique_name: self.unique_name })

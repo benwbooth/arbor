@@ -1,0 +1,117 @@
+## Auto-ported from toplevel_export.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import tracing
+pub from smithay.backend.renderer.gles import GlesRenderer
+pub from smithay.reexports.wayland_protocols_wlr.foreign_toplevel.v1.server.zwlr_foreign_toplevel_handle_v1 import ZwlrForeignToplevelHandleV1
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Scale
+pub from smithay.utils import Transform
+pub from smithay.app_wayland import shm
+pub from arbor.arbor import Arbor
+pub from arbor.arbor import State
+pub from lib import delegate_toplevel_export
+pub from arbor.layout import LayoutElement
+pub from arbor.protocols.toplevel_export import ExportBuffer
+pub from arbor.protocols.toplevel_export import ExportTarget
+pub from arbor.protocols.toplevel_export import ToplevelExport
+pub from arbor.protocols.toplevel_export import ToplevelExportHandler
+pub from arbor.protocols.toplevel_export import ToplevelExportManagerState
+pub from arbor.protocols.toplevel_export import EXPORT_FOURCC
+pub from arbor.render_helpers.xray import XrayPos
+pub from arbor.render_helpers import render_elements_to_dmabuf
+pub from arbor.render_helpers import render_to_vec
+pub from arbor.render_helpers import RenderCtx
+pub from arbor.render_helpers import RenderTarget
+pub from arbor.window import Mapped
+
+pub def target_for mapped:Mapped output:Option[smithay.output.Output] -> ExportTarget
+  mut scale = output.map_or 1.0 (fn (mut o) = o.current_scale.fractional_scale)
+  size = mapped.size.to_f64.to_physical_precise_round scale
+  ExportTarget { window: mapped.id.get, size: size, scale: scale }
+
+impl ToplevelExportHandler for State
+  def toplevel_export_state inout self -> ToplevelExportManagerState
+    self.arbor.toplevel_export_state
+  def export_target_for_handle inout self handle:ZwlrForeignToplevelHandleV1 -> Option[ExportTarget]
+    mut surface = (self.arbor.foreign_toplevel_state.surface_for_wlr_handle handle)?
+    let (mut mapped, mut output) = (self.arbor.layout.find_window_and_output surface)?
+    Some (target_for mapped output)
+  def export_target_for_id inout self id:u64 -> Option[ExportTarget]
+    let (mon, mut mapped) = (self.arbor.layout.windows.find (fn ((_, mut mapped)) = mapped.id.get == id))?
+    Some (target_for mapped (mon.map (fn (mut mon) = mon.output)))
+  def export_frame inout self export:ToplevelExport -> ()
+    if export.ignore_damage
+      value = fn (mut renderer)
+        if let Some(mut export) = self.arbor.render_toplevel_export renderer export
+          ()
+        else
+          ()
+      self.backend.with_primary_renderer fn (mut renderer)
+        if let Some(mut export) = self.arbor.render_toplevel_export renderer export
+          ()
+        else
+          ()
+    else
+      self.arbor.toplevel_export_state.push export
+      self.arbor.queue_redraw_all
+
+impl Arbor
+  ## Renders queued window captures that have damage; called on every output redraw.
+  pub def render_pending_toplevel_exports inout self inout renderer:GlesRenderer -> ()
+    if not self.toplevel_export_state.has_pending
+      return ()
+    _span = tracing.span "Arbor::render_pending_toplevel_exports"
+    mut layout = self.layout
+    value = fn (id)
+      layout.windows.any (fn ((_, mut m)) = m.id.get == id)
+    self.toplevel_export_state.retain_windows fn (id)
+      layout.windows.any (fn ((_, mut m)) = m.id.get == id)
+    for export_item in self.toplevel_export_state.take_pending
+      mut export = export_item
+      if let Some(mut export) = self.render_toplevel_export renderer export
+        self.toplevel_export_state.push export
+
+  ## Renders one window capture. Returns it back if it has to wait for damage. Dropping the
+  ## export (window gone, render error) fails the frame.
+  pub def render_toplevel_export inout self inout renderer:GlesRenderer export:ToplevelExport -> Option[ToplevelExport]
+    if not export.is_alive
+      return None
+    let (_, mut mapped) = (self.layout.windows.find (fn ((_, mut mapped)) = mapped.id.get == export.window))?
+    mut scale = Scale.r_from export.scale
+    mut elements = []
+    mapped.render (RenderCtx { renderer: renderer, target: RenderTarget.Screencast, xray: None }) (Point.r_from (0.0, 0.0)) scale 1.0 XrayPos.default_val (fn (mut elem) = elements.push elem)
+    mut tracker = self.toplevel_export_state.tracker_for export
+    mut damage = match tracker.damage_output 1 elements
+      Ok((damage, _states)) -> damage
+      Err(err) ->
+        log.warn "toplevel export: error computing damage: $err"
+        return None
+    mut damage_2 = match damage
+      Some(damage) if not damage.is_empty -> damage
+      _ if export.ignore_damage -> [Rectangle.from_size export.size]
+      _ -> return Some export
+    if not export.ignore_damage
+      export.damage damage_2
+    mut size = export.size
+    res = match export.buffer
+      ExportBuffer.Dmabuf(mut dmabuf) ->
+        (render_elements_to_dmabuf renderer dmabuf size scale elements.rev).map Some
+      ExportBuffer.Shm(mut buffer) ->
+        result_2 = (render_to_vec renderer size scale Transform.Normal EXPORT_FOURCC elements.rev).and_then fn (mut pixels)
+          result = shm.with_buffer_contents_mut buffer fn (mut ptr, len, data)
+            mut n = trunc_i64 (data.stride * data.height)
+            if not ((pixels.length >= n) and (len >= n))
+              return (Err "shm buffer too small")
+            _ptr0 = unsafe
+              ffi.addr_of pixels
+            ptr.copy_nonoverlapping _ptr0 ptr n
+            Ok ()
+          (result.map_err (fn (err) = "$err"))?
+        result_2.map (fn (()) = None)
+    match res
+      Ok(mut sync) -> export.submit_after_sync sync self.event_loop
+      Err(err) ->
+        log.warn "toplevel export: error rendering: $err"
+    None

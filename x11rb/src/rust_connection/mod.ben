@@ -1,0 +1,582 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import rust_connection.packet_reader as packet_reader
+import rust_connection.stream as stream
+import rust_connection.write_buffer as write_buffer
+import x11rb_protocol.parse_display
+import tracing
+import x11_utils
+import r_protocol
+import x11rb_protocol.r_protocol
+pub from x11rb.connection import compute_length_field
+pub from x11rb.connection import Connection
+pub from x11rb.connection import ReplyOrError
+pub from x11rb.connection import RequestConnection
+pub from x11rb.connection import RequestKind
+pub from x11rb.cookie import Cookie
+pub from x11rb.cookie import CookieWithFds
+pub from x11rb.cookie import VoidCookie
+pub from x11rb.errors import DisplayParsingError
+pub from x11rb.errors import ConnectError
+pub from x11rb.errors import ConnectionError
+pub from x11rb.errors import ParseError
+pub from x11rb.errors import ReplyError
+pub from x11rb.errors import ReplyOrIdError
+pub from x11rb.extension_manager import ExtensionManager
+pub from x11rb.r_protocol.bigreq import ConnectionExt
+pub from x11rb.r_protocol.bigreq import EnableReply
+pub from x11rb.r_protocol.xproto import Setup
+pub from x11rb.r_protocol.xproto import GET_INPUT_FOCUS_REQUEST
+pub from x11rb.r_protocol.xproto import QUERY_EXTENSION_REQUEST
+pub from x11rb.utils import RawFdContainer
+pub from x11rb.x11_utils import ExtensionInformation
+pub from x11rb.x11_utils import TryParse
+pub from x11rb.x11_utils import TryParseFd
+pub from x11rb_protocol.connect import Connect
+pub from x11rb_protocol.connection import Connection as ProtoConnection
+pub from x11rb_protocol.connection import PollReply
+pub from x11rb_protocol.connection import ReplyFdKind
+pub from x11rb_protocol.id_allocator import IdAllocator
+pub from x11rb_protocol.xauth import get_auth
+pub from x11rb_protocol import DiscardMode
+pub from x11rb_protocol import RawEventAndSeqNumber
+pub from x11rb_protocol import SequenceNumber
+pub from rust_connection.packet_reader  import PacketReader
+pub from rust_connection.stream  import DefaultStream
+pub from rust_connection.stream  import PollMode
+pub from rust_connection.stream  import Stream
+pub from rust_connection.write_buffer  import WriteBuffer
+pub from x11_utils import X11Error
+pub from r_protocol import Event
+import x11rb.r_protocol.xc_misc as xc_misc
+pub from x11rb.r_protocol.xc_misc import ConnectionExt
+
+pub type Buffer = Buf
+## A combination of a buffer and a list of file descriptors for use by [`RustConnection`].
+pub type BufWithFds = BufWithFds[Buffer]
+@derive(Debug)
+pub enum MaxRequestBytes
+  Unknown
+  Requested(Option[SequenceNumber])
+  Known(i64)
+
+@derive(Debug)
+pub struct ConnectionInner
+  pub inner: ProtoConnection
+  pub write_buffer: WriteBuffer
+
+pub type MutexGuardInner = MutexGuard[ConnectionInner]
+@derive(Debug, Eq)
+pub enum BlockingMode
+  Blocking
+  NonBlocking
+
+## A connection to an X11 server implemented in pure rust
+##
+## This type is generic over `S`, which allows to use a generic stream to communicate with the
+## server. This stream can written to and read from, but it can also be polled, meaning that one
+## checks if new data can be read or written.
+##
+## `RustConnection` always used an internal buffer for reading, so `R` does not need
+## to be buffered.
+@derive(Debug)
+pub struct RustConnection[S]
+  pub inner: Mutex[ConnectionInner]
+  pub stream: S
+  pub packet_reader: Mutex[PacketReader]
+  pub reader_condition: Condvar
+  pub setup: Setup
+  pub extension_manager: Mutex[ExtensionManager]
+  pub maximum_request_bytes: Mutex[MaxRequestBytes]
+  pub id_allocator: Mutex[IdAllocator]
+
+impl RustConnection[DefaultStream]
+  ## Establish a new connection.
+  ##
+  ## If no `dpy_name` is provided, the value from `$DISPLAY` is used.
+  pub def connect dpy_name:Option[String] -> Result[(RustConnection[DefaultStream], i64), ConnectError]
+    mut parsed_display = (x11rb_protocol.parse_display.parse_display dpy_name)?
+    mut screen = parsed_display.screen
+    mut error = None
+    for _addr in parsed_display.connect_instruction
+      mut addr = _addr
+      start = os_monotonic_ms
+      match DefaultStream.connect addr
+        Ok((mut stream, (mut family, mut address))) ->
+          crate.trace "Connected to X11 server via {:?} in {:?}" addr (os_monotonic_ms - start)
+          mut (auth_name, auth_data) = ((get_auth family address parsed_display.display) ?? None) ?? ([], [])
+          crate.trace "Picked authentication via auth mechanism {:?}" auth_name
+          return Ok ((RustConnection.connect_to_stream_with_auth_info stream screen auth_name auth_data)?, screen)
+        Err(mut e) ->
+          crate.debug "Failed to connect to X11 server via {:?}: {:?}" addr e
+          error = Some e
+          continue
+        _ -> ()
+    match_val = match error
+      Some(mut e) ->
+        ConnectError.IoError e
+      None -> DisplayParsingError.Unknown
+    Err match_val
+
+
+impl[S] RustConnection[S]
+  ## Establish a new connection to the given streams.
+  ##
+  ## `read` is used for reading data from the X11 server and `write` is used for writing.
+  ## `screen` is the number of the screen that should be used. This function checks that a
+  ## screen with that number exists.
+  pub def connect_to_stream stream:S screen:i64 -> Result[RustConnection[S], ConnectError]
+    RustConnection.connect_to_stream_with_auth_info stream screen [] []
+
+  ## Establish a new connection to the given streams.
+  ##
+  ## `read` is used for reading data from the X11 server and `write` is used for writing.
+  ## `screen` is the number of the screen that should be used. This function checks that a
+  ## screen with that number exists.
+  ##
+  ## The parameters `auth_name` and `auth_data` are used for the members
+  ## `authorization_protocol_name` and `authorization_protocol_data` of the `SetupRequest` that
+  ## is sent to the X11 server.
+  pub def connect_to_stream_with_auth_info stream:S screen:i64 auth_name:Array[u8] auth_data:Array[u8] -> Result[RustConnection[S], ConnectError]
+    mut (connect, setup_request) = Connect.with_authorization auth_name auth_data
+    mut nwritten = 0
+    mut fds = []
+    crate.trace "Writing connection setup with {} bytes" setup_request.length
+    while nwritten != setup_request.length
+      (stream.poll PollMode.Writable)?
+      match stream.write setup_request[nwritten:] fds
+        Ok(0) -> return Err "failed to write whole buffer"
+        Ok(mut n) -> nwritten += n
+        Err(e) if e.kind == "WouldBlock" -> ()
+        Err(e) -> return Err e
+    while true
+      (stream.poll PollMode.Readable)?
+      crate.trace "Reading connection setup with at least {} bytes remaining" connect.buffer.length
+      mut adv = match stream.read connect.buffer fds
+        Ok(0) -> return Err "failed to read whole buffer"
+        Ok(mut n) -> n
+        Err(e) if e.kind == "WouldBlock" -> continue
+        Err(e) -> return Err e
+      crate.trace "Read {} bytes" adv
+      if connect.advance adv
+        break
+    mut setup = connect.into_setup?
+    if screen >= setup.roots.length
+      return Err ConnectError.InvalidScreen
+    RustConnection.for_connected_stream stream setup
+
+  ## Establish a new connection for an already connected stream.
+  ##
+  ## The given `stream` is used for communicating with the X11 server.
+  ## It is assumed that `setup` was just received from the server. Thus, the first reply to a
+  ## request that is sent will have sequence number one.
+  pub def for_connected_stream stream:S setup:Setup -> Result[RustConnection[S], ConnectError]
+    mut id_allocator = (IdAllocator.new setup.resource_id_base setup.resource_id_mask)?
+    Ok (RustConnection { inner: Mutex.new (ConnectionInner { inner: ProtoConnection.new, write_buffer: WriteBuffer.new }), stream: stream, packet_reader: Mutex.new PacketReader.new, reader_condition: Condvar.new, setup: setup, extension_manager: Mutex.new (ExtensionManager.default_val), maximum_request_bytes: Mutex.new MaxRequestBytes.Unknown, id_allocator: Mutex.new id_allocator })
+
+  ## Internal function for actually sending a request.
+  ##
+  ## This function "does the actual work" for `send_request_with_reply()` and
+  ## `send_request_without_reply()`.
+  pub def send_request self bufs:Array[IoSlice] fds:Array[RawFdContainer] kind:ReplyFdKind -> Result[SequenceNumber, ConnectionError]
+    _guard = (tracing.span "send_request").entered
+    request_info = RequestInfo { extension_manager: self.extension_manager, major_opcode: bufs[0][0], minor_opcode: bufs[0][1] }
+    crate.debug "Sending {}" request_info
+    mut storage = ()
+    mut bufs = (compute_length_field self bufs storage)?
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    while true
+      send_result = inner.inner.send_request kind
+      match send_result
+        Some(mut seqno) ->
+          _inner = (self.write_all_vectored inner bufs fds)?
+          return Ok seqno
+        None ->
+          crate.trace "Syncing with the X11 server since there are too many outstanding void requests"
+          inner = (self.send_sync inner)?
+    ()
+
+  ## Send a synchronisation packet to the X11 server.
+  ##
+  ## This function sends a `GetInputFocus` request to the X11 server and arranges for its reply
+  ## to be ignored. This ensures that a reply is expected (`ConnectionInner.next_reply_expected`
+  ## increases).
+  pub def send_sync self inner_in:MutexGuardInner -> Result[MutexGuardInner, String]
+    mut inner = inner_in
+    length = 1.to_ne_bytes
+    mut request = [GET_INPUT_FOCUS_REQUEST, 0, length[0], length[1]]
+    mut seqno = (inner.inner.send_request ReplyFdKind.ReplyWithoutFDs).expect "Sending a HasResponse request should not be blocked by syncs"
+    inner.inner.discard_reply seqno DiscardMode.DiscardReplyAndError
+    mut inner = (self.write_all_vectored inner [IoSlice.new request] [])?
+    Ok inner
+
+  ## Write a set of buffers on a `writer`. May also read packets
+  ## from the server.
+  pub def write_all_vectored self inner_in:MutexGuardInner bufs_in:Array[IoSlice] fds_in:Array[RawFdContainer] -> Result[MutexGuardInner, String]
+    mut inner = inner_in
+    mut bufs = bufs_in
+    mut fds = fds_in
+    mut partial_buf: Array[u8] = []
+    while (not partial_buf.is_empty) or (not bufs.is_empty)
+      (self.stream.poll PollMode.ReadAndWritable)?
+      write_result = if (not partial_buf.is_empty) == true then (inner.write_buffer.write self.stream partial_buf fds) else (inner.write_buffer.write_vectored self.stream bufs fds)
+      mut matched = false
+      if not matched
+        if ((write_result.is_ok) and ((write_result.unwrap) == 0))
+          matched = true
+          return Err "failed to write anything"
+      if not matched
+        if (write_result.is_ok)
+          mut count = (write_result.unwrap)
+          matched = true
+          if count >= partial_buf.length
+            count -= partial_buf.length
+            partial_buf = []
+          else
+            partial_buf = partial_buf[count:]
+            count = 0
+          while count > 0
+            if count >= bufs[0].length
+              count -= bufs[0].length
+            else
+              partial_buf = bufs[0][count:]
+              count = 0
+            bufs = bufs[1:]
+            while (bufs.first.map (fn (s:IoSlice) = s.length)) == (Some 0)
+              bufs = bufs[1:]
+      if not matched
+        match write_result
+          Err(e) ->
+            if (e.kind == "WouldBlock")
+              matched = true
+              crate.trace "Writing more data would block for now"
+              inner = (self.read_packet_and_enqueue inner BlockingMode.NonBlocking)?
+          _ -> ()
+      if not matched
+        match write_result
+          Err(inner_2) ->
+            mut e = inner_2
+            matched = true
+            return Err e
+          _ -> ()
+    if not fds.is_empty
+      return Err "Left over FDs after sending the request"
+    Ok inner
+
+  pub def flush_impl self inner_in:MutexGuardInner -> Result[MutexGuardInner, String]
+    mut inner = inner_in
+    while inner.write_buffer.needs_flush
+      (self.stream.poll PollMode.ReadAndWritable)?
+      flush_result = inner.write_buffer.flush self.stream
+      mut matched = false
+      if not matched
+        if ((flush_result.is_ok) and ((flush_result.unwrap) == ()))
+          matched = true
+          break
+      if not matched
+        match flush_result
+          Err(e) ->
+            if (e.kind == "WouldBlock")
+              matched = true
+              crate.trace "Flushing more data would block for now"
+              inner = (self.read_packet_and_enqueue inner BlockingMode.NonBlocking)?
+          _ -> ()
+      if not matched
+        match flush_result
+          Err(inner_2) ->
+            mut e = inner_2
+            matched = true
+            return Err e
+          _ -> ()
+    Ok inner
+
+  ## Read a packet from the connection.
+  ##
+  ## This function waits for an X11 packet to be received. It drops the mutex protecting the
+  ## inner data while waiting for a packet so that other threads can make progress. For this
+  ## reason, you need to pass in a `MutexGuard` to be dropped. This function locks the mutex
+  ## again and returns a new `MutexGuard`.
+  ##
+  ## Note: If `mode` is `BlockingMode::Blocking`, the lock on `inner` will be temporarily
+  ## released. While sending a request, `inner` must be kept locked to avoid sending the data
+  ## of different requests interleaved. So, when `read_packet_and_enqueue` is called as part
+  ## of a write, it must always be done with `mode` set to `BlockingMode::NonBlocking`.
+  pub def read_packet_and_enqueue self inner_in:MutexGuardInner mode:BlockingMode -> Result[MutexGuardInner, String]
+    mut inner = inner_in
+    match self.packet_reader.try_lock
+      Err(TryLockError.WouldBlock) ->
+        match mode
+          BlockingMode.NonBlocking ->
+            crate.trace "read_packet_and_enqueue in NonBlocking mode doing nothing since reader is already locked"
+            return Ok inner
+          BlockingMode.Blocking ->
+            crate.trace "read_packet_and_enqueue in Blocking mode waiting for pre-existing reader"
+        Ok (self.reader_condition.wait inner).unwrap
+      Err(TryLockError.Poisoned(e)) -> panic "$e"
+      Ok(mut packet_reader) ->
+        mut notify_on_drop = NotifyOnDrop self.reader_condition
+        if mode == BlockingMode.Blocking
+          (self.stream.poll PollMode.Readable)?
+          inner = self.inner.get
+        mut fds = []
+        mut packets = []
+        (packet_reader.try_read_packets self.stream packets fds)?
+        inner.inner.enqueue_fds fds
+        packets.for_each fn (packet_in)
+          mut packet = packet_in
+          inner.inner.enqueue_packet packet
+        Ok inner
+      _ -> panic "non-exhaustive match"
+
+  pub def prefetch_maximum_request_bytes_impl self inout max_bytes:MutexGuard[MaxRequestBytes] -> ()
+    if let MaxRequestBytes.Unknown = max_bytes
+      crate.info "Prefetching maximum request length"
+      mut request = (self.bigreq_enable.map (fn (cookie) = cookie.into_sequence_number)).ok
+      max_bytes = MaxRequestBytes.Requested request
+
+  ## Returns a reference to the contained stream.
+  pub def stream self -> S
+    self.stream
+
+
+impl[S] RequestConnection for RustConnection[S]
+  type Buf = Array[u8]
+  def send_request_with_reply[Reply] self bufs:Array[IoSlice] fds:Array[RawFdContainer] -> Result[Cookie[RustConnection[S], Reply], ConnectionError] where Reply: TryParse
+    Ok (Cookie.new self ((self.send_request bufs fds ReplyFdKind.ReplyWithoutFDs)?))
+  def send_request_with_reply_with_fds[Reply] self bufs:Array[IoSlice] fds:Array[RawFdContainer] -> Result[CookieWithFds[RustConnection[S], Reply], ConnectionError] where Reply: TryParseFd
+    Ok (CookieWithFds.new self ((self.send_request bufs fds ReplyFdKind.ReplyWithFDs)?))
+  def send_request_without_reply self bufs:Array[IoSlice] fds:Array[RawFdContainer] -> Result[VoidCookie[RustConnection[S]], ConnectionError]
+    Ok (VoidCookie.new self ((self.send_request bufs fds ReplyFdKind.NoReply)?))
+  def discard_reply self sequence:SequenceNumber _kind:RequestKind mode:DiscardMode -> ()
+    crate.debug "Discarding reply to request {} in mode {:?}" sequence mode
+    self.inner.get.inner.discard_reply sequence mode
+  def prefetch_extension_information self extension_name:String -> Result[(), ConnectionError]
+    self.extension_manager.with_lock (fn (guard) = guard.prefetch_extension_information self extension_name)
+  def extension_information self extension_name:String -> Result[Option[ExtensionInformation], ConnectionError]
+    self.extension_manager.with_lock (fn (guard) = guard.extension_information self extension_name)
+  def wait_for_reply_or_raw_error self sequence:SequenceNumber -> Result[ReplyOrError[Array[u8]], ConnectionError]
+    match (self.wait_for_reply_with_fds_raw sequence)?
+      ReplyOrError.Reply((mut reply, mut _fds)) -> Ok (ReplyOrError.Reply reply)
+      ReplyOrError.Error(mut e) -> Ok (ReplyOrError.Error e)
+      _ -> panic "non-exhaustive match"
+  def wait_for_reply self sequence:SequenceNumber -> Result[Option[Array[u8]], ConnectionError]
+    _guard = (tracing.span "wait_for_reply").entered
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    inner = (self.flush_impl inner)?
+    while true
+      crate.trace sequence "Polling for reply"
+      poll_result = inner.inner.poll_for_reply sequence
+      match poll_result
+        PollReply.TryAgain ->
+          ()
+        PollReply.NoReply ->
+          return Ok None
+        PollReply.Reply(mut buffer) ->
+          return Ok (Some buffer)
+      inner = (self.read_packet_and_enqueue inner BlockingMode.Blocking)?
+    ()
+  def check_for_raw_error self sequence:SequenceNumber -> Result[Option[Buffer], ConnectionError]
+    _guard = (tracing.span "check_for_raw_error").entered
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    if inner.inner.prepare_check_for_reply_or_error sequence
+      crate.trace "Inserting sync with the X11 server"
+      inner = (self.send_sync inner)?
+      assert (not (inner.inner.prepare_check_for_reply_or_error sequence))
+    inner = (self.flush_impl inner)?
+    while true
+      crate.trace sequence "Polling for reply or error"
+      poll_result = inner.inner.poll_check_for_reply_or_error sequence
+      match poll_result
+        PollReply.TryAgain ->
+          ()
+        PollReply.NoReply ->
+          return Ok None
+        PollReply.Reply(mut buffer) ->
+          return Ok (Some buffer)
+      inner = (self.read_packet_and_enqueue inner BlockingMode.Blocking)?
+    ()
+  def wait_for_reply_with_fds_raw self sequence:SequenceNumber -> Result[ReplyOrError[BufWithFds, Buffer], ConnectionError]
+    _guard = (tracing.span "wait_for_reply_with_fds_raw").entered
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    inner = (self.flush_impl inner)?
+    while true
+      crate.trace sequence "Polling for reply or error"
+      if let Some(mut reply) = inner.inner.poll_for_reply_or_error sequence
+        if reply.0[0] == 0
+          crate.trace "Got error"
+          return Ok (ReplyOrError.Error reply.0)
+        else
+          crate.trace "Got reply"
+          return Ok (ReplyOrError.Reply reply)
+      inner = (self.read_packet_and_enqueue inner BlockingMode.Blocking)?
+    ()
+  def maximum_request_bytes self -> i64
+    lock = self.maximum_request_bytes
+    mut max_bytes = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store max_bytes
+        lock.unlock
+    self.prefetch_maximum_request_bytes_impl max_bytes
+    match max_bytes
+      MaxRequestBytes.Unknown ->
+        panic "We just prefetched this"
+      MaxRequestBytes.Requested(seqno) ->
+        _guard = (tracing.span "maximum_request_bytes").entered
+        call_res = seqno.and_then fn (seqno_in)
+          mut seqno = seqno_in
+          ((Cookie__new[EnableReply] self seqno).reply.map (fn (reply) = reply.maximum_request_length)).ok
+        mut length = (call_res ?? self.setup.maximum_request_length).try_into ?? 9223372036854775807
+        mut length = length * 4
+        max_bytes = MaxRequestBytes.Known length
+        crate.info "Maximum request length is {} bytes" length
+        length
+      MaxRequestBytes.Known(length) ->
+        length
+  def prefetch_maximum_request_bytes self -> ()
+    lock = self.maximum_request_bytes
+    mut max_bytes = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store max_bytes
+        lock.unlock
+    self.prefetch_maximum_request_bytes_impl max_bytes
+  def parse_error self error:Array[u8] -> Result[X11Error, ParseError]
+    lock = self.extension_manager
+    mut ext_mgr = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store ext_mgr
+        lock.unlock
+    X11Error.try_parse error ext_mgr
+  def parse_event self event:Array[u8] -> Result[Event, ParseError]
+    lock = self.extension_manager
+    mut ext_mgr = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store ext_mgr
+        lock.unlock
+    Event.parse event ext_mgr
+
+impl[S] Connection for RustConnection[S]
+  def wait_for_raw_event_with_sequence self -> Result[RawEventAndSeqNumber[Array[u8]], ConnectionError]
+    _guard = (tracing.span "wait_for_raw_event_with_sequence").entered
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    while true
+      if let Some(mut event) = inner.inner.poll_for_event_with_sequence
+        return Ok event
+      inner = (self.read_packet_and_enqueue inner BlockingMode.Blocking)?
+    ()
+  def poll_for_raw_event_with_sequence self -> Result[Option[RawEventAndSeqNumber[Array[u8]]], ConnectionError]
+    _guard = (tracing.span "poll_for_raw_event_with_sequence").entered
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    if let Some(mut event) = inner.inner.poll_for_event_with_sequence
+      Ok (Some event)
+    else
+      inner = (self.read_packet_and_enqueue inner BlockingMode.NonBlocking)?
+      Ok inner.inner.poll_for_event_with_sequence
+  def flush self -> Result[(), ConnectionError]
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    _inner = (self.flush_impl inner)?
+    Ok ()
+  def setup self -> Setup
+    self.setup
+  def generate_id self -> Result[u32, ReplyOrIdError]
+    lock = self.id_allocator
+    mut id_allocator = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store id_allocator
+        lock.unlock
+    if let Some(mut id) = id_allocator.generate_id
+      Ok id
+    else
+      if ((self.extension_information xc_misc.X11_EXTENSION_NAME)?).is_none
+        crate.error "XIDs are exhausted and XC-MISC extension is not available"
+        Err ReplyOrIdError.IdsExhausted
+      else
+        crate.info "XIDs are exhausted; fetching free range via XC-MISC"
+        (id_allocator.update_xid_range ((self.xc_misc_get_xid_range?).reply?))?
+        match id_allocator.generate_id
+          Some(val) -> Ok val
+          None -> Err ReplyOrIdError.IdsExhausted
+
+## Call `notify_all` on a condition variable when dropped.
+@derive(Debug)
+pub struct NotifyOnDrop
+  pub _0: Condvar
+
+pub def NotifyOnDrop _0:Condvar -> NotifyOnDrop
+  NotifyOnDrop { _0 }
+
+impl NotifyOnDrop
+  pub def drop inout self -> ()
+    self._0.notify_all
+
+## Format information about a request in a Display impl
+pub struct RequestInfo
+  pub extension_manager: Mutex[ExtensionManager]
+  pub major_opcode: u8
+  pub minor_opcode: u8
+
+impl Display for RequestInfo
+  def fmt self inout f:Formatter -> Result
+    if self.major_opcode == QUERY_EXTENSION_REQUEST
+      f += "QueryExtension request"
+    else
+      lock = self.extension_manager
+      mut guard = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store guard
+          lock.unlock
+      f += "${x11rb_protocol.r_protocol.get_request_name guard self.major_opcode self.minor_opcode} request"

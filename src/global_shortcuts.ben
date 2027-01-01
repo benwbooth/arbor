@@ -1,0 +1,440 @@
+## Auto-ported from global_shortcuts.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import fs
+import path
+import log
+import directories
+import kglobalaccel
+import arbor_ipc
+pub from arbor_config.binds import Bind
+pub from arbor_config.binds import Key
+pub from arbor_config.binds import Modifiers
+pub from arbor_config.binds import Trigger
+pub from arbor_config import ModKey
+pub from smithay.input.keyboard import xkb
+pub from smithay.input.keyboard import Keycode
+pub from smithay.input.keyboard import Keysym
+
+## A shortcut as the portal reports it back to apps.
+@derive(Debug, Eq)
+pub struct ShortcutInfo
+  pub id: String
+  pub description: String
+  ## Human-readable trigger, empty when unassigned.
+  pub trigger_description: String
+
+## Events from the compositor to the portal D-Bus service.
+@derive(Debug)
+pub enum GlobalShortcutsEvent
+  Activated(session: String, id: String, timestamp: u64)
+  Deactivated(session: String, id: String, timestamp: u64)
+  ShortcutsChanged(session: String, shortcuts: Array[ShortcutInfo])
+  ## Export the session object again (after an in-place restart).
+  Restore(session: String)
+
+## An open portal session, kept across in-place restarts (in the restart state file).
+@derive(Debug, Eq, Json, FromJson)
+pub struct SavedPortalSession
+  pub handle: String
+  pub app_id: String
+  pub active: Array[String]
+
+## Who registered a shortcut.
+@derive(Debug, Default, Eq, Json, FromJson)
+@serde(rename_all = "lowercase")
+pub enum Source
+  ## The GlobalShortcuts portal (the app key is the portal app id).
+  Portal
+  ## KDE's `org.kde.kglobalaccel` API (the app key is the KGlobalAccel component name; a
+  ## component ending in `.desktop` launches that desktop file or one of its actions).
+  Kde
+
+impl Source
+  pub def is_portal self -> bool
+    self == Source.Portal
+
+
+## One persisted shortcut.
+@derive(Debug, Default, Eq, Json, FromJson)
+pub struct StoredShortcut
+  @serde(default, skip_serializing_if = "Source::is_portal")
+  pub source: Source
+  ## The app's or component's display name (KDE components have one), if known.
+  @serde(default, skip_serializing_if = "String::is_empty")
+  pub app_name: String
+  @serde(default)
+  pub description: String
+  @serde(default, skip_serializing_if = "Option::is_none")
+  pub preferred_trigger: Option[String]
+  ## Assigned trigger in arbor key syntax (e.g. `Ctrl+Alt+R`), `None` when unassigned.
+  @serde(default)
+  pub trigger: Option[String]
+  ## The user cleared the trigger on purpose: don't assign the preferred trigger again.
+  @serde(default, skip_serializing_if = "std::ops::Not::not")
+  pub user_cleared: bool
+
+impl StoredShortcut
+  pub def default -> StoredShortcut
+    StoredShortcut
+      source: Source.default_val
+      app_name: ""
+      description: ""
+      preferred_trigger: None
+      trigger: None
+      user_cleared: false
+  pub def default_val -> StoredShortcut = StoredShortcut.default
+
+## The persisted store: app id → shortcut id → shortcut.
+@derive(Debug, Default, Eq, Json, FromJson)
+pub struct Store
+  @serde(default)
+  pub apps: Dict[String, Dict[String, StoredShortcut]]
+
+impl Store
+  pub def default -> Store
+    Store
+      apps: Dict {}
+  pub def default_val -> Store = Store.default
+
+impl Store
+  pub def load path:Path -> Store
+    match fs.read_text path
+      Ok(text) ->
+        match json.try_parse text
+          Ok(store) -> store
+          Err(err) ->
+            log.warn "error parsing $path: $err; starting with no portal shortcuts"
+            Store.default_val
+      Err(mut err) if err.kind == "NotFound" -> Store.default_val
+      Err(err) ->
+        log.warn "error reading $path: $err"
+        Store.default_val
+
+  pub def save self path:Path -> Result[(), String]
+    if let Some(mut parent) = Some (path.parent)
+      (fs.mkdir_p parent)?
+    text = (Ok (self.to_json))?
+    mut tmp = path.with_extension "json.tmp"
+    (fs.write_text tmp (text + "\n"))?
+    (fs.rename tmp path)?
+    Ok ()
+
+
+## Error from changing an assignment.
+@derive(Debug, Eq)
+pub enum AssignError
+  NoSuchShortcut
+  InvalidTrigger(String)
+  ## Clashes with a config bind.
+  ConfigBind(String)
+  ## Clashes with another portal shortcut (app id, shortcut id).
+  OtherShortcut(String, String)
+
+impl Display for AssignError
+  def fmt self inout f:Formatter -> Result
+    match self
+      AssignError.NoSuchShortcut -> f += "no such portal shortcut"
+      AssignError.InvalidTrigger(t) -> f += "invalid trigger: $t"
+      AssignError.ConfigBind(k) -> f += "$k is already bound in the arbor config"
+      AssignError.OtherShortcut(app, id) ->
+        f += "already assigned to shortcut \"$id\" of app \"$app\""
+
+## Expands the `Mod` modifier into the actual mod key so that keys can be compared.
+pub def normalized_modifiers modifiers:Modifiers mod_key:ModKey -> Modifiers
+  _bfa0 = 64
+  if ((modifiers) & _bfa0) == _bfa0
+    (modifiers - 64) | mod_key.to_modifiers
+  else
+    modifiers
+
+## Whether `key` is triggered by `trigger` with `pressed` modifiers (taken from the XKB state, so
+## never containing `COMPOSITOR`).
+pub def key_matches key:Key mod_key:ModKey trigger:Trigger pressed:Modifiers -> bool
+  (key.trigger == trigger) and ((normalized_modifiers key.modifiers mod_key) == (normalized_modifiers pressed mod_key))
+
+pub def keys_equal a:Key b:Key mod_key:ModKey -> bool
+  (a.trigger == b.trigger) and ((normalized_modifiers a.modifiers mod_key) == (normalized_modifiers b.modifiers mod_key))
+
+## Parses a trigger, either in the XDG shortcuts spec format (`CTRL+ALT+r`, `LOGO+F1`) or in
+## arbor's key syntax (`Ctrl+Alt+R`, `Mod+Shift+T`). Only keyboard keys are accepted.
+pub def parse_trigger s:String -> Option[Key]
+  s_2 = s.trim
+  if s_2.is_empty
+    return None
+  mut parts: Array[String] = (s_2.split "+").map (fn (_x) = _x.trim)
+  mut key = parts.pop_opt?
+  if key.is_empty
+    return None
+  mut normalized = []
+  for part in parts
+    mut name = match part.to_upper
+      "CTRL" | "CONTROL" -> "Ctrl"
+      "ALT" -> "Alt"
+      "SHIFT" -> "Shift"
+      "LOGO" | "SUPER" | "META" | "WIN" -> "Super"
+      "MOD" -> "Mod"
+      "NUM" -> return None
+      _ -> part
+    normalized.push name
+  normalized.push key
+  _prs1 = (normalized.join "+").parse[Key]
+  parsed: Key = (if (_prs1.is_some) == true then Ok (_prs1.unwrap) else Err "parse error").ok?
+  match parsed.trigger
+    Trigger.Keysym(_) -> Some parsed
+    _ -> None
+
+## Formats a key in arbor key syntax (which [`parse_trigger`] reads back).
+pub def format_key key:Key -> String
+  mut out = ""
+  m = key.modifiers
+  for (flag, mut name) in [(64, "Mod"), (1, "Ctrl"), (4, "Alt"), (2, "Shift"), (8, "Super"), (16, "ISO_Level3_Shift"), (32, "ISO_Level5_Shift")]
+    if m.contains flag
+      out += name
+      out += "+"
+  mut name = match key.trigger
+    Trigger.Keysym(mut sym) ->
+      mut name = xkb.keysym_get_name sym
+      if name.length == 1
+        name.to_upper
+      else
+        name
+    _ -> "?"
+  out += name
+  out
+
+@derive(Debug)
+pub struct Session
+  pub app_id: String
+  ## Shortcut ids this session listens to.
+  pub active: Array[String]
+
+pub struct GlobalShortcuts
+  pub path: Option[Path]
+  pub store: Option[Store]
+  pub sessions: Dict[String, Session]
+  ## Parsed triggers of all assigned shortcuts: (key, app id, shortcut id).
+  pub parsed: Option[Array[(Key, String, String)]]
+  ## KDE (`org.kde.kglobalaccel`) clients' runtime state, see `crate::kglobalaccel`.
+  pub kde: KdeState
+  ## Keys held down for an activated shortcut → (session, shortcut id).
+  pub pressed: Dict[Keycode, Array[(String, String)]]
+  pub events: Option[Channel[GlobalShortcutsEvent]]
+
+impl GlobalShortcuts
+  pub def default -> GlobalShortcuts
+    mut path = (directories.ProjectDirs.r_from "" "" "arbor").map (fn (mut dirs) = dirs.config_dir.join "global-shortcuts.json")
+    GlobalShortcuts.with_path path
+
+  pub def default_val -> GlobalShortcuts = GlobalShortcuts.default
+
+impl GlobalShortcuts
+  ## Creates the state with the given store location (`None`: don't persist).
+  pub def with_path path:Option[Path] -> GlobalShortcuts
+    GlobalShortcuts { path: path, store: None, sessions: Dict {}, parsed: None, kde: KdeState.default_val, pressed: Dict {}, events: None }
+
+  pub def set_event_sender inout self sender:Channel[GlobalShortcutsEvent] -> ()
+    self.events = Some sender
+
+  pub def store inout self -> Store
+    if self.store.is_none
+      mut store = match self.path
+        Some(mut path) if not path.exists ->
+          mut store = Store.default_val
+          report = kglobalaccel.app_import.import_kde_file store false
+          if report.imported > 0
+            log.info "imported ${report.imported} shortcuts from kglobalshortcutsrc"
+          if let Err(err) = store.save path
+            log.warn "error saving global shortcuts to $path: $err"
+          store
+        Some(mut path) -> Store.load path
+        None -> Store.default_val
+      self.store = Some store
+    self.store.unwrap
+
+  ## The store's file, `None` when not persisted (tests).
+  pub def path self -> Option[Path]
+    self.path
+
+  pub def save inout self -> ()
+    self.parsed = None
+    let Some(mut path) = self.path else
+      return ()
+    mut store = self.store
+    if let Err(err) = store.save path
+      log.warn "error saving portal shortcuts to $path: $err"
+
+  pub def send self event:GlobalShortcutsEvent -> ()
+    if let Some(mut events) = self.events
+      events.try_send event
+
+  pub def info inout self app_id:String id:String -> ShortcutInfo
+    stored = ((self.store.apps.get app_id).and_then (fn (mut app: Dict[String, StoredShortcut]) = app.get id)) ?? StoredShortcut.default_val
+    ShortcutInfo { id: id, description: stored.description, trigger_description: stored.trigger ?? "" }
+
+  ## Finds what `key` would clash with, ignoring the shortcut (`app_id`, `id`) itself.
+  pub def find_conflict inout self key:Key app_id:String id:String binds:IntoIterator mod_key:ModKey -> Option[AssignError]
+    for bind_item in binds
+      mut bind = bind_item
+      if keys_equal bind.key key mod_key
+        return Some (AssignError.ConfigBind (format_key key))
+    for (app, shortcuts) in self.store.apps
+      for (other_id, shortcut) in shortcuts
+        if (app == app_id) and (other_id == id)
+          continue
+        let Some(mut other) = shortcut.trigger.and_then parse_trigger else
+          continue
+        if keys_equal other key mod_key
+          return Some (AssignError.OtherShortcut app other_id)
+    None
+
+  ## A portal session was created: it listens to all shortcuts persisted for the app.
+  pub def create_session inout self session:String app_id:String -> ()
+    result = (self.store.apps.get app_id).map fn (app: Dict[String, StoredShortcut])
+      (app.filter (fn ((_, s)) = s.source == Source.Portal)).map (fn ((id, _)) = id)
+    active = result ?? ""
+    self.sessions.insert session (Session { app_id: app_id, active: active })
+
+  ## The open portal sessions, for the next compositor after an in-place restart.
+  pub def saved_sessions self -> Array[SavedPortalSession]
+    mut out = self.sessions.map (fn ((handle, s)) = SavedPortalSession { handle: handle, app_id: s.app_id, active: s.active })
+    out.sort_by (fn (a, b) = if (a.handle < b.handle) == true then -1 else (if (a.handle > b.handle) == true then 1 else 0))
+    out
+
+  ## After an in-place restart: the portal's sessions are still open on its side, so take
+  ## them back (and export their objects again) instead of the apps losing their shortcuts.
+  pub def restore_sessions inout self saved:Array[SavedPortalSession] -> ()
+    for s_item in saved
+      mut s = s_item
+      if let Some(mut events) = self.events
+        events.try_send (GlobalShortcutsEvent.Restore s.handle)
+      self.sessions.insert s.handle (Session { app_id: s.app_id, active: s.active })
+
+  pub def close_session inout self session:String -> ()
+    _ = self.sessions.remove session
+    for key in self.pressed.keys
+      self.pressed[key].retain (fn ((s, _)) = s != session)
+    self.pressed.retain (fn (_, held) = not held.is_empty)
+
+  ## BindShortcuts: (id, description, preferred trigger). Returns `None` for an unknown session.
+  pub def bind inout self session:String shortcuts:Array[(String, String, Option[String])] binds:IntoIterator mod_key:ModKey -> Option[Array[ShortcutInfo]]
+    mut app_id = ((self.sessions.get session)?).app_id
+    for (mut id, mut description, preferred) in shortcuts
+      mut entry = ((self.store.apps.entry app_id).or_default.entry id).or_default
+      entry.description = description
+      entry.preferred_trigger = preferred.filter (fn (p: String) = not p.is_empty)
+      want = (if ((entry.trigger.is_none and (not entry.user_cleared))) == true then Some (entry.preferred_trigger.and_then parse_trigger) else None).flatten
+      if let Some(mut key) = want
+        if let Some(conflict) = self.find_conflict key app_id id binds mod_key
+          log.debug "not assigning $id of $app_id: $conflict"
+        else
+          mut entry_2 = ((self.store.apps.get_mut app_id).and_then (fn (mut app: Dict[String, StoredShortcut]) = app.get_mut id)).unwrap
+          entry_2.trigger = Some (format_key key)
+    self.save
+    ids: Array[String] = shortcuts.map (fn ((id, _, _)) = id)
+    infos = ids.map (fn (mut id: String) = self.info app_id id)
+    (self.sessions.get_mut session).unwrap.active = ids
+    Some infos
+
+  ## ListShortcuts. Returns `None` for an unknown session.
+  pub def list inout self session:String -> Option[Array[ShortcutInfo]]
+    mut session_2 = (self.sessions.get session)?
+    mut app_id = session_2.app_id
+    ids = session_2.active
+    Some (ids.map (fn (mut id: String) = self.info app_id id))
+
+  ## All persisted shortcuts for IPC.
+  pub def all inout self -> Array[arbor_ipc.GlobalShortcut]
+    result = self.sessions.values.flat_map fn (s)
+      s.active.map (fn (id) = (s.app_id, id))
+    active: Array[(String, String)] = result
+    mut out: Array[arbor_ipc.GlobalShortcut] = []
+    self.store
+    store = self.store.unwrap
+    for (mut app_id, shortcuts) in store.apps
+      for (mut id, s) in shortcuts
+        active_2 = match s.source
+          Source.Portal -> active.contains (app_id, id)
+          Source.Kde -> self.kde.is_present app_id id
+        matched = match s.source
+          Source.Portal -> "portal"
+          Source.Kde -> "kde"
+        out.push (arbor_ipc.GlobalShortcut { app_id: app_id, id: id, description: s.description, trigger: s.trigger, preferred_trigger: s.preferred_trigger, active: active_2, source: matched, app_name: s.app_name })
+    out
+
+  ## Changes or clears (`trigger: None`) an assignment and notifies the app's sessions.
+  pub def set_trigger inout self app_id:String id:String trigger:Option[String] binds:IntoIterator mod_key:ModKey -> Result[(), AssignError]
+    if not ((self.store.apps.get app_id).is_some_and (fn (app: Dict[String, StoredShortcut]) = app.contains_key id))
+      return Err AssignError.NoSuchShortcut
+    new = match trigger
+      Some(mut t) ->
+        result = match parse_trigger t
+          Some(val) -> Ok(val)
+          None -> Err(AssignError.InvalidTrigger t)
+        mut key = result?
+        if let Some(conflict) = self.find_conflict key app_id id binds mod_key
+          return Err conflict
+        Some (format_key key)
+      None -> None
+    mut entry = ((self.store.apps.get_mut app_id).unwrap.get_mut id).unwrap
+    entry.user_cleared = new.is_none
+    entry.trigger = new
+    source = entry.source
+    self.save
+    if source == Source.Kde
+      self.kde_notify_changed app_id id mod_key
+      return Ok ()
+    result_2 = self.sessions.filter fn ((_, s))
+      (s.app_id == app_id) and (s.active.any (fn (a) = a == id))
+    sessions: Array[(String, Array[String])] = result_2.map (fn ((handle, s)) = (handle, s.active))
+    for (session, active) in sessions
+      shortcuts = active.map (fn (mut a: String) = self.info app_id a)
+      self.send (GlobalShortcutsEvent.ShortcutsChanged session shortcuts)
+    Ok ()
+
+  ## Sessions that should get Activated for this key press.
+  pub def matching inout self mod_key:ModKey sym:Keysym modifiers:Modifiers -> Array[(String, String)]
+    if self.sessions.is_empty
+      return []
+    self.ensure_parsed
+    mut trigger = Trigger.Keysym sym
+    mut out = []
+    for (mut key, app, id) in self.parsed.unwrap
+      if not (key_matches key mod_key trigger modifiers)
+        continue
+      for (handle, session) in self.sessions
+        if (session.app_id == app) and (session.active.contains id)
+          out.push (handle, id)
+    out
+
+  ## Fills [`Self::parsed`] if needed.
+  pub def ensure_parsed inout self -> ()
+    if self.parsed.is_none
+      result = self.store.apps.flat_map fn ((app, shortcuts))
+        shortcuts.filter_map fn ((id, s))
+          key = (s.trigger.and_then parse_trigger)?
+          Some (key, app, id)
+      parsed = result
+      self.parsed = Some parsed
+
+  ## A key was pressed and no config bind took it. Returns whether a portal shortcut did (the
+  ## key must then be suppressed).
+  pub def press inout self key_code:Keycode mod_key:ModKey sym:Keysym modifiers:Modifiers time_msec:u32 -> bool
+    mut matched = self.matching mod_key sym modifiers
+    if matched.is_empty
+      return false
+    for (session, id) in matched
+      self.send (GlobalShortcutsEvent.Activated session id (u64.r_from time_msec))
+    self.pressed.insert key_code matched
+    true
+
+  ## A key was released. Returns whether it had activated a portal shortcut.
+  pub def release inout self key_code:Keycode time_msec:u32 -> bool
+    _rmk2 = key_code
+    _rmv3 = self.pressed.get _rmk2
+    _ = self.pressed.remove _rmk2
+    let Some(held) = _rmv3 else
+      return false
+    for (session, id) in held
+      self.send (GlobalShortcutsEvent.Deactivated session id (u64.r_from time_msec))
+    true

@@ -1,0 +1,396 @@
+## Auto-ported from mutex.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from slab import Slab
+pub from futures_core.future import FusedFuture
+pub from futures_core.future import Future
+pub from futures_core.task import Context
+pub from futures_core.task import Poll
+pub from futures_core.task import Waker
+
+## A futures-aware mutex.
+##
+## # Fairness
+##
+## This mutex provides no fairness guarantees. Tasks may not acquire the mutex
+## in the order that they requested the lock, and it's possible for a single task
+## which repeatedly takes the lock to starve other tasks, which may be left waiting
+## indefinitely.
+pub struct Mutex[T]
+  pub state: sync.AtomicUsize
+  pub waiters: StdMutex[Slab[Waiter]]
+  pub value: T
+
+impl[T] fmt.Debug for Mutex[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    state = self.state.load 0
+    (((f.debug_struct "Mutex").field "is_locked" ((state & IS_LOCKED) != 0)).field "has_waiters" ((state & HAS_WAITERS) != 0)).finish
+
+impl[T] From[T] for Mutex[T]
+  def r_from t:T -> Mutex[T]
+    Mutex.new t
+
+impl[T] Mutex
+  pub def default -> Mutex[T]
+    Mutex.new ()
+
+
+pub enum Waiter
+  Waiting(Waker)
+  Woken
+
+impl Waiter
+  pub def register inout self waker:Waker -> ()
+    match self
+      Waiter.Waiting(w) if waker.will_wake w -> ()
+      _ -> self = Waiter.Waiting waker
+  pub def wake inout self -> ()
+    mrp_val = self
+    self = Waiter.Woken
+    match mrp_val
+      Waiter.Waiting(waker) ->
+        waker.wake
+      Waiter.Woken ->
+        ()
+
+
+pub const IS_LOCKED: i64 = 1 << 0
+pub const HAS_WAITERS: i64 = 1 << 1
+impl[T] Mutex[T]
+  ## Creates a new futures-aware mutex.
+  pub def new t:T -> Mutex[T]
+    Mutex { state: sync.AtomicUsize.new 0, waiters: StdMutex.new Slab.new, value: UnsafeCell.new t }
+
+  ## Consumes this mutex, returning the underlying data.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use futures::lock::Mutex;
+  ##
+  ## let mutex = Mutex::new(0);
+  ## assert_eq!(mutex.into_inner(), 0);
+  ## ```
+  pub def into_inner self -> T
+    self.value.into_inner
+
+
+impl[T] Mutex[T]
+  ## Attempt to acquire the lock immediately.
+  ##
+  ## If the lock is currently held, this will return `None`.
+  pub def try_lock self -> Option[MutexGuard[T]]
+    old_state = self.state.fetch_or IS_LOCKED 0
+    if (old_state & IS_LOCKED) == 0
+      Some (MutexGuard { mutex: self })
+    else
+      None
+
+  ## Attempt to acquire the lock immediately.
+  ##
+  ## If the lock is currently held, this will return `None`.
+  pub def try_lock_owned self -> Option[OwnedMutexGuard[T]]
+    old_state = self.state.fetch_or IS_LOCKED 0
+    if (old_state & IS_LOCKED) == 0
+      Some (OwnedMutexGuard { mutex: self })
+    else
+      None
+
+  ## Acquire the lock asynchronously.
+  ##
+  ## This method returns a future that will resolve once the lock has been
+  ## successfully acquired.
+  pub def lock self -> MutexLockFuture[T]
+    MutexLockFuture { mutex: Some self, wait_key: WAIT_KEY_NONE }
+
+  ## Acquire the lock asynchronously.
+  ##
+  ## This method returns a future that will resolve once the lock has been
+  ## successfully acquired.
+  pub def lock_owned self -> OwnedMutexLockFuture[T]
+    OwnedMutexLockFuture { mutex: Some self, wait_key: WAIT_KEY_NONE }
+
+  ## Returns a mutable reference to the underlying data.
+  ##
+  ## Since this call borrows the `Mutex` mutably, no actual locking needs to
+  ## take place -- the mutable borrow statically guarantees no locks exist.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures::executor::block_on(async {
+  ## use futures::lock::Mutex;
+  ##
+  ## let mut mutex = Mutex::new(0);
+  ## *mutex.get_mut() = 10;
+  ## assert_eq!(*mutex.lock().await, 10);
+  ## # });
+  ## ```
+  pub def get_mut inout self -> T
+    self.value.get
+
+  pub def remove_waker self wait_key:i64 wake_another:bool -> ()
+    if wait_key != WAIT_KEY_NONE
+      lock = self.waiters
+      mut waiters = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store waiters
+          lock.unlock
+      match waiters.remove wait_key
+        Waiter.Waiting(_) ->
+          ()
+        Waiter.Woken ->
+          if (wake_another and true)
+            if let Some((mut _i, mut waiter)) = waiters.next
+              waiter.wake
+      if waiters.is_empty
+        self.state.fetch_and (not HAS_WAITERS) 0
+
+  pub def unlock self -> ()
+    old_state = self.state.fetch_and (not IS_LOCKED) 0
+    if (old_state & HAS_WAITERS) != 0
+      lock = self.waiters
+      mut waiters = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store waiters
+          lock.unlock
+      if let Some((mut _i, mut waiter)) = waiters.next
+        waiter.wake
+
+
+pub const WAIT_KEY_NONE: i64 = 9223372036854775807
+## A future which resolves when the target mutex has been successfully acquired, owned version.
+pub struct OwnedMutexLockFuture[T]
+  pub mutex: Option[Mutex[T]]
+  pub wait_key: i64
+
+impl[T] fmt.Debug for OwnedMutexLockFuture[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((((f.debug_struct "OwnedMutexLockFuture").field "was_acquired" self.mutex.is_none).field "mutex" self.mutex).field "wait_key" (if (self.wait_key == WAIT_KEY_NONE) == true then None else (Some self.wait_key))).finish
+
+impl[T] FusedFuture for OwnedMutexLockFuture[T]
+  def is_terminated self -> bool
+    self.mutex.is_none
+
+impl[T] Future for OwnedMutexLockFuture[T]
+  type Output = OwnedMutexGuard[T]
+  def poll inout self inout cx:Context -> Poll[Self.Output]
+    mut this = self.get_mut
+    mutex = this.mutex.expect "polled OwnedMutexLockFuture after completion"
+    if let Some(mut lock) = mutex.try_lock_owned
+      mutex.remove_waker this.wait_key false
+      this.mutex = None
+      return Poll.Ready lock
+    lock_2 = mutex.waiters
+    mut waiters = lock_2.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_2.raw_store waiters
+        lock_2.unlock
+    if this.wait_key == WAIT_KEY_NONE
+      this.wait_key = waiters.insert (Waiter.Waiting cx.waker)
+      if waiters.length == 1
+        mutex.state.fetch_or HAS_WAITERS 0
+    else
+      waiters[this.wait_key].register cx.waker
+    if let Some(mut lock) = mutex.try_lock_owned
+      mutex.remove_waker this.wait_key false
+      this.mutex = None
+      return Poll.Ready lock
+    Poll.Pending
+
+impl[T] OwnedMutexLockFuture[T]
+  pub def drop inout self -> ()
+    if let Some(mutex) = self.mutex
+      mutex.remove_waker self.wait_key true
+
+## An RAII guard returned by the `lock_owned` and `try_lock_owned` methods.
+## When this structure is dropped (falls out of scope), the lock will be
+## unlocked.
+pub struct OwnedMutexGuard[T]
+  pub mutex: Mutex[T]
+
+impl[T] fmt.Debug for OwnedMutexGuard[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "OwnedMutexGuard").field "value" self).field "mutex" self.mutex).finish
+
+impl[T] OwnedMutexGuard[T]
+  pub def drop inout self -> ()
+    self.mutex.unlock
+
+impl[T] Deref for OwnedMutexGuard[T]
+  type Target = T
+  def deref self -> T
+    self.mutex.value.get
+
+impl[T] DerefMut for OwnedMutexGuard[T]
+  def deref_mut inout self -> T
+    self.mutex.value.get
+
+## A future which resolves when the target mutex has been successfully acquired.
+pub struct MutexLockFuture[T]
+  pub mutex: Option[Mutex[T]]
+  pub wait_key: i64
+
+impl[T] fmt.Debug for MutexLockFuture[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((((f.debug_struct "MutexLockFuture").field "was_acquired" self.mutex.is_none).field "mutex" self.mutex).field "wait_key" (if (self.wait_key == WAIT_KEY_NONE) == true then None else (Some self.wait_key))).finish
+
+impl[T] FusedFuture for MutexLockFuture[T]
+  def is_terminated self -> bool
+    self.mutex.is_none
+
+impl[T] Future for MutexLockFuture[T]
+  type Output = MutexGuard[T]
+  def poll inout self inout cx:Context -> Poll[Self.Output]
+    mutex = self.mutex.expect "polled MutexLockFuture after completion"
+    if let Some(mut lock) = mutex.try_lock
+      mutex.remove_waker self.wait_key false
+      self.mutex = None
+      return Poll.Ready lock
+    lock_2 = mutex.waiters
+    mut waiters = lock_2.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_2.raw_store waiters
+        lock_2.unlock
+    if self.wait_key == WAIT_KEY_NONE
+      self.wait_key = waiters.insert (Waiter.Waiting cx.waker)
+      if waiters.length == 1
+        mutex.state.fetch_or HAS_WAITERS 0
+    else
+      waiters[self.wait_key].register cx.waker
+    if let Some(mut lock) = mutex.try_lock
+      mutex.remove_waker self.wait_key false
+      self.mutex = None
+      return Poll.Ready lock
+    Poll.Pending
+
+impl[T] MutexLockFuture[T]
+  pub def drop inout self -> ()
+    if let Some(mutex) = self.mutex
+      mutex.remove_waker self.wait_key true
+
+## An RAII guard returned by the `lock` and `try_lock` methods.
+## When this structure is dropped (falls out of scope), the lock will be
+## unlocked.
+pub struct MutexGuard[T]
+  pub mutex: Mutex[T]
+
+impl[T] MutexGuard[T]
+  ## Returns a locked view over a portion of the locked data.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## # futures::executor::block_on(async {
+  ## use futures::lock::{Mutex, MutexGuard};
+  ##
+  ## let data = Mutex::new(Some("value".to_string()));
+  ## {
+  ## let locked_str = MutexGuard::map(data.lock().await, |opt| opt.as_mut().unwrap());
+  ## assert_eq!(&*locked_str, "value");
+  ## }
+  ## # });
+  ## ```
+  pub def map[U, F] this:MutexGuard[T] f:F -> MappedMutexGuard[T, U]
+    mutex = this.mutex
+    value = f this.mutex.value.get
+    MappedMutexGuard { mutex: mutex, value: value, _marker: () }
+
+
+impl[T] fmt.Debug for MutexGuard[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "MutexGuard").field "value" self).field "mutex" self.mutex).finish
+
+impl[T] MutexGuard[T]
+  pub def drop inout self -> ()
+    self.mutex.unlock
+
+impl[T] Deref for MutexGuard[T]
+  type Target = T
+  def deref self -> T
+    self.mutex.value.get
+
+impl[T] DerefMut for MutexGuard[T]
+  def deref_mut inout self -> T
+    self.mutex.value.get
+
+## An RAII guard returned by the `MutexGuard::map` and `MappedMutexGuard::map` methods.
+## When this structure is dropped (falls out of scope), the lock will be unlocked.
+pub struct MappedMutexGuard[T, U]
+  pub mutex: Mutex[T]
+  pub value: Ptr[U]
+  pub _marker: ()
+
+impl[T, U] MappedMutexGuard[T, U]
+  ## Returns a locked view over a portion of the locked data.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## # futures::executor::block_on(async {
+  ## use futures::lock::{MappedMutexGuard, Mutex, MutexGuard};
+  ##
+  ## let data = Mutex::new(Some("value".to_string()));
+  ## {
+  ## let locked_str = MutexGuard::map(data.lock().await, |opt| opt.as_mut().unwrap());
+  ## let locked_char = MappedMutexGuard::map(locked_str, |s| s.get_mut(0..1).unwrap());
+  ## assert_eq!(&*locked_char, "v");
+  ## }
+  ## # });
+  ## ```
+  pub def map[V, F] this:MappedMutexGuard[T, U] f:F -> MappedMutexGuard[T, V]
+    mutex = this.mutex
+    value = f this.value
+    MappedMutexGuard { mutex: mutex, value: value, _marker: () }
+
+
+impl[T, U] fmt.Debug for MappedMutexGuard[T, U]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "MappedMutexGuard").field "value" self).field "mutex" self.mutex).finish
+
+impl[T, U] MappedMutexGuard[T, U]
+  pub def drop inout self -> ()
+    self.mutex.unlock
+
+impl[T, U] Deref for MappedMutexGuard[T, U]
+  type Target = U
+  def deref self -> U
+    self.value
+
+impl[T, U] DerefMut for MappedMutexGuard[T, U]
+  def deref_mut inout self -> U
+    self.value
+
+impl[T] Send for Mutex[T]
+
+impl[T] Sync for Mutex[T]
+
+impl[T] Send for MutexLockFuture[T]
+
+impl[T] Sync for MutexLockFuture[T]
+
+impl[T] Send for OwnedMutexLockFuture[T]
+
+impl[T] Sync for OwnedMutexLockFuture[T]
+
+impl[T] Send for MutexGuard[T]
+
+impl[T] Sync for MutexGuard[T]
+
+impl[T] Send for OwnedMutexGuard[T]
+
+impl[T] Sync for OwnedMutexGuard[T]
+
+impl[T, U] Send for MappedMutexGuard[T, U]
+
+impl[T, U] Sync for MappedMutexGuard[T, U]

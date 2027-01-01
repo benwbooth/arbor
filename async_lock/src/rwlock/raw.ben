@@ -1,0 +1,275 @@
+## Auto-ported from raw.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import lib
+pub from async_lock.app_sync.atomic import AtomicUsize
+pub from async_lock.app_sync.atomic import Ordering
+pub from event_listener import Event
+pub from event_listener import EventListener
+pub from event_listener_strategy import EventListenerFuture
+pub from event_listener_strategy import Strategy
+pub from async_lock.futures import Lock
+pub from lib import Mutex
+
+pub const WRITER_BIT: i64 = 1
+pub const ONE_READER: i64 = 2
+## A "raw" RwLock that doesn't hold any data.
+pub struct RawRwLock
+  ## Acquired by the writer.
+  pub mutex: Mutex[()]
+  ## Event triggered when the last reader is dropped.
+  pub no_readers: Event
+  ## Event triggered when the writer is dropped.
+  pub no_writer: Event
+  ## Current state of the lock.
+  ##
+  ## The least significant bit (`WRITER_BIT`) is set to 1 when a writer is holding the lock or
+  ## trying to acquire it.
+  ##
+  ## The upper bits contain the number of currently active readers. Each active reader
+  ## increments the state by `ONE_READER`.
+  pub state: sync.AtomicUsize
+
+impl RawRwLock
+  ## Returns `true` iff a read lock was successfully acquired.
+  pub def try_read self -> bool
+    mut state = self.state.load 0
+    while true
+      if (state & WRITER_BIT) != 0
+        return false
+      if state > (trunc_i64 9223372036854775807)
+        lib.abort
+      match self.state.compare_exchange state (state + ONE_READER) 0 0
+        Ok(_) ->
+          return true
+        Err(s) ->
+          state = s
+    ()
+
+  pub def read self -> RawRead
+    RawRead { lock: self, state: self.state.load 0, listener: None, _pin: PhantomPinned }
+
+  ## Returns `true` iff an upgradable read lock was successfully acquired.
+  pub def try_upgradable_read self -> bool
+    mut lock = do
+      if let Some(lock) = self.mutex.try_lock
+        lock
+      else
+        return false
+        ()
+    forget lock
+    mut state = self.state.load 0
+    if state > (trunc_i64 9223372036854775807)
+      lib.abort
+    while true
+      match self.state.compare_exchange state (state + ONE_READER) 0 0
+        Ok(_) ->
+          return true
+        Err(s) ->
+          state = s
+    ()
+
+  pub def upgradable_read self -> RawUpgradableRead
+    RawUpgradableRead { lock: self, acquire: self.mutex.get }
+
+  ## Returns `true` iff a write lock was successfully acquired.
+  pub def try_write self -> bool
+    mut lock = do
+      if let Some(lock) = self.mutex.try_lock
+        lock
+      else
+        return false
+        ()
+    if (self.state.compare_exchange 0 WRITER_BIT 0 0).is_ok
+      forget lock
+      true
+    else
+      false
+
+  pub def write self -> RawWrite
+    RawWrite { lock: self, no_readers: None, state: WriteState.Acquiring { lock: self.mutex.get } }
+
+  ## Returns `true` iff a the upgradable read lock was successfully upgraded to a write lock.
+  ##
+  ## # Safety
+  ##
+  ## Caller must hold an upgradable read lock.
+  ## This will attempt to upgrade it to a write lock.
+  pub def try_upgrade self -> bool
+    (self.state.compare_exchange ONE_READER WRITER_BIT 0 0).is_ok
+
+  ## # Safety
+  ##
+  ## Caller must hold an upgradable read lock.
+  ## This will upgrade it to a write lock.
+  pub def upgrade self -> RawUpgrade
+    self.state.fetch_sub (ONE_READER - WRITER_BIT) 0
+    RawUpgrade { lock: Some self, listener: None, _pin: PhantomPinned }
+
+  ## # Safety
+  ##
+  ## Caller must hold an upgradable read lock.
+  ## This will downgrade it to a standard read lock.
+  pub def downgrade_upgradable_read self -> ()
+    self.mutex.unlock_unchecked
+
+  ## # Safety
+  ##
+  ## Caller must hold a write lock.
+  ## This will downgrade it to a read lock.
+  pub def downgrade_write self -> ()
+    self.state.fetch_add (ONE_READER - WRITER_BIT) 0
+    self.mutex.unlock_unchecked
+    self.no_writer.notify 1
+
+  ## # Safety
+  ##
+  ## Caller must hold a write lock.
+  ## This will downgrade it to an upgradable read lock.
+  pub def downgrade_to_upgradable self -> ()
+    self.state.fetch_add (ONE_READER - WRITER_BIT) 0
+
+  ## # Safety
+  ##
+  ## Caller must hold a read lock .
+  ## This will unlock that lock.
+  pub def read_unlock self -> ()
+    if ((self.state.fetch_sub ONE_READER 0) & (not WRITER_BIT)) == ONE_READER
+      self.no_readers.notify 1
+
+  ## # Safety
+  ##
+  ## Caller must hold an upgradable read lock.
+  ## This will unlock that lock.
+  pub def upgradable_read_unlock self -> ()
+    if ((self.state.fetch_sub ONE_READER 0) & (not WRITER_BIT)) == ONE_READER
+      self.no_readers.notify 1
+    self.mutex.unlock_unchecked
+
+  ## # Safety
+  ##
+  ## Caller must hold a write lock.
+  ## This will unlock that lock.
+  pub def write_unlock self -> ()
+    self.state.fetch_and (not WRITER_BIT) 0
+    self.no_writer.notify 1
+    self.mutex.unlock_unchecked
+
+
+impl EventListenerFuture for RawRead
+  type Output = ()
+  def poll_with_strategy[S: Strategy] inout self inout strategy:S inout cx:Context -> Poll[()]
+    mut this = self.project
+    while true
+      if (this.state & WRITER_BIT) == 0
+        if this.state > (trunc_i64 9223372036854775807)
+          lib.abort
+        match this.lock.state.compare_exchange this.state (this.state + ONE_READER) 0 0
+          Ok(_) ->
+            return Poll.Ready ()
+          Err(s) ->
+            this.state = s
+      else
+        mut load_ordering = do
+          if this.listener.is_none
+            this.listener = Some this.lock.no_writer.listen
+            0
+          else
+            rpoll_val = strategy.poll this.listener cx
+            rval_val = match rpoll_val
+              Poll.Ready(rvp_val) -> rvp_val
+              Poll.Pending -> return Poll.Pending
+            rval_val
+            this.lock.no_writer.notify 1
+            0
+        this.state = this.lock.state.load load_ordering
+    ()
+
+impl EventListenerFuture for RawUpgradableRead
+  type Output = ()
+  def poll_with_strategy[S: Strategy] inout self inout strategy:S inout cx:Context -> Poll[()]
+    this = self.project
+    rpoll_val = this.acquire.poll_with_strategy strategy cx
+    rval_val = match rpoll_val
+      Poll.Ready(rvp_val) -> rvp_val
+      Poll.Pending -> return Poll.Pending
+    mut mutex_guard = rval_val
+    forget mutex_guard
+    mut state = this.lock.state.load 0
+    if state > (trunc_i64 9223372036854775807)
+      lib.abort
+    while true
+      match this.lock.state.compare_exchange state (state + ONE_READER) 0 0
+        Ok(_) ->
+          return Poll.Ready ()
+        Err(s) ->
+          state = s
+    ()
+
+impl EventListenerFuture for RawWrite
+  type Output = ()
+  def poll_with_strategy[S: Strategy] inout self inout strategy:S inout cx:Context -> Poll[()]
+    mut this = self.project
+    while true
+      scrutinee = this.state.project
+      mut matched = false
+      if not matched
+        mut lock = scrutinee.lock
+        matched = true
+        rpoll_val = lock.poll_with_strategy strategy cx
+        rval_val = match rpoll_val
+          Poll.Ready(rvp_val) -> rvp_val
+          Poll.Pending -> return Poll.Pending
+        mut mutex_guard = rval_val
+        forget mutex_guard
+        new_state = this.lock.state.fetch_or WRITER_BIT 0
+        if new_state == WRITER_BIT
+          this.state.set WriteState.Acquired
+          return Poll.Ready ()
+        this.no_readers = Some this.lock.no_readers.listen
+        this.state.set WriteState.WaitingReaders
+      if not matched
+        if (scrutinee == WriteStateProj.WaitingReaders)
+          matched = true
+          mut load_ordering = if (this.no_readers.is_some) == true then 0 else 0
+          if (this.lock.state.load load_ordering) == WRITER_BIT
+            this.state.set WriteState.Acquired
+            return Poll.Ready ()
+          if this.no_readers.is_none
+            this.no_readers = Some this.lock.no_readers.listen
+          else
+            rpoll_val_2 = strategy.poll this.no_readers cx
+            rval_val_2 = match rpoll_val_2
+              Poll.Ready(rvp_val_2) -> rvp_val_2
+              Poll.Pending -> return Poll.Pending
+            rval_val_2
+      if not matched
+        if (scrutinee == WriteStateProj.Acquired)
+          matched = true
+          panic "Write lock already acquired"
+    ()
+
+impl EventListenerFuture for RawUpgrade
+  type Output = RawRwLock
+  def poll_with_strategy[S: Strategy] inout self inout strategy:S inout cx:Context -> Poll[RawRwLock]
+    mut this = self.project
+    lock = this.lock.expect "cannot poll future after completion"
+    while true
+      mut load_ordering = if (this.listener.is_some) == true then 0 else 0
+      state = lock.state.load load_ordering
+      if state == WRITER_BIT
+        break
+      if this.listener.is_none
+        this.listener = Some lock.no_readers.listen
+      else
+        rpoll_val = strategy.poll this.listener cx
+        rval_val = match rpoll_val
+          Poll.Ready(rvp_val) -> rvp_val
+          Poll.Pending -> return Poll.Pending
+        rval_val
+    Poll.Ready this.lock.take.unwrap
+
+impl RawUpgrade
+  ## Whether the future returned `Poll::Ready(..)` at some point.
+  pub def is_ready self -> bool
+    self.lock.is_none

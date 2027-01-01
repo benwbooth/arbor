@@ -1,0 +1,1404 @@
+## Auto-ported from encoder.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import flate2
+pub from flate2.write import ZlibEncoder
+import png.chunk as chunk
+import srgb
+import fdeflate
+pub from io import Read
+pub from io import Write
+pub from crc32fast import Hasher as Crc32
+pub from png.chunk import ChunkType
+pub from png.common import AnimationControl
+pub from png.common import BitDepth
+pub from png.common import BlendOp
+pub from png.common import BytesPerPixel
+pub from png.common import ColorType
+pub from png.common import Compression
+pub from png.common import DisposeOp
+pub from png.common import FrameControl
+pub from png.common import Info
+pub from png.common import ParameterError
+pub from png.common import ParameterErrorKind
+pub from png.common import PixelDimensions
+pub from png.common import ScaledFloat
+pub from png.common import Unit
+pub from png.filter import filter
+pub from png.filter import Filter
+pub from png.text_metadata import encode_iso_8859_1
+pub from png.text_metadata import EncodableTextChunk
+pub from png.text_metadata import ITXtChunk
+pub from png.text_metadata import TEXtChunk
+pub from png.text_metadata import TextEncodingError
+pub from png.text_metadata import ZTXtChunk
+pub from png.traits import WriteBytesExt
+pub from lib import DeflateCompression
+
+pub type Result[T] = Result[T, EncodingError]
+@derive(Debug)
+pub enum EncodingError
+  IoError(String)
+  Format(FormatError)
+  Parameter(ParameterError)
+  LimitsExceeded
+
+@derive(Debug)
+pub struct FormatError
+  pub inner: FormatErrorKind
+
+@derive(Debug)
+pub enum FormatErrorKind
+  ZeroWidth
+  ZeroHeight
+  InvalidColorCombination(BitDepth, ColorType)
+  NoPalette
+  WrittenTooMuch(i64)
+  NotAnimated
+  OutOfBounds
+  EndReached
+  ZeroFrames
+  MissingFrames
+  MissingData(i64)
+  Unrecoverable
+  BadTextEncoding(TextEncodingError)
+
+impl error.Error for EncodingError
+  def cause self -> Option[String]
+    match self
+      EncodingError.IoError(mut err) ->
+        Some err
+      _ ->
+        None
+
+impl fmt.Display for EncodingError
+  def fmt self inout fmt:fmt.Formatter -> Result[(), fmt.Error]
+    match self
+      IoError(err) ->
+        fmt += "$err"
+      Format(desc) ->
+        fmt += "$desc"
+      Parameter(desc) ->
+        fmt += "$desc"
+      LimitsExceeded ->
+        fmt += "Limits are exceeded."
+
+impl fmt.Display for FormatError
+  def fmt self inout fmt:fmt.Formatter -> Result[(), fmt.Error]
+    match self.inner
+      FormatErrorKind.ZeroWidth ->
+        fmt += "Zero width not allowed"
+      FormatErrorKind.ZeroHeight ->
+        fmt += "Zero height not allowed"
+      FormatErrorKind.ZeroFrames ->
+        fmt += "Zero frames not allowed"
+      FormatErrorKind.InvalidColorCombination(depth, color) ->
+        fmt += "Invalid combination of bit-depth '$depth' and color-type '$color'"
+      FormatErrorKind.NoPalette ->
+        fmt += "can't write indexed image without palette"
+      FormatErrorKind.WrittenTooMuch(index) ->
+        fmt += "wrong data size, got $index bytes too many"
+      FormatErrorKind.NotAnimated ->
+        fmt += "not an animation"
+      FormatErrorKind.OutOfBounds ->
+        fmt += "the dimension and position go over the frame boundaries"
+      FormatErrorKind.EndReached ->
+        fmt += "all the frames have been already written"
+      FormatErrorKind.MissingFrames ->
+        fmt += "there are still frames to be written"
+      FormatErrorKind.MissingData(n) ->
+        fmt += "there are still $n bytes to be written"
+      FormatErrorKind.Unrecoverable ->
+        fmt += "a previous error put the writer into an unrecoverable state"
+      FormatErrorKind.BadTextEncoding(tee) ->
+        match tee
+          TextEncodingError.Unrepresentable -> fmt += "The text metadata cannot be encoded into valid ISO 8859-1"
+          TextEncodingError.InvalidKeywordSize -> fmt += "Invalid keyword size"
+          TextEncodingError.CompressionError ->
+            fmt += "Unable to compress text metadata"
+
+impl From[String] for EncodingError
+  def r_from err:String -> EncodingError
+    EncodingError.IoError err
+
+impl From[EncodingError] for String
+  def r_from err:EncodingError -> String
+    "$err"
+
+impl From[FormatErrorKind] for FormatError
+  def r_from kind:FormatErrorKind -> FormatError
+    FormatError { inner: kind }
+
+impl From[TextEncodingError] for EncodingError
+  def r_from tee:TextEncodingError -> EncodingError
+    EncodingError.Format (FormatError { inner: FormatErrorKind.BadTextEncoding tee })
+
+## PNG Encoder.
+##
+## This configures the PNG format options such as animation chunks, palette use, color types,
+## auxiliary chunks etc.
+##
+## FIXME: Configuring APNG might be easier (less individual errors) if we had an _adapter_ which
+## borrows this mutably but guarantees that `info.frame_control` is not `None`.
+pub struct Encoder[W]
+  pub w: W
+  pub info: Info
+  pub options: Options
+
+## Encoding options, internal type, forwarded to the Writer.
+@derive(Default)
+pub struct Options
+  pub filter: Filter
+  pub sep_def_img: bool
+  pub validate_sequence: bool
+  pub compression: DeflateCompression
+
+impl Options
+  pub def default -> Options
+    Options
+      filter: Filter.default_val
+      sep_def_img: false
+      validate_sequence: false
+      compression: DeflateCompression.default_val
+  pub def default_val -> Options = Options.default
+
+impl[W] Encoder[W]
+  pub def new w:W width:u32 height:u32 -> Encoder[W]
+    Encoder { w: w, info: Info.with_size width height, options: Options.default_val }
+
+  pub def with_info w:W info:Info -> Result[Encoder[W], String]
+    if info.animation_control.is_some != info.frame_control.is_some
+      return Err (EncodingError.Format FormatErrorKind.NotAnimated)
+    if let Some(actl) = info.animation_control
+      if actl.num_frames == 0
+        return Err (EncodingError.Format FormatErrorKind.ZeroFrames)
+    Ok (Encoder { w: w, info: info, options: Options.default_val })
+
+  ## Specify that the image is animated.
+  ##
+  ## `num_frames` controls how many frames the animation has, while
+  ## `num_plays` controls how many times the animation should be
+  ## repeated until it stops, if it's zero then it will repeat
+  ## infinitely.
+  ##
+  ## When this method is returns successfully then the images written will be encoded as fdAT
+  ## chunks, except for the first image that is still encoded as `IDAT`. You can control if the
+  ## first frame should be treated as an animation frame with [`Encoder::set_sep_def_img()`].
+  ##
+  ## This method returns an error if `num_frames` is 0.
+  pub def set_animated inout self num_frames:u32 num_plays:u32 -> Result[(), String]
+    if num_frames == 0
+      return Err (EncodingError.Format FormatErrorKind.ZeroFrames)
+    mut actl = AnimationControl { num_frames: num_frames, num_plays: num_plays }
+    mut updated = FrameControl.default
+    updated.sequence_number = 0
+    updated.width = self.info.width
+    updated.height = self.info.height
+    mut fctl = updated
+    self.info.animation_control = Some actl
+    self.info.frame_control = Some fctl
+    Ok ()
+
+  ## Mark the first animated frame as a 'separate default image'.
+  ##
+  ## In APNG each animated frame is preceded by a special control chunk, `fcTL`. It's up to the
+  ## encoder to decide if the first image, the standard `IDAT` data, should be part of the
+  ## animation by emitting this chunk or by not doing so. A default image that is _not_ part of
+  ## the animation is often interpreted as a thumbnail.
+  ##
+  ## This method will return an error when animation control was not configured
+  ## (which is done by calling [`Encoder::set_animated`]).
+  pub def set_sep_def_img inout self sep_def_img:bool -> Result[(), String]
+    if self.info.animation_control.is_some
+      self.options.sep_def_img = sep_def_img
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Sets the raw byte contents of the PLTE chunk. This method accepts
+  ## both borrowed and owned byte data.
+  pub def set_palette[T] inout self palette:T -> ()
+    self.info.palette = Some palette
+
+  ## Sets the raw byte contents of the tRNS chunk. This method accepts
+  ## both borrowed and owned byte data.
+  pub def set_trns[T] inout self trns:T -> ()
+    self.info.trns = Some trns
+
+  ## Set the display gamma of the source system on which the image was generated or last edited.
+  pub def set_source_gamma inout self source_gamma:ScaledFloat -> ()
+    self.info.source_gamma = Some source_gamma
+
+  ## Set the chromaticities for the source system's display channels (red, green, blue) and the whitepoint
+  ## of the source system on which the image was generated or last edited.
+  pub def set_source_chromaticities inout self source_chromaticities:SourceChromaticities -> ()
+    self.info.source_chromaticities = Some source_chromaticities
+
+  ## Mark the image data as conforming to the SRGB color space with the specified rendering intent.
+  ##
+  ## Any ICC profiles will be ignored.
+  ##
+  ## Source gamma and chromaticities will be written only if they're set to fallback
+  ## values specified in [11.3.2.5](https://www.w3.org/TR/png-3/#sRGB-gAMA-cHRM).
+  pub def set_source_srgb inout self rendering_intent:SrgbRenderingIntent -> ()
+    self.info.set_source_srgb rendering_intent
+
+  ## Start encoding by writing the header data.
+  ##
+  ## The remaining data can be supplied by methods on the returned [`Writer`].
+  pub def write_header self -> Result[Writer[W], String]
+    (Writer.new self.w (PartialInfo.new self.info) self.options).init self.info
+
+  ## Set the color of the encoded image.
+  ##
+  ## These correspond to the color types in the png IHDR data that will be written. The length
+  ## of the image data that is later supplied must match the color type, otherwise an error will
+  ## be emitted.
+  pub def set_color inout self color:ColorType -> ()
+    self.info.color_type = color
+
+  ## Set the indicated depth of the image data.
+  pub def set_depth inout self depth:BitDepth -> ()
+    self.info.bit_depth = depth
+
+  ## Set compression parameters, see [`Compression`] for the available options.
+  pub def set_compression inout self compression:Compression -> ()
+    self.set_deflate_compression (DeflateCompression.from_simple compression)
+    self.set_filter (Filter.from_simple compression)
+
+  ## Provides in-depth customization of DEFLATE compression options.
+  ##
+  ## For a simpler selection of compression options see [`set_compression`].
+  ##
+  ## [`set_compression`]: Self::set_compression
+  pub def set_deflate_compression inout self compression:DeflateCompression -> ()
+    self.options.compression = compression
+
+  ## Set the used filter type.
+  ##
+  ## The default filter is [`Filter::Adaptive`] which automatically selects the best filter
+  ## for each row of the image.
+  ##
+  ## You should only change this if you are after very fast compression,
+  ## and either don't care about compression ratio or know exactly what works best for your images.
+  pub def set_filter inout self filter:Filter -> ()
+    self.options.filter = filter
+
+  ## Set the fraction of time every frame is going to be displayed, in seconds.
+  ##
+  ## *Note that this parameter can be set for each individual frame after
+  ## [`Encoder::write_header`] is called. (see [`Writer::set_frame_delay`])*
+  ##
+  ## If the denominator is 0, it is to be treated as if it were 100
+  ## (that is, the numerator then specifies 1/100ths of a second).
+  ## If the value of the numerator is 0 the decoder should render the next frame
+  ## as quickly as possible, though viewers may impose a reasonable lower bound.
+  ##
+  ## The default value is 0 for both the numerator and denominator.
+  ##
+  ## This method will return an error if the image is not animated.
+  ## (see [`set_animated`])
+  ##
+  ## [`write_header`]: Self::write_header
+  ## [`set_animated`]: Self::set_animated
+  pub def set_frame_delay inout self numerator:u16 denominator:u16 -> Result[(), String]
+    if let Some(mut fctl) = self.info.frame_control
+      fctl.delay_den = denominator
+      fctl.delay_num = numerator
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the blend operation for every frame.
+  ##
+  ## The blend operation specifies whether the frame is to be alpha blended
+  ## into the current output buffer content, or whether it should completely
+  ## replace its region in the output buffer.
+  ##
+  ## *Note that this parameter can be set for each individual frame after
+  ## [`write_header`] is called. (see [`Writer::set_blend_op`])*
+  ##
+  ## See the [`BlendOp`] documentation for the possible values and their effects.
+  ##
+  ## *Note that for the first frame the two blend modes are functionally
+  ## equivalent due to the clearing of the output buffer at the beginning
+  ## of each play.*
+  ##
+  ## The default value is [`BlendOp::Source`].
+  ##
+  ## This method will return an error if the image is not animated.
+  ## (see [`set_animated`])
+  ##
+  ## [`write_header`]: Self::write_header
+  ## [`set_animated`]: Self::set_animated
+  pub def set_blend_op inout self op:BlendOp -> Result[(), String]
+    if let Some(mut fctl) = self.info.frame_control
+      fctl.blend_op = op
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the dispose operation for every frame.
+  ##
+  ## The dispose operation specifies how the output buffer should be changed
+  ## at the end of the delay (before rendering the next frame)
+  ##
+  ## *Note that this parameter can be set for each individual frame after
+  ## [`write_header`] is called (see [`Writer::set_dispose_op`])*
+  ##
+  ## See the [`DisposeOp`] documentation for the possible values and their effects.
+  ##
+  ## *Note that if the first frame uses [`DisposeOp::Previous`]
+  ## it will be treated as [`DisposeOp::Background`].*
+  ##
+  ## The default value is [`DisposeOp::None`].
+  ##
+  ## This method will return an error if the image is not animated.
+  ## (see [`set_animated`])
+  ##
+  ## [`set_animated`]: Self::set_animated
+  ## [`write_header`]: Self::write_header
+  pub def set_dispose_op inout self op:DisposeOp -> Result[(), String]
+    if let Some(mut fctl) = self.info.frame_control
+      fctl.dispose_op = op
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  pub def set_pixel_dims inout self pixel_dims:Option[PixelDimensions] -> ()
+    self.info.pixel_dims = pixel_dims
+
+  ## Convenience function to add tEXt chunks to [`Info`] struct
+  pub def add_text_chunk inout self keyword:String text:String -> Result[(), String]
+    mut text_chunk = TEXtChunk.new keyword text
+    self.info.uncompressed_latin1_text.push text_chunk
+    Ok ()
+
+  ## Convenience function to add zTXt chunks to [`Info`] struct
+  pub def add_ztxt_chunk inout self keyword:String text:String -> Result[(), String]
+    mut text_chunk = ZTXtChunk.new keyword text
+    self.info.compressed_latin1_text.push text_chunk
+    Ok ()
+
+  ## Convenience function to add iTXt chunks to [`Info`] struct
+  ##
+  ## This function only sets the `keyword` and `text` field of the iTXt chunk.
+  ## To set the other fields, create a [`ITXtChunk`] directly, and then encode it to the output stream.
+  pub def add_itxt_chunk inout self keyword:String text:String -> Result[(), String]
+    mut text_chunk = ITXtChunk.new keyword text
+    self.info.utf8_text.push text_chunk
+    Ok ()
+
+  ## Validate the written image sequence.
+  ##
+  ## When validation is turned on (it's turned off by default) then attempts to write more than
+  ## one `IDAT` image or images beyond the number of frames indicated in the animation control
+  ## chunk will fail and return an error result instead. Attempts to [finish][finish] the image
+  ## with missing frames will also return an error.
+  ##
+  ## [finish]: StreamWriter::finish
+  ##
+  ## (It's possible to circumvent these checks by writing raw chunks instead.)
+  pub def validate_sequence inout self validate:bool -> ()
+    self.options.validate_sequence = validate
+
+
+## PNG writer
+##
+## Progresses through the image by writing images, frames, or raw individual chunks. This is
+## constructed through [`Encoder::write_header()`].
+##
+## FIXME: Writing of animated chunks might be clearer if we had an _adapter_ that you would call
+## to guarantee the next image to be prefaced with a fcTL-chunk, and all other chunks would be
+## guaranteed to be `IDAT`/not affected by APNG's frame control.
+pub struct Writer[W]
+  ## The underlying writer.
+  pub w: W
+  ## The local version of the `Info` struct.
+  pub info: PartialInfo
+  ## Global encoding options.
+  pub options: Options
+  ## The total number of image frames, counting all consecutive IDAT and fdAT chunks.
+  pub images_written: u64
+  ## The total number of animation frames, that is equivalent to counting fcTL chunks.
+  pub animation_written: u32
+  ## A flag to note when the IEND chunk was already added.
+  ## This is only set on code paths that drop `Self` to control the destructor.
+  pub iend_written: bool
+
+## Contains the subset of attributes of [Info] needed for [Writer] to function
+pub struct PartialInfo
+  pub width: u32
+  pub height: u32
+  pub bit_depth: BitDepth
+  pub color_type: ColorType
+  pub frame_control: Option[FrameControl]
+  pub animation_control: Option[AnimationControl]
+  pub has_palette: bool
+
+impl PartialInfo
+  pub def new info:Info -> PartialInfo
+    PartialInfo { width: info.width, height: info.height, bit_depth: info.bit_depth, color_type: info.color_type, frame_control: info.frame_control, animation_control: info.animation_control, has_palette: info.palette.is_some }
+
+  pub def bpp_in_prediction self -> BytesPerPixel
+    BytesPerPixel.from_usize self.bytes_per_pixel
+
+  pub def bytes_per_pixel self -> i64
+    self.color_type.bytes_per_pixel self.bit_depth
+
+  pub def raw_row_length self -> i64
+    self.raw_row_length_from_width self.width
+
+  pub def raw_row_length_from_width self width:u32 -> i64
+    self.color_type.raw_row_length_from_width self.bit_depth width
+
+
+pub const DEFAULT_BUFFER_LENGTH: i64 = 4 * 1024
+pub def write_chunk[W] w_in:W name:chunk.ChunkType data:Array[u8] -> Result[(), String]
+  mut w = w_in
+  (w.write_be (trunc_u32 data.length))?
+  (w.write_all name.0)?
+  (w.write_all data)?
+  mut crc = Crc32.new
+  crc.update name.0
+  crc.update data
+  (w.write_be crc.finalize)?
+  Ok ()
+
+impl[W] Writer[W]
+  pub def new w:W info:PartialInfo options:Options -> Writer[W]
+    Writer { w: w, info: info, options: options, images_written: 0, animation_written: 0, iend_written: false }
+
+  pub def init self_in:Writer info:Info -> Result[Writer[W], String]
+    mut self = self_in
+    if self.info.width == 0
+      return Err (EncodingError.Format FormatErrorKind.ZeroWidth)
+    if self.info.height == 0
+      return Err (EncodingError.Format FormatErrorKind.ZeroHeight)
+    if self.info.color_type.is_combination_invalid self.info.bit_depth
+      return Err (EncodingError.Format (FormatErrorKind.InvalidColorCombination self.info.bit_depth self.info.color_type))
+    (self.encode_header info)?
+    Ok self
+
+  ## Encode PNG signature, IHDR, and then chunks that were added to the `Info`
+  pub def encode_header inout self info:Info -> Result[(), String]
+    (self.w.write_all [137, 80, 78, 71, 13, 10, 26, 10])?
+    mut data = [0; 13]
+    data[:4].copy_from_slice info.width.to_be_bytes
+    data[4:8].copy_from_slice info.height.to_be_bytes
+    data[8] = trunc_u8 info.bit_depth
+    data[9] = trunc_u8 info.color_type
+    data[12] = trunc_u8 info.interlaced
+    (self.write_chunk chunk.IHDR data)?
+    if let Some(pd) = info.pixel_dims
+      mut phys_data = [0; 9]
+      phys_data[0:4].copy_from_slice pd.xppu.to_be_bytes
+      phys_data[4:8].copy_from_slice pd.yppu.to_be_bytes
+      match pd.unit
+        Unit.Meter ->
+          phys_data[8] = 1
+        Unit.Unspecified ->
+          phys_data[8] = 0
+      (self.write_chunk chunk.pHYs phys_data)?
+    if let Some(srgb) = info.srgb
+      (srgb.encode self.w)?
+      mut srgb_gamma = srgb.substitute_gamma
+      if (Some srgb_gamma) == info.source_gamma
+        (srgb_gamma.encode_gama self.w)?
+      mut srgb_chromaticities = srgb.substitute_chromaticities
+      if (Some srgb_chromaticities) == info.source_chromaticities
+        (srgb_chromaticities.encode self.w)?
+    else
+      if let Some(gma) = info.source_gamma
+        (gma.encode_gama self.w)?
+      if let Some(chrms) = info.source_chromaticities
+        (chrms.encode self.w)?
+      if let Some(mut iccp) = info.icc_profile
+        (self.write_iccp_chunk "_" iccp)?
+    if let Some(mut exif) = info.exif_metadata
+      (self.write_chunk chunk.eXIf exif)?
+    if let Some(actl) = info.animation_control
+      (actl.encode self.w)?
+    if let Some(mut p) = info.palette
+      (self.write_chunk chunk.PLTE p)?
+    if let Some(mut t) = info.trns
+      (self.write_chunk chunk.tRNS t)?
+    for _text_chunk in info.uncompressed_latin1_text
+      mut text_chunk = _text_chunk
+      (self.write_text_chunk text_chunk)?
+    for _text_chunk in info.compressed_latin1_text
+      mut text_chunk = _text_chunk
+      (self.write_text_chunk text_chunk)?
+    for _text_chunk in info.utf8_text
+      mut text_chunk = _text_chunk
+      (self.write_text_chunk text_chunk)?
+    Ok ()
+
+  ## Write a raw chunk of PNG data.
+  ##
+  ## This function calculates the required CRC sum so this should not be included in the input
+  ## `data`, otherwise the data is not filtered in any way. This function returns an error if
+  ## the length of `data` can't be parsed as a `u32` though the length of the chunk data should
+  ## not exceed `i32::MAX` or 2,147,483,647.
+  pub def write_chunk inout self name:ChunkType data:Array[u8] -> Result[(), String]
+    if (u32.try_from data.length).map_or true (fn (length) = length > (trunc_u32 2147483647))
+      kind = FormatErrorKind.WrittenTooMuch (data.length - (trunc_i64 2147483647))
+      return Err (EncodingError.Format kind)
+    write_chunk self.w name data
+
+  pub def write_text_chunk[T: EncodableTextChunk] inout self text_chunk:T -> Result[(), String]
+    text_chunk.encode self.w
+
+  pub def write_iccp_chunk inout self profile_name:String icc_profile:Array[u8] -> Result[(), String]
+    mut profile_name = (encode_iso_8859_1 profile_name)?
+    if profile_name.is_empty or (profile_name.length > 79)
+      return Err TextEncodingError.InvalidKeywordSize
+    estimated_compressed_size = (icc_profile.length * 3) / 4
+    let Some(mut chunk_size) = (profile_name.length.checked_add 2).and_then (fn (s) = s.checked_add estimated_compressed_size) else
+      return Err EncodingError.LimitsExceeded
+    mut data = []
+    ((data.try_reserve_exact chunk_size).map_err (fn (_) = EncodingError.LimitsExceeded))?
+    data.extend (profile_name.chain [0, 0])
+    mut encoder = ZlibEncoder.new data flate2.Compression.default_val
+    (encoder.write_all icc_profile)?
+    self.write_chunk chunk.iCCP (encoder.finish?)
+
+  ## Check if we should allow writing another image.
+  pub def validate_new_image self -> Result[(), String]
+    if not self.options.validate_sequence
+      return Ok ()
+    match self.info.animation_control
+      None ->
+        if self.images_written == 0
+          Ok ()
+        else
+          Err (EncodingError.Format FormatErrorKind.EndReached)
+      Some(_) ->
+        if self.info.frame_control.is_some
+          Ok ()
+        else
+          Err (EncodingError.Format FormatErrorKind.EndReached)
+
+  pub def validate_sequence_done self -> Result[(), String]
+    if not self.options.validate_sequence
+      return Ok ()
+    if (self.info.animation_control.is_some and self.info.frame_control.is_some) or (self.images_written == 0)
+      Err (EncodingError.Format FormatErrorKind.MissingFrames)
+    else
+      Ok ()
+
+  pub def MAX_IDAT_CHUNK_LEN -> u32
+    return 4294967295 >> 1
+  pub def MAX_fdAT_CHUNK_LEN -> u32
+    return (4294967295 >> 1) - 4
+  ## Writes the next image data.
+  pub def write_image_data inout self data:Array[u8] -> Result[(), String]
+    if (self.info.color_type == ColorType.Indexed) and (not self.info.has_palette)
+      return Err (EncodingError.Format FormatErrorKind.NoPalette)
+    self.validate_new_image?
+    mut width: i64 = 0
+    mut height: i64 = 0
+    if let Some(mut fctl) = self.info.frame_control
+      width = trunc_i64 fctl.width
+      height = trunc_i64 fctl.height
+    else
+      width = trunc_i64 self.info.width
+      height = trunc_i64 self.info.height
+    mut in_len = (self.info.raw_row_length_from_width (trunc_u32 width)) - 1
+    data_size = in_len * height
+    if data_size != data.length
+      return Err (EncodingError.Parameter (ParameterErrorKind.ImageBufferSize { expected: data_size, actual: data.length }))
+    mut prev = [0; in_len]
+    mut prev = prev.as_slice
+    mut bpp = self.info.bpp_in_prediction
+    mut filter_method = self.options.filter
+    mut zlib_encoded = match self.options.compression
+      DeflateCompression.NoCompression ->
+        mut compressor = (fdeflate.StoredOnlyCompressor.new (fs.Cursor.new []))?
+        for _line in data.chunks in_len
+          mut line = _line
+          (compressor.write_data [0])?
+          (compressor.write_data line)?
+        (compressor.finish?).into_inner
+      DeflateCompression.FdeflateUltraFast ->
+        mut compressor = (Compressor.new (fs.Cursor.new []))?
+        mut current = [0; in_len + 1]
+        for _line in data.chunks in_len
+          mut line = _line
+          filter_type = filter filter_method bpp prev line current[1:]
+          current[0] = trunc_u8 filter_type
+          (compressor.write_data current)?
+          prev = line
+        compressed = (compressor.finish?).into_inner
+        if compressed.length > (StoredOnlyCompressor__compressed_size[()] ((in_len + 1) * height))
+          mut compressor = (StoredOnlyCompressor.new (fs.Cursor.new []))?
+          for _line in data.chunks in_len
+            mut line = _line
+            (compressor.write_data [0])?
+            (compressor.write_data line)?
+          (compressor.finish?).into_inner
+        else
+          compressed
+      DeflateCompression.Level(mut level) ->
+        mut current = [0; in_len]
+        mut zlib = ZlibEncoder.new [] (flate2.Compression.new (u32.r_from level))
+        for _line in data.chunks in_len
+          mut line = _line
+          filter_type = filter filter_method bpp prev line current
+          (zlib.write_all [trunc_u8 filter_type])?
+          (zlib.write_all current)?
+          prev = line
+        zlib.finish?
+    match self.info.frame_control
+      None -> (self.write_zlib_encoded_idat zlib_encoded)?
+      Some(_) if self.should_skip_frame_control_on_default_image -> (self.write_zlib_encoded_idat zlib_encoded)?
+      Some(mut fctl) ->
+        (fctl.encode self.w)?
+        fctl.sequence_number = fctl.sequence_number + 1
+        self.animation_written += 1
+        if self.images_written == 0
+          (self.write_zlib_encoded_idat zlib_encoded)?
+        else
+          min_val = zlib_encoded.length
+          min_val_2 = trunc_i64 Writer.MAX_fdAT_CHUNK_LEN
+          buff_size = if (min_val < min_val_2) == true then min_val else min_val_2
+          mut alldata = [0; 4 + buff_size]
+          for _chunk in zlib_encoded.chunks (trunc_i64 Writer.MAX_fdAT_CHUNK_LEN)
+            mut chunk = _chunk
+            alldata[:4].copy_from_slice fctl.sequence_number.to_be_bytes
+            alldata[4:][:chunk.length].copy_from_slice chunk
+            (write_chunk self.w chunk.fdAT alldata[:(4 + chunk.length)])?
+            fctl.sequence_number = fctl.sequence_number + 1
+    self.increment_images_written
+    Ok ()
+
+  pub def increment_images_written inout self -> ()
+    self.images_written = self.images_written + 1
+    if let Some(actl) = self.info.animation_control
+      if actl.num_frames <= self.animation_written
+        self.info.frame_control = None
+
+  pub def write_iend inout self -> Result[(), String]
+    self.iend_written = true
+    self.write_chunk chunk.IEND []
+
+  pub def should_skip_frame_control_on_default_image self -> bool
+    self.options.sep_def_img and (self.images_written == 0)
+
+  pub def write_zlib_encoded_idat inout self zlib_encoded:Array[u8] -> Result[(), String]
+    for _chunk in zlib_encoded.chunks (trunc_i64 Writer.MAX_IDAT_CHUNK_LEN)
+      mut chunk = _chunk
+      (self.write_chunk chunk.IDAT chunk)?
+    Ok ()
+
+  ## Set the used filter type.
+  ##
+  ## The default filter is [`Filter::Adaptive`] which automatically selects the best filter
+  ## for each row of the image.
+  ##
+  ## You should only change this if you are after very fast compression,
+  ## and either don't care about compression ratio or know exactly what works best for your images.
+  pub def set_filter inout self filter:Filter -> ()
+    self.options.filter = filter
+
+  ## Set the fraction of time the following frames are going to be displayed,
+  ## in seconds
+  ##
+  ## If the denominator is 0, it is to be treated as if it were 100
+  ## (that is, the numerator then specifies 1/100ths of a second).
+  ## If the value of the numerator is 0 the decoder should render the next frame
+  ## as quickly as possible, though viewers may impose a reasonable lower bound.
+  ##
+  ## This method will return an error if the image is not animated.
+  pub def set_frame_delay inout self numerator:u16 denominator:u16 -> Result[(), String]
+    if let Some(mut fctl) = self.info.frame_control
+      fctl.delay_den = denominator
+      fctl.delay_num = numerator
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the dimension of the following frames.
+  ##
+  ## This function will return an error when:
+  ## - The image is not an animated;
+  ##
+  ## - The selected dimension, considering also the current frame position,
+  ## goes outside the image boundaries;
+  ##
+  ## - One or both the width and height are 0;
+  ##
+  pub def set_frame_dimension inout self width:u32 height:u32 -> Result[(), String]
+    if let Some(mut fctl) = self.info.frame_control
+      if ((Some width) > (self.info.width.checked_sub fctl.x_offset)) or ((Some height) > (self.info.height.checked_sub fctl.y_offset))
+        return Err (EncodingError.Format FormatErrorKind.OutOfBounds)
+      elif width == 0
+        return Err (EncodingError.Format FormatErrorKind.ZeroWidth)
+      elif height == 0
+        return Err (EncodingError.Format FormatErrorKind.ZeroHeight)
+      fctl.width = width
+      fctl.height = height
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the position of the following frames.
+  ##
+  ## An error will be returned if:
+  ## - The image is not animated;
+  ##
+  ## - The selected position, considering also the current frame dimension,
+  ## goes outside the image boundaries;
+  ##
+  pub def set_frame_position inout self x:u32 y:u32 -> Result[(), String]
+    if let Some(mut fctl) = self.info.frame_control
+      if ((Some x) > (self.info.width.checked_sub fctl.width)) or ((Some y) > (self.info.height.checked_sub fctl.height))
+        return Err (EncodingError.Format FormatErrorKind.OutOfBounds)
+      fctl.x_offset = x
+      fctl.y_offset = y
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the frame dimension to occupy all the image, starting from
+  ## the current position.
+  ##
+  ## To reset the frame to the full image size [`reset_frame_position`]
+  ## should be called first.
+  ##
+  ## This method will return an error if the image is not animated.
+  ##
+  ## [`reset_frame_position`]: Writer::reset_frame_position
+  pub def reset_frame_dimension inout self -> Result[(), String]
+    if let Some(mut fctl) = self.info.frame_control
+      fctl.width = self.info.width - fctl.x_offset
+      fctl.height = self.info.height - fctl.y_offset
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the frame position to (0, 0).
+  ##
+  ## Equivalent to calling [`set_frame_position(0, 0)`].
+  ##
+  ## This method will return an error if the image is not animated.
+  ##
+  ## [`set_frame_position(0, 0)`]: Writer::set_frame_position
+  pub def reset_frame_position inout self -> Result[(), String]
+    if let Some(mut fctl) = self.info.frame_control
+      fctl.x_offset = 0
+      fctl.y_offset = 0
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the blend operation for the following frames.
+  ##
+  ## The blend operation specifies whether the frame is to be alpha blended
+  ## into the current output buffer content, or whether it should completely
+  ## replace its region in the output buffer.
+  ##
+  ## See the [`BlendOp`] documentation for the possible values and their effects.
+  ##
+  ## *Note that for the first frame the two blend modes are functionally
+  ## equivalent due to the clearing of the output buffer at the beginning
+  ## of each play.*
+  ##
+  ## This method will return an error if the image is not animated.
+  pub def set_blend_op inout self op:BlendOp -> Result[(), String]
+    if let Some(mut fctl) = self.info.frame_control
+      fctl.blend_op = op
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the dispose operation for the following frames.
+  ##
+  ## The dispose operation specifies how the output buffer should be changed
+  ## at the end of the delay (before rendering the next frame)
+  ##
+  ## See the [`DisposeOp`] documentation for the possible values and their effects.
+  ##
+  ## *Note that if the first frame uses [`DisposeOp::Previous`]
+  ## it will be treated as [`DisposeOp::Background`].*
+  ##
+  ## This method will return an error if the image is not animated.
+  pub def set_dispose_op inout self op:DisposeOp -> Result[(), String]
+    if let Some(mut fctl) = self.info.frame_control
+      fctl.dispose_op = op
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Create a stream writer.
+  ##
+  ## This allows you to create images that do not fit in memory. The default
+  ## chunk size is 4K, use `stream_writer_with_size` to set another chunk
+  ## size.
+  ##
+  ## This borrows the writer which allows for manually appending additional
+  ## chunks after the image data has been written.
+  pub def stream_writer inout self -> Result[StreamWriter[W], String]
+    self.stream_writer_with_size DEFAULT_BUFFER_LENGTH
+
+  ## Create a stream writer with custom buffer size.
+  ##
+  ## See [`stream_writer`].
+  ##
+  ## [`stream_writer`]: Self::stream_writer
+  pub def stream_writer_with_size inout self size:i64 -> Result[StreamWriter[W], String]
+    StreamWriter.new (ChunkOutput.Borrowed self) size
+
+  ## Turn this into a stream writer for image data.
+  ##
+  ## This allows you to create images that do not fit in memory. The default
+  ## chunk size is 4K, use [`stream_writer_with_size`] to set another chunk
+  ## size.
+  ##
+  ## [`stream_writer_with_size`]: Self::stream_writer_with_size
+  pub def into_stream_writer self -> Result[StreamWriter[W], String]
+    self.into_stream_writer_with_size DEFAULT_BUFFER_LENGTH
+
+  ## Turn this into a stream writer with custom buffer size.
+  ##
+  ## See [`into_stream_writer`].
+  ##
+  ## [`into_stream_writer`]: Self::into_stream_writer
+  pub def into_stream_writer_with_size self size:i64 -> Result[StreamWriter[W], String]
+    StreamWriter.new (ChunkOutput.Owned self) size
+
+  ## Consume the stream writer with validation.
+  ##
+  ## Unlike a simple drop this ensures that the final chunk was written correctly. When other
+  ## validation options (chunk sequencing) had been turned on in the configuration then it will
+  ## also do a check on their correctness _before_ writing the final chunk.
+  pub def finish self_in:Writer -> Result[(), String]
+    mut self = self_in
+    self.validate_sequence_done?
+    self.write_iend?
+    self.w.flush?
+    Ok ()
+
+
+impl[W] Writer[W]
+  pub def drop inout self -> ()
+    if not self.iend_written
+      self.write_iend
+
+pub enum ChunkOutput[W]
+  Borrowed(Writer[W])
+  Owned(Writer[W])
+
+impl[W] Deref for ChunkOutput[W]
+  type Target = Writer[W]
+  def deref self -> Self.Target
+    match self
+      ChunkOutput.Borrowed(writer) ->
+        writer
+      ChunkOutput.Owned(writer) ->
+        writer
+
+impl[W] DerefMut for ChunkOutput[W]
+  def deref_mut inout self -> Self.Target
+    match self
+      ChunkOutput.Borrowed(writer) ->
+        writer
+      ChunkOutput.Owned(writer) ->
+        writer
+
+## This writer is used between the actual writer and the
+## ZlibEncoder and has the job of packaging the compressed
+## data into a PNG chunk, based on the image metadata
+##
+## Currently the way it works is that the specified buffer
+## will hold one chunk at the time and buffer the incoming
+## data until `flush` is called or the maximum chunk size
+## is reached.
+##
+## The maximum chunk is the smallest between the selected buffer size
+## and `u32::MAX >> 1` (`0x7fffffff` or `2147483647` dec)
+##
+## When a chunk has to be flushed the length (that is now known)
+## and the CRC will be written at the correct locations in the chunk.
+pub struct ChunkWriter[W]
+  pub writer: ChunkOutput[W]
+  pub buffer: Array[u8]
+  ## keeps track of where the last byte was written
+  pub index: i64
+  pub curr_chunk: ChunkType
+
+impl[W] ChunkWriter[W]
+  pub def new writer:ChunkOutput[W] buf_len:i64 -> ChunkWriter[W]
+    CAP: i64 = (trunc_i64 4294967295) >> 1
+    curr_chunk = if (writer.images_written == 0) == true then chunk.IDAT else chunk.fdAT
+    ChunkWriter { writer: writer, buffer: [0; if (CAP < buf_len) == true then CAP else buf_len], index: 0, curr_chunk: curr_chunk }
+
+  ## Returns the size of each scanline for the next frame
+  ## paired with the size of the whole frame
+  ##
+  ## This is used by the `StreamWriter` to know when the scanline ends
+  ## so it can filter compress it and also to know when to start
+  ## the next one
+  pub def next_frame_info self -> (i64, i64)
+    wrt = self.writer
+    mut width: i64 = 0
+    mut height: i64 = 0
+    if let Some(fctl) = wrt.info.frame_control
+      width = trunc_i64 fctl.width
+      height = trunc_i64 fctl.height
+    else
+      width = trunc_i64 wrt.info.width
+      height = trunc_i64 wrt.info.height
+    in_len = (wrt.info.raw_row_length_from_width (trunc_u32 width)) - 1
+    data_size = in_len * height
+    (in_len, data_size)
+
+  ## NOTE: this bypasses the internal buffer so the flush method should be called before this
+  ## in the case there is some data left in the buffer when this is called, it will panic
+  pub def write_header inout self -> Result[(), String]
+    assert_eq self.index 0
+    mut wrt = self.writer
+    self.curr_chunk = if (wrt.images_written == 0) == true then chunk.IDAT else chunk.fdAT
+    match wrt.info.frame_control
+      Some(_) if wrt.should_skip_frame_control_on_default_image -> ()
+      Some(mut fctl) ->
+        (fctl.encode wrt.w)?
+        fctl.sequence_number += 1
+      _ -> ()
+    Ok ()
+
+  ## Set the [`FrameControl`] for the following frame
+  ##
+  ## It will ignore the `sequence_number` of the parameter
+  ## as it is updated internally.
+  pub def set_fctl inout self f:FrameControl -> ()
+    if let Some(mut fctl) = self.writer.info.frame_control
+      mut updated = f
+      updated.sequence_number = fctl.sequence_number
+      fctl = updated
+    else
+      panic "This function must be called on an animated PNG"
+
+  ## Flushes the current chunk
+  pub def flush_inner inout self -> Result[(), String]
+    if self.index > 0
+      (write_chunk self.writer.w self.curr_chunk self.buffer[:self.index])?
+      self.index = 0
+    Ok ()
+
+
+impl[W] ChunkWriter[W]
+  pub def write inout self data:Array[u8] -> Result[i64, String]
+    if data.is_empty
+      return Ok 0
+    if self.index == 0
+      wrt = self.writer
+      no_fctl = wrt.should_skip_frame_control_on_default_image
+      if wrt.info.frame_control.is_some and (not no_fctl)
+        mut fctl = wrt.info.frame_control.unwrap
+        self.buffer[0:4].copy_from_slice fctl.sequence_number.to_be_bytes
+        fctl.sequence_number += 1
+        self.index = 4
+    min_val = data.length
+    min_val_2 = self.buffer.length - self.index
+    mut written = if (min_val < min_val_2) == true then min_val else min_val_2
+    mut data = data[:written]
+    self.buffer[self.index:][:written].copy_from_slice data
+    self.index += written
+    if self.index == self.buffer.length
+      self.flush_inner?
+    Ok written
+  pub def flush inout self -> Result[(), String]
+    self.flush_inner
+
+impl[W] ChunkWriter[W]
+  pub def drop inout self -> ()
+    self.flush
+
+## This enum is used to be allow the `StreamWriter` to keep
+## its inner `ChunkWriter` without wrapping it inside a
+## `ZlibEncoder`. This is used in the case that between the
+## change of state that happens when the last write of a frame
+## is performed an error occurs, which obviously has to be returned.
+## This creates the problem of where to store the writer before
+## exiting the function, and this is where `Wrapper` comes in.
+##
+## Unfortunately the `ZlibWriter` can't be used because on the
+## write following the error, `finish` would be called and that
+## would write some data even if 0 bytes where compressed.
+##
+## If the `finish` function fails then there is nothing much to
+## do as the `ChunkWriter` would get lost so the `Unrecoverable`
+## variant is used to signal that.
+pub enum Wrapper[W]
+  Chunk(ChunkWriter[W])
+  Flate2(ZlibEncoder[ChunkWriter[W]])
+  FDeflate(Compressor[ChunkWriter[W]])
+  Unrecoverable
+  ## This is used in-between, should never be matched
+  None
+
+impl[W] Wrapper[W]
+  pub def from_level writer:ChunkWriter[W] compression:DeflateCompression -> Result[Wrapper[W], String]
+    match_val = match compression
+      DeflateCompression.NoCompression ->
+        Wrapper.Flate2 (ZlibEncoder.new writer flate2.Compression.none)
+      DeflateCompression.FdeflateUltraFast ->
+        Wrapper.FDeflate ((Compressor.new writer)?)
+      DeflateCompression.Level(mut level) ->
+        Wrapper.Flate2 (ZlibEncoder.new writer (flate2.Compression.new (u32.r_from level)))
+    Ok match_val
+
+  ## Like `Option::take` this returns the `Wrapper` contained
+  ## in `self` and replaces it with `Wrapper::None`
+  pub def take inout self -> Wrapper[W]
+    mut swap = Wrapper.None
+    msw_val = self
+    self = swap
+    swap = msw_val
+    swap
+
+
+## Streaming PNG writer
+##
+## This may silently fail in the destructor, so it is a good idea to call
+## [`finish`] or [`flush`] before dropping.
+##
+## [`finish`]: Self::finish
+## [`flush`]: Write::flush
+pub struct StreamWriter[W]
+  ## The option here is needed in order to access the inner `ChunkWriter` in-between
+  ## each frame, which is needed for writing the fcTL chunks between each frame
+  pub writer: Wrapper[W]
+  pub prev_buf: Array[u8]
+  pub curr_buf: Array[u8]
+  pub filtered_buf: Array[u8]
+  ## Amount of data already written
+  pub index: i64
+  ## length of the current scanline
+  pub line_len: i64
+  ## size of the frame (width * height * sample_size)
+  pub to_write: i64
+  pub width: u32
+  pub height: u32
+  pub bpp: BytesPerPixel
+  pub filter: Filter
+  pub fctl: Option[FrameControl]
+  pub compression: DeflateCompression
+
+impl[W] StreamWriter[W]
+  pub def new writer:ChunkOutput[W] buf_len:i64 -> Result[StreamWriter[W], String]
+    unpacked = writer.info
+    mut width = unpacked.width
+    mut height = unpacked.height
+    mut fctl = unpacked.frame_control
+    bpp = writer.info.bpp_in_prediction
+    in_len = writer.info.raw_row_length - 1
+    filter = writer.options.filter
+    mut compression = writer.options.compression
+    prev_buf = [0; in_len]
+    curr_buf = [0; in_len]
+    filtered_buf = [0; in_len]
+    mut chunk_writer = ChunkWriter.new writer buf_len
+    (line_len, to_write) = chunk_writer.next_frame_info
+    chunk_writer.write_header?
+    Ok (StreamWriter { writer: (Wrapper.from_level chunk_writer compression)?, index: 0, prev_buf: prev_buf, curr_buf: curr_buf, filtered_buf: filtered_buf, bpp: bpp, filter: filter, width: width, height: height, line_len: line_len, to_write: to_write, fctl: fctl, compression: compression })
+
+  ## Set the used filter type.
+  ##
+  ## The default filter is [`Filter::Adaptive`] which automatically selects the best filter
+  ## for each row of the image.
+  ##
+  ## You should only change this if you are after very fast compression,
+  ## and either don't care about compression ratio or know exactly what works best for your images.
+  pub def set_filter inout self filter:Filter -> ()
+    self.filter = filter
+
+  ## Set the fraction of time the following frames are going to be displayed,
+  ## in seconds
+  ##
+  ## If the denominator is 0, it is to be treated as if it were 100
+  ## (that is, the numerator then specifies 1/100ths of a second).
+  ## If the value of the numerator is 0 the decoder should render the next frame
+  ## as quickly as possible, though viewers may impose a reasonable lower bound.
+  ##
+  ## This method will return an error if the image is not animated.
+  pub def set_frame_delay inout self numerator:u16 denominator:u16 -> Result[(), String]
+    if let Some(mut fctl) = self.fctl
+      fctl.delay_den = denominator
+      fctl.delay_num = numerator
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the dimension of the following frames.
+  ##
+  ## This function will return an error when:
+  ## - The image is not an animated;
+  ##
+  ## - The selected dimension, considering also the current frame position,
+  ## goes outside the image boundaries;
+  ##
+  ## - One or both the width and height are 0;
+  ##
+  pub def set_frame_dimension inout self width:u32 height:u32 -> Result[(), String]
+    if let Some(mut fctl) = self.fctl
+      if ((Some width) > (self.width.checked_sub fctl.x_offset)) or ((Some height) > (self.height.checked_sub fctl.y_offset))
+        return Err (EncodingError.Format FormatErrorKind.OutOfBounds)
+      elif width == 0
+        return Err (EncodingError.Format FormatErrorKind.ZeroWidth)
+      elif height == 0
+        return Err (EncodingError.Format FormatErrorKind.ZeroHeight)
+      fctl.width = width
+      fctl.height = height
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the position of the following frames.
+  ##
+  ## An error will be returned if:
+  ## - The image is not animated;
+  ##
+  ## - The selected position, considering also the current frame dimension,
+  ## goes outside the image boundaries;
+  ##
+  pub def set_frame_position inout self x:u32 y:u32 -> Result[(), String]
+    if let Some(mut fctl) = self.fctl
+      if ((Some x) > (self.width.checked_sub fctl.width)) or ((Some y) > (self.height.checked_sub fctl.height))
+        return Err (EncodingError.Format FormatErrorKind.OutOfBounds)
+      fctl.x_offset = x
+      fctl.y_offset = y
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the frame dimension to occupy all the image, starting from
+  ## the current position.
+  ##
+  ## To reset the frame to the full image size [`reset_frame_position`]
+  ## should be called first.
+  ##
+  ## This method will return an error if the image is not animated.
+  ##
+  ## [`reset_frame_position`]: Writer::reset_frame_position
+  pub def reset_frame_dimension inout self -> Result[(), String]
+    if let Some(mut fctl) = self.fctl
+      fctl.width = self.width - fctl.x_offset
+      fctl.height = self.height - fctl.y_offset
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the frame position to (0, 0).
+  ##
+  ## Equivalent to calling [`set_frame_position(0, 0)`].
+  ##
+  ## This method will return an error if the image is not animated.
+  ##
+  ## [`set_frame_position(0, 0)`]: Writer::set_frame_position
+  pub def reset_frame_position inout self -> Result[(), String]
+    if let Some(mut fctl) = self.fctl
+      fctl.x_offset = 0
+      fctl.y_offset = 0
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the blend operation for the following frames.
+  ##
+  ## The blend operation specifies whether the frame is to be alpha blended
+  ## into the current output buffer content, or whether it should completely
+  ## replace its region in the output buffer.
+  ##
+  ## See the [`BlendOp`] documentation for the possible values and their effects.
+  ##
+  ## *Note that for the first frame the two blend modes are functionally
+  ## equivalent due to the clearing of the output buffer at the beginning
+  ## of each play.*
+  ##
+  ## This method will return an error if the image is not animated.
+  pub def set_blend_op inout self op:BlendOp -> Result[(), String]
+    if let Some(mut fctl) = self.fctl
+      fctl.blend_op = op
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Set the dispose operation for the following frames.
+  ##
+  ## The dispose operation specifies how the output buffer should be changed
+  ## at the end of the delay (before rendering the next frame)
+  ##
+  ## See the [`DisposeOp`] documentation for the possible values and their effects.
+  ##
+  ## *Note that if the first frame uses [`DisposeOp::Previous`]
+  ## it will be treated as [`DisposeOp::Background`].*
+  ##
+  ## This method will return an error if the image is not animated.
+  pub def set_dispose_op inout self op:DisposeOp -> Result[(), String]
+    if let Some(mut fctl) = self.fctl
+      fctl.dispose_op = op
+      Ok ()
+    else
+      Err (EncodingError.Format FormatErrorKind.NotAnimated)
+
+  ## Consume the stream writer with validation.
+  ##
+  ## Unlike a simple drop this ensures that the all data was written correctly. When other
+  ## validation options (chunk sequencing) had been turned on in the configuration of inner
+  ## [`Writer`], then it will also do a check on their correctness. Differently from
+  ## [`Writer::finish`], this just `flush`es, returns error if some data is abandoned.
+  pub def finish self_in:StreamWriter -> Result[(), String]
+    mut self = self_in
+    self.finish_mut
+
+  ## Internal helper that can be called both from `fn finish(mut self)`
+  ## and from `fn drop(&mut self)`.
+  pub def finish_mut inout self -> Result[(), String]
+    if self.to_write > 0
+      mut err = FormatErrorKind.MissingData self.to_write
+      return Err (EncodingError.Format err)
+    self.flush?
+    match self.writer.take
+      Wrapper.Chunk(wrt) ->
+        wrt.writer.validate_sequence_done?
+      Wrapper.FDeflate(wrt) ->
+        wrt.finish?
+      Wrapper.Flate2(wrt) ->
+        wrt.finish?
+      Wrapper.None ->
+        panic "unreachable"
+      Wrapper.Unrecoverable ->
+        mut err = FormatErrorKind.Unrecoverable
+        return Err (EncodingError.Format err)
+    Ok ()
+
+  ## Flushes the buffered chunk, checks if it was the last frame,
+  ## writes the next frame header and gets the next frame scanline size
+  ## and image size.
+  ## NOTE: This method must only be called when the writer is the variant Chunk(_)
+  pub def new_frame inout self -> Result[(), String]
+    mut wrt = match self.writer
+      Wrapper.Chunk(wrt) -> wrt
+      Wrapper.Unrecoverable ->
+        mut err = FormatErrorKind.Unrecoverable
+        return Err (EncodingError.Format err)
+        ()
+      Wrapper.Flate2(_) ->
+        panic "never called on a half-finished frame"
+      Wrapper.FDeflate(_) ->
+        panic "never called on a half-finished frame"
+      Wrapper.None -> panic "unreachable"
+    wrt.flush?
+    wrt.writer.validate_new_image?
+    if let Some(mut fctl) = self.fctl
+      wrt.set_fctl fctl
+    (scansize, size) = wrt.next_frame_info
+    self.line_len = scansize
+    self.to_write = size
+    wrt.write_header?
+    wrt.writer.increment_images_written
+    match self.writer.take
+      Wrapper.Chunk(mut wrt) ->
+        match Wrapper.from_level wrt self.compression
+          Ok(writer) ->
+            self.writer = writer
+          Err(err) ->
+            self.writer = Wrapper.Unrecoverable
+            return Err err
+      _ ->
+        panic "unreachable"
+    Ok ()
+
+
+impl[W] StreamWriter[W]
+  pub def write inout self data_in:Array[u8] -> Result[i64, String]
+    mut data = data_in
+    if let Wrapper.Unrecoverable = self.writer
+      mut err = FormatErrorKind.Unrecoverable
+      return Err (EncodingError.Format err)
+    if data.is_empty
+      return Ok 0
+    if self.to_write == 0
+      scrutinee = self.writer.take
+      mut matched = false
+      if not matched
+        match scrutinee
+          Wrapper.Flate2(wrt) ->
+            matched = true
+            match wrt.finish
+              Ok(mut chunk) ->
+                self.writer = Wrapper.Chunk chunk
+              Err(mut err) ->
+                self.writer = Wrapper.Unrecoverable
+                return Err err
+          _ -> ()
+      if not matched
+        match scrutinee
+          Wrapper.FDeflate(wrt) ->
+            matched = true
+            match wrt.finish
+              Ok(mut chunk) ->
+                self.writer = Wrapper.Chunk chunk
+              Err(mut err) ->
+                self.writer = Wrapper.Unrecoverable
+                return Err err
+          _ -> ()
+      if not matched
+        mut chunk = scrutinee
+        match scrutinee
+          Wrapper.Chunk(_) ->
+            matched = true
+            self.writer = chunk
+          _ -> ()
+      if not matched
+        if (scrutinee == Wrapper.Unrecoverable)
+          matched = true
+          panic "unreachable"
+      if not matched
+        if (scrutinee == Wrapper.None)
+          matched = true
+          panic "unreachable"
+      self.new_frame?
+    mut written = (data.read self.curr_buf[:self.line_len][self.index:])?
+    self.index += written
+    self.to_write -= written
+    if self.index == self.line_len
+      filter_type = filter self.filter self.bpp self.prev_buf self.curr_buf self.filtered_buf
+      match self.writer
+        Wrapper.Flate2(mut wrt) ->
+          (wrt.write_all [trunc_u8 filter_type])?
+          (wrt.write_all self.filtered_buf)?
+        Wrapper.FDeflate(mut wrt) ->
+          (wrt.write_data [trunc_u8 filter_type])?
+          (wrt.write_data self.filtered_buf)?
+        _ ->
+          panic "unreachable"
+      msw_val = self.prev_buf
+      self.prev_buf = self.curr_buf
+      self.curr_buf = msw_val
+      self.index = 0
+    Ok written
+  pub def flush inout self -> Result[(), String]
+    match self.writer
+      Wrapper.Flate2(mut wrt) ->
+        wrt.flush?
+      Wrapper.Chunk(mut wrt) ->
+        wrt.flush?
+      Wrapper.FDeflate(_) ->
+        ()
+      Wrapper.Unrecoverable ->
+        mut err = FormatErrorKind.Unrecoverable
+        return Err (EncodingError.Format err)
+      Wrapper.None ->
+        mut err = FormatErrorKind.Unrecoverable
+        return Err (EncodingError.Format err)
+    if self.index > 0
+      mut err = FormatErrorKind.WrittenTooMuch self.index
+      return Err (EncodingError.Format err)
+    Ok ()
+
+impl[W] StreamWriter[W]
+  pub def drop inout self -> ()
+    self.finish_mut

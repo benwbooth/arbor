@@ -1,0 +1,359 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import libc
+import process
+import net
+pub from net import UnixDatagram
+
+## Daemon notification for the service manager.
+@derive(Debug)
+pub enum NotifyState
+  ## Service startup is finished.
+  Ready
+  ## Service is reloading its configuration.
+  ##
+  ## On systemd v253 and newer, this message MUST be followed by a
+  ## [`NotifyState::MonotonicUsec`] notification, or the reload will fail
+  ## and the service will be terminated.
+  Reloading
+  ## Service is stopping.
+  Stopping
+  ## Free-form status message for the service manager.
+  Status(String)
+  ## Service has failed with an `errno`-style error code, e.g. `2` for `ENOENT`.
+  Errno(u32)
+  ## Service has failed with a D-Bus-style error code, e.g. `org.freedesktop.DBus.Error.TimedOut`.
+  BusError(String)
+  ## Main process ID (PID) of the service, in case it wasn't started directly by the service manager.
+  MainPid(u32)
+  ## Tells the service manager to update the watchdog timestamp.
+  Watchdog
+  ## Tells the service manager to trigger a watchdog failure.
+  WatchdogTrigger
+  ## Resets the configured watchdog value.
+  WatchdogUsec(u32)
+  ## Tells the service manager to extend the service timeout.
+  ExtendTimeoutUsec(u32)
+  ## Notify systemd of the current monotonic time in microseconds.
+  ## You can construct this value by calling [`NotifyState::monotonic_usec_now()`].
+  MonotonicUsec(i64)
+  ## Custom state.
+  Custom(String)
+
+impl Display for NotifyState
+  def fmt self inout f:Formatter -> fmt.Result
+    match self
+      NotifyState.Ready ->
+        f += "READY=1"
+      NotifyState.Reloading ->
+        f += "RELOADING=1"
+      NotifyState.Stopping ->
+        f += "STOPPING=1"
+      NotifyState.Status(msg) ->
+        f += "STATUS=$msg"
+      NotifyState.Errno(err) ->
+        f += "ERRNO=$err"
+      NotifyState.BusError(addr) ->
+        f += "BUSERROR=$addr"
+      NotifyState.MainPid(pid) ->
+        f += "MAINPID=$pid"
+      NotifyState.Watchdog ->
+        f += "WATCHDOG=1"
+      NotifyState.WatchdogTrigger ->
+        f += "WATCHDOG=trigger"
+      NotifyState.WatchdogUsec(usec) ->
+        f += "WATCHDOG_USEC=$usec"
+      NotifyState.ExtendTimeoutUsec(usec) ->
+        f += "EXTEND_TIMEOUT_USEC=$usec"
+      NotifyState.MonotonicUsec(usec) ->
+        f += "MONOTONIC_USEC=$usec"
+      NotifyState.Custom(state) ->
+        f += "$state"
+
+impl NotifyState
+  ## Create a new [`NotifyState::MonotonicUsec`] using the current system monotonic time.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## # use sd_notify::NotifyState;
+  ## #
+  ## let _ = NotifyState::monotonic_usec_now().expect("Failed to read monotonic time");
+  ## ```
+  pub def monotonic_usec_now -> Result[NotifyState, String]
+    monotonic_time_usec.map NotifyState.MonotonicUsec
+
+
+## Checks whether the system has been booted by `systemd`.
+##
+## This is implemented by verifying that a `/run/systemd/system` directory exists.
+##
+## # Example
+##
+## ```no_run
+## match sd_notify::booted() {
+## Ok(true) => { println!("System is booted under systemd") },
+## Ok(false) => { println!("System is not booted under systemd") },
+## Err(e) => { println!("Error: {}", e) },
+## }
+## ```
+pub def booted -> Result[bool, String]
+  match fs.symlink_metadata "/run/systemd/system"
+    Ok(mut m) -> Ok m.is_dir
+    Err(e) if e.kind is ErrorKind.NotFound -> Ok false
+    Err(mut e) -> Err e
+
+pub const LISTEN_FDNAMES: String = "LISTEN_FDNAMES"
+pub const LISTEN_FDS: String = "LISTEN_FDS"
+pub const LISTEN_PID: String = "LISTEN_PID"
+pub const NOTIFY_SOCKET: String = "NOTIFY_SOCKET"
+pub const WATCHDOG_PID: String = "WATCHDOG_PID"
+pub const WATCHDOG_USEC: String = "WATCHDOG_USEC"
+## Sends the service manager a list of state changes.
+##
+## See [`sd_notify(3)`][sd_notify] for details.
+##
+## [sd_notify]: https://www.freedesktop.org/software/systemd/man/sd_notify.html
+##
+## # Limitations
+##
+## The implementation of this function is somewhat naive: it doesn't support
+## sending notifications on behalf of other processes, doesn't send credentials,
+## and does not increase the send buffer size. It's still useful, though, in
+## usual situations.
+##
+## If you wish to send file descriptors, use the `notify_with_fds` function.
+##
+## # Example
+##
+## ```no_run
+## # use sd_notify::NotifyState;
+## #
+## let _ = sd_notify::notify(&[NotifyState::Ready]);
+## ```
+pub def notify state:Array[NotifyState] -> Result[(), String]
+  let Some(mut socket_path) = env.var_os NOTIFY_SOCKET else
+    return Ok ()
+  mut msg = ""
+  for s in state
+    msg += "$s" + "\n"
+  sock = (connected_unix_datagram socket_path)?
+  len = (sock.send msg.bytes)?
+  if len != msg.length
+    Err "incomplete write"
+  else
+    Ok ()
+
+## Sends the service manager a list of state changes.
+##
+## This does the same as the [`notify`] and unsets the `NOTIFY_SOCKET`
+## environment variable afterwards, so that child processes no longer inherit
+## the variable.
+##
+## # Safety
+##
+## Since this function calls [`std::env::remove_var`], it has the same safety
+## preconditions. See its safety documentation for more details. It can only
+## be safely called before threads are spawned, in particular before any
+## `tokio` runtime initialization or `#[tokio::main]`.
+pub def notify_and_unset_env state:Array[NotifyState] -> Result[(), String]
+  result = notify state
+  env.remove_var NOTIFY_SOCKET
+  result
+
+pub def connected_unix_datagram path:String -> Result[UnixDatagram, String]
+  mut result = UnixDatagram.unbound?
+  (result.connect path)?
+  Ok result
+
+## Checks for file descriptors passed by the service manager for socket
+## activation.
+##
+## The function returns an iterator over file descriptors, starting from
+## `SD_LISTEN_FDS_START`. The number of descriptors is obtained from the
+## `LISTEN_FDS` environment variable.
+##
+## Before returning, the file descriptors are set as `O_CLOEXEC`.
+##
+## See [`sd_listen_fds(3)`][sd_listen_fds] for details.
+##
+## [sd_listen_fds]: https://www.freedesktop.org/software/systemd/man/sd_listen_fds.html
+##
+## # Example
+##
+## ```no_run
+## let socket = sd_notify::listen_fds().map(|mut fds| fds.next().expect("missing fd"));
+## ```
+pub def listen_fds -> Result[ExactSizeIterator, String]
+  branch_val = do
+    if let Ok(pid) = env.var LISTEN_PID
+      pid
+    else
+      return Ok (0..0)
+      ()
+  parsed = branch_val.parse[u32]
+  listen_pid = ((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").map_err (fn (_) = "invalid LISTEN_PID"))?
+  if listen_pid != process.id
+    return Ok (0..0)
+  branch_val_2 = do
+    if let Ok(fds) = env.var LISTEN_FDS
+      fds
+    else
+      return Ok (0..0)
+      ()
+  parsed_2 = branch_val_2.parse[u32]
+  mut listen_fds = ((if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").map_err (fn (_) = "invalid LISTEN_FDS"))?
+  mut overflow = fn () = "fd count overflowed"
+  SD_LISTEN_FDS_START: u32 = 3
+  let Some(mut last) = SD_LISTEN_FDS_START.checked_add listen_fds else
+    return Err (overflow ())
+  for _fd in SD_LISTEN_FDS_START..last
+    mut fd = _fd
+    (fd_cloexec fd)?
+  mut last = ((RawFd.try_from last).map_err (fn (_) = overflow ()))?
+  mut listen_fds = (SD_LISTEN_FDS_START as RawFd)..last
+  Ok listen_fds
+
+## Checks for file descriptors passed by the service manager for socket
+## activation.
+##
+## This does the same as the [`listen_fds`] and unsets the `LISTEN_FDS` and
+## `LISTEN_PID` environment variables afterwards, so that child processes no
+## longer inherit the variable.
+##
+## # Safety
+##
+## Since this function calls [`std::env::remove_var`], it has the same safety
+## preconditions. See its safety documentation for more details. It can only
+## be safely called before threads are spawned, in particular before any
+## `tokio` runtime initialization or `#[tokio::main]`.
+pub def listen_fds_and_unset_env -> Result[ExactSizeIterator, String]
+  result = listen_fds
+  env.remove_var LISTEN_PID
+  env.remove_var LISTEN_FDS
+  result
+
+## Checks for file descriptors passed by the service manager for socket
+## activation.
+##
+## The function returns an iterator over file descriptors, starting from
+## `SD_LISTEN_FDS_START`. The number of descriptors is obtained from the
+## `LISTEN_FDS` environment variable.
+##
+## Before returning, the file descriptors are set as `O_CLOEXEC`.
+##
+## See [`sd_listen_fds_with_names(3)`][sd_listen_fds_with_names] for details.
+##
+## [sd_listen_fds_with_names]: https://www.freedesktop.org/software/systemd/man/sd_listen_fds.html
+##
+## # Example
+##
+## ```no_run
+## let socket = sd_notify::listen_fds().map(|mut fds| fds.next().expect("missing fd"));
+## ```
+pub def listen_fds_with_names -> Result[ExactSizeIterator, String]
+  mut listen_fds = listen_fds?
+  zip_fds_with_names listen_fds (env.var LISTEN_FDNAMES).ok
+
+## Checks for file descriptors passed by the service manager for socket
+## activation.
+##
+## This does the same as the [`listen_fds_with_names`] and unsets the
+## `LISTEN_FDNAMES`, `LISTEN_FDS` and `LISTEN_PID` environment variables
+## afterwards, so that child processes no longer inherit the variable.
+##
+## # Safety
+##
+## Since this function calls [`std::env::remove_var`], it has the same safety
+## preconditions. See its safety documentation for more details. It can only
+## be safely called before threads are spawned, in particular before any
+## `tokio` runtime initialization or `#[tokio::main]`.
+pub def listen_fds_with_names_and_unset_env -> Result[ExactSizeIterator, String]
+  result = listen_fds_with_names
+  env.remove_var LISTEN_PID
+  env.remove_var LISTEN_FDS
+  env.remove_var LISTEN_FDNAMES
+  result
+
+## Internal helper that is independent of listen_fds function, for testing purposes.
+pub def zip_fds_with_names listen_fds:ExactSizeIterator listen_fdnames:Option[String] -> Result[ExactSizeIterator, String]
+  mut listen_fdnames = do
+    if let Some(names) = listen_fdnames
+      (names.split ":").map (fn (x) = x)
+    else
+      mut names = []
+      names.resize listen_fds.length "unknown"
+      names
+  if listen_fdnames.length == listen_fds.length
+    Ok (listen_fds.zip listen_fdnames)
+  else
+    Err "invalid LISTEN_FDNAMES"
+
+pub def fd_cloexec fd:u32 -> Result[(), String]
+  mut fd = ((RawFd.try_from fd).map_err (fn (_) = io.Error.from_raw_os_error libc.EBADF))?
+  flags = libc.fcntl fd libc.F_GETFD 0
+  if flags < 0
+    return Err (libc.strerror libc.errno)
+  mut new_flags = flags | libc.FD_CLOEXEC
+  if new_flags != flags
+    r = libc.fcntl fd libc.F_SETFD new_flags
+    if r < 0
+      return Err (libc.strerror libc.errno)
+  Ok ()
+
+## Asks the service manager for enabled watchdog.
+##
+## See [`sd_watchdog_enabled(3)`][sd_watchdog_enabled] for details.
+##
+## [sd_watchdog_enabled]: https://www.freedesktop.org/software/systemd/man/sd_watchdog_enabled.html
+##
+## # Example
+##
+## ```no_run
+## # use sd_notify;
+## #
+## if let Some(duration) = sd_notify::watchdog_enabled() {
+## // watchdog enabled with `duration`
+## } else {
+## // watchdog disabled
+## }
+## ```
+pub def watchdog_enabled -> Option[i64]
+  s_val = (env.var WATCHDOG_USEC).ok.and_then fn (s_in:String)
+    mut s = s_in
+    (u64.from_str s).ok
+  p = (env.var WATCHDOG_PID).ok.and_then fn (s_in:String)
+    mut s = s_in
+    (u32.from_str s).ok
+  call_res = s_val.filter fn (_)
+    p.is_none_or (fn (pid) = pid == process.id)
+  call_res.map Duration_from_micros
+
+## Asks the service manager for enabled watchdog.
+##
+## This does the same as the [`watchdog_enabled`] and unsets the
+## `WATCHDOG_PID` and `WATCHDOG_USEC` environment variables afterwards, so
+## that child processes no longer inherit the variable.
+##
+## # Safety
+##
+## Since this function calls [`std::env::remove_var`], it has the same safety
+## preconditions. See its safety documentation for more details. It can only
+## be safely called before threads are spawned, in particular before any
+## `tokio` runtime initialization or `#[tokio::main]`.
+pub def watchdog_enabled_and_unset_env -> Option[i64]
+  result = watchdog_enabled
+  env.remove_var WATCHDOG_USEC
+  env.remove_var WATCHDOG_PID
+  result
+
+pub def monotonic_time_usec -> Result[i64, String]
+  mut timespec = panic "MaybeUninit without type"
+  rv = libc.clock_gettime CLOCK_MONOTONIC 0
+  if rv != 0
+    return Err (libc.strerror libc.errno)
+  lower_msec = trunc_i64 (timespec.tv_nsec / 1000)
+  upper_msec = trunc_i64 (timespec.tv_sec * 1000000)
+  Ok (upper_msec + lower_msec)

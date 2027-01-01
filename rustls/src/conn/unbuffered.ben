@@ -1,0 +1,424 @@
+## Auto-ported from unbuffered.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from conn import UnbufferedConnectionCommon
+pub from lib import Error
+pub from rustls.client import ClientConnectionData
+pub from rustls.msgs.deframer.buffers import DeframerSliceBuffer
+pub from rustls.server import ServerConnectionData
+
+impl UnbufferedConnectionCommon[ClientConnectionData]
+  ## Processes the TLS records in `incoming_tls` buffer until a new [`UnbufferedStatus`] is
+  ## reached.
+  pub def process_tls_records inout self inout incoming_tls:Array[u8] -> UnbufferedStatus[ClientConnectionData]
+    self.process_tls_records_common incoming_tls (fn (_) = false) fn (_, _)
+      panic "unreachable"
+
+
+impl UnbufferedConnectionCommon[ServerConnectionData]
+  ## Processes the TLS records in `incoming_tls` buffer until a new [`UnbufferedStatus`] is
+  ## reached.
+  pub def process_tls_records inout self inout incoming_tls:Array[u8] -> UnbufferedStatus[ServerConnectionData]
+    self.process_tls_records_common incoming_tls (fn (conn) = conn.peek_early_data.is_some) fn (conn_in, incoming_tls_in)
+      mut conn = conn_in
+      mut incoming_tls = incoming_tls_in
+      ReadEarlyData.new conn incoming_tls
+
+
+impl[Data] UnbufferedConnectionCommon[Data]
+  pub def process_tls_records_common inout self inout incoming_tls:Array[u8] early_data_available_in:fn (inout UnbufferedConnectionCommon[Data]) -> bool early_data_state:fn (inout UnbufferedConnectionCommon[Data], Array[u8]) -> ConnectionState[Data] -> UnbufferedStatus[Data]
+    mut early_data_available = early_data_available_in
+    mut buffer = DeframerSliceBuffer.new incoming_tls
+    mut buffer_progress = self.core.hs_deframer.progress
+    mut match_result = None
+    while true
+      if early_data_available self
+        match_result = Some ((buffer.pending_discard, early_data_state self incoming_tls))
+        break
+      if not self.core.common_state.received_plaintext.is_empty
+        match_result = Some ((buffer.pending_discard, ReadTraffic.new self incoming_tls))
+        break
+      if let Some(mut chunk) = self.core.common_state.sendable_tls.pop_opt
+        match_result = Some ((buffer.pending_discard, EncodeTlsData.new self chunk))
+        break
+      deframer_output = do
+        if self.core.common_state.has_received_close_notify
+          None
+        else
+          match self.core.deframe None buffer.filled_mut buffer_progress
+            Err(mut err) ->
+              buffer.queue_discard buffer_progress.take_discard
+              return UnbufferedStatus { r_discard: buffer.pending_discard, state: Err err }
+              ()
+            Ok(r) ->
+              r
+      if let Some(mut msg) = deframer_output
+        mut state = do
+          mrp_val = self.core.state
+          self.core.state = Err Error.HandshakeNotComplete
+          match mrp_val
+            Ok(state) -> state
+            Err(mut e) ->
+              buffer.queue_discard buffer_progress.take_discard
+              self.core.state = Err e
+              return UnbufferedStatus { r_discard: buffer.pending_discard, state: Err e }
+              ()
+        match self.core.process_msg msg state None
+          Ok(new) ->
+            state = new
+          Err(mut e) ->
+            buffer.queue_discard buffer_progress.take_discard
+            self.core.state = Err e
+            return UnbufferedStatus { r_discard: buffer.pending_discard, state: Err e }
+        buffer.queue_discard buffer_progress.take_discard
+        self.core.state = Ok state
+      elif self.wants_write
+        match_result = Some ((buffer.pending_discard, TransmitTlsData ""))
+        break
+      elif self.core.common_state.has_received_close_notify and (not self.emitted_peer_closed_state)
+        self.emitted_peer_closed_state = true
+        match_result = Some ((buffer.pending_discard, ConnectionState.PeerClosed))
+        break
+      elif self.core.common_state.has_received_close_notify and self.core.common_state.has_sent_close_notify
+        match_result = Some ((buffer.pending_discard, ConnectionState.Closed))
+        break
+      elif self.core.common_state.may_send_application_data
+        match_result = Some ((buffer.pending_discard, ConnectionState.WriteTraffic (WriteTraffic "")))
+        break
+      else
+        match_result = Some ((buffer.pending_discard, ConnectionState.BlockedHandshake))
+        break
+    mut (r_discard, state) = match_result.unwrap
+    UnbufferedStatus { r_discard: r_discard, state: Ok state }
+
+
+## The current status of the `UnbufferedConnection*`
+@derive(Debug)
+pub struct UnbufferedStatus[Data]
+  ## Number of bytes to discard
+  ##
+  ## After the `state` field of this object has been handled, `discard` bytes must be
+  ## removed from the *front* of the `incoming_tls` buffer that was passed to
+  ## the [`UnbufferedConnectionCommon::process_tls_records`] call that returned this object.
+  ##
+  ## This discard operation MUST happen *before*
+  ## [`UnbufferedConnectionCommon::process_tls_records`] is called again.
+  pub r_discard: i64
+  ## The current state of the handshake process
+  ##
+  ## This value MUST be handled prior to calling
+  ## [`UnbufferedConnectionCommon::process_tls_records`] again. See the documentation on the
+  ## variants of [`ConnectionState`] for more details.
+  pub state: Result[ConnectionState[Data], Error]
+
+## The state of the [`UnbufferedConnectionCommon`] object
+pub enum ConnectionState[Data]
+  ## One, or more, application data records are available
+  ##
+  ## See [`ReadTraffic`] for more details on how to use the enclosed object to access
+  ## the received data.
+  ReadTraffic(ReadTraffic[Data])
+  ## Connection has been cleanly closed by the peer.
+  ##
+  ## This state is encountered at most once by each connection -- it is
+  ## "edge" triggered, rather than "level" triggered.
+  ##
+  ## It delimits the data received from the peer, meaning you can be sure you
+  ## have received all the data the peer sent.
+  ##
+  ## No further application data will be received from the peer, so no further
+  ## `ReadTraffic` states will be produced.
+  ##
+  ## However, it is possible to _send_ further application data via `WriteTraffic`
+  ## states, or close the connection cleanly by calling
+  ## [`WriteTraffic::queue_close_notify()`].
+  PeerClosed
+  ## Connection has been cleanly closed by both us and the peer.
+  ##
+  ## This is a terminal state.  No other states will be produced for this
+  ## connection.
+  Closed
+  ## One, or more, early (RTT-0) data records are available
+  ReadEarlyData(ReadEarlyData[Data])
+  ## A Handshake record is ready for encoding
+  ##
+  ## Call [`EncodeTlsData::encode`] on the enclosed object, providing an `outgoing_tls`
+  ## buffer to store the encoding
+  EncodeTlsData(EncodeTlsData[Data])
+  ## Previously encoded handshake records need to be transmitted
+  ##
+  ## Transmit the contents of the `outgoing_tls` buffer that was passed to previous
+  ## [`EncodeTlsData::encode`] calls to the peer.
+  ##
+  ## After transmitting the contents, call [`TransmitTlsData::done`] on the enclosed object.
+  ## The transmitted contents MUST not be sent to the peer more than once so they SHOULD be
+  ## discarded at this point.
+  ##
+  ## At some stages of the handshake process, it's possible to send application-data alongside
+  ## handshake records. Call [`TransmitTlsData::may_encrypt_app_data`] on the enclosed
+  ## object to probe if that's allowed.
+  TransmitTlsData(TransmitTlsData[Data])
+  ## More TLS data is needed to continue with the handshake
+  ##
+  ## Request more data from the peer and append the contents to the `incoming_tls` buffer that
+  ## was passed to [`UnbufferedConnectionCommon::process_tls_records`].
+  BlockedHandshake
+  ## The handshake process has been completed.
+  ##
+  ## [`WriteTraffic::encrypt`] can be called on the enclosed object to encrypt application
+  ## data into an `outgoing_tls` buffer. Similarly, [`WriteTraffic::queue_close_notify`] can
+  ## be used to encrypt a close_notify alert message into a buffer to signal the peer that the
+  ## connection is being closed. Data written into `outgoing_buffer` by either method MAY be
+  ## transmitted to the peer during this state.
+  ##
+  ## Once this state has been reached, data MAY be requested from the peer and appended to an
+  ## `incoming_tls` buffer that will be passed to a future
+  ## [`UnbufferedConnectionCommon::process_tls_records`] invocation. When enough data has been
+  ## appended to `incoming_tls`, [`UnbufferedConnectionCommon::process_tls_records`] will yield
+  ## the [`ConnectionState::ReadTraffic`] state.
+  WriteTraffic(WriteTraffic[Data])
+
+impl[Data] From[ReadTraffic[Data]] for ConnectionState[Data]
+  def r_from v:ReadTraffic[Data] -> ConnectionState[Data]
+    ConnectionState.ReadTraffic v
+
+impl[Data] From[ReadEarlyData[Data]] for ConnectionState[Data]
+  def r_from v:ReadEarlyData[Data] -> ConnectionState[Data]
+    ConnectionState.ReadEarlyData v
+
+impl[Data] From[EncodeTlsData[Data]] for ConnectionState[Data]
+  def r_from v:EncodeTlsData[Data] -> ConnectionState[Data]
+    ConnectionState.EncodeTlsData v
+
+impl[Data] From[TransmitTlsData[Data]] for ConnectionState[Data]
+  def r_from v:TransmitTlsData[Data] -> ConnectionState[Data]
+    ConnectionState.TransmitTlsData v
+
+impl[Data] fmt.Debug for ConnectionState[Data]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      ConnectionState.ReadTraffic ->
+        (f.debug_tuple "ReadTraffic").finish
+      ConnectionState.PeerClosed ->
+        f += "PeerClosed"
+      ConnectionState.Closed ->
+        f += "Closed"
+      ConnectionState.ReadEarlyData ->
+        (f.debug_tuple "ReadEarlyData").finish
+      ConnectionState.EncodeTlsData ->
+        (f.debug_tuple "EncodeTlsData").finish
+      ConnectionState.TransmitTlsData ->
+        (f.debug_tuple "TransmitTlsData").finish
+      ConnectionState.BlockedHandshake ->
+        (f.debug_tuple "BlockedHandshake").finish
+      ConnectionState.WriteTraffic ->
+        (f.debug_tuple "WriteTraffic").finish
+
+## Application data is available
+pub struct ReadTraffic[Data]
+  pub conn: UnbufferedConnectionCommon[Data]
+  pub _incoming_tls: Array[u8]
+  pub chunk: Option[Array[u8]]
+
+impl[Data] ReadTraffic[Data]
+  pub def new inout conn:UnbufferedConnectionCommon[Data] inout _incoming_tls:Array[u8] -> ReadTraffic[Data]
+    ReadTraffic ""
+
+  ## Decrypts and returns the next available app-data record
+  pub def next_record inout self -> Option[Result[AppDataRecord, Error]]
+    self.chunk = self.conn.core.common_state.received_plaintext.pop_opt
+    self.chunk.map fn (chunk:Array[u8])
+      Ok (AppDataRecord { r_discard: 0, payload: chunk })
+
+  ## Returns the payload size of the next app-data record *without* decrypting it
+  ##
+  ## Returns `None` if there are no more app-data records
+  pub def peek_len self -> Option[i64]
+    self.conn.core.common_state.received_plaintext.peek.and_then (fn (ch) = if (ch.length) != 0 then Some (ch.length) else None)
+
+
+## Early application-data is available.
+pub struct ReadEarlyData[Data]
+  pub conn: UnbufferedConnectionCommon[Data]
+  pub _incoming_tls: Array[u8]
+  pub chunk: Option[Array[u8]]
+
+impl ReadEarlyData[ServerConnectionData]
+  pub def new inout conn:UnbufferedConnectionCommon[ServerConnectionData] inout _incoming_tls:Array[u8] -> ReadEarlyData[ServerConnectionData]
+    ReadEarlyData ""
+
+  ## decrypts and returns the next available app-data record
+  pub def next_record inout self -> Option[Result[AppDataRecord, Error]]
+    self.chunk = self.conn.pop_early_data
+    self.chunk.map fn (chunk:Array[u8])
+      Ok (AppDataRecord { r_discard: 0, payload: chunk })
+
+  ## returns the payload size of the next app-data record *without* decrypting it
+  ##
+  ## returns `None` if there are no more app-data records
+  pub def peek_len self -> Option[i64]
+    self.conn.peek_early_data.and_then (fn (ch) = if (ch.length) != 0 then Some (ch.length) else None)
+
+
+## A decrypted application-data record
+pub struct AppDataRecord
+  ## Number of additional bytes to discard
+  ##
+  ## This number MUST be added to the value of [`UnbufferedStatus::discard`] *prior* to the
+  ## discard operation. See [`UnbufferedStatus::discard`] for more details
+  pub r_discard: i64
+  ## The payload of the app-data record
+  pub payload: Array[u8]
+
+## Allows encrypting app-data
+pub struct WriteTraffic[Data]
+  pub conn: UnbufferedConnectionCommon[Data]
+
+impl[Data] WriteTraffic[Data]
+  ## Encrypts `application_data` into the `outgoing_tls` buffer
+  ##
+  ## Returns the number of bytes that were written into `outgoing_tls`, or an error if
+  ## the provided buffer is too small. In the error case, `outgoing_tls` is not modified
+  pub def encrypt inout self application_data:Array[u8] inout outgoing_tls:Array[u8] -> Result[i64, EncryptError]
+    self.conn.core.common_state.request_key_update_for application_data
+    self.conn.core.maybe_refresh_traffic_keys
+    self.conn.core.common_state.write_plaintext application_data outgoing_tls
+
+  ## Encrypts a close_notify warning alert in `outgoing_tls`
+  ##
+  ## Returns the number of bytes that were written into `outgoing_tls`, or an error if
+  ## the provided buffer is too small. In the error case, `outgoing_tls` is not modified
+  pub def queue_close_notify inout self inout outgoing_tls:Array[u8] -> Result[i64, EncryptError]
+    self.conn.core.common_state.eager_send_close_notify outgoing_tls
+
+  ## Arranges for a TLS1.3 `key_update` to be sent.
+  ##
+  ## This consumes the `WriteTraffic` state:  to actually send the message,
+  ## call [`UnbufferedConnectionCommon::process_tls_records`] again which will
+  ## return a `ConnectionState::EncodeTlsData` that emits the `key_update`
+  ## message.
+  ##
+  ## See [`ConnectionCommon::refresh_traffic_keys()`] for full documentation,
+  ## including why you might call this and in what circumstances it will fail.
+  ##
+  ## [`ConnectionCommon::refresh_traffic_keys()`]: crate::ConnectionCommon::refresh_traffic_keys
+  pub def refresh_traffic_keys self -> Result[(), Error]
+    self.conn.core.refresh_traffic_keys
+
+
+## A handshake record must be encoded
+pub struct EncodeTlsData[Data]
+  pub conn: UnbufferedConnectionCommon[Data]
+  pub chunk: Option[Array[u8]]
+
+impl[Data] EncodeTlsData[Data]
+  pub def new inout conn:UnbufferedConnectionCommon[Data] chunk:Array[u8] -> EncodeTlsData[Data]
+    EncodeTlsData ""
+
+  ## Encodes a handshake record into the `outgoing_tls` buffer
+  ##
+  ## Returns the number of bytes that were written into `outgoing_tls`, or an error if
+  ## the provided buffer is too small. In the error case, `outgoing_tls` is not modified
+  pub def encode inout self inout outgoing_tls:Array[u8] -> Result[i64, EncodeError]
+    let Some(mut chunk) = self.chunk.take else
+      return Err EncodeError.AlreadyEncoded
+    required_size = chunk.length
+    if required_size > outgoing_tls.length
+      self.chunk = Some chunk
+      Err (InsufficientSizeError { required_size: required_size })
+    else
+      mut written = chunk.length
+      outgoing_tls[:written].copy_from_slice chunk
+      self.conn.wants_write = true
+      Ok written
+
+
+## Previously encoded TLS data must be transmitted
+pub struct TransmitTlsData[Data]
+  pub conn: UnbufferedConnectionCommon[Data]
+
+impl[Data] TransmitTlsData[Data]
+  ## Signals that the previously encoded TLS data has been transmitted
+  pub def done self -> ()
+    self.conn.wants_write = false
+
+  ## Returns an adapter that allows encrypting application data
+  ##
+  ## If allowed at this stage of the handshake process
+  pub def may_encrypt_app_data inout self -> Option[WriteTraffic[Data]]
+    if self.conn.core.common_state.may_send_application_data
+      Some (WriteTraffic "")
+    else
+      None
+
+
+## Errors that may arise when encoding a handshake record
+@derive(Debug)
+pub enum EncodeError
+  ## Provided buffer was too small
+  InsufficientSize(InsufficientSizeError)
+  ## The handshake record has already been encoded; do not call `encode` again
+  AlreadyEncoded
+
+impl From[InsufficientSizeError] for EncodeError
+  def r_from v:InsufficientSizeError -> EncodeError
+    EncodeError.InsufficientSize v
+
+impl fmt.Display for EncodeError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    scrutinee = self
+    mut matched = false
+    mut match_result: Option[fmt.Result] = None
+    if not matched
+      match scrutinee
+        EncodeError.InsufficientSize(inner) ->
+          mut required_size = inner.required_size
+          matched = true
+          f += "cannot encode due to insufficient size, $required_size bytes are required"
+          match_result = Some (Ok ())
+        _ -> ()
+    if not matched
+      if (scrutinee == EncodeError.AlreadyEncoded)
+        matched = true
+        match_result = Some ("cannot encode, data has already been encoded".fmt f)
+    match_result.unwrap
+
+impl StdError for EncodeError
+
+## Errors that may arise when encrypting application data
+@derive(Debug)
+pub enum EncryptError
+  ## Provided buffer was too small
+  InsufficientSize(InsufficientSizeError)
+  ## Encrypter has been exhausted
+  EncryptExhausted
+
+impl From[InsufficientSizeError] for EncryptError
+  def r_from v:InsufficientSizeError -> EncryptError
+    EncryptError.InsufficientSize v
+
+impl fmt.Display for EncryptError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    scrutinee = self
+    mut matched = false
+    mut match_result: Option[fmt.Result] = None
+    if not matched
+      match scrutinee
+        EncryptError.InsufficientSize(inner) ->
+          mut required_size = inner.required_size
+          matched = true
+          f += "cannot encrypt due to insufficient size, $required_size bytes are required"
+          match_result = Some (Ok ())
+        _ -> ()
+    if not matched
+      if (scrutinee == EncryptError.EncryptExhausted)
+        matched = true
+        match_result = Some (f.write_str "encrypter has been exhausted")
+    match_result.unwrap
+
+impl StdError for EncryptError
+
+## Provided buffer was too small
+@derive(Debug)
+pub struct InsufficientSizeError
+  ## buffer must be at least this size
+  pub required_size: i64

@@ -1,0 +1,146 @@
+## Auto-ported from client.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+pub from async_trait import async_trait
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from lib import Message
+pub from zbus.conn.socket import ReadHalf
+pub from lib import is_flatpak
+pub from zbus.names import OwnedUniqueName
+pub from connection.handshake import AuthMechanism
+pub from connection.handshake import Authenticated
+pub from connection.handshake import BoxedSplit
+pub from connection.handshake import Command
+pub from connection.handshake import Common
+pub from connection.handshake import Error
+pub from connection.handshake import Handshake
+pub from connection.handshake import OwnedGuid
+pub from connection.handshake import Result
+pub from connection.handshake import sasl_auth_id
+pub from zbus.message import Type
+
+## A representation of an in-progress handshake, client-side
+##
+## This struct is an async-compatible representation of the initial handshake that must be
+## performed before a D-Bus connection can be used.
+@derive(Debug)
+pub struct Client
+  pub common: Common
+  pub server_guid: Option[OwnedGuid]
+  pub bus: bool
+  pub user_id: Result[String, String]
+
+impl Client
+  ## Start a handshake on this client socket
+  pub def new socket:BoxedSplit mechanism:Option[AuthMechanism] server_guid:Option[OwnedGuid] bus:bool user_id:Option[u32] -> Client
+    helper = fn ()
+      socket.with_lock (fn (guard) = guard.auth_mechanism)
+    mut mechanism = mechanism ?? (socket.with_lock (fn (guard_2) = guard_2.auth_mechanism))
+    match_val = match user_id
+      Some(value) -> Ok "$value"
+      None -> sasl_auth_id
+    Client { common: Common.new socket mechanism, server_guid: server_guid, bus: bus, user_id: match_val }
+
+  pub def set_guid inout self guid:OwnedGuid -> Result[(), String]
+    match self.server_guid
+      Some(mut server_guid) if server_guid != guid ->
+        return Err (Error.Handshake "Server GUID mismatch: expected $server_guid, got $guid")
+      Some(_) -> ()
+      None -> self.server_guid = Some guid
+    Ok ()
+
+  ## Perform the authentication handshake with the server.
+  pub def authenticate inout self -> Result[(), String]
+    mut mechanism = self.common.mechanism
+    log.trace "Trying $mechanism mechanism"
+    user_id = self.user_id
+    mut auth_cmd = match mechanism
+      AuthMechanism.Anonymous -> Command.Auth (Some mechanism) (Some "zbus")
+      AuthMechanism.External -> Command.Auth (Some mechanism) (Some (user_id?).into_bytes)
+    (self.common.write_command auth_cmd)?
+    scrutinee = self.common.read_command?
+    match scrutinee
+      Command.Ok(mut guid) ->
+        log.trace "Received OK from server"
+        (self.set_guid guid)?
+        Ok ()
+      Command.Rejected(accepted) ->
+        list = accepted.replace " " ", "
+        Err (Error.Handshake "$mechanism rejected by the server. Accepted mechanisms: [$list]")
+      Command.Error(e) ->
+        Err (Error.Handshake "Received error from server: $e")
+      _ ->
+        cmd = scrutinee
+        Err (Error.Handshake "Unexpected command from server: $cmd")
+
+  ## Sends out all commands after authentication.
+  pub def send_secondary_commands inout self -> Result[i64, String]
+    mut commands = []
+    can_pass_fd = self.common.socket_mut.read_mut.can_pass_unix_fd
+    if (can_pass_fd and true)
+      if (is_flatpak and true)
+        (self.common.write_command Command.NegotiateUnixFD)?
+        scrutinee = self.common.read_command?
+        match scrutinee
+          Command.AgreeUnixFD ->
+            self.common.set_cap_unix_fd true
+          Command.Error(e) ->
+            log.warn "UNIX file descriptor passing rejected: $e"
+          _ ->
+            cmd = scrutinee
+            return Err (Error.Handshake "Unexpected command from server: $cmd")
+      else
+        commands.push Command.NegotiateUnixFD
+    commands.push Command.Begin
+    hello_method = if (self.bus) == true then (Some create_hello_method_call) else None
+    (self.common.write_commands commands (hello_method.map (fn (m:Message) = m.data)))?
+    Ok (commands.length - 1)
+
+  pub def receive_secondary_responses inout self expected_n_responses:i64 -> Result[(), String]
+    for response in (self.common.read_commands expected_n_responses)?
+      match response
+        Command.Ok(mut guid) ->
+          log.trace "Received OK from server"
+          (self.set_guid guid)?
+        Command.AgreeUnixFD ->
+          self.common.set_cap_unix_fd true
+        Command.Error(e) ->
+          log.warn "UNIX file descriptor passing rejected: $e"
+        _ ->
+          cmd = response
+          return Err (Error.Handshake "Unexpected command from server: $cmd")
+    Ok ()
+
+
+impl Handshake for Client
+  def perform self -> Result[Authenticated, String]
+    log.trace "Initializing"
+    self.authenticate?
+    mut expected_n_responses = self.send_secondary_commands?
+    if expected_n_responses > 0
+      (self.receive_secondary_responses expected_n_responses)?
+    log.trace "Handshake done"
+    mut (socket, recv_buffer, received_fds, cap_unix_fd, _) = self.common.into_components
+    mut (read, write) = socket.take
+    mut unique_name = do
+      if self.bus
+        mut unique_name = (receive_hello_response read recv_buffer)?
+        Some unique_name
+      else
+        None
+    Ok (Authenticated { socket_write: write, socket_read: Some read, server_guid: self.server_guid.unwrap, cap_unix_fd: cap_unix_fd, already_received_bytes: recv_buffer, already_received_fds: received_fds, unique_name: unique_name })
+
+pub def create_hello_method_call -> Message
+  ((((Message.method_call "/org/freedesktop/DBus" "Hello").unwrap.destination "org.freedesktop.DBus").unwrap.interface "org.freedesktop.DBus").unwrap.build).unwrap
+
+pub def receive_hello_response inout read:dyn ReadHalf inout recv_buffer:Array[u8] -> Result[OwnedUniqueName, String]
+  mut reply = (read.receive_message 0 recv_buffer [])?
+  scrutinee = reply.message_type
+  match scrutinee
+    Type.MethodReturn ->
+      reply.body.deserialize
+    Type.Error ->
+      Err (Error.r_from reply)
+    _ ->
+      m = scrutinee
+      Err (Error.Handshake "Unexpected message `$m`")

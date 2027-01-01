@@ -1,0 +1,621 @@
+## Auto-ported from verify_cert.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import rustls_webpki.der as der
+import rustls_webpki.signed_data as signed_data
+import rustls_webpki.subject_name as subject_name
+import untrusted
+pub from pki_types import SubjectPublicKeyInfoDer
+pub from pki_types import CertificateDer
+pub from pki_types import SignatureVerificationAlgorithm
+pub from pki_types import TrustAnchor
+pub from pki_types import UnixTime
+pub from rustls_webpki.cert import Cert
+pub from rustls_webpki.crl import RevocationOptions
+pub from rustls_webpki.der import FromDer
+pub from rustls_webpki.end_entity import EndEntityCert
+pub from rustls_webpki.app_error import Error
+pub from lib import spki_for_anchor
+pub from lib import public_values_eq
+pub from untrusted import Input
+pub from untrusted import Reader
+
+pub struct ChainOptions[V]
+  pub eku: V
+  pub supported_sig_algs: Array[dyn SignatureVerificationAlgorithm]
+  pub trust_anchors: Array[TrustAnchor]
+  pub intermediate_certs: Array[CertificateDer]
+  pub revocation: Option[RevocationOptions]
+  pub distrusted_spkis: Array[Array[u8]]
+
+impl[V: ExtendedKeyUsageValidator] ChainOptions[V]
+  pub def build_chain self end_entity:EndEntityCert time:UnixTime verify_path:Option[fn (VerifiedPath) -> Result[(), Error]] -> Result[VerifiedPath, Error]
+    mut path = PartialPath.new end_entity
+    match self.build_chain_inner path time verify_path 0 Budget.default_val
+      Ok(mut anchor) -> Ok (VerifiedPath.new end_entity anchor path)
+      Err(ControlFlow.Break(mut err)) -> Err err
+      Err(ControlFlow.Continue(mut err)) -> Err err
+      _ -> panic "non-exhaustive match"
+
+  pub def build_chain_inner self inout path:PartialPath time:UnixTime verify_path:Option[fn (VerifiedPath) -> Result[(), Error]] sub_ca_count:i64 inout budget:Budget -> Result[TrustAnchor, ControlFlow[Error, Error]]
+    if self.distrusted_spkis.contains path.head.spki.as_slice_less_safe
+      return Err Error.CertDistrusted
+    mut role = path.node.role
+    (check_issuer_independent_properties path.head time role sub_ca_count self.eku)?
+    result = loop_while_non_fatal_error Error.UnknownIssuer self.trust_anchors fn (trust_anchor_in)
+      mut trust_anchor = trust_anchor_in
+      trust_anchor_subject = untrusted.Input.r_from trust_anchor.subject
+      if not (public_values_eq path.head.issuer trust_anchor_subject)
+        return Err Error.UnknownIssuer
+      if self.distrusted_spkis.contains trust_anchor.subject_public_key_info
+        return Err Error.CertDistrusted
+      node = path.node
+      (self.check_signed_chain node time trust_anchor budget)?
+      (check_signed_chain_name_constraints node trust_anchor budget)?
+      verify = match verify_path
+        Some(verify) -> verify
+        None -> return Ok trust_anchor
+      candidate = VerifiedPath { end_entity: path.end_entity, intermediates: Intermediates.Borrowed path.intermediates[:path.used], anchor: trust_anchor }
+      match verify candidate
+        Ok(()) -> Ok trust_anchor
+        Err(mut err) -> Err (ControlFlow.Continue err)
+        _ -> panic "non-exhaustive match"
+    mut err = do
+      scrutinee = result
+      mut matched = false
+      mut match_result = None
+      if not matched
+        if (scrutinee.is_ok)
+          mut anchor = (scrutinee.unwrap)
+          matched = true
+          return Ok anchor
+      if not matched
+        mut res = scrutinee
+        match scrutinee
+          Err(inner) ->
+            match inner
+              ControlFlow.Break(_) ->
+                matched = true
+                return res
+              _ -> ()
+          _ -> ()
+      if not matched
+        match scrutinee
+          Err(inner_2) ->
+            match inner_2
+              ControlFlow.Continue(err) ->
+                matched = true
+                match_result = Some (err)
+              _ -> ()
+          _ -> ()
+      match_result.unwrap
+    loop_while_non_fatal_error err self.intermediate_certs fn (cert_der_in)
+      mut cert_der = cert_der_in
+      potential_issuer = (Cert.from_der (Input.r_from cert_der))?
+      if not (public_values_eq potential_issuer.subject path.head.issuer)
+        return Err Error.UnknownIssuer
+      call_res = path.node.any fn (prev_in)
+        mut prev = prev_in
+        (public_values_eq potential_issuer.spki prev.cert.spki) and (public_values_eq potential_issuer.subject prev.cert.subject)
+      if (call_res and true)
+        return Err Error.UnknownIssuer
+      next_sub_ca_count = match role
+        Role.EndEntity -> sub_ca_count
+        Role.Issuer -> sub_ca_count + 1
+      budget.consume_build_chain_call?
+      (path.push potential_issuer)?
+      result_val = self.build_chain_inner path time verify_path next_sub_ca_count budget
+      if result_val.is_err
+        path.pop
+      result_val
+
+  pub def check_signed_chain self path:PathNode time:UnixTime trust_anchor:TrustAnchor inout budget:Budget -> Result[(), ControlFlow[Error, Error]]
+    mut spki_value = Input.r_from trust_anchor.subject_public_key_info
+    mut issuer_subject = Input.r_from trust_anchor.subject
+    mut issuer_key_usage = None
+    for _path in path
+      mut path = _path
+      (signed_data.verify_signed_data self.supported_sig_algs spki_value path.cert.signed_data budget)?
+      if let Some(revocation_opts) = self.revocation
+        (revocation_opts.check path issuer_subject spki_value issuer_key_usage self.supported_sig_algs budget time)?
+      spki_value = path.cert.spki
+      issuer_subject = path.cert.subject
+      issuer_key_usage = path.cert.key_usage
+    Ok ()
+
+
+## Path from end-entity certificate to trust anchor that's been verified.
+##
+## See [`EndEntityCert::verify_for_usage()`] for more details on what verification entails.
+pub struct VerifiedPath
+  pub end_entity: EndEntityCert
+  pub intermediates: Intermediates
+  pub anchor: TrustAnchor
+
+impl VerifiedPath
+  pub def new end_entity:EndEntityCert anchor:TrustAnchor partial:PartialPath -> VerifiedPath
+    VerifiedPath { end_entity: end_entity, intermediates: Intermediates.Owned partial.intermediates partial.used, anchor: anchor }
+
+  ## Yields a (double-ended) iterator over the intermediate certificates in this path.
+  pub def intermediate_certificates self -> IntermediateIterator
+    IntermediateIterator { intermediates: self.intermediates }
+
+  ## Yields the end-entity certificate for this path.
+  pub def end_entity self -> EndEntityCert
+    self.end_entity
+
+  ## Yields the trust anchor for this path.
+  pub def anchor self -> TrustAnchor
+    self.anchor
+
+  ## Get the `SubjectPublicKeyInfo` of the issuer of the end-entity certificate.
+  pub def issuer_spki self -> SubjectPublicKeyInfoDer
+    match self.intermediate_certificates.next
+      Some(issuer) ->
+        issuer.subject_public_key_info
+      None ->
+        spki_for_anchor self.anchor
+
+
+## Iterator over a path's intermediate certificates.
+##
+## Implements [`DoubleEndedIterator`] so it can be traversed in both directions.
+pub struct IntermediateIterator
+  ## Invariant: all of these `Option`s are `Some`.
+  pub intermediates: Array[Option[Cert]]
+
+impl Iterator for IntermediateIterator
+  type Item = Cert
+  def next inout self -> Option[Self.Item]
+    match self.intermediates.split_first
+      Some((mut head, mut tail)) ->
+        self.intermediates = tail
+        Some head.unwrap
+      None -> None
+      _ -> panic "non-exhaustive match"
+
+impl DoubleEndedIterator for IntermediateIterator
+  def next_back inout self -> Option[Self.Item]
+    match self.intermediates.split_last
+      Some((mut head, mut tail)) ->
+        self.intermediates = tail
+        Some head.unwrap
+      None -> None
+      _ -> panic "non-exhaustive match"
+
+pub enum Intermediates
+  Owned(certs: Array[Option[Cert]], used: i64)
+  Borrowed(Array[Option[Cert]])
+
+impl AsRef[Array[Option[Cert]]] for Intermediates
+  def as_ref self -> Array[Option[Cert]]
+    match self
+      Intermediates.Owned(certs, used) ->
+        certs[:used]
+      Intermediates.Borrowed(certs) ->
+        certs
+
+pub def check_signed_chain_name_constraints path:PathNode trust_anchor:TrustAnchor inout budget:Budget -> Result[(), ControlFlow[Error, Error]]
+  mut name_constraints = trust_anchor.name_constraints.map (fn (der) = Input.r_from der)
+  for path in path
+    call_res = untrusted.read_all_optional name_constraints Error.BadDer fn (value_in)
+      mut value = value_in
+      subject_name.check_name_constraints value path budget
+    call_res?
+    name_constraints = path.cert.name_constraints
+  Ok ()
+
+pub struct Budget
+  pub signatures: i64
+  pub build_chain_calls: i64
+  pub name_constraint_comparisons: i64
+
+impl Budget
+  pub def consume_signature inout self -> Result[(), Error]
+    opt_val = self.signatures.checked_sub 1
+    self.signatures = (if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err Error.MaximumSignatureChecksExceeded)?
+    Ok ()
+
+  pub def consume_build_chain_call inout self -> Result[(), Error]
+    opt_val = self.build_chain_calls.checked_sub 1
+    self.build_chain_calls = (if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err Error.MaximumPathBuildCallsExceeded)?
+    Ok ()
+
+  pub def consume_name_constraint_comparison inout self -> Result[(), Error]
+    opt_val = self.name_constraint_comparisons.checked_sub 1
+    self.name_constraint_comparisons = (if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err Error.MaximumNameConstraintComparisonsExceeded)?
+    Ok ()
+
+
+impl Budget
+  pub def default -> Budget
+    Budget { signatures: 100, build_chain_calls: 200000, name_constraint_comparisons: 250000 }
+
+  pub def default_val -> Budget = Budget.default
+
+pub def check_issuer_independent_properties cert:Cert time:UnixTime role:Role sub_ca_count:i64 eku:ExtendedKeyUsageValidator -> Result[(), Error]
+  call_res = cert.validity.read_all Error.BadDer fn (value_in)
+    mut value = value_in
+    check_validity value time
+  call_res?
+  call_res_2 = untrusted.read_all_optional cert.basic_constraints Error.BadDer fn (value_in)
+    mut value = value_in
+    check_basic_constraints value role sub_ca_count
+  call_res_2?
+  call_res_3 = untrusted.read_all_optional cert.eku Error.BadDer fn (input_in)
+    mut input = input_in
+    check_eku input eku
+  call_res_3?
+  Ok ()
+
+pub def check_eku input:Option[untrusted.Reader] eku:ExtendedKeyUsageValidator -> Result[(), Error]
+  match input
+    Some(mut input) if input.at_end -> Err Error.EmptyEkuExtension
+    Some(mut input) -> eku.validate (KeyPurposeIdIter { input: input })
+    None -> eku.validate (KeyPurposeIdIter { input: Reader.new (Input.r_from []) })
+
+pub def check_validity inout input:untrusted.Reader time:UnixTime -> Result[(), Error]
+  not_before = (UnixTime.from_der input)?
+  not_after = (UnixTime.from_der input)?
+  if not_before > not_after
+    return Err Error.InvalidCertValidity
+  if time < not_before
+    return Err (Error.CertNotValidYet { time: time, not_before: not_before })
+  if time > not_after
+    return Err (Error.CertExpired { time: time, not_after: not_after })
+  Ok ()
+
+pub def check_basic_constraints input:Option[untrusted.Reader] role:Role sub_ca_count:i64 -> Result[(), Error]
+  match_val = match input
+    Some(mut input) ->
+      is_ca = (bool.from_der input)?
+      path_len_constraint = if (not input.at_end) == true then (Some (usize.r_from ((u8.from_der input)?))) else None
+      (is_ca, path_len_constraint)
+    None -> (false, None)
+  (is_ca, path_len_constraint) = match_val
+  match (role, is_ca, path_len_constraint)
+    (Role.EndEntity, true, _) -> Err Error.CaUsedAsEndEntity
+    (Role.Issuer, false, _) -> Err Error.EndEntityUsedAsCa
+    (Role.Issuer, true, Some(mut len)) if sub_ca_count > len -> Err Error.PathLenConstraintViolated
+    _ -> Ok ()
+
+## Additional context for the `RequiredEkuNotFoundContext` error variant.
+##
+## The contents of this type depend on whether the `alloc` feature is enabled.
+@derive(Eq)
+pub struct RequiredEkuNotFoundContext
+  ## The required ExtendedKeyUsage.
+  pub required: KeyUsage
+  ## The ExtendedKeyUsage OIDs present in the certificate.
+  pub present: Array[Array[i64]]
+
+impl fmt.Debug for RequiredEkuNotFoundContext
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut builder = f.debug_struct "RequiredEkuNotFoundContext"
+    match_val = match self.required.inner
+      ExtendedKeyUsage.Required(inner) -> inner
+      ExtendedKeyUsage.RequiredIfPresent(inner) -> inner
+    builder.field "required" match_val
+    builder.field "present" (EkuListDebug self.present)
+    builder.finish
+
+pub struct EkuListDebug
+  pub _0: Array[Array[i64]]
+
+pub def EkuListDebug _0:Array[Array[i64]] -> EkuListDebug
+  EkuListDebug { _0 }
+
+impl fmt.Debug for EkuListDebug
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "["
+    for (mut i, mut part) in self._0.enumerate
+      if i > 0
+        f += ", "
+      f += "KeyPurposeId("
+      for (mut j, mut part) in part.enumerate
+        if j > 0
+          f += "."
+        f += "$part"
+      f += ")"
+    f += "]"
+
+## The expected key usage of a certificate.
+##
+## This type represents the expected key usage of an end entity certificate. Although for most
+## kinds of certificates the extended key usage extension is optional (and so certificates
+## not carrying a particular value in the EKU extension are acceptable). If the extension
+## is present, the certificate MUST only be used for one of the purposes indicated.
+##
+## <https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12>
+@derive(Debug, Eq)
+pub struct KeyUsage
+  pub inner: ExtendedKeyUsage
+
+impl KeyUsage
+  ## Construct a new [`KeyUsage`] as appropriate for server certificate authentication.
+  ##
+  ## As specified in <https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12>, this does not require the certificate to specify the eKU extension.
+  pub def server_auth -> KeyUsage
+    KeyUsage.required_if_present EKU_SERVER_AUTH
+
+  ## Construct a new [`KeyUsage`] as appropriate for client certificate authentication.
+  ##
+  ## As specified in <>, this does not require the certificate to specify the eKU extension.
+  pub def client_auth -> KeyUsage
+    KeyUsage.required_if_present EKU_CLIENT_AUTH
+
+  ## Construct a new [`KeyUsage`] requiring a certificate to support the specified OID.
+  pub def required oid:Array[u8] -> KeyUsage
+    KeyUsage { inner: ExtendedKeyUsage.Required (KeyPurposeId.new oid) }
+
+  ## Construct a new [`KeyUsage`] requiring a certificate to support the specified OID, if the certificate has EKUs.
+  pub def required_if_present oid:Array[u8] -> KeyUsage
+    KeyUsage { inner: ExtendedKeyUsage.RequiredIfPresent (KeyPurposeId.new oid) }
+
+  ## Yield the OID values of the required extended key usage.
+  pub def oid_values self -> Iterator
+    match_val = match self.inner
+      ExtendedKeyUsage.Required(eku) -> eku
+      ExtendedKeyUsage.RequiredIfPresent(eku) -> eku
+    OidDecoder.new match_val.oid_value.as_slice_less_safe
+
+  pub def SERVER_AUTH_REPR -> Array[i64]
+    return [1, 3, 6, 1, 5, 5, 7, 3, 1]
+  pub def CLIENT_AUTH_REPR -> Array[i64]
+    return [1, 3, 6, 1, 5, 5, 7, 3, 2]
+
+impl ExtendedKeyUsageValidator for KeyUsage
+  def validate self iter:KeyPurposeIdIter -> Result[(), Error]
+    mut empty = true
+    mut present = []
+    for id in iter
+      empty = false
+      id = id?
+      if self.inner.id == id
+        return Ok ()
+      present.push id.to_decoded_oid
+    match (empty, self.inner)
+      (true, ExtendedKeyUsage.RequiredIfPresent(_)) -> Ok ()
+      _ ->
+        Err (Error.RequiredEkuNotFoundContext (RequiredEkuNotFoundContext { required: KeyUsage { inner: self.inner }, present: present }))
+
+impl[V: ExtendedKeyUsageValidator] ExtendedKeyUsageValidator for V
+  def validate self iter:KeyPurposeIdIter -> Result[(), Error]
+    self.validate iter
+
+## A trait for validating the Extended Key Usage (EKU) extensions of a certificate.
+pub protocol ExtendedKeyUsageValidator
+  ## Validate the EKU values in a certificate.
+  ##
+  ## `iter` yields the EKU OIDs in the certificate, or an error if the EKU extension
+  ## is malformed. `validate()` should yield `Ok(())` if the EKU values match the
+  ## required policy, or an `Error` if they do not. Ideally the `Error` should be
+  ## `Error::RequiredEkuNotFoundContext` if the policy is not met.
+  def validate self iter:KeyPurposeIdIter -> Result[(), Error]
+
+## Extended Key Usage (EKU) of a certificate.
+@derive(Debug, Eq)
+pub enum ExtendedKeyUsage
+  ## The certificate must contain the specified [`KeyPurposeId`] as EKU.
+  Required(KeyPurposeId)
+  ## If the certificate has EKUs, then the specified [`KeyPurposeId`] must be included.
+  RequiredIfPresent(KeyPurposeId)
+
+impl ExtendedKeyUsage
+  pub def id self -> KeyPurposeId
+    match self
+      ExtendedKeyUsage.Required(id) ->
+        id
+      ExtendedKeyUsage.RequiredIfPresent(id) ->
+        id
+
+
+## Iterator over [`KeyPurposeId`]s, for use in [`ExtendedKeyUsageValidator`].
+pub struct KeyPurposeIdIter
+  pub input: untrusted.Reader
+
+impl Iterator for KeyPurposeIdIter
+  type Item = Result[KeyPurposeId, Error]
+  def next inout self -> Option[Self.Item]
+    if self.input.at_end
+      return None
+    Some ((der.expect_tag self.input der.Tag.OID).map (fn (oid_value) = KeyPurposeId { oid_value: oid_value }))
+
+impl KeyPurposeIdIter
+  pub def drop inout self -> ()
+    self.input.skip_to_end
+
+## An OID value indicating an Extended Key Usage (EKU) key purpose.
+pub struct KeyPurposeId
+  pub oid_value: untrusted.Input
+
+impl KeyPurposeId
+  ## Construct a new [`KeyPurposeId`].
+  ##
+  ## `oid` is the OBJECT IDENTIFIER in bytes.
+  pub def new oid:Array[u8] -> KeyPurposeId
+    KeyPurposeId { oid_value: Input.r_from oid }
+
+  ## Yield the OID value as a sequence of `usize` components.
+  pub def to_decoded_oid self -> Array[i64]
+    OidDecoder.new self.oid_value.as_slice_less_safe
+
+
+impl fmt.Debug for KeyPurposeId
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "KeyPurposeId("
+    decoder = OidDecoder.new self.oid_value.as_slice_less_safe
+    for (mut i, mut part) in decoder.enumerate
+      if i > 0
+        f += "."
+      f += "$part"
+    f += ")"
+
+impl PartialEq[Self] for KeyPurposeId
+  def eq self other:KeyPurposeId -> bool
+    public_values_eq self.oid_value other.oid_value
+
+impl Eq for KeyPurposeId
+
+pub const EKU_SERVER_AUTH: Array[u8] = oid 1 3 6 1 5 5 7 3 1
+pub const EKU_CLIENT_AUTH: Array[u8] = oid 1 3 6 1 5 5 7 3 2
+pub struct OidDecoder
+  pub encoded: Array[u8]
+  pub left: Option[i64]
+  pub first: bool
+
+impl OidDecoder
+  pub def new encoded:Array[u8] -> OidDecoder
+    OidDecoder { encoded: encoded, left: None, first: true }
+
+
+impl Iterator for OidDecoder
+  type Item = i64
+  def next inout self -> Option[Self.Item]
+    if let Some(mut next) = self.left.take
+      return Some next
+    mut cur = 0
+    for (mut i, mut byte) in self.encoded.enumerate
+      cur = (cur << 8) + (usize.r_from (byte & 0x7f))
+      if (byte & 0x80) > 0
+        continue
+      if not self.first
+        self.encoded = self.encoded[(i + 1):]
+        return Some cur
+      match_val = match cur
+        ..=39 -> (0, cur)
+        40..=79 -> (1, cur - 40)
+        _ -> (2, cur - 80)
+      mut (cur, next) = match_val
+      self.encoded = self.encoded[(i + 1):]
+      self.first = false
+      self.left = Some next
+      return Some cur
+    None
+
+pub def loop_while_non_fatal_error[V] default_error:Error values:V f_in:fn (Item) -> Result[TrustAnchor, ControlFlow[Error, Error]] -> Result[TrustAnchor, ControlFlow[Error, Error]]
+  mut f = f_in
+  mut error = default_error
+  for _v in values
+    mut v = _v
+    scrutinee = f v
+    mut matched = false
+    if not matched
+      if (scrutinee.is_ok)
+        mut anchor = (scrutinee.unwrap)
+        matched = true
+        return Ok anchor
+    if not matched
+      mut res = scrutinee
+      match scrutinee
+        Err(inner) ->
+          match inner
+            ControlFlow.Break(_) ->
+              matched = true
+              return res
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Err(inner_2) ->
+          match inner_2
+            ControlFlow.Continue(inner_3) ->
+              mut new_error = inner_3
+              matched = true
+              error = error.most_specific new_error
+            _ -> ()
+        _ -> ()
+  Err error
+
+## A path for consideration in path building.
+##
+## This represents a partial path because it does not yet contain the trust anchor. It stores
+## the end-entity certificates, and an array of intermediate certificates.
+pub struct PartialPath
+  pub end_entity: EndEntityCert
+  ## Intermediate certificates, in order from end-entity to trust anchor.
+  ##
+  ## Invariant: all values below `used` are `Some`.
+  pub intermediates: Array[Option[Cert]]
+  ## The number of `Some` values in `intermediates`.
+  ##
+  ## The next `Cert` passed to `push()` will be placed at `intermediates[used]`.
+  ## If this value is 0, the path contains only the end-entity certificate.
+  pub used: i64
+
+impl PartialPath
+  pub def new end_entity:EndEntityCert -> PartialPath
+    PartialPath { end_entity: end_entity, intermediates: [], used: 0 }
+
+  pub def push inout self cert:Cert -> Result[(), ControlFlow[Error, Error]]
+    if self.used >= MAX_SUB_CA_COUNT
+      return Err Error.MaximumPathDepthExceeded
+    self.intermediates[self.used] = Some cert
+    self.used += 1
+    Ok ()
+
+  pub def pop inout self -> ()
+    assert (self.used > 0)
+    if self.used == 0
+      return ()
+    self.used -= 1
+    self.intermediates[self.used] = None
+
+  pub def node self -> PathNode
+    PathNode { path: self, index: self.used, cert: self.head }
+
+  ## Current head of the path.
+  pub def head self -> Cert
+    self.get self.used
+
+  ## Get the certificate at index `idx` in the path.
+  ##
+  pub def get self idx:i64 -> Cert
+    match idx
+      0 ->
+        self.end_entity
+      _ ->
+        self.intermediates[idx - 1].unwrap
+
+
+pub const MAX_SUB_CA_COUNT: i64 = 6
+pub struct PathNode
+  ## The path we're iterating.
+  pub path: PartialPath
+  ## The index of the current node in the path (input for `path.get()`).
+  pub index: i64
+  ## The [`Cert`] at `index`.
+  pub cert: Cert
+
+impl PathNode
+  pub def iter self -> PathIter
+    PathIter { path: self.path, next: Some self.index }
+
+  pub def role self -> Role
+    match self.index
+      0 ->
+        Role.EndEntity
+      _ ->
+        Role.Issuer
+
+
+pub struct PathIter
+  pub path: PartialPath
+  pub next: Option[i64]
+
+impl Iterator for PathIter
+  type Item = PathNode
+  def next inout self -> Option[Self.Item]
+    mut next = self.next?
+    match_val = match next
+      0 -> None
+      _ -> Some (next - 1)
+    self.next = match_val
+    Some (PathNode { path: self.path, index: next, cert: self.path.get next })
+
+@derive(Eq)
+pub enum Role
+  Issuer
+  EndEntity
+
+pub const DISTRUSTED_SPKIS: Array[Array[u8]] = [@embed_bytes("data/distrusted/EMDVTLSCAG3B.spki.der"), @embed_bytes("data/distrusted/EMDVTLSCAG3C.spki.der"), @embed_bytes("data/distrusted/EMEVTLSCAG3B.spki.der"), @embed_bytes("data/distrusted/EMEVTLSCAG3C.spki.der"), @embed_bytes("data/distrusted/EMOVTLSCAG3B.spki.der"), @embed_bytes("data/distrusted/EMOVTLSCAG3C.spki.der"), @embed_bytes("data/distrusted/EMOVCSCAG3B.spki.der"), @embed_bytes("data/distrusted/EMOVCSCAG3C.spki.der")]

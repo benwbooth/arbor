@@ -1,0 +1,212 @@
+## Auto-ported from outbound.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from msgs.message import HEADER_SIZE
+pub from msgs.message import MAX_PAYLOAD
+pub from msgs.message import MessageError
+pub from msgs.message import PlainMessage
+pub from rustls.enums import ContentType
+pub from rustls.enums import ProtocolVersion
+pub from rustls.msgs.base import Payload
+pub from rustls.msgs.codec import Codec
+pub from rustls.msgs.codec import Reader
+pub from rustls.record_layer import RecordLayer
+
+## A TLS frame, named `TLSPlaintext` in the standard.
+##
+## This outbound type borrows its "to be encrypted" payload from the "user".
+## It is used for fragmenting and is consumed by encryption.
+@derive(Debug)
+pub struct OutboundPlainMessage
+  pub typ: ContentType
+  pub version: ProtocolVersion
+  pub payload: OutboundChunks
+
+impl OutboundPlainMessage
+  pub def encoded_len self record_layer:RecordLayer -> i64
+    HEADER_SIZE + (record_layer.encrypted_len self.payload.length)
+
+  pub def to_unencrypted_opaque self -> OutboundOpaqueMessage
+    mut payload = PrefixedPayload.with_capacity self.payload.length
+    payload.extend_from_chunks self.payload
+    OutboundOpaqueMessage { version: self.version, typ: self.typ, payload: payload }
+
+
+## A collection of borrowed plaintext slices.
+##
+## Warning: OutboundChunks does not guarantee that the simplest variant is used.
+## Multiple can hold non fragmented or empty payloads.
+@derive(Debug)
+pub enum OutboundChunks
+  ## A single byte slice. Contrary to `Multiple`, this uses a single pointer indirection
+  Single(Array[u8])
+  ## A collection of chunks (byte slices)
+  ## and cursors to single out a fragmented range of bytes.
+  ## OutboundChunks assumes that start <= end
+  Multiple(chunks: Array[Array[u8]], start: i64, r_end: i64)
+
+impl OutboundChunks
+  ## Create a payload from a slice of byte slices.
+  ## If fragmented the cursors are added by default: start = 0, end = length
+  pub def new chunks:Array[Array[u8]] -> OutboundChunks
+    if chunks.length == 1
+      OutboundChunks.Single chunks[0]
+    else
+      OutboundChunks.Multiple chunks 0 (chunks.map (fn (chunk:Array[u8]) = chunk.length)).sum
+
+  ## Create a payload with a single empty slice
+  pub def new_empty -> OutboundChunks
+    OutboundChunks.Single []
+
+  ## Flatten the slice of byte slices to an owned vector of bytes
+  pub def to_vec self -> Array[u8]
+    mut vec = []
+    self.copy_to_vec vec
+    vec
+
+  ## Append all bytes to a vector
+  pub def copy_to_vec self inout vec:Array[u8] -> ()
+    match self
+      OutboundChunks.Single(mut chunk) ->
+        vec.extend_from_slice chunk
+      OutboundChunks.Multiple(chunks, start, r_end) ->
+        mut size = 0
+        for chunk in chunks
+          mut psize = size
+          len = chunk.length
+          size += len
+          if (size <= start) or (psize >= r_end)
+            continue
+          start = if (start > psize) == true then (start - psize) else 0
+          r_end = if ((r_end - psize) < len) == true then (r_end - psize) else len
+          vec.extend_from_slice chunk[start:r_end]
+
+  ## Split self in two, around an index
+  ## Works similarly to `split_at` in the core library, except it doesn't panic if out of bound
+  pub def split_at self mid:i64 -> (OutboundChunks, OutboundChunks)
+    match self
+      OutboundChunks.Single(chunk) ->
+        mut mid = Ord.min mid chunk.length
+        (OutboundChunks.Single chunk[:mid], OutboundChunks.Single chunk[mid:])
+      OutboundChunks.Multiple(chunks, start, mut r_end) ->
+        mut mid = Ord.min (start + mid) r_end
+        (OutboundChunks.Multiple chunks start mid, OutboundChunks.Multiple chunks mid r_end)
+
+  ## Returns true if the payload is empty
+  pub def is_empty self -> bool
+    self.length == 0
+
+  ## Returns the cumulative length of all chunks
+  pub def len self -> i64
+    match self
+      OutboundChunks.Single(chunk) ->
+        chunk.length
+      OutboundChunks.Multiple(_, start, r_end) ->
+        r_end - start
+
+
+impl From[Array[u8]] for OutboundChunks
+  def r_from payload:Array[u8] -> OutboundChunks
+    OutboundChunks.Single payload
+
+## A TLS frame, named `TLSPlaintext` in the standard.
+##
+## This outbound type owns all memory for its interior parts.
+## It results from encryption and is used for io write.
+@derive(Debug)
+pub struct OutboundOpaqueMessage
+  pub typ: ContentType
+  pub version: ProtocolVersion
+  pub payload: PrefixedPayload
+
+impl OutboundOpaqueMessage
+  ## Construct a new `OpaqueMessage` from constituent fields.
+  ##
+  ## `body` is moved into the `payload` field.
+  pub def new typ:ContentType version:ProtocolVersion payload:PrefixedPayload -> OutboundOpaqueMessage
+    OutboundOpaqueMessage { typ: typ, version: version, payload: payload }
+
+  ## Construct by decoding from a [`Reader`].
+  ##
+  ## `MessageError` allows callers to distinguish between valid prefixes (might
+  ## become valid if we read more data) and invalid data.
+  pub def read inout r:Reader -> Result[OutboundOpaqueMessage, MessageError]
+    (typ, version, len) = (read_opaque_message_header r)?
+    let Some(mut content) = r.take 0 else
+      return Err MessageError.TooShortForLength
+    Ok (OutboundOpaqueMessage { typ: typ, version: version, payload: PrefixedPayload.r_from content })
+
+  pub def encode self -> Array[u8]
+    length = trunc_u16 self.payload.length
+    mut encoded_payload = self.payload._0
+    encoded_payload[0] = self.typ
+    encoded_payload[1:3].copy_from_slice self.version.to_array
+    encoded_payload[3:5].copy_from_slice length.to_be_bytes
+    encoded_payload
+
+  ## Force conversion into a plaintext message.
+  ##
+  ## This should only be used for messages that are known to be in plaintext. Otherwise, the
+  ## `OutboundOpaqueMessage` should be decrypted into a `PlainMessage` using a `MessageDecrypter`.
+  pub def into_plain_message self -> PlainMessage
+    PlainMessage { version: self.version, typ: self.typ, payload: Payload.Owned self.payload.to_vec }
+
+
+@derive(Debug)
+pub struct PrefixedPayload
+  pub _0: Array[u8]
+
+pub def PrefixedPayload _0:Array[u8] -> PrefixedPayload
+  PrefixedPayload { _0 }
+
+impl PrefixedPayload
+  pub def with_capacity capacity:i64 -> PrefixedPayload
+    mut prefixed_payload = []
+    prefixed_payload.resize HEADER_SIZE 0
+    PrefixedPayload prefixed_payload
+
+  pub def extend_from_slice inout self slice:Array[u8] -> ()
+    self._0.extend_from_slice slice
+
+  pub def extend_from_chunks inout self chunks:OutboundChunks -> ()
+    chunks.copy_to_vec self._0
+
+  pub def truncate inout self len:i64 -> ()
+    self._0.truncate (len + HEADER_SIZE)
+
+  pub def len self -> i64
+    self._0.length - HEADER_SIZE
+
+
+impl AsRef[Array[u8]] for PrefixedPayload
+  def as_ref self -> Array[u8]
+    self._0[HEADER_SIZE:]
+
+impl AsMut[Array[u8]] for PrefixedPayload
+  def as_mut inout self -> Array[u8]
+    self._0[HEADER_SIZE:]
+
+impl Extend[u8] for PrefixedPayload
+  def extend[T] inout self iter:T -> ()
+    self._0.extend iter
+
+impl From[Array[u8]] for PrefixedPayload
+  def r_from content:Array[u8] -> PrefixedPayload
+    mut payload = []
+    payload.extend [0; HEADER_SIZE]
+    payload.extend content
+    PrefixedPayload payload
+
+pub def read_opaque_message_header inout r:Reader -> Result[(ContentType, ProtocolVersion, u16), MessageError]
+  typ = ((ContentType.read r).map_err (fn (_) = MessageError.TooShortForHeader))?
+  if let ContentType.Unknown(_) = typ
+    return Err MessageError.InvalidContentType
+  version = ((ProtocolVersion.read r).map_err (fn (_) = MessageError.TooShortForHeader))?
+  match version
+    ProtocolVersion.Unknown(v) if (v & 0xff00) != 0x0300 -> return Err MessageError.UnknownProtocolVersion
+    _ -> ()
+  len = ((u16.read r).map_err (fn (_) = MessageError.TooShortForHeader))?
+  if (typ != ContentType.ApplicationData) and (len == 0)
+    return Err MessageError.InvalidEmptyPayload
+  if len >= MAX_PAYLOAD
+    return Err MessageError.MessageTooLarge
+  Ok (typ, version, len)

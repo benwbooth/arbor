@@ -1,0 +1,422 @@
+## Auto-ported from client.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import process
+import net
+import wayland_backend.debug as debug
+import rustix.app_net
+import rustix.app_net.sockopt
+import rustix.app_process
+import rustix.io
+pub from net import UnixStream
+pub from wayland_backend.core_interfaces import WL_CALLBACK_INTERFACE
+pub from wayland_backend.core_interfaces import WL_DISPLAY_INTERFACE
+pub from wayland_backend.core_interfaces import WL_REGISTRY_INTERFACE
+pub from wayland_backend.r_protocol import check_for_signature
+pub from wayland_backend.r_protocol import same_interface
+pub from wayland_backend.r_protocol import same_interface_or_anonymous
+pub from wayland_backend.r_protocol import AllowNull
+pub from wayland_backend.r_protocol import Argument
+pub from wayland_backend.r_protocol import ArgumentType
+pub from wayland_backend.r_protocol import Interface
+pub from wayland_backend.r_protocol import Message
+pub from wayland_backend.r_protocol import ObjectInfo
+pub from wayland_backend.r_protocol import ProtocolError
+pub from wayland_backend.r_protocol import ANONYMOUS_INTERFACE
+pub from wayland_backend.r_protocol import INLINE_ARGS
+pub from wayland_backend.rs.map import SERVER_ID_LIMIT
+pub from wayland_backend.types.server import DisconnectReason
+pub from wayland_backend.types.server import InvalidId
+pub from smallvec import SmallVec
+pub from wayland_backend.rs.map import Object
+pub from wayland_backend.rs.map import ObjectMap
+pub from wayland_backend.rs.socket import BufferedSocket
+pub from wayland_backend.rs.socket import Socket
+pub from wayland_backend.rs.wire import MessageParseError
+pub from rs.server_impl.handle import PendingDestructor
+pub from rs.server_impl.registry import Registry
+pub from rs.server_impl import ClientData
+pub from rs.server_impl import ClientId
+pub from rs.server_impl import Credentials
+pub from rs.server_impl import Data
+pub from rs.server_impl import DumbObjectData
+pub from rs.server_impl import GlobalHandler
+pub from rs.server_impl import InnerClientId
+pub from rs.server_impl import InnerGlobalId
+pub from rs.server_impl import InnerObjectId
+pub from rs.server_impl import ObjectData
+pub from rs.server_impl import ObjectId
+pub from rs.server_impl import UninitObjectData
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub type ArgSmallVec[Fd] = Array[Array[Argument[ObjectId, Fd]]]
+pub enum DisplayError
+  InvalidObject = 0
+  InvalidMethod = 1
+  NoMemory = 2
+  Implementation = 3
+
+impl DisplayError
+  pub def to_i64 self -> i64
+    match self
+      DisplayError.InvalidObject -> 0
+      DisplayError.InvalidMethod -> 1
+      DisplayError.NoMemory -> 2
+      DisplayError.Implementation -> 3
+
+@derive(Debug)
+pub struct Client[D]
+  pub socket: BufferedSocket
+  pub map: ObjectMap[Data[D]]
+  pub debug: bool
+  pub last_serial: u32
+  pub id: InnerClientId
+  pub killed: bool
+  pub data: dyn ClientData
+
+impl[D] Client[D]
+  pub def next_serial inout self -> u32
+    self.last_serial = self.last_serial + 1
+    self.last_serial
+
+
+impl[D] Client[D]
+  pub def new stream:UnixStream id:InnerClientId debug:bool data:dyn ClientData buffer_size:i64 -> Client[D]
+    socket = BufferedSocket.new (Socket.r_from stream) (Some buffer_size)
+    mut map = ObjectMap.new
+    (map.insert_at 1 (Object { interface: WL_DISPLAY_INTERFACE, version: 1, data: Data { user_data: DumbObjectData, serial: 0 } })).unwrap
+    data.initialized (ClientId { id: id })
+    Client { socket: socket, map: map, debug: debug, id: id, killed: false, last_serial: 0, data: data }
+
+  pub def create_object inout self interface:Interface version:u32 user_data:dyn ObjectData -> InnerObjectId
+    serial = self.next_serial
+    id = self.map.server_insert_new (Object { interface: interface, version: version, data: Data { serial: serial, user_data: user_data } })
+    InnerObjectId { id: id, serial: serial, client_id: self.id, interface: interface }
+
+  pub def destroy_object inout self id:InnerObjectId inout pending_destructors:Array[PendingDestructor[D]] -> Result[(), InvalidId]
+    object = (self.get_object id)?
+    pending_destructors.push (object.data.user_data, self.id, id)
+    self.send_delete_id id
+    Ok ()
+
+  pub def object_info self id:InnerObjectId -> Result[ObjectInfo, InvalidId]
+    object = (self.get_object id)?
+    Ok (ObjectInfo { id: id.id, interface: object.interface, version: object.version })
+
+  pub def send_event inout self arg_2:Message[ObjectId, RawFd] pending_destructors:Option[Array[PendingDestructor[D]]] -> Result[(), InvalidId]
+    mut object_id = arg_2.sender_id
+    mut opcode = arg_2.opcode
+    mut args = arg_2.args
+    if self.killed
+      return Ok ()
+    mut object = (self.get_object object_id.id)?
+    mut message_desc = match object.interface.events.get (trunc_i64 opcode)
+      Some(msg) -> msg
+      None ->
+        panic "Unknown opcode $opcode for object ${object.interface.name}@${object_id.id}."
+        ()
+    if not (check_for_signature message_desc.signature args)
+      panic "Unexpected signature for event ${object.interface.name}@${object_id.id}.${message_desc.name}: expected ${message_desc.signature}, got $args."
+    if self.debug
+      debug.print_send_message object.interface.name object_id.id.id message_desc.name args false
+    mut msg_args = SmallVec.with_capacity args.length
+    mut arg_interfaces = message_desc.arg_interfaces
+    for (mut i, mut arg) in args.enumerate
+      match_val = match arg
+        Argument.Array(mut a) ->
+          Argument.Array a
+        Argument.Int(mut i) ->
+          Argument.Int i
+        Argument.Uint(mut u) ->
+          Argument.Uint u
+        Argument.Str(mut s) ->
+          Argument.Str s
+        Argument.Fixed(mut f) ->
+          Argument.Fixed f
+        Argument.Fd(mut f) ->
+          Argument.Fd f
+        Argument.NewId(mut o) ->
+          if o.id.id != 0
+            if o.id.client_id != self.id
+              panic "Attempting to send an event with objects from wrong client."
+            mut object = (self.get_object o.id)?
+            mut child_interface = match message_desc.child_interface
+              Some(iface) -> iface
+              None -> panic "Trying to send event ${object_id.id.interface.name}@${object_id.id}.${message_desc.name} which creates an object without specifying its interface, this is unsupported."
+            if not (same_interface child_interface object.interface)
+              panic "Event ${object.interface.name}@${object_id.id}.${message_desc.name} expects a newid argument of interface ${child_interface.name} but ${object.interface.name} was provided instead."
+          else
+            scrutinee = message_desc.signature[i]
+            if not (scrutinee == ArgumentType.NewId)
+              panic "Request ${object.interface.name}@${object_id.id}.${message_desc.name} expects an non-null newid argument."
+          Argument.Object o.id.id
+        Argument.Object(mut o) ->
+          mut next_interface = arg_interfaces.next.unwrap
+          if o.id.id != 0
+            if o.id.client_id != self.id
+              panic "Attempting to send an event with objects from wrong client."
+            mut arg_object = (self.get_object o.id)?
+            if not (same_interface_or_anonymous next_interface arg_object.interface)
+              panic "Event ${object.interface.name}@${object_id.id}.${message_desc.name} expects an object argument of interface ${next_interface.name} but ${arg_object.interface.name} was provided instead."
+          else
+            if not (message_desc.signature[i] is ArgumentType.Object(AllowNull.Yes))
+              panic "Request ${object.interface.name}@${object_id.id}.${message_desc.name} expects an non-null object argument."
+          Argument.Object o.id.id
+      msg_args.push match_val
+    mut msg = Message { sender_id: object_id.id.id, opcode: opcode, args: msg_args }
+    if (self.socket.write_message msg).is_err
+      self.kill DisconnectReason.ConnectionClosed
+    if message_desc.is_destructor
+      if let Some(mut vec) = pending_destructors
+        vec.push (object.data.user_data, self.id, object_id.id)
+      self.send_delete_id object_id.id
+    Ok ()
+
+  pub def send_delete_id inout self object_id:InnerObjectId -> ()
+    if object_id.id < SERVER_ID_LIMIT
+      mut msg = message 1 1 [Argument.Uint object_id.id]
+      if (self.socket.write_message msg).is_err
+        self.kill DisconnectReason.ConnectionClosed
+    self.map.remove object_id.id
+
+  pub def get_object_data self id:InnerObjectId -> Result[dyn ObjectData, InvalidId]
+    mut object = (self.get_object id)?
+    Ok object.data.user_data
+
+  pub def set_object_data inout self id:InnerObjectId data:dyn ObjectData -> Result[(), InvalidId]
+    call_res = self.map.with id.id fn (objdata_in)
+      mut objdata = objdata_in
+      if objdata.data.serial != id.serial
+        Err InvalidId
+      else
+        objdata.data.user_data = data
+        Ok ()
+    call_res ?? (Err InvalidId)
+
+  pub def post_display_error inout self code:DisplayError message:String -> ()
+    self.post_error (InnerObjectId { id: 1, interface: WL_DISPLAY_INTERFACE, client_id: self.id, serial: 0 }) code.to_i64 message
+
+  pub def post_error inout self object_id:InnerObjectId error_code:u32 message:String -> ()
+    converted_message = message
+    self.send_event (message (ObjectId { id: InnerObjectId { id: 1, interface: WL_DISPLAY_INTERFACE, client_id: self.id, serial: 0 } }) 0 [Argument.Object (ObjectId { id: object_id }), Argument.Uint error_code, Argument.Str (Some message)]) None
+    self.flush
+    self.kill (DisconnectReason.ProtocolError (ProtocolError { code: error_code, object_id: object_id.id, object_interface: object_id.interface.name, message: converted_message }))
+
+  pub def get_credentials self -> Credentials
+    mut creds = (rustix.net.sockopt.socket_peercred self.socket).expect "getsockopt failed!?"
+    pid = rustix.process.Pid.as_raw (Some creds.pid)
+    Credentials { pid: pid, uid: creds.uid.as_raw, gid: creds.gid.as_raw }
+
+  pub def kill inout self reason:DisconnectReason -> ()
+    self.killed = true
+    self.data.disconnected (ClientId { id: self.id }) reason
+
+  pub def flush inout self -> Result[(), String]
+    self.socket.flush
+
+  pub def all_objects self -> Iterator
+    client_id = self.id
+    self.map.all_objects.map (fn ((a, b)) = ObjectId { id: InnerObjectId { id: a, client_id: client_id, interface: b.interface, serial: b.data.serial } })
+
+  pub def next_request inout self -> Result[(Message[u32, OwnedFd], Object[Data[D]]), String]
+    if self.killed
+      return Err rustix.io.Errno.PIPE
+    while true
+      map = self.map
+      mut msg = do
+        helper = fn (id_in, opcode)
+          mut id = id_in
+          ((map.find id).and_then (fn (o) = o.interface.requests.get (trunc_i64 opcode))).map (fn (desc) = desc.signature)
+        call_res = self.socket.read_one_message fn (id_in, opcode)
+          mut id = id_in
+          ((map.find id).and_then (fn (o) = o.interface.requests.get (trunc_i64 opcode))).map (fn (desc) = desc.signature)
+        match call_res
+          Ok(mut msg) -> msg
+          Err(MessageParseError.MissingData) ->
+            if let Err(mut e) = self.socket.fill_incoming_buffers
+              if e.kind != "WouldBlock"
+                self.kill DisconnectReason.ConnectionClosed
+              return Err e
+            continue
+            ()
+          Err(MessageParseError.MissingFD) ->
+            if let Err(mut e) = self.socket.fill_incoming_buffers
+              if e.kind != "WouldBlock"
+                self.kill DisconnectReason.ConnectionClosed
+              return Err e
+            continue
+            ()
+          Err(MessageParseError.Malformed) ->
+            self.kill DisconnectReason.ConnectionClosed
+            return Err rustix.io.Errno.PROTO
+            ()
+          _ -> panic "non-exhaustive match"
+      mut obj = (self.map.find msg.sender_id).unwrap
+      if self.debug
+        debug.print_dispatched_message obj.interface.name msg.sender_id (obj.interface.requests.get (trunc_i64 msg.opcode)).unwrap.name msg.args
+      return Ok (msg, obj)
+    ()
+
+  pub def get_object self id:InnerObjectId -> Result[Object[Data[D]], InvalidId]
+    let Some(mut object) = self.map.find id.id else
+      return Err InvalidId
+    if object.data.serial != id.serial
+      return Err InvalidId
+    Ok object
+
+  pub def object_for_protocol_id self pid:u32 -> Result[InnerObjectId, InvalidId]
+    let Some(object) = self.map.find pid else
+      return Err InvalidId
+    Ok (InnerObjectId { id: pid, client_id: self.id, serial: object.data.serial, interface: object.interface })
+
+  pub def queue_all_destructors inout self inout pending_destructors:Array[PendingDestructor[D]] -> ()
+    call_res = self.map.all_objects.map fn ((mut id, mut obj))
+      (obj.data.user_data, self.id, InnerObjectId { id: id, serial: obj.data.serial, client_id: self.id, interface: obj.interface })
+    pending_destructors.extend call_res
+
+  pub def handle_display_request inout self message:Message[u32, OwnedFd] inout registry:Registry[D] -> ()
+    match message.opcode
+      0 ->
+        target = message.args[:]
+        mut matched = false
+        if not matched
+        if not matched
+          panic "unreachable"
+      1 ->
+        target_2 = message.args[:]
+        mut matched_2 = false
+        if not matched_2
+        if not matched_2
+          panic "unreachable"
+      _ ->
+        self.post_display_error DisplayError.InvalidMethod (Ok "Unknown opcode ${message.opcode} for interface wl_display.").unwrap
+
+  pub def handle_registry_request inout self message:Message[u32, OwnedFd] inout registry:Registry[D] -> Option[(InnerClientId, InnerGlobalId, InnerObjectId, dyn GlobalHandler)]
+    match message.opcode
+      0 ->
+        target = message.args[:]
+        mut matched = false
+        mut match_result: Option[i64] = None
+        if not matched
+        if not matched
+          panic "unreachable"
+        match_result.unwrap
+      _ ->
+        self.post_display_error DisplayError.InvalidMethod (Ok "Unknown opcode ${message.opcode} for interface wl_registry.").unwrap
+        None
+
+  pub def process_request inout self object:Object[Data[D]] message:Message[u32, OwnedFd] -> Option[(ArgSmallVec[OwnedFd], bool, Option[InnerObjectId])]
+    message_desc = (object.interface.requests.get (trunc_i64 message.opcode)).unwrap
+    if message_desc.since > object.version
+      self.post_display_error DisplayError.InvalidMethod (Ok "invalid method ${message.opcode} (since ${object.version} < ${message_desc.since}), object ${object.interface.name}#${message.sender_id}").unwrap
+      return None
+    mut new_args = SmallVec.with_capacity message.args.length
+    mut arg_interfaces = message_desc.arg_interfaces
+    mut created_id = None
+    for (mut i, mut arg) in message.args.enumerate
+      match_val = match arg
+        Argument.Array(mut a) ->
+          Argument.Array a
+        Argument.Int(mut i) ->
+          Argument.Int i
+        Argument.Uint(mut u) ->
+          Argument.Uint u
+        Argument.Str(mut s) ->
+          Argument.Str s
+        Argument.Fixed(mut f) ->
+          Argument.Fixed f
+        Argument.Fd(mut f) ->
+          Argument.Fd f
+        Argument.Object(mut o) ->
+          mut next_interface = arg_interfaces.next
+          if o != 0
+            mut obj = match self.map.find o
+              Some(o) -> o
+              None ->
+                self.post_display_error DisplayError.InvalidObject (Ok "Unknown id: $o.").unwrap
+                return None
+                ()
+            if let Some(mut next_interface) = next_interface
+              if not (same_interface_or_anonymous next_interface obj.interface)
+                self.post_display_error DisplayError.InvalidObject (Ok "Invalid object $o in request ${object.interface.name}.${message_desc.name}: expected ${next_interface.name} but got ${obj.interface.name}.").unwrap
+                return None
+            Argument.Object (ObjectId { id: InnerObjectId { id: o, client_id: self.id, serial: obj.data.serial, interface: obj.interface } })
+          else
+            if (message_desc.signature[i] is ArgumentType.Object(AllowNull.Yes))
+              Argument.Object (ObjectId { id: InnerObjectId { id: 0, client_id: self.id, serial: 0, interface: ANONYMOUS_INTERFACE } })
+            else
+              self.post_display_error DisplayError.InvalidObject (Ok "Invalid null object in request ${object.interface.name}.${message_desc.name}.").unwrap
+              return None
+              ()
+        Argument.NewId(mut new_id) ->
+          child_interface = match message_desc.child_interface
+            Some(iface) -> iface
+            None -> panic "Received request ${object.interface.name}@${message.sender_id}.${message_desc.name} which creates an object without specifying its interface, this is unsupported."
+          child_udata = UninitObjectData
+          mut child_obj = Object { interface: child_interface, version: object.version, data: Data { user_data: child_udata, serial: self.next_serial } }
+          child_id = InnerObjectId { id: new_id, client_id: self.id, serial: child_obj.data.serial, interface: child_obj.interface }
+          created_id = Some child_id
+          if let Err(()) = self.map.insert_at new_id child_obj
+            self.post_display_error DisplayError.InvalidObject (Ok "Invalid new_id: $new_id.").unwrap
+            return None
+          Argument.NewId (ObjectId { id: child_id })
+      new_args.push match_val
+    Some (new_args, message_desc.is_destructor, created_id)
+
+
+impl[D] AsFd for Client[D]
+  def as_fd self -> BorrowedFd
+    self.socket.as_fd
+
+@derive(Debug)
+pub struct ClientStore[D]
+  pub clients: Array[Option[Client[D]]]
+  pub last_serial: u32
+  pub debug: bool
+
+impl[D] ClientStore[D]
+  pub def new debug:bool -> ClientStore[D]
+    ClientStore { clients: [], last_serial: 0, debug: debug }
+
+  pub def create_client inout self stream:UnixStream data:dyn ClientData buffer_size:i64 -> InnerClientId
+    serial = self.next_serial
+    match_val = match self.clients.enumerate.find (fn (pair) = pair.1.is_none)
+      Some((mut id, mut place)) -> (id, place)
+      None ->
+        self.clients.push None
+        (self.clients.length - 1, self.clients.last_mut.unwrap)
+      _ -> panic "non-exhaustive match"
+    mut (id, place) = match_val
+    id_val = InnerClientId { id: trunc_u32 id, serial: serial }
+    place = Some (Client.new stream id_val self.debug data buffer_size)
+    id_val
+
+  pub def get_client self id:InnerClientId -> Result[Client[D], InvalidId]
+    match self.clients.get (trunc_i64 id.id)
+      Some(Some(mut client)) if client.id == id -> Ok client
+      _ -> Err InvalidId
+
+  pub def get_client_mut inout self id:InnerClientId -> Result[Client[D], InvalidId]
+    match self.clients.get_mut (trunc_i64 id.id)
+      Some(Some(mut client)) if client.id == id -> Ok client
+      _ -> Err InvalidId
+
+  pub def cleanup inout self inout pending_destructors:Array[PendingDestructor[D]] -> Array[Array[Client[D]]]
+    mut cleaned = SmallVec.new
+    for place in self.clients
+      if (place.map (fn (client:Client[D]) = client.killed)) ?? false
+        mut client = place.take.unwrap
+        client.queue_all_destructors pending_destructors
+        client.flush
+        cleaned.push client
+    cleaned
+
+  pub def next_serial inout self -> u32
+    self.last_serial = self.last_serial + 1
+    self.last_serial
+
+  pub def clients_mut inout self -> Iterator
+    (self.clients.flat_map (fn (o:Option[Client[D]]) = o)).filter (fn (c) = not c.killed)
+
+  pub def all_clients_id self -> Iterator
+    self.clients.flat_map fn (opt:Option[Client[D]])
+      (opt.filter (fn (c:Client[D]) = not c.killed)).map (fn (client:Client[D]) = ClientId { id: client.id })

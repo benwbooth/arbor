@@ -1,0 +1,112 @@
+## Auto-ported from ticketer.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import crypto
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from aws_lc_rs.cipher import AES_256
+pub from aws_lc_rs.cipher import AES_256_KEY_LEN
+pub from aws_lc_rs.cipher import AES_CBC_IV_LEN
+pub from aws_lc_rs.cipher import DecryptionContext
+pub from aws_lc_rs.cipher import PaddedBlockDecryptingKey
+pub from aws_lc_rs.cipher import PaddedBlockEncryptingKey
+pub from aws_lc_rs.cipher import UnboundCipherKey
+pub from aws_lc_rs import hmac
+pub from aws_lc_rs import iv
+pub from app_crypto.aws_lc_rs.ring_like.app_rand import SecureRandom
+pub from app_crypto.aws_lc_rs.ring_like.app_rand import SystemRandom
+pub from app_crypto.aws_lc_rs import unspecified_err
+pub from rustls.app_error import Error
+pub from rustls.polyfill import try_split_at
+pub from rustls.app_rand import GetRandomFailed
+pub from rustls.server import ProducesTickets
+pub from rustls.app_sync import Arc
+pub from ticketer import TicketRotator
+
+## A concrete, safe ticket creation mechanism.
+pub struct Ticketer
+
+impl Ticketer
+  ## Make the recommended `Ticketer`.  This produces tickets
+  ## with a 12 hour life and randomly generated keys.
+  ##
+  ## The `Ticketer` uses the [RFC 5077 §4] "Recommended Ticket Construction",
+  ## using AES 256 for encryption and HMAC-SHA256 for ciphertext authentication.
+  ##
+  ## [RFC 5077 §4]: https://www.rfc-editor.org/rfc/rfc5077#section-4
+  pub def new -> Result[dyn ProducesTickets, Error]
+    Ok ((TicketRotator.new ((6 * 60) * 60) make_ticket_generator)?)
+
+
+pub def make_ticket_generator -> Result[dyn ProducesTickets, GetRandomFailed]
+  Ok ((Rfc5077Ticketer.new.map_err (fn (_) = GetRandomFailed))?)
+
+## An RFC 5077 "Recommended Ticket Construction" implementation of a [`Ticketer`].
+pub struct Rfc5077Ticketer
+  pub aes_encrypt_key: PaddedBlockEncryptingKey
+  pub aes_decrypt_key: PaddedBlockDecryptingKey
+  pub hmac_key: Key
+  pub key_name: Array[u8]
+  pub lifetime: u32
+  pub maximum_ciphertext_len: sync.AtomicUsize
+
+impl Rfc5077Ticketer
+  pub def new -> Result[Rfc5077Ticketer, Error]
+    mut rand = SystemRandom.new
+    mut aes_key = [0; AES_256_KEY_LEN]
+    ((rand.fill aes_key).map_err (fn (_) = GetRandomFailed))?
+    mut aes_encrypt_key = ((UnboundCipherKey.new AES_256 aes_key[:]).map_err unspecified_err)?
+    mut aes_encrypt_key = ((PaddedBlockEncryptingKey.cbc_pkcs7 aes_encrypt_key).map_err unspecified_err)?
+    mut aes_decrypt_key = ((UnboundCipherKey.new AES_256 aes_key[:]).map_err unspecified_err)?
+    mut aes_decrypt_key = ((PaddedBlockDecryptingKey.cbc_pkcs7 aes_decrypt_key).map_err unspecified_err)?
+    hmac_key = ((crypto.generate crypto.HMAC_SHA256 rand).map_err unspecified_err)?
+    mut key_name = [0; 16]
+    ((rand.fill key_name).map_err (fn (_) = GetRandomFailed))?
+    Ok (Rfc5077Ticketer { aes_encrypt_key: aes_encrypt_key, aes_decrypt_key: aes_decrypt_key, hmac_key: hmac_key, key_name: key_name, lifetime: (60 * 60) * 12, maximum_ciphertext_len: sync.AtomicUsize.new 0 })
+
+
+impl ProducesTickets for Rfc5077Ticketer
+  def enabled self -> bool
+    true
+  def lifetime self -> u32
+    self.lifetime
+  ## Encrypt `message` and return the ciphertext.
+  def encrypt self message:Array[u8] -> Option[Array[u8]]
+    mut encrypted_state = Vec.r_from message
+    dec_ctx = (self.aes_encrypt_key.encrypt encrypted_state).ok?
+    mut iv: Array[u8] = dec_ctx.try_into.ok?
+    mut hmac_data = []
+    hmac_data.extend self.key_name
+    hmac_data.extend iv
+    hmac_data.extend ((u16.try_from encrypted_state.length).ok?).to_be_bytes
+    hmac_data.extend encrypted_state
+    mut tag = crypto.sign self.hmac_key hmac_data
+    mut ciphertext = []
+    ciphertext.extend self.key_name
+    ciphertext.extend iv
+    ciphertext.extend encrypted_state
+    ciphertext.extend tag
+    self.maximum_ciphertext_len.fetch_max ciphertext.length 0
+    Some ciphertext
+  def decrypt self ciphertext:Array[u8] -> Option[Array[u8]]
+    if ciphertext.length > (self.maximum_ciphertext_len.load 0)
+      return None
+    mut (alleged_key_name, ciphertext) = (try_split_at ciphertext self.key_name.length)?
+    mut (iv, ciphertext) = (try_split_at ciphertext AES_CBC_IV_LEN)?
+    mut tag_len = self.hmac_key.algorithm.digest_algorithm.output_len
+    mut (enc_state, mac) = (try_split_at ciphertext ((ciphertext.length.checked_sub tag_len)?))?
+    mut hmac_data = []
+    hmac_data.extend alleged_key_name
+    hmac_data.extend iv
+    hmac_data.extend ((u16.try_from enc_state.length).ok?).to_be_bytes
+    hmac_data.extend enc_state
+    (crypto.verify self.hmac_key hmac_data mac).ok?
+    mut iv = (iv.FixedLength.try_from iv).ok?
+    mut dec_context = DecryptionContext.Iv128 iv
+    mut out = Vec.r_from enc_state
+    plaintext = (self.aes_decrypt_key.decrypt out dec_context).ok?
+    Some plaintext
+
+impl Debug for Rfc5077Ticketer
+  def fmt self inout f:Formatter -> fmt.Result
+    ((f.debug_struct "Rfc5077Ticketer").field "lifetime" self.lifetime).finish

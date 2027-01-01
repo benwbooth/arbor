@@ -1,0 +1,219 @@
+## Auto-ported from vtablog.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import sqlite
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from fallible_streaming_iterator import FallibleStreamingIterator
+pub from rusqlite.types import Type
+pub from rusqlite.vtab import Context
+pub from rusqlite.vtab import CreateVTab
+pub from rusqlite.vtab import Filters
+pub from rusqlite.vtab import IndexInfo
+pub from rusqlite.vtab import Inserts
+pub from rusqlite.vtab import Module
+pub from rusqlite.vtab import TransactionVTab
+pub from rusqlite.vtab import UpdateVTab
+pub from rusqlite.vtab import Updates
+pub from rusqlite.vtab import VTab
+pub from rusqlite.vtab import VTabConnection
+pub from rusqlite.vtab import VTabCursor
+pub from rusqlite.vtab import VTabKind
+pub from lib import Connection
+pub from lib import Error
+pub from lib import Result
+pub from lib import ValueRef
+pub from lib import app_ffi
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub const MODULE_NAME: String = "vtablog"
+## Register the "vtablog" module.
+pub def load_module conn:sqlite.Connection -> Result[(), String]
+  MODULE: Module[VTabLog] = Module.update_module_with_tx
+  mut aux: Option[()] = None
+  conn.create_module MODULE_NAME MODULE aux
+
+## An instance of the vtablog virtual table
+@repr(C)
+pub struct VTabLog
+  ## Base class. Must be first
+  pub base: sqlite3_vtab
+  ## Associated connection
+  pub db: i64
+  ## Number of rows in the table
+  pub n_row: i64
+  ## Instance number for this vtablog table
+  pub i_inst: i64
+  ## Number of cursors created
+  pub n_cursor: i64
+
+impl VTabLog
+  pub def connect_create inout db:VTabConnection aux:Option[()] module_name:Array[u8] database_name:Array[u8] table_name:Array[u8] args:Array[Array[u8]] is_create:bool -> Result[(String, VTabLog), String]
+    assert_eq aux None
+    assert_eq module_name MODULE_NAME.to_bytes
+    N_INST: sync.AtomicUsize = sync.AtomicUsize.new 1
+    i_inst = N_INST.fetch_add 1 0
+    call_res = args.map fn (b_in:Array[u8])
+      mut b = b_in
+      Ok b
+    formatted = if (is_create) == true then "create" else "connect"
+    print "VTabLog::$formatted(tab=$i_inst, database_name=${(Ok database_name)?}, table_name=${(Ok table_name)?}, args=$call_res):"
+    mut schema = None
+    mut n_row = None
+    for _c_slice in args
+      mut c_slice = _c_slice
+      mut (param, value) = (parameter c_slice)?
+      match param
+        "schema" ->
+          if schema.is_some
+            return Err (Error.ModuleError "more than one '$param' parameter")
+          schema = Some ((Ok value)?)
+        "rows" ->
+          if n_row.is_some
+            return Err (Error.ModuleError "more than one '$param' parameter")
+          if let Ok(mut n) = i64.from_str value
+            n_row = Some n
+        _ ->
+          return Err (Error.ModuleError "unrecognized parameter '$param'")
+    if schema.is_none
+      return Err (Error.ModuleError "no schema defined")
+    vtab = VTabLog { base: app_ffi.sqlite3_vtab.default_val, db: db.handle, n_row: n_row ?? 10, i_inst: i_inst, n_cursor: 0 }
+    Ok (schema.unwrap, vtab)
+
+
+impl VTabLog
+  pub def drop inout self -> ()
+    print "VTabLog::drop(${self.i_inst})"
+
+impl VTab for VTabLog
+  type Aux = ()
+  type Cursor = VTabLogCursor
+  def connect inout db:VTabConnection aux:Option[Self.Aux] module_name:Array[u8] database_name:Array[u8] table_name:Array[u8] args:Array[Array[u8]] -> Result[(String, VTabLog), String]
+    VTabLog.connect_create db aux module_name database_name table_name args false
+  def best_index self inout info:IndexInfo -> Result[bool, String]
+    print "VTabLog::best_index(${self.i_inst}, num_of_order_by: ${info.num_of_order_by}, col_used: ${info.col_used}, distinct: ${info.distinct})"
+    mut in_constraint = None
+    for (mut i, mut constraint) in info.constraints.enumerate
+      print "  constraint[$i]: col=${constraint.column}, usable=${constraint.is_usable}, op=${constraint.operator}, rhs=${info.rhs_value i}, in=${info.is_in_constraint i}"
+      if (info.is_in_constraint i)?
+        in_constraint = Some i
+    info.set_estimated_cost 500.0
+    info.set_estimated_rows 500
+    info.set_idx_str "idx"
+    info.set_idx_cstr "idx"
+    if let Some(mut idx) = in_constraint
+      (info.set_in_constraint idx true)?
+      (info.constraint_usage idx).set_argv_index 1
+    Ok true
+  def open inout self -> Result[Self.Cursor, String]
+    self.n_cursor += 1
+    print "VTabLog::open(tab=${self.i_inst}, cursor=${self.n_cursor})"
+    Ok (VTabLogCursor { base: app_ffi.sqlite3_vtab_cursor.default_val, i_cursor: self.n_cursor, row_id: 0, phantom: () })
+
+impl CreateVTab for VTabLog
+  pub def KIND -> VTabKind
+    return VTabKind.Default
+  def create inout db:VTabConnection aux:Option[Self.Aux] module_name:Array[u8] database_name:Array[u8] table_name:Array[u8] args:Array[Array[u8]] -> Result[(String, VTabLog), String]
+    VTabLog.connect_create db aux module_name database_name table_name args true
+  def destroy self -> Result[(), String]
+    print "VTabLog::destroy(${self.i_inst})"
+    Ok ()
+
+impl UpdateVTab for VTabLog
+  def delete inout self arg:ValueRef -> Result[(), String]
+    print "VTabLog::delete(${self.i_inst}, $arg)"
+    Ok ()
+  def insert inout self args:Inserts -> Result[i64, String]
+    print "VTabLog::insert(${self.i_inst}, on_conflict:${args.on_conflict self.db}, $args)"
+    Ok self.n_row
+  def update inout self args:Updates -> Result[(), String]
+    print "VTabLog::update(${self.i_inst}, on_conflict:${args.on_conflict self.db}, ${args.enumerate.map (fn ((idx, item)) = (item, args.no_change idx))})"
+    Ok ()
+
+impl TransactionVTab for VTabLog
+  def begin inout self -> Result[(), String]
+    print "VTabLog::begin(${self.i_inst})"
+    Ok ()
+  def sync inout self -> Result[(), String]
+    print "VTabLog::sync(${self.i_inst})"
+    Ok ()
+  def commit inout self -> Result[(), String]
+    print "VTabLog::commit(${self.i_inst})"
+    Ok ()
+  def rollback inout self -> Result[(), String]
+    print "VTabLog::rollback(${self.i_inst})"
+    Ok ()
+
+## A cursor for the Series virtual table
+@repr(C)
+pub struct VTabLogCursor
+  ## Base class. Must be first
+  pub base: sqlite3_vtab_cursor
+  ## Cursor number
+  pub i_cursor: i64
+  ## The rowid
+  pub row_id: i64
+  pub phantom: ()
+
+impl VTabLogCursor
+  pub def vtab self -> VTabLog
+    ffi.addr_of self.base.pVtab
+
+
+impl VTabLogCursor
+  pub def drop inout self -> ()
+    print "VTabLogCursor::drop(tab=${self.vtab.i_inst}, cursor=${self.i_cursor})"
+
+impl VTabCursor for VTabLogCursor
+  def filter inout self idx_num:i32 idx_str:Option[String] args:Filters -> Result[(), String]
+    print "VTabLogCursor::filter(tab=${self.vtab.i_inst}, cursor=${self.i_cursor}, idx_num=$idx_num, idx_str=$idx_str, args=${args.length})"
+    for (mut i, mut arg) in args.enumerate
+      if arg.data_type == Type.Null
+        mut in_values = (args.in_values i)?
+        while let Some(iv) = in_values.next?
+          print " in_values[$i]: ${iv.get_raw}"
+    self.row_id = 0
+    Ok ()
+  def next inout self -> Result[(), String]
+    print "VTabLogCursor::next(tab=${self.vtab.i_inst}, cursor=${self.i_cursor}): rowid ${self.row_id} -> ${self.row_id + 1}"
+    self.row_id += 1
+    Ok ()
+  def eof self -> bool
+    eof = self.row_id >= self.vtab.n_row
+    print "VTabLogCursor::eof(tab=${self.vtab.i_inst}, cursor=${self.i_cursor}): $eof"
+    eof
+  def column self inout ctx:Context i:i32 -> Result[(), String]
+    if ctx.no_change
+      print "VTabLogCursor::column(tab=${self.vtab.i_inst}, cursor=${self.i_cursor}, i=$i): no change"
+      return Ok ()
+    mut value = do
+      if i < 26
+        formatted = ((_ben_utf8_chars "abcdefghijklmnopqrstuvwyz").nth (trunc_i64 i)).unwrap
+        "$formatted${self.row_id}"
+      else
+        "$i${self.row_id}"
+    print "VTabLogCursor::column(tab=${self.vtab.i_inst}, cursor=${self.i_cursor}, i=$i): $value"
+    if i == 0
+      print "  db busy: ${ctx.get_connection.map (fn (c) = c.is_busy)}"
+    ctx.set_result value
+  def rowid self -> Result[i64, String]
+    print "VTabLogCursor::rowid(tab=${self.vtab.i_inst}, cursor=${self.i_cursor}): ${self.row_id}"
+    Ok self.row_id

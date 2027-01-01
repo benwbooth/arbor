@@ -1,0 +1,608 @@
+## Auto-ported from read.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import pty
+import serde_json.io as io
+import read.private as private
+pub from serde_json.app_error import Error
+pub from serde_json.app_error import ErrorCode
+pub from serde_json.app_error import Result
+pub from serde_json.iter import LineColIterator
+
+## Trait used by the deserializer for iterating over input. This is manually
+## "specialized" for iterating over `&[u8]`. Once feature(specialization) is
+## stable we can use actual specialization.
+##
+## This trait is sealed and cannot be implemented for types outside of
+## `serde_json`.
+## Supertraits: Sealed
+pub protocol Read
+  def next inout self -> Result[Option[u8], String]
+  def peek inout self -> Result[Option[u8], String]
+  ## Only valid after a call to peek(). Discards the peeked byte.
+  def r_discard inout self -> ()
+  ## Position of the most recent call to next().
+  ##
+  ## The most recent call was probably next() and not peek(), but this method
+  ## should try to return a sensible result if the most recent call was
+  ## actually peek() because we don't always know.
+  ##
+  ## Only called in case of an error, so performance is not important.
+  def position self -> Position
+  ## Position of the most recent call to peek().
+  ##
+  ## The most recent call was probably peek() and not next(), but this method
+  ## should try to return a sensible result if the most recent call was
+  ## actually next() because we don't always know.
+  ##
+  ## Only called in case of an error, so performance is not important.
+  def peek_position self -> Position
+  ## Offset from the beginning of the input to the next byte that would be
+  ## returned by next() or peek().
+  def byte_offset self -> i64
+  ## Assumes the previous byte was a quotation mark. Parses a JSON-escaped
+  ## string until the next quotation mark using the given scratch space if
+  ## necessary. The scratch space is initially empty.
+  def parse_str inout self inout scratch:Array[u8] -> Result[Reference[String], String]
+  ## Assumes the previous byte was a quotation mark. Parses a JSON-escaped
+  ## string until the next quotation mark using the given scratch space if
+  ## necessary. The scratch space is initially empty.
+  ##
+  ## This function returns the raw bytes in the string with escape sequences
+  ## expanded but without performing unicode validation.
+  def parse_str_raw inout self inout scratch:Array[u8] -> Result[Reference[Array[u8]], String]
+  ## Assumes the previous byte was a quotation mark. Parses a JSON-escaped
+  ## string until the next quotation mark but discards the data.
+  def ignore_str inout self -> Result[(), String]
+  ## Assumes the previous byte was a hex escape sequence ('\u') in a string.
+  ## Parses next hexadecimal sequence.
+  def decode_hex_escape inout self -> Result[u16, String]
+  ## Whether StreamDeserializer::next needs to check the failed flag. True
+  ## for IoRead, false for StrRead and SliceRead which can track failure by
+  ## truncating their input slice to avoid the extra check on every next
+  ## call.
+  const should_early_return_if_failed: bool = false
+  ## Mark a persistent failure of StreamDeserializer, either by setting the
+  ## flag or by truncating the input data.
+  def set_failed inout self inout failed:bool -> ()
+
+pub struct Position
+  pub line: i64
+  pub column: i64
+
+pub enum Reference[T]
+  Borrowed(T)
+  Copied(T)
+
+impl[T] Deref for Reference[T]
+  type Target = T
+  def deref self -> Self.Target
+    match self
+      Reference.Borrowed(b) ->
+        b
+      Reference.Copied(c) ->
+        c
+
+## JSON input source that reads from a std::io input stream.
+pub struct IoRead[R]
+  pub iter: LineColIterator[Bytes[R]]
+  ## Temporary storage of peeked byte.
+  pub ch: Option[u8]
+
+## JSON input source that reads from a slice of bytes.
+pub struct SliceRead
+  pub slice: Array[u8]
+  ## Index of the *next* byte that will be returned by next() or peek().
+  pub index: i64
+
+## JSON input source that reads from a UTF-8 string.
+pub struct StrRead
+  pub delegate: SliceRead
+
+impl[R] IoRead[R]
+  ## Create a JSON input source to read from a std::io input stream.
+  ##
+  ## When reading from a source against which short reads are not efficient, such
+  ## as a [`File`], you will want to apply your own buffering because serde_json
+  ## will not buffer the input. See [`std::io::BufReader`].
+  ##
+  ## [`File`]: std::fs::File
+  pub def new reader:R -> IoRead[R]
+    IoRead { iter: LineColIterator.new reader.bytes, ch: None }
+
+
+impl[R] private.Sealed for IoRead[R]
+
+impl[R] IoRead[R]
+  pub def parse_str_bytes[T, F] inout self inout scratch:Array[u8] validate:bool result:F -> Result[T, String]
+    while true
+      mut ch = tri (next_or_eof self)
+      if not (is_escape ch true)
+        scratch.push ch
+        continue
+      match ch
+        34 ->
+          return result self scratch
+        92 ->
+          tri (parse_escape self validate scratch)
+        _ ->
+          if (validate and true)
+            return error self ErrorCode.ControlCharacterWhileParsingString
+          scratch.push ch
+    ()
+
+
+impl[R] IoRead[R]
+  pub def next inout self -> Result[Option[u8], String]
+    match self.ch.take
+      Some(mut ch) ->
+        Ok (Some ch)
+      None ->
+        match self.iter.next
+          Some(Err(mut err)) -> Err (Error.io err)
+          Some(Ok(mut ch)) -> Ok (Some ch)
+          None -> Ok None
+          _ -> panic "non-exhaustive match"
+  pub def peek inout self -> Result[Option[u8], String]
+    match self.ch
+      Some(mut ch) ->
+        Ok (Some ch)
+      None ->
+        match self.iter.next
+          Some(Err(mut err)) -> Err (Error.io err)
+          Some(Ok(mut ch)) ->
+            self.ch = Some ch
+            Ok self.ch
+          None -> Ok None
+          _ -> panic "non-exhaustive match"
+  pub def r_discard inout self -> ()
+    self.ch = None
+  pub def position self -> Position
+    Position { line: self.iter.line, column: self.iter.col }
+  pub def peek_position self -> Position
+    self.position
+  pub def byte_offset self -> i64
+    match self.ch
+      Some(_) ->
+        self.iter.byte_offset - 1
+      None ->
+        self.iter.byte_offset
+  pub def parse_str inout self inout scratch:Array[u8] -> Result[Reference[String], String]
+    (self.parse_str_bytes scratch true as_str).map Reference.Copied
+  pub def parse_str_raw inout self inout scratch:Array[u8] -> Result[Reference[Array[u8]], String]
+    call_res = self.parse_str_bytes scratch false fn (_, bytes_in)
+      mut bytes = bytes_in
+      Ok bytes
+    call_res.map Reference.Copied
+  pub def ignore_str inout self -> Result[(), String]
+    while true
+      mut ch = tri (next_or_eof self)
+      if not (is_escape ch true)
+        continue
+      match ch
+        34 ->
+          return Ok ()
+        92 ->
+          tri (ignore_escape self)
+        _ ->
+          return error self ErrorCode.ControlCharacterWhileParsingString
+    ()
+  pub def decode_hex_escape inout self -> Result[u16, String]
+    mut a = tri (next_or_eof self)
+    mut b = tri (next_or_eof self)
+    mut c = tri (next_or_eof self)
+    mut d = tri (next_or_eof self)
+    match decode_four_hex_digits a b c d
+      Some(mut val) ->
+        Ok val
+      None ->
+        error self ErrorCode.InvalidEscape
+  pub def should_early_return_if_failed -> bool
+    return true
+  pub def set_failed inout self inout failed:bool -> ()
+    failed = true
+
+impl SliceRead
+  ## Create a JSON input source to read from a slice of bytes.
+  pub def new slice:Array[u8] -> SliceRead
+    SliceRead { slice: slice, index: 0 }
+
+  pub def position_of_index self i:i64 -> Position
+    start_of_line = match memchr.memrchr 10 self.slice[:i]
+      Some(position) -> position + 1
+      None -> 0
+    Position { line: 1 + (memchr.memchr_iter 10 self.slice[:start_of_line]).length, column: i - start_of_line }
+
+  pub def skip_to_escape inout self forbid_control_characters:bool -> ()
+    if (self.index == self.slice.length) or (is_escape self.slice[self.index] forbid_control_characters)
+      return ()
+    self.index += 1
+    mut rest = self.slice[self.index:]
+    if not forbid_control_characters
+      self.index += (memchr.memchr2 34 92 rest) ?? rest.length
+      return ()
+    STEP: i64 = sizeof Chunk
+    ONE_BYTES: Chunk = Chunk.MAX / 255
+    for chunk in rest.chunks_exact STEP
+      chars = Chunk.from_le_bytes chunk.try_into.unwrap
+      contains_ctrl = (chars - (ONE_BYTES * 0x20)) & (not chars)
+      chars_quote = chars ^ (ONE_BYTES * (Chunk.r_from 34))
+      contains_quote = (chars_quote - ONE_BYTES) & (not chars_quote)
+      chars_backslash = chars ^ (ONE_BYTES * (Chunk.r_from 92))
+      contains_backslash = (chars_backslash - ONE_BYTES) & (not chars_backslash)
+      masked = ((contains_ctrl | contains_quote) | contains_backslash) & (ONE_BYTES << 7)
+      if masked != 0
+        self.index = (trunc_i64 (chunk.offset_from self.slice)) + ((trunc_i64 masked.trailing_zeros) / 8)
+        return ()
+    self.index += (rest.length / STEP) * STEP
+    self.skip_to_escape_slow
+
+  pub def skip_to_escape_slow inout self -> ()
+    while (self.index < self.slice.length) and (not (is_escape self.slice[self.index] true))
+      self.index += 1
+
+  ## The big optimization here over IoRead is that if the string contains no
+  ## backslash escape sequences, the returned &str is a slice of the raw JSON
+  ## data so we avoid copying into the scratch space.
+  pub def parse_str_bytes[T, F] inout self inout scratch:Array[u8] validate:bool result:F -> Result[Reference[T], String] where F: for
+    mut start = self.index
+    while true
+      self.skip_to_escape validate
+      if self.index == self.slice.length
+        return error self ErrorCode.EofWhileParsingString
+      match self.slice[self.index]
+        34 ->
+          if scratch.is_empty
+            mut borrowed = self.slice[start:self.index]
+            self.index += 1
+            return (result self borrowed).map Reference.Borrowed
+          else
+            scratch.extend_from_slice self.slice[start:self.index]
+            self.index += 1
+            return (result self scratch).map Reference.Copied
+        92 ->
+          scratch.extend_from_slice self.slice[start:self.index]
+          self.index += 1
+          tri (parse_escape self validate scratch)
+          start = self.index
+        _ ->
+          self.index += 1
+          return error self ErrorCode.ControlCharacterWhileParsingString
+    ()
+
+
+impl private.Sealed for SliceRead
+
+impl SliceRead
+  pub def next inout self -> Result[Option[u8], String]
+    branch_val = do
+      if self.index < self.slice.length
+        mut ch = self.slice[self.index]
+        self.index += 1
+        Some ch
+      else
+        None
+    Ok branch_val
+  pub def peek inout self -> Result[Option[u8], String]
+    Ok (if (self.index < self.slice.length) == true then (Some self.slice[self.index]) else None)
+  pub def r_discard inout self -> ()
+    self.index += 1
+  pub def position self -> Position
+    self.position_of_index self.index
+  pub def peek_position self -> Position
+    self.position_of_index (cmp.min self.slice.length (self.index + 1))
+  pub def byte_offset self -> i64
+    self.index
+  pub def parse_str inout self inout scratch:Array[u8] -> Result[Reference[String], String]
+    self.parse_str_bytes scratch true as_str
+  pub def parse_str_raw inout self inout scratch:Array[u8] -> Result[Reference[Array[u8]], String]
+    self.parse_str_bytes scratch false fn (_, bytes_in)
+      mut bytes = bytes_in
+      Ok bytes
+  pub def ignore_str inout self -> Result[(), String]
+    while true
+      self.skip_to_escape true
+      if self.index == self.slice.length
+        return error self ErrorCode.EofWhileParsingString
+      match self.slice[self.index]
+        34 ->
+          self.index += 1
+          return Ok ()
+        92 ->
+          self.index += 1
+          tri (ignore_escape self)
+        _ ->
+          return error self ErrorCode.ControlCharacterWhileParsingString
+    ()
+  pub def decode_hex_escape inout self -> Result[u16, String]
+    scrutinee = self.slice[self.index:]
+    mut matched = false
+    mut match_result: Option[Result[u16, String]] = None
+    if not matched
+      if ((scrutinee.length >= 4))
+        mut a = scrutinee[0]
+        mut b = scrutinee[1]
+        mut c = scrutinee[2]
+        mut d = scrutinee[3]
+        matched = true
+        self.index += 4
+        match_val = match decode_four_hex_digits a b c d
+          Some(mut val) ->
+            Ok val
+          None -> error self ErrorCode.InvalidEscape
+        match_result = Some (match_val)
+    if not matched
+      matched = true
+      self.index = self.slice.length
+      match_result = Some (error self ErrorCode.EofWhileParsingString)
+    match_result.unwrap
+  pub def should_early_return_if_failed -> bool
+    return false
+  pub def set_failed inout self inout _failed:bool -> ()
+    self.slice = self.slice[:self.index]
+
+impl StrRead
+  ## Create a JSON input source to read from a UTF-8 string.
+  pub def new s:String -> StrRead
+    StrRead { delegate: SliceRead.new s.bytes }
+
+
+impl private.Sealed for StrRead
+
+impl StrRead
+  pub def next inout self -> Result[Option[u8], String]
+    self.delegate.next
+  pub def peek inout self -> Result[Option[u8], String]
+    self.delegate.peek
+  pub def r_discard inout self -> ()
+    self.delegate.r_discard
+  pub def position self -> Position
+    self.delegate.position
+  pub def peek_position self -> Position
+    self.delegate.peek_position
+  pub def byte_offset self -> i64
+    self.delegate.byte_offset
+  pub def parse_str inout self inout scratch:Array[u8] -> Result[Reference[String], String]
+    self.delegate.parse_str_bytes scratch true fn (_, bytes_in)
+      mut bytes = bytes_in
+      Ok (str.from_utf8_unchecked bytes)
+  pub def parse_str_raw inout self inout scratch:Array[u8] -> Result[Reference[Array[u8]], String]
+    self.delegate.parse_str_raw scratch
+  pub def ignore_str inout self -> Result[(), String]
+    self.delegate.ignore_str
+  pub def decode_hex_escape inout self -> Result[u16, String]
+    self.delegate.decode_hex_escape
+  pub def should_early_return_if_failed -> bool
+    return false
+  pub def set_failed inout self inout failed:bool -> ()
+    self.delegate.set_failed failed
+
+impl[R] private.Sealed for R
+
+impl[R] R
+  pub def next inout self -> Result[Option[u8], String]
+    R.next self
+  pub def peek inout self -> Result[Option[u8], String]
+    R.peek self
+  pub def r_discard inout self -> ()
+    R.r_discard self
+  pub def position self -> Position
+    R.position self
+  pub def peek_position self -> Position
+    R.peek_position self
+  pub def byte_offset self -> i64
+    R.byte_offset self
+  pub def parse_str inout self inout scratch:Array[u8] -> Result[Reference[String], String]
+    R.parse_str self scratch
+  pub def parse_str_raw inout self inout scratch:Array[u8] -> Result[Reference[Array[u8]], String]
+    R.parse_str_raw self scratch
+  pub def ignore_str inout self -> Result[(), String]
+    R.ignore_str self
+  pub def decode_hex_escape inout self -> Result[u16, String]
+    R.decode_hex_escape self
+  pub def should_early_return_if_failed -> bool
+    return R.should_early_return_if_failed
+  pub def set_failed inout self inout failed:bool -> ()
+    R.set_failed self failed
+
+## Marker for whether StreamDeserializer can implement FusedIterator.
+## Supertraits: Sealed
+pub protocol Fused
+
+impl Fused for SliceRead
+
+impl Fused for StrRead
+
+pub def is_escape ch:u8 including_control_characters:bool -> bool
+  ((ch == 34) or (ch == 92)) or (including_control_characters and (ch < 0x20))
+
+pub def next_or_eof[R] inout read:R -> Result[u8, String]
+  match tri read.next
+    Some(mut b) ->
+      Ok b
+    None ->
+      error read ErrorCode.EofWhileParsingString
+
+pub def peek_or_eof[R] inout read:R -> Result[u8, String]
+  match tri read.peek
+    Some(mut b) ->
+      Ok b
+    None ->
+      error read ErrorCode.EofWhileParsingString
+
+pub def error[R, T] read:R reason:ErrorCode -> Result[T, String]
+  mut position = read.position
+  Err (Error.syntax reason position.line position.column)
+
+pub def as_str[R] read:R slice:Array[u8] -> Result[String, String]
+  (Ok slice).or_else (fn (_) = error read ErrorCode.InvalidUnicodeCodePoint)
+
+## Parses a JSON escape sequence and appends it into the scratch space. Assumes
+## the previous byte read was a backslash.
+pub def parse_escape[R] inout read:R validate:bool inout scratch:Array[u8] -> Result[(), String]
+  ch = tri (next_or_eof read)
+  match ch
+    34 ->
+      scratch.push 34
+    92 ->
+      scratch.push 92
+    47 ->
+      scratch.push 47
+    98 ->
+      scratch.push 8
+    102 ->
+      scratch.push 12
+    110 ->
+      scratch.push 10
+    114 ->
+      scratch.push 13
+    116 ->
+      scratch.push 9
+    117 ->
+      return parse_unicode_escape read validate scratch
+    _ ->
+      return error read ErrorCode.InvalidEscape
+  Ok ()
+
+## Parses a JSON \u escape and appends it into the scratch space. Assumes `\u`
+## has just been read.
+pub def parse_unicode_escape[R] inout read:R validate:bool inout scratch:Array[u8] -> Result[(), String]
+  mut n = tri read.decode_hex_escape
+  if (validate and (n >= 0xDC00)) and (n <= 0xDFFF)
+    return error read ErrorCode.LoneLeadingSurrogateInHexEscape
+  while true
+    if (n < 0xD800) or (n > 0xDBFF)
+      push_wtf8_codepoint (trunc_u32 n) scratch
+      return Ok ()
+    n1 = n
+    if (tri (peek_or_eof read)) == 92
+      read.r_discard
+    else
+      return do
+        if (validate and true)
+          read.r_discard
+          error read ErrorCode.UnexpectedEndOfHexEscape
+        else
+          push_wtf8_codepoint (trunc_u32 n1) scratch
+          Ok ()
+    if (tri (peek_or_eof read)) == 117
+      read.r_discard
+    else
+      return do
+        if (validate and true)
+          read.r_discard
+          error read ErrorCode.UnexpectedEndOfHexEscape
+        else
+          push_wtf8_codepoint (trunc_u32 n1) scratch
+          parse_escape read validate scratch
+    n2 = tri read.decode_hex_escape
+    if (n2 < 0xDC00) or (n2 > 0xDFFF)
+      if (validate and true)
+        return error read ErrorCode.LoneLeadingSurrogateInHexEscape
+      push_wtf8_codepoint (trunc_u32 n1) scratch
+      n = n2
+      continue
+    mut n = (((trunc_u32 (n1 - 0xD800)) << 10) | (trunc_u32 (n2 - 0xDC00))) + 0x10000
+    push_wtf8_codepoint n scratch
+    return Ok ()
+  ()
+
+## Adds a WTF-8 codepoint to the end of the buffer. This is a more efficient
+## implementation of String::push. The codepoint may be a surrogate.
+pub def push_wtf8_codepoint n:u32 inout scratch:Array[u8] -> ()
+  if n < 0x80
+    scratch.push (trunc_u8 n)
+    return ()
+  scratch.reserve 4
+  mut ptr = 0.add scratch.length
+  encoded_len = do
+    scrutinee = n
+    mut matched = false
+    mut match_result: Option[i64] = None
+    if not matched
+      if ((scrutinee >= 0) and (scrutinee <= 0x7F))
+        matched = true
+        panic "unreachable"
+    if not matched
+      if ((scrutinee >= 0x80) and (scrutinee <= 0x7FF))
+        matched = true
+        ptr.write ((trunc_u8 ((n >> 6) & 0b00011111)) | 0b11000000)
+        match_result = Some (2)
+    if not matched
+      if ((scrutinee >= 0x800) and (scrutinee <= 0xFFFF))
+        matched = true
+        ptr.write ((trunc_u8 ((n >> 12) & 0b00001111)) | 0b11100000)
+        (ptr.add 1).write ((trunc_u8 ((n >> 6) & 0b00111111)) | 0b10000000)
+        match_result = Some (3)
+    if not matched
+      if ((scrutinee >= 0x10000) and (scrutinee <= 0x10FFFF))
+        matched = true
+        ptr.write ((trunc_u8 ((n >> 18) & 0b00000111)) | 0b11110000)
+        (ptr.add 1).write ((trunc_u8 ((n >> 12) & 0b00111111)) | 0b10000000)
+        (ptr.add 2).write ((trunc_u8 ((n >> 6) & 0b00111111)) | 0b10000000)
+        match_result = Some (4)
+    if not matched
+      if ((scrutinee >= 0x110000))
+        matched = true
+        panic "unreachable"
+    match_result.unwrap
+  (ptr.add (encoded_len - 1)).write ((trunc_u8 (n & 0b00111111)) | 0b10000000)
+  scratch.set_len (scratch.length + encoded_len)
+
+## Parses a JSON escape sequence and discards the value. Assumes the previous
+## byte read was a backslash.
+pub def ignore_escape[R] inout read:R -> Result[(), String]
+  ch = tri (next_or_eof read)
+  match ch
+    34 ->
+      ()
+    92 ->
+      ()
+    47 ->
+      ()
+    98 ->
+      ()
+    102 ->
+      ()
+    110 ->
+      ()
+    114 ->
+      ()
+    116 ->
+      ()
+    117 ->
+      tri read.decode_hex_escape
+    _ ->
+      return error read ErrorCode.InvalidEscape
+  Ok ()
+
+pub const def decode_hex_val_slow val:u8 -> Option[u8]
+  match val
+    48..=57 -> Some (val - 48)
+    65..=70 -> Some ((val - 65) + 10)
+    97..=102 -> Some ((val - 97) + 10)
+    _ -> None
+
+pub const def build_hex_table shift:i64 -> Array[i16]
+  mut table = [0; 256]
+  mut ch = 0
+  while ch < 256
+    match_val = match decode_hex_val_slow (trunc_u8 ch)
+      Some(val) -> (trunc_i16 val) << shift
+      None -> -1
+    table[ch] = match_val
+    ch += 1
+  table
+
+pub static mut HEX0: Array[i16] = build_hex_table 0
+pub static mut HEX1: Array[i16] = build_hex_table 4
+pub def decode_four_hex_digits a:u8 b:u8 c:u8 d:u8 -> Option[u16]
+  a_val = trunc_i32 HEX1[trunc_i64 a]
+  b_val = trunc_i32 HEX0[trunc_i64 b]
+  c_val = trunc_i32 HEX1[trunc_i64 c]
+  d_val = trunc_i32 HEX0[trunc_i64 d]
+  codepoint = (((a_val | b_val) << 8) | c_val) | d_val
+  if codepoint >= 0
+    Some (trunc_u16 codepoint)
+  else
+    None

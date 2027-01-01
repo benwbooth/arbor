@@ -1,0 +1,926 @@
+## Auto-ported from sort.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import process
+pub from rayon.iter import IndexedParallelIterator
+pub from rayon.iter import ParallelIterator
+pub from rayon.slice import ParallelSliceMut
+pub from lib import SendPtr
+
+pub def width[T] l:Ptr[T] r:Ptr[T] -> i64
+  assert ((sizeof T) > 0)
+  ((trunc_i64 r) - (trunc_i64 l)) / (sizeof T)
+
+
+pub def collapse runs:Array[TimSortRun] stop:i64 -> Option[i64]
+  n = runs.length
+  if (n >= 2) and (((((runs[n - 1].start + runs[n - 1].len) == stop) or (runs[n - 2].len <= runs[n - 1].len)) or ((n >= 3) and (runs[n - 3].len <= (runs[n - 2].len + runs[n - 1].len)))) or ((n >= 4) and (runs[n - 4].len <= (runs[n - 3].len + runs[n - 2].len))))
+    if (n >= 3) and (runs[n - 3].len < runs[n - 1].len)
+      Some (n - 3)
+    else
+      Some (n - 2)
+  else
+    None
+
+
+pub struct State[T]
+  pub left_start: Ptr[T]
+  pub left_end: Ptr[T]
+  pub right_start: Ptr[T]
+  pub right_end: Ptr[T]
+  pub dest: Ptr[T]
+
+
+impl[T] State[T]
+  pub def drop inout self -> ()
+    mut left_len = trunc_i64 (self.left_end.offset_from self.left_start)
+    ptr.copy_nonoverlapping self.left_start self.dest left_len
+    self.dest = self.dest.add left_len
+    mut right_len = trunc_i64 (self.right_end.offset_from self.right_start)
+    ptr.copy_nonoverlapping self.right_start self.dest right_len
+
+
+pub struct InsertionHole[T]
+  pub src: Ptr[T]
+  pub dest: Ptr[T]
+
+impl[T] InsertionHole[T]
+  pub def drop inout self -> ()
+    ptr.copy_nonoverlapping self.src self.dest 1
+
+## Inserts `v[v.len() - 1]` into pre-sorted sequence `v[..v.len() - 1]` so that whole `v[..]`
+## becomes sorted.
+pub def insert_tail[T, F] inout v:Array[T] is_less:F -> ()
+  assert (v.length >= 2)
+  arr_ptr = 0
+  mut i = v.length - 1
+  mut i_ptr = arr_ptr.add i
+  if is_less i_ptr (i_ptr.sub 1)
+    mut tmp = ManuallyDrop.new (ptr.read i_ptr)
+    mut hole = InsertionHole { src: tmp, dest: i_ptr.sub 1 }
+    ptr.copy_nonoverlapping hole.dest i_ptr 1
+    for _j in (0..(i - 1)).rev
+      mut j = _j
+      mut j_ptr = arr_ptr.add j
+      if not (is_less tmp j_ptr)
+        break
+      ptr.copy_nonoverlapping j_ptr hole.dest 1
+      hole.dest = j_ptr
+
+## Inserts `v[0]` into pre-sorted sequence `v[1..]` so that whole `v[..]` becomes sorted.
+##
+## This is the integral subroutine of insertion sort.
+pub def insert_head[T, F] inout v:Array[T] is_less:F -> ()
+  assert (v.length >= 2)
+  if is_less (v.get_unchecked 1) (v.get_unchecked 0)
+    mut arr_ptr = 0
+    mut tmp = ManuallyDrop.new (ptr.read arr_ptr)
+    mut hole = InsertionHole { src: tmp, dest: arr_ptr.add 1 }
+    ptr.copy_nonoverlapping (arr_ptr.add 1) (arr_ptr.add 0) 1
+    for _i in 2..v.length
+      mut i = _i
+      if not (is_less (v.get_unchecked i) tmp)
+        break
+      ptr.copy_nonoverlapping (arr_ptr.add i) (arr_ptr.add (i - 1)) 1
+      hole.dest = arr_ptr.add i
+
+## Sort `v` assuming `v[..offset]` is already sorted.
+##
+## Never inline this function to avoid code bloat. It still optimizes nicely and has practically no
+## performance impact. Even improving performance in some cases.
+pub def insertion_sort_shift_left[T, F] inout v:Array[T] offset:i64 is_less:F -> ()
+  len = v.length
+  assert ((offset != 0) and (offset <= len))
+  for i in offset..len
+    insert_tail v[:(i + 1)] is_less
+
+## Sort `v` assuming `v[offset..]` is already sorted.
+##
+## Never inline this function to avoid code bloat. It still optimizes nicely and has practically no
+## performance impact. Even improving performance in some cases.
+pub def insertion_sort_shift_right[T, F] inout v:Array[T] offset:i64 is_less:F -> ()
+  len = v.length
+  assert (((offset != 0) and (offset <= len)) and (len >= 2))
+  for i in (0..offset).rev
+    insert_head v[i:len] is_less
+
+## Partially sorts a slice by shifting several out-of-order elements around.
+##
+## Returns `true` if the slice is sorted at the end. This function is *O*(*n*) worst-case.
+pub def partial_insertion_sort[T, F] inout v:Array[T] is_less:F -> bool
+  MAX_STEPS: i64 = 5
+  SHORTEST_SHIFTING: i64 = 50
+  len = v.length
+  mut i = 1
+  for _ in 0..MAX_STEPS
+    while (i < len) and (not (is_less (v.get_unchecked i) (v.get_unchecked (i - 1))))
+      i += 1
+    if i == len
+      return true
+    if len < SHORTEST_SHIFTING
+      return false
+    v.swap (i - 1) i
+    if i >= 2
+      insertion_sort_shift_left v[:i] (i - 1) is_less
+      insertion_sort_shift_right v[:i] 1 is_less
+  false
+
+## Sorts `v` using heapsort, which guarantees *O*(*n* \* log(*n*)) worst-case.
+pub def heapsort[T, F] inout v:Array[T] is_less:F -> ()
+  helper = fn (v_in:Array[T], node_in)
+    mut v = v_in
+    mut node = node_in
+    while true
+      mut child = (2 * node) + 1
+      if child >= v.length
+        break
+      if (child + 1) < v.length
+        child += trunc_i64 (is_less v[child] v[child + 1])
+      if not (is_less v[node] v[child])
+        break
+      v.swap node child
+      node = child
+    ()
+  for _i in (0..(v.length / 2)).rev
+    mut i = _i
+    do
+      mut v: Array[T] = v
+      mut node = i
+      while true
+        mut child = (2 * node) + 1
+        if child >= v.length
+          break
+        if (child + 1) < v.length
+          child += trunc_i64 (is_less v[child] v[child + 1])
+        if not (is_less v[node] v[child])
+          break
+        v.swap node child
+        node = child
+      ()
+  for _i in (1..v.length).rev
+    mut i = _i
+    v.swap 0 i
+    do
+      mut v: Array[T] = v[:i]
+      mut node = 0
+      while true
+        mut child = (2 * node) + 1
+        if child >= v.length
+          break
+        if (child + 1) < v.length
+          child += trunc_i64 (is_less v[child] v[child + 1])
+        if not (is_less v[node] v[child])
+          break
+        v.swap node child
+        node = child
+      ()
+
+## Partitions `v` into elements smaller than `pivot`, followed by elements greater than or equal
+## to `pivot`.
+##
+## Returns the number of elements smaller than `pivot`.
+##
+## Partitioning is performed block-by-block in order to minimize the cost of branching operations.
+## This idea is presented in the [BlockQuicksort][pdf] paper.
+##
+## [pdf]: https://drops.dagstuhl.de/opus/volltexte/2016/6389/pdf/LIPIcs-ESA-2016-38.pdf
+pub def partition_in_blocks[T, F] inout v:Array[T] pivot:T is_less:F -> i64
+  BLOCK: i64 = 128
+  mut l = 0
+  mut block_l = BLOCK
+  mut start_l = 0
+  mut end_l = 0
+  mut offsets_l = [0; BLOCK]
+  mut r = l.add v.length
+  mut block_r = BLOCK
+  mut start_r = 0
+  mut end_r = 0
+  mut offsets_r = [0; BLOCK]
+  while true
+    is_done = (width l r) <= (2 * BLOCK)
+    if (is_done and true)
+      mut rem = width l r
+      if (start_l < end_l) or (start_r < end_r)
+        rem -= BLOCK
+      if start_l < end_l
+        block_r = rem
+      elif start_r < end_r
+        block_l = rem
+      else
+        block_l = rem / 2
+        block_r = rem - block_l
+      assert ((block_l <= BLOCK) and (block_r <= BLOCK))
+      assert ((width l r) == (block_l + block_r))
+    if start_l == end_l
+      start_l = trunc_i64 0
+      end_l = start_l
+      mut elem = l
+      for i in 0..block_l
+        end_l = trunc_u8 i
+        end_l = end_l.add (~(trunc_i64 (is_less elem pivot)))
+        elem = elem.add 1
+    if start_r == end_r
+      start_r = trunc_i64 0
+      end_r = start_r
+      mut elem = r
+      for i in 0..block_r
+        elem = elem.sub 1
+        end_r = trunc_u8 i
+        end_r = end_r.add (trunc_i64 (is_less elem pivot))
+    count = cmp.min (width start_l end_l) (width start_r end_r)
+    if count > 0
+      mut tmp = ptr.read (l.add (usize.r_from start_l))
+      ptr.copy_nonoverlapping (r.sub ((usize.r_from start_r) + 1)) (l.add (usize.r_from start_l)) 1
+      for _ in 1..count
+        start_l = start_l.add 1
+        ptr.copy_nonoverlapping (l.add (usize.r_from start_l)) (r.sub ((usize.r_from start_r) + 1)) 1
+        start_r = start_r.add 1
+        ptr.copy_nonoverlapping (r.sub ((usize.r_from start_r) + 1)) (l.add (usize.r_from start_l)) 1
+      ptr.copy_nonoverlapping tmp (r.sub ((usize.r_from start_r) + 1)) 1
+      start_l = start_l.add 1
+      start_r = start_r.add 1
+    if start_l == end_l
+      l = l.add block_l
+    if start_r == end_r
+      r = r.sub block_r
+    if (is_done and true)
+      break
+  if start_l < end_l
+    assert_eq (width l r) block_l
+    while start_l < end_l
+      end_l = end_l.sub 1
+      ptr.swap (l.add (usize.r_from end_l)) (r.sub 1)
+      r = r.sub 1
+    width 0 r
+  elif start_r < end_r
+    assert_eq (width l r) block_r
+    while start_r < end_r
+      end_r = end_r.sub 1
+      ptr.swap l (r.sub ((usize.r_from end_r) + 1))
+      l = l.add 1
+    width 0 l
+  else
+    width 0 l
+
+## Partitions `v` into elements smaller than `v[pivot]`, followed by elements greater than or
+## equal to `v[pivot]`.
+##
+## Returns a tuple of:
+##
+## 1. Number of elements smaller than `v[pivot]`.
+## 2. True if `v` was already partitioned.
+pub def partition[T, F] inout v:Array[T] pivot:i64 is_less:F -> (i64, bool)
+  block_val = do
+    v.swap 0 pivot
+    mut (pivot, v) = v.split_at_mut 1
+    mut pivot = pivot[0]
+    tmp = ManuallyDrop.new (ptr.read pivot)
+    _pivot_guard = InsertionHole { src: tmp, dest: pivot }
+    mut pivot = tmp
+    mut l = 0
+    mut r = v.length
+    block_val_2 = do
+      while (l < r) and (is_less (v.get_unchecked l) pivot)
+        l += 1
+      while (l < r) and (not (is_less (v.get_unchecked (r - 1)) pivot))
+        r -= 1
+      ()
+    block_val_2 (l + (partition_in_blocks v[l:r] pivot is_less)) (l >= r)
+  mut (mid, was_partitioned) = block_val
+  v.swap 0 mid
+  (mid, was_partitioned)
+
+## Partitions `v` into elements equal to `v[pivot]` followed by elements greater than `v[pivot]`.
+##
+## Returns the number of elements equal to the pivot. It is assumed that `v` does not contain
+## elements smaller than the pivot.
+pub def partition_equal[T, F] inout v:Array[T] pivot:i64 is_less:F -> i64
+  v.swap 0 pivot
+  mut (pivot, v) = v.split_at_mut 1
+  mut pivot = pivot[0]
+  tmp = ManuallyDrop.new (ptr.read pivot)
+  _pivot_guard = InsertionHole { src: tmp, dest: pivot }
+  mut pivot = tmp
+  len = v.length
+  if len == 0
+    return 0
+  mut l = 0
+  mut r = len
+  while true
+    while (l < r) and (not (is_less pivot (v.get_unchecked l)))
+      l += 1
+    while true
+      r -= 1
+      if (l >= r) or (not (is_less pivot (v.get_unchecked r)))
+        break
+    if l >= r
+      break
+    ptr = 0
+    ptr.swap (ptr.add l) (ptr.add r)
+    l += 1
+  l + 1
+
+## Scatters some elements around in an attempt to break patterns that might cause imbalanced
+## partitions in quicksort.
+pub def break_patterns[T] inout v:Array[T] -> ()
+  len = v.length
+  if len >= 8
+    mut seed = len
+    helper = fn ()
+      if 64 <= 32
+        mut r = trunc_u32 seed
+        r = (r ^ (r << 13))
+        r = (r ^ (r >> 17))
+        r = (r ^ (r << 5))
+        seed = trunc_i64 r
+        seed
+      else
+        mut r = trunc_u64 seed
+        r = (r ^ (r << 13))
+        r = (r ^ (r >> 7))
+        r = (r ^ (r << 17))
+        seed = trunc_i64 r
+        seed
+    modulus = len.next_power_of_two
+    pos = (len / 4) * 2
+    for i in 0..3
+      mut other = gen_usize & (modulus - 1)
+      if other >= len
+        other -= len
+      v.swap ((pos - 1) + i) other
+
+## Chooses a pivot in `v` and returns the index and `true` if the slice is likely already sorted.
+##
+## Elements in `v` might be reordered in the process.
+pub def choose_pivot[T, F] inout v:Array[T] is_less:F -> (i64, bool)
+  SHORTEST_MEDIAN_OF_MEDIANS: i64 = 50
+  MAX_SWAPS: i64 = 4 * 3
+  len = v.length
+  mut a = (len / 4) * 1
+  mut b = (len / 4) * 2
+  mut c = (len / 4) * 3
+  mut swaps = 0
+  if len >= 8
+    helper = fn (a_in:i64, b_in:i64)
+      mut a = a_in
+      mut b = b_in
+      if is_less (v.get_unchecked b) (v.get_unchecked a)
+        ptr.swap a b
+        swaps += 1
+        ()
+      else
+        ()
+    helper_2 = fn (a_in:i64, b_in:i64, c_in:i64)
+      mut a = a_in
+      mut b = b_in
+      mut c = c_in
+      do
+        mut a: i64 = a
+        mut b: i64 = b
+        if is_less (v.get_unchecked b) (v.get_unchecked a)
+          ptr.swap a b
+          swaps += 1
+          ()
+        else
+          ()
+      do
+        mut a: i64 = b
+        mut b: i64 = c
+        if is_less (v.get_unchecked b) (v.get_unchecked a)
+          ptr.swap a b
+          swaps += 1
+          ()
+        else
+          ()
+      do
+        mut a: i64 = a
+        mut b: i64 = b
+        if is_less (v.get_unchecked b) (v.get_unchecked a)
+          ptr.swap a b
+          swaps += 1
+          ()
+        else
+          ()
+      ()
+    if len >= SHORTEST_MEDIAN_OF_MEDIANS
+      helper_3 = fn (a_in:i64)
+        mut a = a_in
+        tmp = a
+        do
+          mut a: i64 = tmp - 1
+          mut b: i64 = a
+          mut c: i64 = tmp + 1
+          do
+            mut a: i64 = a
+            mut b: i64 = b
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          do
+            mut a: i64 = b
+            mut b: i64 = c
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          do
+            mut a: i64 = a
+            mut b: i64 = b
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          ()
+        ()
+      do
+        mut a: i64 = a
+        tmp = a
+        do
+          mut a: i64 = tmp - 1
+          mut b: i64 = a
+          mut c: i64 = tmp + 1
+          do
+            mut a: i64 = a
+            mut b: i64 = b
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          do
+            mut a: i64 = b
+            mut b: i64 = c
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          do
+            mut a: i64 = a
+            mut b: i64 = b
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          ()
+        ()
+      do
+        mut a: i64 = b
+        tmp = a
+        do
+          mut a: i64 = tmp - 1
+          mut b: i64 = a
+          mut c: i64 = tmp + 1
+          do
+            mut a: i64 = a
+            mut b: i64 = b
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          do
+            mut a: i64 = b
+            mut b: i64 = c
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          do
+            mut a: i64 = a
+            mut b: i64 = b
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          ()
+        ()
+      do
+        mut a: i64 = c
+        tmp = a
+        do
+          mut a: i64 = tmp - 1
+          mut b: i64 = a
+          mut c: i64 = tmp + 1
+          do
+            mut a: i64 = a
+            mut b: i64 = b
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          do
+            mut a: i64 = b
+            mut b: i64 = c
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          do
+            mut a: i64 = a
+            mut b: i64 = b
+            if is_less (v.get_unchecked b) (v.get_unchecked a)
+              ptr.swap a b
+              swaps += 1
+              ()
+            else
+              ()
+          ()
+        ()
+    do
+      mut a: i64 = a
+      mut b: i64 = b
+      mut c: i64 = c
+      do
+        mut a: i64 = a
+        mut b: i64 = b
+        if is_less (v.get_unchecked b) (v.get_unchecked a)
+          ptr.swap a b
+          swaps += 1
+          ()
+        else
+          ()
+      do
+        mut a: i64 = b
+        mut b: i64 = c
+        if is_less (v.get_unchecked b) (v.get_unchecked a)
+          ptr.swap a b
+          swaps += 1
+          ()
+        else
+          ()
+      do
+        mut a: i64 = a
+        mut b: i64 = b
+        if is_less (v.get_unchecked b) (v.get_unchecked a)
+          ptr.swap a b
+          swaps += 1
+          ()
+        else
+          ()
+      ()
+  if swaps < MAX_SWAPS
+    (b, swaps == 0)
+  else
+    v.reverse
+    ((len - 1) - b, true)
+
+## Sorts `v` recursively.
+##
+## If the slice had a predecessor in the original array, it is specified as `pred`.
+##
+## `limit` is the number of allowed imbalanced partitions before switching to `heapsort`. If zero,
+## this function will immediately switch to heapsort.
+pub def recurse[T, F] inout v:Array[T] is_less:F pred_in:Option[T] limit_in:u32 -> ()
+  mut pred = pred_in
+  mut limit = limit_in
+  MAX_INSERTION: i64 = 20
+  MAX_SEQUENTIAL: i64 = 2000
+  mut was_balanced = true
+  mut was_partitioned = true
+  while true
+    len = v.length
+    if len <= MAX_INSERTION
+      if len >= 2
+        insertion_sort_shift_left v 1 is_less
+      return ()
+    if limit == 0
+      heapsort v is_less
+      return ()
+    if not was_balanced
+      break_patterns v
+      limit -= 1
+    mut (pivot, likely_sorted) = choose_pivot v is_less
+    if (was_balanced and was_partitioned) and likely_sorted
+      if partial_insertion_sort v is_less
+        return ()
+    if let Some(mut ref) = p
+      ()
+    () = pred
+    if not (is_less p v[pivot])
+      mut mid = partition_equal v pivot is_less
+      v = v[mid:]
+      continue
+    mut (mid, was_p) = partition v pivot is_less
+    was_balanced = (cmp.min mid (len - mid)) >= (len / 8)
+    was_partitioned = was_p
+    mut (left, right) = v.split_at_mut mid
+    mut (pivot, right) = right.split_at_mut 1
+    mut pivot = pivot[0]
+    if (Ord.max left.length right.length) <= MAX_SEQUENTIAL
+      if left.length < right.length
+        recurse left is_less pred limit
+        v = right
+        pred = Some pivot
+      else
+        recurse right is_less (Some pivot) limit
+        v = left
+    else
+      rayon_core.join (fn () = recurse left is_less pred limit) (fn () = recurse right is_less (Some pivot) limit)
+      break
+
+## Sorts `v` using pattern-defeating quicksort in parallel.
+##
+## The algorithm is unstable, in-place, and *O*(*n* \* log(*n*)) worst-case.
+pub def par_quicksort[T, F] inout v:Array[T] is_less:F -> ()
+  if (sizeof T) == 0
+    return ()
+  mut limit = 64 - v.length.leading_zeros
+  recurse v is_less None limit
+
+## Merges non-decreasing runs `v[..mid]` and `v[mid..]` using `buf` as temporary storage, and
+## stores the result into `v[..]`.
+##
+## # Safety
+##
+## The two slices must be non-empty and `mid` must be in bounds. Buffer `buf` must be long enough
+## to hold a copy of the shorter slice. Also, `T` must not be a zero-sized type.
+pub def merge[T, F] inout v:Array[T] mid:i64 buf:Ptr[T] is_less:F -> ()
+  mut len = v.length
+  mut v = 0
+  mut (v_mid, v_end) = (v.add mid, v.add len)
+  mut hole = 0
+  if mid <= (len - mid)
+    ptr.copy_nonoverlapping v buf mid
+    hole = MergeHole { start: buf, r_end: buf.add mid, dest: v }
+    mut left = hole.start
+    mut right = v_mid
+    mut out = hole.dest
+    while (left < hole.r_end) and (right < v_end)
+      is_l = is_less right left
+      mut to_copy = if (is_l) == true then right else left
+      ptr.copy_nonoverlapping to_copy out 1
+      out = out.add 1
+      right = right.add (trunc_i64 is_l)
+      left = left.add (~(trunc_i64 is_l))
+  else
+    ptr.copy_nonoverlapping v_mid buf (len - mid)
+    hole = MergeHole { start: buf, r_end: buf.add (len - mid), dest: v_mid }
+    mut left = hole.dest
+    mut right = hole.r_end
+    mut out = v_end
+    while (v < left) and (buf < right)
+      is_l = is_less (right.sub 1) (left.sub 1)
+      left = left.sub (trunc_i64 is_l)
+      right = right.sub (~(trunc_i64 is_l))
+      mut to_copy = if (is_l) == true then left else right
+      out = out.sub 1
+      ptr.copy_nonoverlapping to_copy out 1
+
+pub struct MergeHole[T]
+  pub start: Ptr[T]
+  pub r_end: Ptr[T]
+  pub dest: Ptr[T]
+
+impl[T] MergeHole[T]
+  pub def drop inout self -> ()
+    mut len = trunc_i64 (self.r_end.offset_from self.start)
+    ptr.copy_nonoverlapping self.start self.dest len
+
+## The result of merge sort.
+@derive(Eq)
+pub enum MergeSortResult
+  ## The slice has already been sorted.
+  NonDescending
+  ## The slice has been descending and therefore it was left intact.
+  Descending
+  ## The slice was sorted.
+  Sorted
+
+## This merge sort borrows some (but not all) ideas from TimSort, which used to be described in
+## detail [here](https://github.com/python/cpython/blob/main/Objects/listsort.txt). However Python
+## has switched to a Powersort based implementation.
+##
+## The algorithm identifies strictly descending and non-descending subsequences, which are called
+## natural runs. There is a stack of pending runs yet to be merged. Each newly found run is pushed
+## onto the stack, and then some pairs of adjacent runs are merged until these two invariants are
+## satisfied:
+##
+## 1. for every `i` in `1..runs.len()`: `runs[i - 1].len > runs[i].len`
+## 2. for every `i` in `2..runs.len()`: `runs[i - 2].len > runs[i - 1].len + runs[i].len`
+##
+## The invariants ensure that the total running time is *O*(*n* \* log(*n*)) worst-case.
+##
+## # Safety
+##
+## The argument `buf` is used as a temporary buffer and must hold at least `v.len() / 2`.
+pub def merge_sort[T, CmpF] inout v:Array[T] buf_ptr:Ptr[T] is_less:CmpF -> MergeSortResult
+  assert_ne (sizeof T) 0
+  mut len = v.length
+  mut runs: Array[TimSortRun] = []
+  mut r_end = 0
+  mut start = 0
+  while r_end < len
+    (streak_end, was_reversed) = find_streak v[start:] is_less
+    r_end += streak_end
+    if (start == 0) and (r_end == len)
+      return if (was_reversed) == true then MergeSortResult.Descending else MergeSortResult.NonDescending
+    if (was_reversed and true)
+      v[start:r_end].reverse
+    r_end = provide_sorted_batch v start r_end is_less
+    runs.push (TimSortRun { start: start, len: r_end - start })
+    start = r_end
+    while let Some(r) = collapse runs.as_slice len
+      mut left = runs[r]
+      right = runs[r + 1]
+      mut merge_slice = v[left.start:(right.start + right.len)]
+      merge merge_slice left.len buf_ptr is_less
+      runs[r + 1] = TimSortRun { start: left.start, len: left.len + right.len }
+      runs.remove r
+  assert (((runs.length == 1) and (runs[0].start == 0)) and (runs[0].len == len))
+  return MergeSortResult.Sorted
+
+## Internal type used by merge_sort.
+@derive(Debug)
+pub struct TimSortRun
+  pub len: i64
+  pub start: i64
+
+## Takes a range as denoted by start and end, that is already sorted and extends it to the right if
+## necessary with sorts optimized for smaller ranges such as insertion sort.
+pub def provide_sorted_batch[T, F] inout v:Array[T] start:i64 r_end_in:i64 is_less:F -> i64
+  mut r_end = r_end_in
+  mut len = v.length
+  assert ((r_end >= start) and (r_end <= len))
+  MIN_INSERTION_RUN: i64 = 10
+  mut start_end_diff = r_end - start
+  if (start_end_diff < MIN_INSERTION_RUN) and (r_end < len)
+    r_end = cmp.min (start + MIN_INSERTION_RUN) len
+    mut presorted_start = cmp.max start_end_diff 1
+    insertion_sort_shift_left v[start:r_end] presorted_start is_less
+  r_end
+
+## Finds a streak of presorted elements starting at the beginning of the slice. Returns the first
+## value that is not part of said streak, and a bool denoting whether the streak was reversed.
+## Streaks can be increasing or decreasing.
+pub def find_streak[T, F] v:Array[T] is_less:F -> (i64, bool)
+  len = v.length
+  if len < 2
+    return (len, false)
+  mut r_end = 2
+  assume_reverse = is_less (v.get_unchecked 1) (v.get_unchecked 0)
+  if (assume_reverse and true)
+    while (r_end < len) and (is_less (v.get_unchecked r_end) (v.get_unchecked (r_end - 1)))
+      r_end += 1
+    (r_end, true)
+  else
+    while (r_end < len) and (not (is_less (v.get_unchecked r_end) (v.get_unchecked (r_end - 1))))
+      r_end += 1
+    (r_end, false)
+
+## Splits two sorted slices so that they can be merged in parallel.
+##
+## Returns two indices `(a, b)` so that slices `left[..a]` and `right[..b]` come before
+## `left[a..]` and `right[b..]`.
+pub def split_for_merge[T, F] left:Array[T] right:Array[T] is_less:F -> (i64, i64)
+  left_len = left.length
+  right_len = right.length
+  if left_len >= right_len
+    left_mid = left_len / 2
+    mut a = 0
+    mut b = right_len
+    while a < b
+      m = a + ((b - a) / 2)
+      if is_less right[m] left[left_mid]
+        a = m + 1
+      else
+        b = m
+    (left_mid, a)
+  else
+    right_mid = right_len / 2
+    mut a = 0
+    mut b = left_len
+    while a < b
+      m = a + ((b - a) / 2)
+      if is_less right[right_mid] left[m]
+        b = m
+      else
+        a = m + 1
+    (a, right_mid)
+
+## Merges slices `left` and `right` in parallel and stores the result into `dest`.
+##
+## # Safety
+##
+## The `dest` pointer must have enough space to store the result.
+##
+## Even if `is_less` panics at any point during the merge process, this function will fully copy
+## all elements from `left` and `right` into `dest` (not necessarily in sorted order).
+pub def par_merge[T, F] inout left:Array[T] inout right:Array[T] dest:Ptr[T] is_less:F -> ()
+  MAX_SEQUENTIAL: i64 = 5000
+  mut left_len = left.length
+  mut right_len = right.length
+  mut s = State { left_start: 0, left_end: 0.add left_len, right_start: 0, right_end: 0.add right_len, dest: dest }
+  if ((left_len == 0) or (right_len == 0)) or ((left_len + right_len) < MAX_SEQUENTIAL)
+    while (s.left_start < s.left_end) and (s.right_start < s.right_end)
+      is_l = is_less s.right_start s.left_start
+      mut to_copy = if (is_l) == true then s.right_start else s.left_start
+      ptr.copy_nonoverlapping to_copy s.dest 1
+      s.dest = s.dest.add 1
+      s.right_start = s.right_start.add (trunc_i64 is_l)
+      s.left_start = s.left_start.add (~(trunc_i64 is_l))
+  else
+    mut (left_mid, right_mid) = split_for_merge left right is_less
+    (left_l, left_r) = left.split_at_mut left_mid
+    (right_l, right_r) = right.split_at_mut right_mid
+    dest_l = SendPtr dest
+    dest_r = SendPtr (dest.add (left_l.length + right_l.length))
+    rayon_core.join (fn () = par_merge left_l right_l dest_l.get is_less) (fn () = par_merge left_r right_r dest_r.get is_less)
+
+## Recursively merges pre-sorted chunks inside `v`.
+##
+## Chunks of `v` are stored in `chunks` as intervals (inclusive left and exclusive right bound).
+## Argument `buf` is an auxiliary buffer that will be used during the procedure.
+## If `into_buf` is true, the result will be stored into `buf`, otherwise it will be in `v`.
+##
+## # Safety
+##
+## The number of chunks must be positive and they must be adjacent: the right bound of each chunk
+## must equal the left bound of the following chunk.
+##
+## The buffer must be at least as long as `v`.
+pub def merge_recurse[T, F] v:Ptr[T] buf:Ptr[T] chunks:Array[(i64, i64)] into_buf:bool is_less:F -> ()
+  len = chunks.length
+  assert (len > 0)
+  if len == 1
+    if (into_buf and true)
+      mut (start, r_end) = chunks[0]
+      mut src = v.add start
+      mut dest = buf.add start
+      ptr.copy_nonoverlapping src dest (r_end - start)
+    return ()
+  mut (start, _) = chunks[0]
+  mut (mid, _) = chunks[len / 2]
+  mut (_, r_end) = chunks[len - 1]
+  (left, right) = chunks.split_at (len / 2)
+  mut (src, dest) = if (into_buf) == true then (v, buf) else (buf, v)
+  mut guard = MergeHole { start: src.add start, r_end: src.add r_end, dest: dest.add start }
+  mut v = SendPtr v
+  mut buf = SendPtr buf
+  rayon_core.join (fn () = merge_recurse v.get buf.get left (not into_buf) is_less) (fn () = merge_recurse v.get buf.get right (not into_buf) is_less)
+  mut src_left = slice.from_raw_parts_mut (src.add start) (mid - start)
+  mut src_right = slice.from_raw_parts_mut (src.add mid) (r_end - mid)
+  par_merge src_left src_right (dest.add start) is_less
+
+## Sorts `v` using merge sort in parallel.
+##
+## The algorithm is stable, allocates memory, and `O(n log n)` worst-case.
+## The allocated temporary buffer is of the same length as is `v`.
+pub def par_mergesort[T, F] inout v:Array[T] is_less:F -> ()
+  MAX_INSERTION: i64 = 20
+  CHUNK_LENGTH: i64 = 2000
+  if (sizeof T) == 0
+    return ()
+  mut len = v.length
+  if len <= MAX_INSERTION
+    if len >= 2
+      insertion_sort_shift_left v 1 is_less
+    return ()
+  mut buf = Vec__with_capacity[T] len
+  mut buf = 0
+  if len <= CHUNK_LENGTH
+    res = merge_sort v buf is_less
+    if res == MergeSortResult.Descending
+      v.reverse
+    return ()
+  mut iter = do
+    mut buf = SendPtr buf
+    call_res = ((v.par_chunks_mut CHUNK_LENGTH).with_max_len 1).enumerate.map fn ((mut i, mut chunk))
+      l = CHUNK_LENGTH * i
+      r = l + chunk.length
+      mut buf = buf.get.add l
+      (l, r, merge_sort chunk buf is_less)
+    call_res.peekable
+  mut chunks = []
+  while let Some((mut a, mut b, mut res)) = iter.next
+    if res != MergeSortResult.Sorted
+      while let Some((mut x, mut y, mut r)) = iter.peek
+        if (r == res) and ((r == MergeSortResult.Descending) == (is_less v[x] v[x - 1]))
+          b = y
+          iter.next
+        else
+          break
+    if res == MergeSortResult.Descending
+      v[a:b].reverse
+    chunks.push (a, b)
+  merge_recurse 0 buf chunks false is_less

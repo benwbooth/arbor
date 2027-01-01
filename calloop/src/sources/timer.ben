@@ -1,0 +1,206 @@
+## Auto-ported from timer.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from lib import EventSource
+pub from lib import LoopHandle
+pub from lib import Poll
+pub from lib import PostAction
+pub from lib import Readiness
+pub from lib import Token
+pub from lib import TokenFactory
+
+@derive(Debug)
+pub struct Registration
+  pub token: Token
+  pub wheel: TimerWheel
+  pub counter: u32
+
+## A timer event source
+##
+## When registered to the event loop, it will trigger an event once its deadline is reached.
+## If the deadline is in the past relative to the moment of its insertion in the event loop,
+## the `TImer` will trigger an event as soon as the event loop is dispatched.
+@derive(Debug)
+pub struct Timer
+  pub registration: Option[Registration]
+  pub deadline: Option[i64]
+
+impl Timer
+  ## Create a timer that will fire immediately when inserted in the event loop
+  pub def immediate -> Timer
+    Timer.from_deadline os_monotonic_ms
+
+  ## Create a timer that will fire after a given duration from now
+  pub def from_duration duration:i64 -> Timer
+    Timer.from_deadline_inner (os_monotonic_ms.checked_add duration)
+
+  ## Create a timer that will fire at a given instant
+  pub def from_deadline deadline:i64 -> Timer
+    Timer.from_deadline_inner (Some deadline)
+
+  pub def from_deadline_inner deadline:Option[i64] -> Timer
+    Timer { registration: None, deadline: deadline }
+
+  ## Changes the deadline of this timer to an [`Instant`]
+  ##
+  ## If the `Timer` is currently registered in the event loop, it needs to be
+  ## re-registered for this change to take effect.
+  pub def set_deadline inout self deadline:i64 -> ()
+    self.deadline = Some deadline
+
+  ## Changes the deadline of this timer to a [`Duration`] from now
+  ##
+  ## If the `Timer` is currently registered in the event loop, it needs to be
+  ## re-registered for this change to take effect.
+  pub def set_duration inout self duration:i64 -> ()
+    self.deadline = os_monotonic_ms.checked_add duration
+
+  ## Get the current deadline of this `Timer`
+  ##
+  ## Returns `None` if the timer has overflowed.
+  pub def current_deadline self -> Option[i64]
+    self.deadline
+
+
+impl EventSource for Timer
+  type Event = i64
+  type Metadata = ()
+  type Ret = TimeoutAction
+  type Error = String
+  def process_events[F] inout self unused:Readiness token:Token callback:F -> Result[PostAction, Self.Error]
+    if let (Some(mut registration), Some(mut deadline)) = (self.registration, self.deadline)
+      if registration.token != token
+        return Ok PostAction.Continue
+      mut new_deadline = match callback deadline ()
+        TimeoutAction.Drop -> return Ok PostAction.Remove
+        TimeoutAction.ToInstant(instant) -> instant
+        TimeoutAction.ToDuration(mut duration) ->
+          match os_monotonic_ms.checked_add duration
+            Some(new_deadline) -> new_deadline
+            None ->
+              self.deadline = None
+              return Ok PostAction.Remove
+              ()
+      registration.wheel.insert_reuse registration.counter new_deadline registration.token
+      self.deadline = Some new_deadline
+    Ok PostAction.Continue
+  def register inout self inout poll:Poll inout token_factory:TokenFactory -> Result[(), String]
+    if let Some(mut deadline) = self.deadline
+      mut wheel = poll.timers
+      mut token = token_factory.token
+      counter = wheel.insert deadline token
+      self.registration = Some (Registration { token: token, wheel: wheel, counter: counter })
+    Ok ()
+  def reregister inout self inout poll:Poll inout token_factory:TokenFactory -> Result[(), String]
+    (self.unregister poll)?
+    self.register poll token_factory
+  def unregister inout self inout poll:Poll -> Result[(), String]
+    if let Some(mut registration) = self.registration.take
+      poll.timers.cancel registration.counter
+    Ok ()
+
+## Action to reschedule a timeout if necessary
+@derive(Debug)
+pub enum TimeoutAction
+  ## Don't reschedule this timer
+  Drop
+  ## Reschedule this timer to a given [`Instant`]
+  ToInstant(i64)
+  ## Reschedule this timer to a given [`Duration`] in the future
+  ToDuration(i64)
+
+@derive(Debug)
+pub struct TimeoutData
+  pub deadline: i64
+  pub token: Token
+  pub counter: u32
+
+@derive(Debug)
+pub struct TimerWheel
+  pub heap: BinaryHeap[TimeoutData]
+  pub counter: u32
+
+impl TimerWheel
+  pub def new -> TimerWheel
+    TimerWheel { heap: BinaryHeap.new, counter: 0 }
+
+  pub def insert inout self deadline:i64 token:Token -> u32
+    self.heap.push (TimeoutData { deadline: deadline, token: token, counter: self.counter })
+    ret = self.counter
+    self.counter += 1
+    ret
+
+  pub def insert_reuse inout self counter:u32 deadline:i64 token:Token -> ()
+    self.heap.push (TimeoutData { deadline: deadline, token: token, counter: counter })
+
+  pub def cancel inout self counter:u32 -> ()
+    if (self.heap.peek.map (fn (data) = data.counter == counter)) ?? false
+      self.heap.pop
+      return ()
+    self.heap.retain (fn (data) = data.counter != counter)
+
+  pub def next_expired inout self now:i64 -> Option[(u32, Token)]
+    (self.heap.peek.filter (fn (data) = now >= data.deadline))?
+    data = self.heap.pop.unwrap
+    Some (data.counter, data.token)
+
+  pub def next_deadline self -> Option[i64]
+    self.heap.peek.map (fn (data) = data.deadline)
+
+
+impl Ord for TimeoutData
+  def cmp self other:TimeoutData -> Ordering
+    (if (self.deadline < other.deadline) == true then -1 else (if (self.deadline > other.deadline) == true then 1 else 0)).reverse
+
+impl PartialOrd for TimeoutData
+  def partial_cmp self other:TimeoutData -> Option[Ordering]
+    Some (if (self < other) == true then -1 else (if (self > other) == true then 1 else 0))
+
+impl PartialEq for TimeoutData
+  def eq self other:TimeoutData -> bool
+    self.deadline == other.deadline
+
+impl Eq for TimeoutData
+
+## A future that resolves once a certain timeout is expired
+pub struct TimeoutFuture
+  pub deadline: Option[i64]
+  pub waker: Option[Waker]
+
+impl Debug for TimeoutFuture
+  def fmt self inout f:Formatter -> Result
+    ((f.debug_struct "TimeoutFuture").field "deadline" self.deadline).finish_non_exhaustive
+
+impl TimeoutFuture
+  ## Create a future that resolves after a given duration
+  pub def from_duration[Data] handle:LoopHandle[Data] duration:i64 -> TimeoutFuture
+    TimeoutFuture.from_deadline_inner handle (os_monotonic_ms.checked_add duration)
+
+  ## Create a future that resolves at a given instant
+  pub def from_deadline[Data] handle:LoopHandle[Data] deadline:i64 -> TimeoutFuture
+    TimeoutFuture.from_deadline_inner handle (Some deadline)
+
+  ## Create a future that resolves at a given instant
+  pub def from_deadline_inner[Data] handle:LoopHandle[Data] deadline:Option[i64] -> TimeoutFuture
+    mut timer = Timer.from_deadline_inner deadline
+    mut opt_val: Option[Waker] = None
+    waker = opt_val
+    block_val = do
+      fn (_, pair, _)
+        if let Some(mut waker) = waker
+          waker.wake
+        TimeoutAction.Drop
+    (handle.insert_source timer block_val).unwrap
+    TimeoutFuture { deadline: deadline, waker: waker }
+
+
+impl Future for TimeoutFuture
+  type Output = ()
+  def poll self inout cx:Context -> Poll[Self.Output]
+    match self.deadline
+      None ->
+        return Poll.Pending
+      Some(deadline) ->
+        if os_monotonic_ms >= deadline
+          return Poll.Ready ()
+    self.waker = Some cx.waker
+    Poll.Pending

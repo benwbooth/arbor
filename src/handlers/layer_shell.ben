@@ -1,0 +1,150 @@
+## Auto-ported from layer_shell.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+pub from smithay import delegate_layer_shell
+pub from smithay.desktop import layer_map_for_output
+pub from smithay.desktop import LayerSurface
+pub from smithay.desktop import PopupKind
+pub from smithay.desktop import WindowSurfaceType
+pub from smithay.reexports.wayland_server.r_protocol.wl_output import WlOutput
+pub from smithay.reexports.wayland_server.r_protocol.wl_surface import WlSurface
+pub from smithay.app_wayland.compositor import add_pre_commit_hook
+pub from smithay.app_wayland.compositor import get_parent
+pub from smithay.app_wayland.compositor import with_states
+pub from smithay.app_wayland.compositor import HookId
+pub from smithay.app_wayland.shell import wlr_layer
+pub from smithay.app_wayland.shell.wlr_layer import Layer
+pub from smithay.app_wayland.shell.wlr_layer import LayerSurface as WlrLayerSurface
+pub from smithay.app_wayland.shell.wlr_layer import LayerSurfaceCachedState
+pub from smithay.app_wayland.shell.wlr_layer import LayerSurfaceData
+pub from smithay.app_wayland.shell.wlr_layer import WlrLayerShellHandler
+pub from smithay.app_wayland.shell.wlr_layer import WlrLayerShellState
+pub from smithay.app_wayland.shell.xdg import PopupSurface
+pub from arbor.arbor import State
+pub from arbor.layer import MappedLayer
+pub from arbor.layer import ResolvedLayerRules
+pub from arbor.utils import is_mapped
+pub from arbor.utils import output_size
+pub from arbor.utils import send_scale_transform
+
+impl WlrLayerShellHandler for State
+  def shell_state inout self -> WlrLayerShellState
+    self.arbor.layer_shell_state
+  def new_layer_surface inout self surface:WlrLayerSurface wl_output:Option[WlOutput] _layer:Layer namespace:String -> ()
+    mut output = if let Some(mut wl_output) = wl_output
+      self.arbor.output_from_resource wl_output
+    else
+      self.arbor.layout.active_output
+    let Some(mut output) = output else
+      log.warn "no output for new layer surface, closing"
+      surface.send_close
+      return ()
+    mut wl_surface = surface.wl_surface
+    is_new = self.arbor.unmapped_layer_surfaces.insert wl_surface
+    assert is_new
+    mut map = layer_map_for_output output
+    (map.map_layer (LayerSurface.new surface namespace)).unwrap
+  def layer_destroyed inout self surface:WlrLayerSurface -> ()
+    mut wl_surface = surface.wl_surface
+    self.arbor.unmapped_layer_surfaces.remove wl_surface
+    mut output = do
+      result = self.arbor.layout.outputs.find_map fn (mut o)
+        mut map = layer_map_for_output o
+        mut layer = map.layers.find (fn (mut layer) = layer.layer_surface == surface)
+        layer.map (fn (layer) = (o, map, layer))
+      if let Some((output, mut map, mut layer)) = result
+        map.unmap_layer layer
+        self.arbor.mapped_layer_surfaces.remove layer
+        Some (output, layer.namespace)
+      else
+        None
+    if let Some((mut output, mut namespace)) = output
+      self.arbor.glass_surface_gone namespace output.name
+      self.arbor.output_resized output
+  def new_popup inout self _parent:WlrLayerSurface popup:PopupSurface -> ()
+    self.unconstrain_popup (PopupKind.Xdg popup)
+
+impl State
+  pub def layer_shell_handle_commit inout self surface:WlSurface -> bool
+    mut root_surface = surface
+    while let Some(parent) = get_parent root_surface
+      root_surface = parent
+    result = self.arbor.layout.outputs.find fn (mut o)
+      mut map = layer_map_for_output o
+      (map.layer_for_surface root_surface WindowSurfaceType.TOPLEVEL).is_some
+    mut output = result
+    let Some(mut output) = output else
+      return false
+    if surface != root_surface
+      self.arbor.queue_redraw output
+      return true
+    mut map = layer_map_for_output output
+    map.arrange
+    mut layer = (map.layer_for_surface surface WindowSurfaceType.TOPLEVEL).unwrap
+    mut unmapped_namespace = None
+    mut committed_namespace = None
+    if is_mapped surface
+      committed_namespace = Some layer.namespace
+      was_unmapped = self.arbor.unmapped_layer_surfaces.remove surface
+      if (was_unmapped and true)
+        mut config = self.arbor.config
+        mut rules = config.layer_rules
+        mut rules_2 = ResolvedLayerRules.compute rules layer self.arbor.is_at_startup
+        mut output_size = output_size output
+        mut scale = output.current_scale.fractional_scale
+        mut hook = add_mapped_layer_pre_commit_hook layer
+        mut mapped = MappedLayer.new layer hook rules_2 output_size scale self.arbor.clock config
+        prev = self.arbor.mapped_layer_surfaces.insert layer mapped
+        if prev.is_some
+          log.error "MappedLayer was present for an unmapped surface"
+      elif let Some(mut mapped) = self.arbor.mapped_layer_surfaces.get_mut layer
+        if mapped.take_recompute_rules_on_commit
+          mut config = self.arbor.config
+          if mapped.recompute_layer_rules config.layer_rules self.arbor.is_at_startup
+            mapped.update_config config
+      else
+        log.error "MappedLayer missing for a mapped surface"
+      on_demand = layer.cached_state.keyboard_interactivity == wlr_layer.KeyboardInteractivity.OnDemand
+      if was_unmapped and on_demand
+        self.arbor.layer_shell_on_demand_focus = Some layer
+    elif (self.arbor.mapped_layer_surfaces.remove layer).is_some
+      self.arbor.unmapped_layer_surfaces.insert surface
+      unmapped_namespace = Some layer.namespace
+    else
+      result_2 = with_states surface fn (mut states)
+        states.data_map.get.unwrap.get.initial_configure_sent
+      initial_configure_sent = result_2
+      if not initial_configure_sent
+        mut scale = output.current_scale
+        mut transform = output.current_transform
+        with_states surface fn (mut data)
+          send_scale_transform surface data scale transform
+          ()
+        layer.layer_surface.send_configure
+    if let Some(mut namespace) = committed_namespace
+      self.arbor.take_pending_glass namespace output.name
+    if let Some(mut namespace) = unmapped_namespace
+      self.arbor.glass_surface_gone namespace output.name
+    elif not self.arbor.glass.is_empty
+      self.arbor.refresh_glass
+    self.arbor.output_resized output
+    self.restart_reapply_floating
+    true
+
+
+pub def add_mapped_layer_pre_commit_hook layer:LayerSurface -> HookId
+  add_pre_commit_hook[State] layer.wl_surface fn (mut state, _dh, mut surface)
+    result = with_states surface fn (mut states)
+      mut guard = states.cached_state.get
+      pending_layer = guard.pending.layer
+      current_layer = guard.current.layer
+      pending_layer != current_layer
+    layer_changed = result
+    if (layer_changed and true)
+      for key in state.arbor.mapped_layer_surfaces.keys
+        if state.arbor.mapped_layer_surfaces[key].surface.wl_surface == surface
+          state.arbor.mapped_layer_surfaces[key].set_recompute_rules_on_commit
+          break
+      ()
+    else
+      ()

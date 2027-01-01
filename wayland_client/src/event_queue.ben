@@ -1,0 +1,547 @@
+## Auto-ported from event_queue.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import conn
+import r_protocol
+import rustix.io
+pub from sync import Ordering
+pub from wayland_backend.client import Backend
+pub from wayland_backend.client import ObjectData
+pub from wayland_backend.client import ObjectId
+pub from wayland_backend.client import ReadEventsGuard
+pub from wayland_backend.client import WaylandError
+pub from wayland_backend.r_protocol import Argument
+pub from wayland_backend.r_protocol import Message
+pub from wayland_client.conn import SyncData
+pub from lib import Connection
+pub from lib import DispatchError
+pub from lib import Proxy
+
+## A trait for handlers of proxies' events delivered to an [`EventQueue`].
+##
+## ## General usage
+##
+## You need to implement this trait on your `State` for every type of Wayland object that will be processed
+## by the [`EventQueue`] working with your `State`.
+##
+## You can have different implementations of the trait for the same interface but different `UserData` type.
+## This way the events for a given object will be processed by the adequate implementation depending on
+## which `UserData` was assigned to it at creation.
+##
+## The way this trait works is that the [`Dispatch::event()`] method will be invoked by the event queue for
+## every event received by an object associated to this event queue. Your implementation can then match on
+## the associated [`Proxy::Event`] enum and do any processing needed with that event.
+##
+## In the rare case of an interface with *events* creating new objects (in the core protocol, the only
+## instance of this is the `wl_data_device.data_offer` event), you'll need to implement the
+## [`Dispatch::event_created_child()`] method. See the [`event_created_child!()`] macro
+## for a simple way to do this.
+##
+## [`event_created_child!()`]: crate::event_created_child!()
+##
+## ## Modularity
+##
+## To provide generic handlers for downstream usage, it is possible to make an implementation of the trait
+## that is generic over the last type argument, as illustrated below. Users will then be able to
+## automatically delegate their implementation to yours using the [`delegate_dispatch!()`] macro.
+##
+## [`delegate_dispatch!()`]: crate::delegate_dispatch!()
+##
+## As a result, when your implementation is instantiated, the last type parameter `State` will be the state
+## struct of the app using your generic implementation. You can put additional trait constraints on it to
+## specify an interface between your module and downstream code, as illustrated in this example:
+##
+## ```
+## # // Maintainers: If this example changes, please make sure you also carry those changes over to the delegate_dispatch macro.
+## use wayland_client::{protocol::wl_registry, Dispatch};
+##
+## /// The type we want to delegate to
+## struct DelegateToMe;
+##
+## /// The user data relevant for your implementation.
+## /// When providing a delegate implementation, it is recommended to use your own type here, even if it is
+## /// just a unit struct: using () would cause a risk of clashing with another such implementation.
+## struct MyUserData;
+##
+## // Now a generic implementation of Dispatch, we are generic over the last type argument instead of using
+## // the default State=Self.
+## impl<State> Dispatch<wl_registry::WlRegistry, MyUserData, State> for DelegateToMe
+## where
+## // State is the type which has delegated to this type, so it needs to have an impl of Dispatch itself
+## State: Dispatch<wl_registry::WlRegistry, MyUserData>,
+## // If your delegate type has some internal state, it'll need to access it, and you can
+## // require it by adding custom trait bounds.
+## // In this example, we just require an AsMut implementation
+## State: AsMut<DelegateToMe>,
+## {
+## fn event(
+## state: &mut State,
+## _proxy: &wl_registry::WlRegistry,
+## _event: wl_registry::Event,
+## _udata: &MyUserData,
+## _conn: &wayland_client::Connection,
+## _qhandle: &wayland_client::QueueHandle<State>,
+## ) {
+## // Here the delegate may handle incoming events as it pleases.
+##
+## // For example, it retrives its state and does some processing with it
+## let me: &mut DelegateToMe = state.as_mut();
+## // do something with `me` ...
+## #       std::mem::drop(me) // use `me` to avoid a warning
+## }
+## }
+## ```
+##
+## **Note:** Due to limitations in Rust's trait resolution algorithm, a type providing a generic
+## implementation of [`Dispatch`] cannot be used directly as the dispatching state, as rustc
+## currently fails to understand that it also provides `Dispatch<I, U, Self>` (assuming all other
+## trait bounds are respected as well).
+pub protocol Dispatch[I, UserData, State]
+  ## Called when an event from the server is processed
+  ##
+  ## This method contains your logic for processing events, which can vary wildly from an object to the
+  ## other. You are given as argument:
+  ##
+  ## - a proxy representing the object that received this event
+  ## - the event itself as the [`Proxy::Event`] enum (which you'll need to match against)
+  ## - a reference to the `UserData` that was associated with that object on creation
+  ## - a reference to the [`Connection`] in case you need to access it
+  ## - a reference to a [`QueueHandle`] associated with the [`EventQueue`] currently processing events, in
+  ## case you need to create new objects that you want associated to the same [`EventQueue`].
+  def event inout state:State proxy:I event:Event data:UserData conn:Connection qhandle:QueueHandle[State] -> ()
+  ## Method used to initialize the user-data of objects created by events
+  ##
+  ## If the interface does not have any such event, you can ignore it. If not, the
+  ## [`event_created_child!()`] macro is provided for overriding it.
+  ##
+  ## [`event_created_child!()`]: crate::event_created_child!()
+  def event_created_child opcode:u16 _qhandle:QueueHandle[State] -> dyn ObjectData
+    panic "Missing event_created_child specialization for event opcode $opcode of ${I.interface.name}"
+    ()
+
+pub type QueueCallback[State] = fn (Connection, Message[ObjectId, OwnedFd], inout State, dyn ObjectData, QueueHandle[State]) -> Result[(), DispatchError]
+pub struct QueueEvent[State]
+  pub _0: QueueCallback[State]
+  pub _1: Message[ObjectId, OwnedFd]
+  pub _2: dyn ObjectData
+
+pub def QueueEvent[State] _0:QueueCallback[State] _1:Message[ObjectId, OwnedFd] _2:dyn ObjectData -> QueueEvent[State]
+  QueueEvent { _0, _1, _2 }
+
+impl[State] Debug for QueueEvent[State]
+  def fmt self inout f:Formatter -> Result
+    ((f.debug_struct "QueueEvent").field "msg" self._1).finish_non_exhaustive
+
+## An event queue
+##
+## This is an abstraction for handling event dispatching, that allows you to ensure
+## access to some common state `&mut State` to your event handlers.
+##
+## Event queues are created through [`Connection::new_event_queue()`].
+##
+## Upon creation, a wayland object is assigned to an event queue by passing the associated [`QueueHandle`]
+## as argument to the method creating it. All events received by that object will be processed by that event
+## queue, when [`dispatch_pending()`][Self::dispatch_pending()] or
+## [`blocking_dispatch()`][Self::blocking_dispatch()] is invoked.
+##
+## ## Usage
+##
+## ### Single queue app
+##
+## If your app is simple enough that the only source of event to process is the Wayland socket and you only
+## need a single event queue, your main loop can be as simple as this:
+##
+## ```rust,no_run
+## use wayland_client::Connection;
+##
+## let connection = Connection::connect_to_env().unwrap();
+## let mut event_queue = connection.new_event_queue();
+##
+## /*
+## * Here your initial setup
+## */
+## # struct State {
+## #     exit: bool
+## # }
+## # let mut state = State { exit: false };
+##
+## // And the main loop:
+## while !state.exit {
+## event_queue.blocking_dispatch(&mut state).unwrap();
+## }
+## ```
+##
+## The [`blocking_dispatch()`][Self::blocking_dispatch()] call will wait (by putting the thread to sleep)
+## until there are some events from the server that can be processed, and all your actual app logic can be
+## done in the callbacks of the [`Dispatch`] implementations, and in the main `loop` after the
+## [`blocking_dispatch()`][Self::blocking_dispatch()] call.
+##
+## ### Multi-thread multi-queue app
+##
+## In a case where you app is multithreaded and you want to process events in multiple thread, a simple
+## pattern is to have one [`EventQueue`] per thread processing Wayland events.
+##
+## With this pattern, each thread can use [`EventQueue::blocking_dispatch()`]
+## on its own event loop, and everything will "Just Work".
+##
+## ### Single-queue guest library
+##
+## If your code is some library code that will act on a Wayland connection shared by the main program, it is
+## likely you should not trigger socket reads yourself and instead let the main app take care of it. In this
+## case, to ensure your [`EventQueue`] still makes progress, you should regularly invoke
+## [`EventQueue::dispatch_pending()`] which will process the events that were
+## enqueued in the inner buffer of your [`EventQueue`] by the main app reading the socket.
+##
+## ### Integrating the event queue with other sources of events
+##
+## If your program needs to monitor other sources of events alongside the Wayland socket using a monitoring
+## system like `epoll`, you can integrate the Wayland socket into this system. This is done with the help
+## of the [`EventQueue::prepare_read()`] method. You event loop will be a bit more
+## explicit:
+##
+## ```rust,no_run
+## # use wayland_client::Connection;
+## # let connection = Connection::connect_to_env().unwrap();
+## # let mut event_queue = connection.new_event_queue();
+## # let mut state = ();
+##
+## loop {
+## // flush the outgoing buffers to ensure that the server does receive the messages
+## // you've sent
+## event_queue.flush().unwrap();
+##
+## // (this step is only relevant if other threads might be reading the socket as well)
+## // make sure you don't have any pending events if the event queue that might have been
+## // enqueued by other threads reading the socket
+## event_queue.dispatch_pending(&mut state).unwrap();
+##
+## // This puts in place some internal synchronization to prepare for the fact that
+## // you're going to wait for events on the socket and read them, in case other threads
+## // are doing the same thing
+## let read_guard = event_queue.prepare_read().unwrap();
+##
+## /*
+## * At this point you can invoke epoll(..) to wait for readiness on the multiple FD you
+## * are working with, and read_guard.connection_fd() will give you the FD to wait on for
+## * the Wayland connection
+## */
+## # let wayland_socket_ready = true;
+##
+## if wayland_socket_ready {
+## // If epoll notified readiness of the Wayland socket, you can now proceed to the read
+## read_guard.read().unwrap();
+## // And now, you must invoke dispatch_pending() to actually process the events
+## event_queue.dispatch_pending(&mut state).unwrap();
+## } else {
+## // otherwise, some of your other FD are ready, but you didn't receive Wayland events,
+## // you can drop the guard to cancel the read preparation
+## std::mem::drop(read_guard);
+## }
+##
+## /*
+## * There you process all relevant events from your other event sources
+## */
+## }
+## ```
+pub struct EventQueue[State]
+  pub handle: QueueHandle[State]
+  pub conn: Connection
+
+@derive(Debug)
+pub struct EventQueueInner[State]
+  pub queue: Array[QueueEvent[State]]
+  pub freeze_count: i64
+  pub waker: Option[task.Waker]
+
+impl[State] EventQueueInner[State]
+  pub def enqueue_event[I, U] inout self msg:Message[ObjectId, OwnedFd] odata:dyn ObjectData -> () where State: Dispatch, I: Proxy
+    mut func = queue_callback
+    self.queue.push_back (QueueEvent func msg odata)
+    if self.freeze_count == 0
+      if let Some(waker) = self.waker.take
+        waker.wake
+
+
+impl[State] Debug for EventQueue[State]
+  def fmt self inout f:Formatter -> Result
+    ((f.debug_struct "EventQueue").field "handle" self.handle).finish_non_exhaustive
+
+impl[State] AsFd for EventQueue[State]
+  ## Provides fd from [`Backend::poll_fd`] for polling.
+  def as_fd self -> BorrowedFd
+    self.conn.as_fd
+
+impl[State] EventQueue[State]
+  pub def new conn:Connection -> EventQueue[State]
+    inner = Mutex.new (EventQueueInner { queue: [], freeze_count: 0, waker: None })
+    EventQueue { handle: QueueHandle { inner: inner }, conn: conn }
+
+  ## Get a [`QueueHandle`] for this event queue
+  pub def handle self -> QueueHandle[State]
+    self.handle
+
+  ## Dispatch pending events
+  ##
+  ## Events are accumulated in the event queue internal buffer when the Wayland socket is read using
+  ## the read APIs on [`Connection`], or when reading is done from an other thread.
+  ## This method will dispatch all such pending events by sequentially invoking their associated handlers:
+  ## the [`Dispatch`] implementations on the provided `&mut D`.
+  ##
+  ## Note: this may block if another thread has frozen the queue.
+  pub def dispatch_pending inout self inout data:State -> Result[i64, DispatchError]
+    EventQueue.dispatching_impl self.conn self.handle data
+
+  ## Block waiting for events and dispatch them
+  ##
+  ## This method is similar to [`dispatch_pending()`][Self::dispatch_pending], but if there are no
+  ## pending events it will also flush the connection and block waiting for the Wayland server to send an
+  ## event.
+  ##
+  ## A simple app event loop can consist of invoking this method in a loop.
+  pub def blocking_dispatch inout self inout data:State -> Result[i64, DispatchError]
+    mut dispatched = (self.dispatch_pending data)?
+    if dispatched > 0
+      return Ok dispatched
+    self.conn.flush?
+    if let Some(mut guard) = self.conn.prepare_read
+      (conn.blocking_read guard)?
+    self.dispatch_pending data
+
+  ## Synchronous roundtrip
+  ##
+  ## This function will cause a synchronous round trip with the wayland server. This function will block
+  ## until all requests in the queue are sent and processed by the server.
+  ##
+  ## This function may be useful during initial setup of your app. This function may also be useful
+  ## where you need to guarantee all requests prior to calling this function are completed.
+  pub def roundtrip inout self inout data:State -> Result[i64, DispatchError]
+    done = SyncData.default_val
+    mut display = self.conn.display
+    ((self.conn.send_request display (r_protocol.wl_display.Request.Sync {}) (Some done)).map_err (fn (_) = WaylandError.Io rustix.io.Errno.PIPE))?
+    mut dispatched = 0
+    while not (done.done.load 0)
+      dispatched += (self.blocking_dispatch data)?
+    Ok dispatched
+
+  ## Start a synchronized read from the socket
+  ##
+  ## This is needed if you plan to wait on readiness of the Wayland socket using an event
+  ## loop. See the [`EventQueue`] and [`ReadEventsGuard`] docs for details. Once the events are received,
+  ## you'll then need to dispatch them from the event queue using
+  ## [`EventQueue::dispatch_pending()`].
+  ##
+  ## If this method returns [`None`], you should invoke ['dispatch_pending()`][Self::dispatch_pending]
+  ## before trying to invoke it again.
+  ##
+  ## If you don't need to manage multiple event sources, see
+  ## [`blocking_dispatch()`][Self::blocking_dispatch()] for a simpler mechanism.
+  ##
+  ## This method is identical to [`Connection::prepare_read()`].
+  pub def prepare_read self -> Option[ReadEventsGuard]
+    self.conn.prepare_read
+
+  ## Flush pending outgoing events to the server
+  ##
+  ## This needs to be done regularly to ensure the server receives all your requests.
+  ## /// This method is identical to [`Connection::flush()`].
+  pub def flush self -> Result[(), WaylandError]
+    self.conn.flush
+
+  pub def dispatching_impl backend:Connection qhandle:QueueHandle[State] inout data:State -> Result[i64, DispatchError]
+    mut dispatched = backend.backend.dispatch_inner_queue ?? ""
+    while true
+      next_item = EventQueue.try_next qhandle.inner
+      if not ((next_item.is_some))
+        break
+      mut cb = (next_item.unwrap)._0
+      mut msg = (next_item.unwrap)._1
+      mut odata = (next_item.unwrap)._2
+      (cb backend msg data odata qhandle)?
+      dispatched += 1
+    Ok dispatched
+
+  pub def try_next inner:Mutex[EventQueueInner[State]] -> Option[QueueEvent[State]]
+    lock_2 = inner
+    mut lock = lock_2.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_2.raw_store lock
+        lock_2.unlock
+    if (lock.freeze_count != 0) and (not lock.queue.is_empty)
+      waker = DispatchWaker { cond: Condvar.new }
+      while lock.freeze_count != 0
+        lock.waker = Some waker
+        lock = (waker.cond.wait lock).unwrap
+    lock.queue.pop_front
+
+  ## Attempt to dispatch events from this queue, registering the current task for wakeup if no
+  ## events are pending.
+  ##
+  ## This method is similar to [`dispatch_pending()`][Self::dispatch_pending]; it will not
+  ## perform reads on the Wayland socket.  Reads on the socket by other tasks or threads will
+  ## cause the current task to wake up if events are pending on this queue.
+  ##
+  ## ```
+  ## use futures_channel::mpsc::Receiver;
+  ## use futures_util::future::{poll_fn,select};
+  ## use futures_util::stream::StreamExt;
+  ## use wayland_client::EventQueue;
+  ##
+  ## struct Data;
+  ##
+  ## enum AppEvent {
+  ## SomethingHappened(u32),
+  ## }
+  ##
+  ## impl Data {
+  ## fn handle(&mut self, event: AppEvent) {
+  ## // actual event handling goes here
+  ## }
+  ## }
+  ##
+  ## // An async task that is spawned on an executor in order to handle events that need access
+  ## // to a specific data object.
+  ## async fn run(data: &mut Data, mut wl_queue: EventQueue<Data>, mut app_queue: Receiver<AppEvent>)
+  ## -> Result<(), Box<dyn std::error::Error>>
+  ## {
+  ## use futures_util::future::Either;
+  ## loop {
+  ## match select(
+  ## poll_fn(|cx| wl_queue.poll_dispatch_pending(cx, data)),
+  ## app_queue.next(),
+  ## ).await {
+  ## Either::Left((res, _)) => match res? {},
+  ## Either::Right((Some(event), _)) => {
+  ## data.handle(event);
+  ## }
+  ## Either::Right((None, _)) => return Ok(()),
+  ## }
+  ## }
+  ## }
+  ## ```
+  pub def poll_dispatch_pending inout self inout cx:task.Context inout data:State -> Poll[Result[Infallible, DispatchError]]
+    while true
+      if let Err(e) = self.conn.backend.dispatch_inner_queue
+        return task.Poll.Ready (Err e)
+      lock_2 = self.handle.inner
+      mut lock = lock_2.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock_2.raw_store lock
+          lock_2.unlock
+      if lock.freeze_count != 0
+        lock.waker = Some cx.waker
+        return task.Poll.Pending
+      unpacked = do
+        if let Some(elt) = lock.queue.pop_front
+          elt
+        else
+          lock.waker = Some cx.waker
+          return task.Poll.Pending
+          ()
+      mut cb = unpacked._0
+      mut msg = unpacked._1
+      mut odata = unpacked._2
+      if lock_held
+        lock_2.raw_store lock
+        lock_2.unlock
+        lock_held = false
+      (cb self.conn msg data odata self.handle)?
+    ()
+
+
+pub struct DispatchWaker
+  pub cond: Condvar
+
+impl task.Wake for DispatchWaker
+  def wake self -> ()
+    self.cond.notify_all
+
+## A handle representing an [`EventQueue`], used to assign objects upon creation.
+pub struct QueueHandle[State]
+  pub inner: Mutex[EventQueueInner[State]]
+
+## A handle that temporarily pauses event processing on an [`EventQueue`].
+@derive(Debug)
+pub struct QueueFreezeGuard[State]
+  pub qh: QueueHandle[State]
+
+impl[State] Debug for QueueHandle[State]
+  def fmt self inout f:Formatter -> Result
+    ((f.debug_struct "QueueHandle").field "inner" (Arc.as_ptr self.inner)).finish
+
+impl[State] QueueHandle[State]
+  pub def clone self -> QueueHandle[State]
+    QueueHandle { inner: self.inner }
+
+impl[State] QueueHandle[State]
+  ## Create an object data associated with this event queue
+  ##
+  ## This creates an implementation of [`ObjectData`] fitting for direct use with `wayland-backend` APIs
+  ## that forwards all events to the event queue associated with this token, integrating the object into
+  ## the [`Dispatch`]-based logic of `wayland-client`.
+  pub def make_data[I: Proxy, U] self user_data:U -> dyn ObjectData where State: Dispatch
+    QueueProxyData { handle: self, udata: user_data, _phantom: () }
+
+  ## Temporarily block processing on this queue.
+  ##
+  ## This will cause the associated queue to block (or return `NotReady` to poll) until all
+  ## [`QueueFreezeGuard`]s associated with the queue are dropped.
+  pub def freeze self -> QueueFreezeGuard[State]
+    self.inner.get.freeze_count += 1
+    QueueFreezeGuard { qh: self }
+
+
+impl[State] QueueFreezeGuard[State]
+  pub def drop inout self -> ()
+    lock_2 = self.qh.inner
+    mut lock = lock_2.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_2.raw_store lock
+        lock_2.unlock
+    lock.freeze_count -= 1
+    if (lock.freeze_count == 0) and (not lock.queue.is_empty)
+      if let Some(waker) = lock.waker.take
+        waker.wake
+
+pub def queue_callback[I: Proxy, U, State: Dispatch] handle:Connection msg:Message[ObjectId, OwnedFd] inout data:State odata:dyn ObjectData qhandle:QueueHandle[State] -> Result[(), DispatchError]
+  mut (proxy, event) = (I.parse_event handle msg)?
+  mut udata = (downcast_ref[U] odata.data_as_any).expect "Wrong user_data value for object"
+  event data proxy event udata handle qhandle
+  Ok ()
+
+## The [`ObjectData`] implementation used by Wayland proxies, integrating with [`Dispatch`]
+pub struct QueueProxyData[I: Proxy, U, State]
+  pub handle: QueueHandle[State]
+  ## The user data associated with this object
+  pub udata: U
+  pub _phantom: ()
+
+impl[I: Proxy, U, State] ObjectData for QueueProxyData[I, U, State] where State: Dispatch
+  def event self unused:Backend msg:Message[ObjectId, OwnedFd] -> Option[dyn ObjectData]
+    call_res = msg.args.any fn (arg)
+      mut match_result: Option[bool] = Some false
+      mut matched = false
+      if not matched
+        match arg
+          Argument.NewId(id) ->
+            if (not (id == 0))
+              matched = true
+              match_result = Some (true)
+          _ -> ()
+      match_result ?? false
+    new_data = if (call_res) == true then Some (State.event_created_child msg.opcode self.handle) else None
+    self.handle.inner.with_lock (fn (guard) = guard.enqueue_event msg self)
+    new_data
+  def destroyed self unused:ObjectId -> ()
+    ()
+  def data_as_any self -> dyn Any
+    self.udata
+
+impl[I: Proxy, U, State] Debug for QueueProxyData[I, U, State]
+  def fmt self inout f:Formatter -> Result
+    ((f.debug_struct "QueueProxyData").field "udata" self.udata).finish

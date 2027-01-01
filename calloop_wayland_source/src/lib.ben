@@ -1,0 +1,170 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from calloop.generic import Generic
+pub from calloop import EventSource
+pub from calloop import InsertError
+pub from calloop import Interest
+pub from calloop import LoopHandle
+pub from calloop import Mode
+pub from calloop import Poll
+pub from calloop import PostAction
+pub from calloop import Readiness
+pub from calloop import RegistrationToken
+pub from calloop import Token
+pub from calloop import TokenFactory
+pub from rustix.io import Errno
+pub from wayland_backend.client import ReadEventsGuard
+pub from wayland_backend.client import WaylandError
+pub from wayland_client import Connection
+pub from wayland_client import DispatchError
+pub from wayland_client import EventQueue
+
+## An adapter to insert an [`EventQueue`] into a calloop
+## [`EventLoop`](calloop::EventLoop).
+##
+## This type implements [`EventSource`] which generates an event whenever
+## events on the event queue need to be dispatched. The event queue available
+## in the callback calloop registers may be used to dispatch pending
+## events using [`EventQueue::dispatch_pending`].
+##
+## [`WaylandSource::insert`] can be used to insert this source into an event
+## loop and automatically dispatch pending events on the event queue.
+@derive(Debug)
+pub struct WaylandSource[D]
+  pub queue: EventQueue[D]
+  pub connection_source: Generic[Connection]
+  pub read_guard: Option[ReadEventsGuard]
+  ## Calloop's before_will_sleep method allows
+  ## skipping the sleeping by returning a `Token`.
+  ## We cannot produce this on the fly, so store it here instead
+  pub fake_token: Option[Token]
+  pub stored_error: Result[(), String]
+
+impl[D] WaylandSource[D]
+  ## Wrap an [`EventQueue`] as a [`WaylandSource`].
+  ##
+  ## `queue` must be from the connection `Connection`.
+  ## This is not a safety invariant, but not following this may cause
+  ## freezes or hangs
+  pub def new connection:Connection queue:EventQueue[D] -> WaylandSource[D]
+    connection_source = Generic.new connection Interest.READ Mode.Level
+    WaylandSource { queue: queue, connection_source: connection_source, read_guard: None, fake_token: None, stored_error: Ok () }
+
+  ## Access the underlying event queue
+  ##
+  ## Note that you should not replace this queue with a queue from a
+  ## different `Connection`, as that may cause freezes or other hangs.
+  pub def queue inout self -> EventQueue[D]
+    self.queue
+
+  ## Access the connection to the Wayland server
+  pub def connection self -> Connection
+    self.connection_source.get_ref
+
+  ## Insert this source into the given event loop.
+  ##
+  ## This adapter will pass the event loop's shared data as the `D` type for
+  ## the event loop.
+  pub def insert self handle:LoopHandle[D] -> Result[RegistrationToken, InsertError[WaylandSource[D]]]
+    handle.insert_source self fn (_, queue, data_in)
+      mut data = data_in
+      queue.dispatch_pending data
+
+
+impl[D] EventSource for WaylandSource[D]
+  type Error = calloop.Error
+  type Event = ()
+  type Metadata = EventQueue[D]
+  type Ret = Result[i64, DispatchError]
+  pub def NEEDS_EXTRA_LIFECYCLE_EVENTS -> bool
+    return true
+  def process_events[F] inout self unused:Readiness unused_2:Token callback:F -> Result[PostAction, Self.Error]
+    assert self.read_guard.is_none
+    mrp_val = self.stored_error
+    self.stored_error = Ok ()
+    mrp_val?
+    mut queue = self.queue
+    mut cb = callback
+    (WaylandSource.loop_callback_pending queue cb)?
+    (flush_queue queue)?
+    Ok PostAction.Continue
+  def register inout self inout poll:Poll inout token_factory:TokenFactory -> Result[(), String]
+    self.fake_token = Some token_factory.token
+    self.connection_source.register poll token_factory
+  def reregister inout self inout poll:Poll inout token_factory:TokenFactory -> Result[(), String]
+    self.connection_source.reregister poll token_factory
+  def unregister inout self inout poll:Poll -> Result[(), String]
+    self.connection_source.unregister poll
+  def before_sleep inout self -> Result[Option[(Readiness, Token)], String]
+    assert self.read_guard.is_none
+    (flush_queue self.queue)?
+    self.read_guard = self.queue.prepare_read
+    match self.read_guard
+      Some(_) ->
+        Ok None
+      None ->
+        Ok (Some (Readiness.EMPTY, self.fake_token.unwrap))
+  def before_handle_events inout self events:calloop.EventIterator -> ()
+    guard = self.read_guard.take
+    if events.length > 0
+      if let Some(Err(WaylandError.Io(mut err))) = guard.map ReadEventsGuard.read
+        if err.kind != "WouldBlock"
+          self.stored_error = Err err
+pub def flush_queue[D] inout queue:EventQueue[D] -> Result[(), calloop.Error]
+  if let Err(WaylandError.Io(err)) = queue.flush
+    if err.kind != "WouldBlock"
+      log_error "Error trying to flush the wayland display: {}" err
+      return Err err
+  Ok ()
+
+impl[D] WaylandSource[D]
+  ## Loop over the callback until all pending messages have been dispatched.
+  pub def loop_callback_pending[F] inout queue:EventQueue[D] inout callback:F -> Result[(), String]
+    while true
+      scrutinee = callback () queue
+      mut matched = false
+      if not matched
+        if ((scrutinee.is_ok) and ((scrutinee.unwrap) == 0))
+          matched = true
+          break
+      if not matched
+        if (scrutinee.is_ok)
+          matched = true
+          continue
+      if not matched
+        match scrutinee
+          Err(inner) ->
+            match inner
+              DispatchError.Backend(inner_2) ->
+                match inner_2
+                  WaylandError.Io(inner_3) ->
+                    mut err = inner_3
+                    matched = true
+                    return Err err
+                  _ -> ()
+              _ -> ()
+          _ -> ()
+      if not matched
+        match scrutinee
+          Err(inner_4) ->
+            match inner_4
+              DispatchError.Backend(inner_5) ->
+                match inner_5
+                  WaylandError.Protocol(err) ->
+                    matched = true
+                    log_error "Protocol error received on display: {}" err
+                    break
+                  _ -> ()
+              _ -> ()
+          _ -> ()
+      if not matched
+        match scrutinee
+          Err(inner_6) ->
+            mut interface = inner_6.interface
+            mut sender_id = inner_6.sender_id
+            mut opcode = inner_6.opcode
+            matched = true
+            log_error "Bad message on interface \"{}\": (sender_id: {}, opcode: {})" interface sender_id opcode
+            break
+          _ -> ()
+    ()

@@ -1,0 +1,210 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from x11rb_protocol.utils import RawFdContainer
+pub from lib import DiscardMode
+pub from lib import SequenceNumber
+pub from x11rb_protocol.r_protocol.xproto import KEYMAP_NOTIFY_EVENT
+
+## A combination of a buffer and a list of file descriptors.
+pub type BufWithFds = BufWithFds[Array[u8]]
+## The raw bytes of an X11 event and its sequence number.
+pub type RawEventAndSeqNumber = RawEventAndSeqNumber[Array[u8]]
+## Information about the reply to an X11 request.
+@derive(Debug, Eq)
+pub enum ReplyFdKind
+  ## The request does not have a reply.
+  NoReply
+  ## The request has a reply and that reply does *not* contain any file descriptors.
+  ReplyWithoutFDs
+  ## The request has a reply and that reply *does* contain file descriptor(s).
+  ReplyWithFDs
+
+## Information about the result of polling for a reply packet.
+@derive(Debug)
+pub enum PollReply
+  ## It is not clear yet what the result will be; try again later.
+  TryAgain
+  ## There will be no reply; polling is done.
+  NoReply
+  ## Here is the result of the polling; polling is done.
+  Reply(Array[u8])
+
+@derive(Debug, Eq)
+pub struct SentRequest
+  pub seqno: SequenceNumber
+  pub discard_mode: Option[DiscardMode]
+  pub has_fds: bool
+
+## A pure-rust, sans-I/O implementation of the X11 protocol.
+##
+## This object is designed to be used in combination with an I/O backend, in
+## order to keep state for the X11 protocol.
+@derive(Debug)
+pub struct Connection
+  pub last_sequence_written: SequenceNumber
+  pub sent_requests: Array[SentRequest]
+  pub next_reply_expected: SequenceNumber
+  pub last_sequence_read: SequenceNumber
+  pub pending_events: Array[(SequenceNumber, Array[u8])]
+  pub pending_replies: Array[(SequenceNumber, BufWithFds)]
+  pub pending_fds: Array[RawFdContainer]
+
+impl Connection
+  pub def default -> Connection
+    Connection.new
+
+  pub def default_val -> Connection = Connection.default
+
+impl Connection
+  ## Create a new `Connection`.
+  ##
+  ## It is assumed that the connection was just established. This means that the next request
+  ## that is sent will have sequence number one.
+  pub def new -> Connection
+    Connection { last_sequence_written: 0, next_reply_expected: 0, last_sequence_read: 0, sent_requests: [], pending_events: [], pending_replies: [], pending_fds: [] }
+
+  ## Send a request to the X11 server.
+  ##
+  ## When this returns `None`, a sync with the server is necessary. Afterwards, the caller
+  ## should try again.
+  pub def send_request inout self kind:ReplyFdKind -> Option[SequenceNumber]
+    has_response = match kind
+      ReplyFdKind.NoReply -> false
+      ReplyFdKind.ReplyWithoutFDs -> true
+      ReplyFdKind.ReplyWithFDs -> true
+    if (((self.next_reply_expected + (SequenceNumber.r_from 65535)) - 1) <= self.last_sequence_written) and (not has_response)
+      return None
+    self.last_sequence_written += 1
+    mut seqno = self.last_sequence_written
+    if (has_response and true)
+      self.next_reply_expected = self.last_sequence_written
+    mut sent_request = SentRequest { seqno: seqno, discard_mode: None, has_fds: kind == ReplyFdKind.ReplyWithFDs }
+    self.sent_requests.push_back sent_request
+    Some seqno
+
+  ## Ignore the reply for a request that was previously sent.
+  pub def discard_reply inout self seqno:SequenceNumber mode:DiscardMode -> ()
+    if let Ok(index) = self.sent_requests.binary_search_by_key seqno (fn (r) = r.seqno)
+      self.sent_requests[index].discard_mode = Some mode
+    match mode
+      DiscardMode.DiscardReplyAndError ->
+        self.pending_replies.retain (fn (r) = r.0 != seqno)
+      DiscardMode.DiscardReply ->
+        if let Some(mut index) = self.pending_replies.position (fn (r) = r.0 == seqno)
+          while ((self.pending_replies.get index).filter (fn (r:(SequenceNumber, BufWithFds)) = r.0 == seqno)).is_some
+            if let Some(entry) = self.pending_replies.remove index
+              mut packet = entry.1
+              if packet.0[0] == 0
+                self.pending_events.push_back (seqno, packet.0)
+
+  pub def extract_sequence_number inout self buffer:Array[u8] -> Option[SequenceNumber]
+    if buffer[0] == KEYMAP_NOTIFY_EVENT
+      return None
+    mut number = u16.from_ne_bytes [buffer[2], buffer[3]]
+    high_bytes = self.last_sequence_read & (not (SequenceNumber.r_from 65535))
+    mut full_number = (SequenceNumber.r_from number) | high_bytes
+    if full_number < self.last_sequence_read
+      full_number += (SequenceNumber.r_from 65535) + 1
+    self.last_sequence_read = full_number
+    if self.next_reply_expected < full_number
+      self.next_reply_expected = full_number
+    Some full_number
+
+  ## Add FDs that were received to the internal state.
+  ##
+  ## This must be called before the corresponding packets are enqueued.
+  pub def enqueue_fds inout self fds:Array[RawFdContainer] -> ()
+    self.pending_fds.extend fds
+
+  ## An X11 packet was received from the connection and is now enqueued into our state.
+  ##
+  ## Any FDs that were received must already be enqueued before this can be called.
+  pub def enqueue_packet inout self packet:Array[u8] -> ()
+    kind = packet[0]
+    seqno = (self.extract_sequence_number packet) ?? self.last_sequence_read
+    while let Some(request) = self.sent_requests.front
+      if request.seqno >= seqno
+        break
+      self.sent_requests.pop_front
+    request = self.sent_requests.front.filter (fn (r) = r.seqno == seqno)
+    if kind == 0
+      if let Some(mut request) = request
+        match request.discard_mode
+          Some(DiscardMode.DiscardReplyAndError) -> ()
+          Some(DiscardMode.DiscardReply) -> self.pending_events.push_back (seqno, packet)
+          None -> self.pending_replies.push_back (seqno, (packet, []))
+          _ -> ()
+      else
+        self.pending_events.push_back (seqno, packet)
+    elif kind == 1
+      fds = do
+        if (request.filter (fn (r) = r.has_fds)).is_some
+          num_fds = usize.r_from packet[1]
+          assert (num_fds <= self.pending_fds.length)
+          self.pending_fds.drain (0..num_fds)
+        else
+          []
+      if (request.filter (fn (r) = r.discard_mode.is_some)).is_some
+        ()
+      else
+        self.pending_replies.push_back (seqno, (packet, fds))
+    else
+      self.pending_events.push_back (seqno, packet)
+
+  ## Check if the server already sent an answer to the request with the given sequence number.
+  ##
+  ## This function is meant to be used for requests that have a reply. Such requests always
+  ## cause a reply or an error to be sent.
+  pub def poll_for_reply_or_error inout self sequence:SequenceNumber -> Option[BufWithFds]
+    for entry in self.pending_replies.enumerate
+      mut index = entry.0
+      mut seqno = (entry.1).0
+      mut _packet = (entry.1).1
+      if seqno == sequence
+        return Some (self.pending_replies.remove index).unwrap.1
+    None
+
+  ## Prepare for calling `poll_check_for_reply_or_error()`.
+  ##
+  ## To check if a request with a reply caused an error, one simply has to wait for the error or
+  ## reply to be received. However, this approach does not work for requests without errors:
+  ## Success is indicated by the absence of an error.
+  ##
+  ## Thus, this function returns true if a sync is necessary to ensure that a reply with a
+  ## higher sequence number will be received. Since the X11 server handles requests in-order,
+  ## if the reply to a later request is received, this means that the earlier request did not
+  ## fail.
+  pub def prepare_check_for_reply_or_error inout self sequence:SequenceNumber -> bool
+    self.next_reply_expected < sequence
+
+  ## Check if the request with the given sequence number was already handled by the server.
+  ##
+  ## Before calling this function, you must call `prepare_check_for_reply_or_error()` with the
+  ## sequence number.
+  ##
+  ## This function can be used for requests with and without a reply.
+  pub def poll_check_for_reply_or_error inout self sequence:SequenceNumber -> PollReply
+    if let Some(mut result) = self.poll_for_reply_or_error sequence
+      return PollReply.Reply result.0
+    if self.last_sequence_read > sequence
+      PollReply.NoReply
+    else
+      PollReply.TryAgain
+
+  ## Find the reply for the request with the given sequence number.
+  ##
+  ## If the request caused an error, that error will be handled as an event. This means that a
+  ## latter call to `poll_for_event()` will return it.
+  pub def poll_for_reply inout self sequence:SequenceNumber -> PollReply
+    if let Some(mut reply) = self.poll_for_reply_or_error sequence
+      if reply.0[0] == 0
+        self.pending_events.push_back (sequence, reply.0)
+        PollReply.NoReply
+      else
+        PollReply.Reply reply.0
+    else
+      PollReply.TryAgain
+
+  ## Get a pending event.
+  pub def poll_for_event_with_sequence inout self -> Option[RawEventAndSeqNumber]
+    self.pending_events.pop_front.map (fn ((a, b)) = (b, a))

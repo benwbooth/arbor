@@ -1,0 +1,523 @@
+## Auto-ported from parse.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import log
+import roxmltree
+import parser
+import simplecss
+import svgtypes
+pub from roxmltree import Error
+pub from simplecss import Declaration
+pub from svgtypes import FontShorthand
+pub from parser.svgtree import AId
+pub from parser.svgtree import Attribute
+pub from parser.svgtree import Document
+pub from parser.svgtree import EId
+pub from parser.svgtree import NodeData
+pub from parser.svgtree import NodeId
+pub from parser.svgtree import NodeKind
+pub from parser.svgtree import ShortRange
+pub from parser.svgtree import SvgNode
+pub from roxmltree import StringStorage
+pub from simplecss import StyleSheet
+pub from svgtypes import FilterValueListParser
+pub from svgtypes import Paint
+
+pub const SVG_NS: String = "http://www.w3.org/2000/svg"
+pub const XLINK_NS: String = "http://www.w3.org/1999/xlink"
+pub const XML_NAMESPACE_NS: String = "http://www.w3.org/XML/1998/namespace"
+impl Document
+  ## Parses a [`Document`] from a [`roxmltree::Document`].
+  pub def parse_tree xml:roxmltree.Document injected_stylesheet:Option[String] max_depth:u32 -> Result[Document, Error]
+    parse xml injected_stylesheet max_depth
+
+  pub def append inout self parent_id:NodeId kind:NodeKind -> NodeId
+    mut new_child_id = NodeId.r_from self.nodes.length
+    self.nodes.push (NodeData { parent: Some parent_id, next_sibling: None, children: None, kind: kind })
+    last_child_id = self.nodes[parent_id.get_usize].children.map (fn (pair) = pair.1)
+    if let Some(id) = last_child_id
+      self.nodes[id.get_usize].next_sibling = Some new_child_id
+    branch_val = do
+      if let Some(entry) = self.nodes[parent_id.get_usize].children
+        mut first_child_id = entry.0
+        (first_child_id, new_child_id)
+      else
+        (new_child_id, new_child_id)
+    self.nodes[parent_id.get_usize].children = Some branch_val
+    new_child_id
+
+  pub def append_attribute inout self name:AId value:roxmltree.StringStorage important:bool -> ()
+    self.attrs.push (Attribute { name: name, value: value, important: important })
+
+
+pub def parse xml:roxmltree.Document injected_stylesheet:Option[String] max_depth:u32 -> Result[Document, Error]
+  mut doc = Document { nodes: [], attrs: [], links: Dict {}, circular_references: Set {} }
+  mut id_map = Dict {}
+  for _node in xml.descendants
+    mut node = _node
+    if let Some(mut id) = node.attribute "id"
+      (id_map.entry id).or_insert node
+  doc.nodes.push (NodeData { parent: None, next_sibling: None, children: None, kind: NodeKind.Root })
+  mut style_texts = style_texts xml
+  mut style_sheet = resolve_css style_texts injected_stylesheet
+  (parse_xml_node_children xml.root xml.root doc.root.id style_sheet false 0 max_depth doc id_map)?
+  match doc.root.first_element_child
+    Some(child) ->
+      if child.tag_name != (Some EId.Svg)
+        return Err roxmltree.Error.NoRootNode
+    None ->
+      return Err Error.NoRootNode
+  mut links = Dict {}
+  for _node in doc.descendants
+    mut node = _node
+    if let Some(id) = node.attribute AId.Id
+      links.insert "$id" node.id
+  doc.links = links
+  doc.circular_references = find_circular_references doc
+  Ok doc
+
+pub def parse_tag_name node:roxmltree.Node -> Option[EId]
+  if not node.is_element
+    return None
+  scrutinee = node.tag_name.namespace
+  if not ((scrutinee.is_none) or ((scrutinee.is_some) and ((scrutinee.unwrap) == SVG_NS)))
+    return None
+  EId.from_str node.tag_name.name
+
+pub def parse_xml_node_children parent:roxmltree.Node origin:roxmltree.Node parent_id:NodeId style_sheet:simplecss.StyleSheet ignore_ids:bool depth:u32 max_depth:u32 inout doc:Document id_map:Dict[String, roxmltree.Node] -> Result[(), Error]
+  for _node in parent.children
+    mut node = _node
+    (parse_xml_node node origin parent_id style_sheet ignore_ids depth max_depth doc id_map)?
+  Ok ()
+
+pub def parse_xml_node node:roxmltree.Node origin:roxmltree.Node parent_id:NodeId style_sheet:simplecss.StyleSheet ignore_ids:bool depth:u32 max_depth:u32 inout doc:Document id_map:Dict[String, roxmltree.Node] -> Result[(), Error]
+  if depth > max_depth
+    return Err Error.NodesLimitReached
+  mut tag_name = match parse_tag_name node
+    Some(id) -> id
+    None -> return Ok ()
+  if tag_name == EId.Style
+    return Ok ()
+  if tag_name == EId.A
+    tag_name = EId.G
+  mut node_id = (parse_svg_element node parent_id tag_name style_sheet ignore_ids doc)?
+  if tag_name == EId.Text
+    (parser.svgtree.text.parse_svg_text_element node node_id style_sheet doc)?
+  elif tag_name == EId.Use
+    (parse_svg_use_element node origin node_id style_sheet (depth + 1) max_depth doc id_map)?
+  else
+    (parse_xml_node_children node origin node_id style_sheet ignore_ids (depth + 1) max_depth doc id_map)?
+  Ok ()
+
+pub def parse_svg_element xml_node:roxmltree.Node parent_id:NodeId tag_name:EId style_sheet:simplecss.StyleSheet ignore_ids:bool inout doc:Document -> Result[NodeId, Error]
+  attrs_start_idx = doc.attrs.length
+  mut href_idx: Option[i64] = None
+  for attr in xml_node.attributes
+    match attr.namespace
+      None | Some(SVG_NS) | Some(XLINK_NS) | Some(XML_NAMESPACE_NS) -> ()
+      _ -> continue
+    mut aid = match AId.from_str attr.name
+      Some(v) -> v
+      None -> continue
+    if ignore_ids and (aid == AId.Id)
+      continue
+    if (aid == AId.MixBlendMode) or (aid == AId.Isolation) or (aid == AId.FontKerning)
+      continue
+    else
+      mut cond = (aid == AId.ImageRendering)
+      if cond
+        cond = attr.value is "smooth" | "high-quality" | "crisp-edges" | "pixelated"
+      if (cond and true)
+        continue
+    if aid == AId.Href
+      is_unprefixed = attr.namespace.is_none
+      is_xlink = attr.namespace == (Some XLINK_NS)
+      if (not is_unprefixed) and (not is_xlink)
+        continue
+      if let Some(idx) = href_idx
+        if (is_unprefixed and true)
+          doc.attrs[idx].value = attr.value_storage
+        continue
+    added = append_attribute parent_id tag_name aid attr.value_storage false doc
+    if added and (aid == AId.Href)
+      href_idx = Some (doc.attrs.length - 1)
+  helper = fn (aid_in, value_in:roxmltree.StringStorage, important_in:bool)
+    mut aid = aid_in
+    mut value = value_in
+    mut important = important_in
+    idx = doc.attrs[attrs_start_idx:].position (fn (a) = a.name == aid)
+    added = append_attribute parent_id tag_name aid value important doc
+    if (added and true)
+      if let Some(mut idx) = idx
+        last_idx = doc.attrs.length - 1
+        existing_idx = attrs_start_idx + idx
+        has_precedence = not doc.attrs[existing_idx].important
+        if (has_precedence and true)
+          doc.attrs.swap existing_idx last_idx
+        doc.attrs.pop_opt
+        ()
+      else
+        ()
+    else
+      ()
+  mut insert_attribute = helper
+  for rule in style_sheet.rules
+    if rule.selector.matches (XmlNode xml_node)
+      for _declaration in rule.declarations
+        mut declaration = _declaration
+        write_declaration declaration StringStorage.new_owned insert_attribute
+  if let Some(style) = xml_node.attribute_node "style"
+    match style.value_storage
+      roxmltree.StringStorage.Borrowed(mut value) ->
+        write_declarations value StringStorage.Borrowed insert_attribute
+      roxmltree.StringStorage.Owned(_) ->
+        write_declarations style.value StringStorage.new_owned insert_attribute
+  if doc.nodes.length > 1000000
+    return Err Error.NodesLimitReached
+  mut node_id = doc.append parent_id (NodeKind.Element { tag_name: tag_name, attributes: ShortRange.new (trunc_u32 attrs_start_idx) (trunc_u32 doc.attrs.length) })
+  Ok node_id
+
+pub def write_declarations text:String storage:fn (String) -> roxmltree.StringStorage inout insert:fn (AId, roxmltree.StringStorage, bool) -> () -> ()
+  for _declaration in simplecss.DeclarationTokenizer.r_from text
+    mut declaration = _declaration
+    write_declaration declaration storage insert
+
+pub def write_declaration declaration:Declaration storage:fn (String) -> roxmltree.StringStorage inout insert:fn (AId, roxmltree.StringStorage, bool) -> () -> ()
+  mut imp = declaration.important
+  mut val = declaration.value
+  if declaration.name == "marker"
+    insert AId.MarkerStart (storage val) imp
+    insert AId.MarkerMid (storage val) imp
+    insert AId.MarkerEnd (storage val) imp
+  elif declaration.name == "font"
+    if let Ok(mut shorthand) = FontShorthand.from_str val
+      for (mut aid, mut value) in [(AId.FontStyle, "normal"), (AId.FontVariant, "normal"), (AId.FontWeight, "normal"), (AId.FontStretch, "normal"), (AId.LineHeight, "normal"), (AId.FontSizeAdjust, "none"), (AId.FontKerning, "auto"), (AId.FontVariantCaps, "normal"), (AId.FontVariantLigatures, "normal"), (AId.FontVariantNumeric, "normal"), (AId.FontVariantEastAsian, "normal"), (AId.FontVariantPosition, "normal")]
+        insert aid (StringStorage.Borrowed value) imp
+      if let Some(mut s) = shorthand.font_stretch
+        insert AId.FontStretch (storage s) imp
+      if let Some(mut s) = shorthand.font_weight
+        insert AId.FontWeight (storage s) imp
+      if let Some(mut s) = shorthand.font_variant
+        insert AId.FontVariant (storage s) imp
+      if let Some(mut s) = shorthand.font_style
+        insert AId.FontStyle (storage s) imp
+      insert AId.FontSize (storage shorthand.font_size) imp
+      insert AId.FontFamily (storage shorthand.font_family) imp
+    else
+      log.warn "Failed to parse {} value: '{}'" AId.Font declaration.value
+  elif let Some(mut aid) = AId.from_str declaration.name
+    if aid.is_presentation
+      insert aid (storage val) imp
+
+pub def append_attribute parent_id:NodeId tag_name:EId aid:AId value:roxmltree.StringStorage important:bool inout doc:Document -> bool
+  match aid
+    AId.Style ->
+      return false
+    AId.Class ->
+      return false
+    _ ->
+      ()
+  if (tag_name == EId.Tspan) and (aid == AId.Href)
+    return false
+  if aid.allows_inherit_value and (value == "inherit")
+    return resolve_inherit parent_id aid doc
+  doc.append_attribute aid value important
+  true
+
+pub def resolve_inherit parent_id:NodeId aid:AId inout doc:Document -> bool
+  if aid.is_inheritable
+    mut node_id = ((doc.get parent_id).ancestors.find (fn (n) = n.has_attribute aid)).map (fn (n) = n.id)
+    if let Some(mut node_id) = node_id
+      if let Some(attr) = (doc.get node_id).attributes.find (fn (a) = a.name == aid)
+        doc.attrs.push (Attribute { name: aid, value: attr.value, important: attr.important })
+        return true
+  elif let Some(attr) = (doc.get parent_id).attributes.find (fn (a) = a.name == aid)
+    doc.attrs.push (Attribute { name: aid, value: attr.value, important: attr.important })
+    return true
+  mut value = match aid
+    AId.ImageRendering -> "auto"
+    AId.ShapeRendering -> "auto"
+    AId.TextRendering -> "auto"
+    AId.ClipPath -> "none"
+    AId.Filter -> "none"
+    AId.MarkerEnd -> "none"
+    AId.MarkerMid -> "none"
+    AId.MarkerStart -> "none"
+    AId.Mask -> "none"
+    AId.Stroke -> "none"
+    AId.StrokeDasharray -> "none"
+    AId.TextDecoration -> "none"
+    AId.FontStretch -> "normal"
+    AId.FontStyle -> "normal"
+    AId.FontVariant -> "normal"
+    AId.FontWeight -> "normal"
+    AId.LetterSpacing -> "normal"
+    AId.WordSpacing -> "normal"
+    AId.Fill -> "black"
+    AId.FloodColor -> "black"
+    AId.StopColor -> "black"
+    AId.FillOpacity -> "1"
+    AId.FloodOpacity -> "1"
+    AId.Opacity -> "1"
+    AId.StopOpacity -> "1"
+    AId.StrokeOpacity -> "1"
+    AId.ClipRule -> "nonzero"
+    AId.FillRule -> "nonzero"
+    AId.BaselineShift -> "baseline"
+    AId.ColorInterpolationFilters -> "linearRGB"
+    AId.Direction -> "ltr"
+    AId.Display -> "inline"
+    AId.FontSize -> "medium"
+    AId.Overflow -> "visible"
+    AId.StrokeDashoffset -> "0"
+    AId.StrokeLinecap -> "butt"
+    AId.StrokeLinejoin -> "miter"
+    AId.StrokeMiterlimit -> "4"
+    AId.StrokeWidth -> "1"
+    AId.TextAnchor -> "start"
+    AId.Visibility -> "visible"
+    AId.WritingMode -> "lr-tb"
+    _ -> return false
+  doc.append_attribute aid (StringStorage.Borrowed value) false
+  true
+
+pub def resolve_href node:roxmltree.Node id_map:Dict[String, roxmltree.Node] -> Option[roxmltree.Node]
+  call_res = (node.attributes.find (fn (a) = (a.name == "href") and a.namespace.is_none)).or_else fn ()
+    node.attributes.find (fn (a) = (a.name == "href") and (a.namespace == (Some XLINK_NS)))
+  mut link_value = (call_res.map (fn (a) = a.value))?
+  mut link_id = ((svgtypes.IRI.from_str link_value).ok?).0
+  id_map.get link_id
+
+pub def parse_svg_use_element node:roxmltree.Node origin:roxmltree.Node parent_id:NodeId style_sheet:simplecss.StyleSheet depth:u32 max_depth:u32 inout doc:Document id_map:Dict[String, roxmltree.Node] -> Result[(), Error]
+  mut link = match resolve_href node id_map
+    Some(v) -> v
+    None -> return Ok ()
+  if (link == node) or (link == origin)
+    log.warn "Recursive 'use' detected. '{}' will be skipped." ((node.attribute (SVG_NS, "id")) ?? "")
+    return Ok ()
+  if (parse_tag_name link).is_none
+    return Ok ()
+  mut is_recursive = false
+  for _link_child in (link.descendants.skip 1).filter (fn (n) = n.has_tag_name (SVG_NS, "use"))
+    mut link_child = _link_child
+    if let Some(link2) = resolve_href link_child id_map
+      if (link2 == node) or (link2 == link)
+        is_recursive = true
+        break
+  if (is_recursive and true)
+    log.warn "Recursive 'use' detected. '{}' will be skipped." ((node.attribute (SVG_NS, "id")) ?? "")
+    return Ok ()
+  parse_xml_node link node parent_id style_sheet true (depth + 1) max_depth doc id_map
+
+## The child text content of each CSS `style` element.
+pub def style_texts xml:roxmltree.Document -> Array[String]
+  call_res = (xml.descendants.filter (fn (n) = n.has_tag_name "style")).filter fn (n)
+    (n.attribute "type").is_none_or (fn (t) = t.is_empty or (t.eq_ignore_ascii_case "text/css"))
+  call_res.map fn (n)
+    (n.children.filter (fn (c) = c.is_text)).filter_map (fn (c) = c.text)
+
+pub def resolve_css style_texts:Array[String] style_sheet:Option[String] -> simplecss.StyleSheet
+  mut sheet = StyleSheet.new
+  if let Some(mut style_sheet) = style_sheet
+    sheet.parse_more style_sheet
+  for _text in style_texts
+    mut text = _text
+    sheet.parse_more text
+  sheet
+
+pub struct XmlNode
+  pub _0: roxmltree.Node
+
+pub def XmlNode _0:roxmltree.Node -> XmlNode
+  XmlNode { _0 }
+
+impl simplecss.Element for XmlNode
+  def parent_element self -> Option[XmlNode]
+    self._0.parent_element.map XmlNode
+  def prev_sibling_element self -> Option[XmlNode]
+    self._0.prev_sibling_element.map XmlNode
+  def has_local_name self local_name:String -> bool
+    self._0.tag_name.name == local_name
+  def attribute_matches self local_name:String operator:simplecss.AttributeOperator -> bool
+    match self._0.attribute local_name
+      Some(mut value) ->
+        operator.matches value
+      None ->
+        false
+  def pseudo_class_matches self r_class:simplecss.PseudoClass -> bool
+    match r_class
+      simplecss.PseudoClass.FirstChild ->
+        self.prev_sibling_element.is_none
+      _ ->
+        false
+
+pub def find_circular_references doc:Document -> Set[(NodeId, AId)]
+  mut search = CycleSearch.default_val
+  call_res = doc.descendants.filter fn (n_in)
+    mut n = n_in
+    is_resource n
+  for _node in call_res
+    mut node = _node
+    search.visit node
+  search.circular_references
+
+@derive(Eq)
+pub enum Visit
+  InProgress
+  Done
+
+@derive(Default)
+pub struct CycleSearch
+  pub visits: Dict[NodeId, Visit]
+  pub templates: Dict[NodeId, NodeId]
+  pub chain: Array[NodeId]
+  pub circular_references: Set[(NodeId, AId)]
+
+impl CycleSearch
+  pub def default -> CycleSearch
+    CycleSearch
+      visits: Dict {}
+      templates: Dict {}
+      chain: []
+      circular_references: Set {}
+  pub def default_val -> CycleSearch = CycleSearch.default
+
+impl CycleSearch
+  pub def visit inout self node:SvgNode -> ()
+    mut node = self.with_content node
+    if self.visits.contains_key node.id
+      return ()
+    self.visits.insert node.id Visit.InProgress
+    mut stack = [(node.id, references node)]
+    while let Some((mut node_id, mut references_left)) = stack.last_mut
+      match references_left.next
+        Some((mut user, mut aid, mut target)) ->
+          mut content = self.with_content target
+          match self.visits.get content.id
+            Some(Visit.InProgress) ->
+              log.warn "Circular reference to '{}' via '{}' ignored." target.element_id aid
+              self.circular_references.insert (user.id, aid)
+            Some(Visit.Done) -> ()
+            None ->
+              self.visits.insert content.id Visit.InProgress
+              stack.push (content.id, references content)
+            _ -> ()
+        None ->
+          self.visits.insert node_id Visit.Done
+          stack.pop
+        _ -> ()
+  ## Returns the first element in the `xlink:href` chain of a pattern or filter that has
+  ## children, since its children are used instead. Elements sharing a template are resolved to
+  ## the same element, so its content is only walked once, and results are cached along the
+  ## chain.
+  pub def with_content inout self node:SvgNode -> SvgNode
+    scrutinee = node.tag_name
+    if not ((scrutinee.is_some) and (((scrutinee.unwrap) == EId.Pattern) or ((scrutinee.unwrap) == EId.Filter)))
+      return node
+    mut current = node
+    mut match_result = None
+    while true
+      if let Some(mut id) = self.templates.get current.id
+        match_result = Some (node.document.get id)
+        break
+      if current.has_children
+        match_result = Some (current)
+        break
+      self.templates.insert current.id node.id
+      self.chain.push current.id
+      match current.node_attribute AId.Href
+        Some(mut link) if link.tag_name == node.tag_name -> current = link
+        _ ->
+          match_result = Some (node)
+          break
+    mut content = match_result.unwrap
+    for _id in self.chain.drain (0..9223372036854775807)
+      mut id = _id
+      self.templates.insert id content.id
+    content
+
+
+pub type Reference = (SvgNode, AId, SvgNode)
+## Returns the references that are followed when rendering `node`,
+## as `(element that uses the reference, attribute, referenced element)`.
+pub def references node:SvgNode -> Array[Reference]
+  mut references = []
+  match node.tag_name
+    Some(EId.ClipPath) ->
+      push_link node AId.ClipPath EId.ClipPath references
+      for_each_content_descendant node fn (child_in)
+        mut child = child_in
+        push_link child AId.ClipPath EId.ClipPath references
+    Some(EId.Mask) ->
+      push_link node AId.Mask EId.Mask references
+      for_each_content_descendant node fn (child_in)
+        mut child = child_in
+        push_references child references
+    Some(EId.Pattern) ->
+      for_each_content_descendant node fn (child_in)
+        mut child = child_in
+        push_references child references
+    Some(EId.Filter) ->
+      for child in node.descendants
+        if child.tag_name == (Some EId.FeImage)
+          if let Some(link) = child.node_attribute AId.Href
+            call_res = link.tag_name.is_some_and fn (tag)
+              tag.is_graphic or ((tag == EId.G) or (tag == EId.Switch) or (tag == EId.Svg))
+            if (call_res and true)
+              references.push (child, AId.Href, link)
+    Some(EId.Marker) ->
+      for_each_content_descendant node fn (child_in)
+        mut child = child_in
+        push_references child references
+    _ ->
+      push_references node references
+      for_each_content_descendant node fn (child_in)
+        mut child = child_in
+        push_references child references
+  references
+
+## Calls `f` for each descendant of `node`, skipping nested resources and other definitions.
+## Those are only rendered where they are referenced, and resources are visited on their own.
+pub def for_each_content_descendant node:SvgNode inout f:fn (SvgNode) -> () -> ()
+  for _child in node.children
+    mut child = _child
+    is_definition = ((is_resource child) or (child.tag_name == (Some EId.Defs))) or ((child.tag_name == (Some EId.Symbol)) and (node.tag_name != (Some EId.Use)))
+    if not is_definition
+      f child
+      for_each_content_descendant child f
+
+pub def is_resource node:SvgNode -> bool
+  scrutinee = node.tag_name
+  (scrutinee.is_some) and (((scrutinee.unwrap) == EId.ClipPath) or ((scrutinee.unwrap) == EId.Mask) or ((scrutinee.unwrap) == EId.Pattern) or ((scrutinee.unwrap) == EId.Filter) or ((scrutinee.unwrap) == EId.Marker))
+
+pub def push_references node:SvgNode inout references:Array[Reference] -> ()
+  if not node.is_element
+    return ()
+  push_link node AId.ClipPath EId.ClipPath references
+  push_link node AId.Mask EId.Mask references
+  if let Some(mut value) = node.attribute AId.Filter
+    for filter in (FilterValueListParser.r_from value).flatten
+      if let svgtypes.FilterValue.Url(mut id) = filter
+        if let Some(link) = node.document.element_by_id id
+          if link.tag_name == (Some EId.Filter)
+            references.push (node, AId.Filter, link)
+  for _aid in [AId.Fill, AId.Stroke]
+    mut aid = _aid
+    if let Some(mut value) = node.find_attribute aid
+      if let Ok(svgtypes.Paint.FuncIRI(mut id, _)) = Paint.from_str value
+        if let Some(link) = node.document.element_by_id id
+          if link.tag_name == (Some EId.Pattern)
+            references.push (node, aid, link)
+  scrutinee = node.tag_name
+  is_shape = (scrutinee.is_some) and (((scrutinee.unwrap) == EId.Rect) or ((scrutinee.unwrap) == EId.Circle) or ((scrutinee.unwrap) == EId.Ellipse) or ((scrutinee.unwrap) == EId.Line) or ((scrutinee.unwrap) == EId.Polyline) or ((scrutinee.unwrap) == EId.Polygon) or ((scrutinee.unwrap) == EId.Path))
+  if is_shape and (not (node.ancestors.any (fn (n) = n.tag_name == (Some EId.ClipPath))))
+    for _aid in [AId.MarkerStart, AId.MarkerMid, AId.MarkerEnd]
+      mut aid = _aid
+      if let Some(link) = node.find_attribute aid
+        if link.tag_name == (Some EId.Marker)
+          references.push (node, aid, link)
+
+pub def push_link node:SvgNode aid:AId tag_name:EId inout references:Array[Reference] -> ()
+  if let Some(link) = node.node_attribute aid
+    if link.tag_name == (Some tag_name)
+      references.push (node, aid, link)

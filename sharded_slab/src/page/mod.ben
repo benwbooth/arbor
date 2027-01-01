@@ -1,0 +1,272 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import sharded_slab.cfg as cfg
+import page.slot as slot
+import page.stack as stack
+pub from sharded_slab.cfg import CfgPrivate
+pub from sharded_slab.clear import Clear
+pub from sharded_slab.app_sync import UnsafeCell
+pub from lib import Pack
+pub from page.slot import Slot
+
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+## A page address encodes the location of a slot within a shard (the page
+## number and offset within that page) as a single linear value.
+@repr(C)
+pub struct Addr[C: Config]
+  pub addr: i64
+  pub _cfg: ()
+
+impl[C: Config] Addr[C]
+  pub def NULL -> i64
+    return Addr.BITS + 1
+  pub def index self -> i64
+    shifted = (self.addr + C.INITIAL_SZ) >> C.ADDR_INDEX_SHIFT
+    cfg.WIDTH - (trunc_i64 shifted.leading_zeros)
+
+  pub def offset self -> i64
+    self.addr
+
+
+pub protocol FreeList[C]
+  def push[T] self new_head:i64 slot:Slot[T, C] -> () where C: Config
+
+impl[C: Config] Pack[C] for Addr[C]
+  pub def LEN -> i64
+    return C.MAX_PAGES + C.ADDR_INDEX_SHIFT
+  type Prev = ()
+  def as_usize self -> i64
+    self.addr
+  def from_usize addr:i64 -> Addr[C]
+    assert (addr <= Addr.BITS)
+    Addr { addr: addr, _cfg: () }
+
+pub type Iter[T, C] = FilterMap[Iter[Slot[Option[T], C]], fn (Slot[Option[T], C]) -> Option[T]]
+pub struct Local
+  ## Index of the first slot on the local free list
+  pub head: i64
+
+pub struct Shared[T, C]
+  ## The remote free list
+  ##
+  ## Slots freed from a remote thread are pushed onto this list.
+  pub remote: TransferStack[C]
+  pub size: i64
+  pub prev_sz: i64
+  pub slab: Option[Slots[T, C]]
+
+pub type Slots[T, C] = Array[Slot[T, C]]
+impl Local
+  pub def new -> Local
+    Local { head: UnsafeCell.new 0 }
+
+  pub def head self -> i64
+    callback = fn (head)
+      head
+    callback self.head
+
+  pub def set_head self new_head:i64 -> ()
+    helper = fn (head_in)
+      mut head = head_in
+      head = new_head
+      ()
+    self.head.with_mut fn (head_in)
+      mut head = head_in
+      head = new_head
+      ()
+
+
+impl[C: Config] FreeList[C] for Local
+  def push[T] self new_head:i64 slot:Slot[T, C] -> ()
+    slot.set_next self.head
+    self.set_head new_head
+
+impl[T, C] Shared[T, C] where C: Config
+  pub def NULL -> i64
+    return Addr.NULL
+  pub def new size:i64 prev_sz:i64 -> Shared[T, C]
+    Shared { prev_sz: prev_sz, size: size, remote: stack.TransferStack.new, slab: UnsafeCell.new None }
+
+  ## Return the head of the freelist
+  ##
+  ## If there is space on the local list, it returns the head of the local list. Otherwise, it
+  ## pops all the slots from the global list and returns the head of that list
+  ##
+  ## *Note*: The local list's head is reset when setting the new state in the slot pointed to be
+  ## `head` returned from this function
+  pub def pop self local:Local -> Option[i64]
+    mut head = local.head
+    test_println "-> local head {:?}" head
+    mut head = do
+      if head < self.size
+        head
+      else
+        mut head = self.remote.pop_all
+        test_println "-> remote head {:?}" head
+        head?
+    if head == Shared.NULL
+      test_println "-> NULL! {:?}" head
+      None
+    else
+      Some head
+
+  ## Returns `true` if storage is currently allocated for this page, `false`
+  ## otherwise.
+  pub def is_unallocated self -> bool
+    callback = fn (s:Option[Slots[T, C]])
+      s.is_none
+    callback self.slab
+
+  pub def with_slot[U] self addr:Addr[C] f:fn (Slot[T, C]) -> Option[U] -> Option[U]
+    poff = addr.offset - self.prev_sz
+    test_println "-> offset {:?}" poff
+    callback = fn (slab:Option[Slots[T, C]])
+      slot = ((slab?).get poff)?
+      f slot
+    callback self.slab
+
+  pub def free_list self -> FreeList
+    self.remote
+
+
+impl[T, C] Shared[Option[T], C] where C: Config
+  pub def take[F] self addr:Addr[C] r_gen:Generation[C] free_list:F -> Option[T] where F: FreeList
+    offset = addr.offset - self.prev_sz
+    test_println "-> take: offset {:?}" offset
+    callback = fn (slab:Option[Slots[T, C]])
+      slab_val = slab?
+      slot = (slab_val.get offset)?
+      slot.remove_value r_gen offset free_list
+    callback self.slab
+
+  pub def remove[F: FreeList] self addr:Addr[C] r_gen:Generation[C] free_list:F -> bool
+    offset = addr.offset - self.prev_sz
+    test_println "-> offset {:?}" offset
+    callback = fn (slab:Option[Slots[T, C]])
+      if let Some(slot) = slab.and_then (fn (slab:Slots[T, C]) = slab.get offset)
+        slot.try_remove_value r_gen offset free_list
+      else
+        false
+    callback self.slab
+
+  pub def make_ref slot:Slot[Option[T], C] -> Option[T]
+    slot.value
+
+  pub def iter self -> Option[Iter[T, C]]
+    callback = fn (slab:Option[Slots[T, C]])
+      slab
+    slab = callback self.slab
+    slab.map fn (slab)
+      slab.filter_map Shared.make_ref
+
+
+impl[T, C] Shared[T, C] where T: Clear, C: Config
+  pub def init_with[U] self local:Local init:fn (i64, Slot[T, C]) -> Option[U] -> Option[U]
+    head = (self.pop local)?
+    if self.is_unallocated
+      self.allocate
+    index = head + self.prev_sz
+    callback = fn (slab:Option[Slots[T, C]])
+      slab_val = slab.expect "page must have been allocated to insert!"
+      slot = slab_val[head]
+      mut result = (init index slot)?
+      local.set_head slot.next
+      Some result
+    mut result = (callback self.slab)?
+    test_println "-> init_with: insert at offset: {}" index
+    Some result
+
+  ## Allocates storage for the page's slots.
+  pub def allocate self -> ()
+    test_println "-> alloc new page ({})" self.size
+    assert self.is_unallocated
+    mut slab: Array[Local] = []
+    slab.extend (((1..self.size).map) Slot.new)
+    slab.push (Slot.new Shared.NULL)
+    helper = fn (s_in)
+      mut s = s_in
+      s = Some slab.into_boxed_slice
+      ()
+    self.slab.with_mut fn (s_in)
+      mut s = s_in
+      s = Some slab.into_boxed_slice
+      ()
+
+  pub def mark_clear[F: FreeList] self addr:Addr[C] r_gen:Generation[C] free_list:F -> bool
+    offset = addr.offset - self.prev_sz
+    test_println "-> offset {:?}" offset
+    callback = fn (slab:Option[Slots[T, C]])
+      if let Some(slot) = slab.and_then (fn (slab:Slots[T, C]) = slab.get offset)
+        slot.try_clear_storage r_gen offset free_list
+      else
+        false
+    callback self.slab
+
+  pub def clear[F: FreeList] self addr:Addr[C] r_gen:Generation[C] free_list:F -> bool
+    offset = addr.offset - self.prev_sz
+    test_println "-> offset {:?}" offset
+    callback = fn (slab:Option[Slots[T, C]])
+      if let Some(slot) = slab.and_then (fn (slab:Slots[T, C]) = slab.get offset)
+        slot.clear_storage r_gen offset free_list
+      else
+        false
+    callback self.slab
+
+
+impl fmt.Debug for Local
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    callback = fn (head)
+      formatted = ("0x" + (_ben_fmt_hex (head as i64) 0 false))
+      ((f.debug_struct "Local").field "head" "$formatted").finish
+    callback self.head
+
+impl[C, T] fmt.Debug for Shared[C, T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((((f.debug_struct "Shared").field "remote" self.remote).field "prev_sz" self.prev_sz).field "size" self.size).finish
+
+impl[C: Config] fmt.Debug for Addr[C]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    formatted = ("0x" + (_ben_fmt_hex (self.addr as i64) 0 false))
+    ((((f.debug_struct "Addr").field "addr" "$formatted").field "index" self.index).field "offset" self.offset).finish
+
+impl[C: Config] PartialEq for Addr[C]
+  def eq self other:Addr[C] -> bool
+    self.addr == other.addr
+
+impl[C: Config] Eq for Addr[C]
+
+impl[C: Config] PartialOrd for Addr[C]
+  def partial_cmp self other:Addr[C] -> Option[Ordering]
+    Some (if (self.addr < other.addr) == true then -1 else (if (self.addr > other.addr) == true then 1 else 0))
+
+impl[C: Config] Ord for Addr[C]
+  def cmp self other:Addr[C] -> Ordering
+    if (self.addr < other.addr) == true then -1 else (if (self.addr > other.addr) == true then 1 else 0)
+
+impl[C: Config] Addr[C]
+  pub def clone self -> Addr[C]
+    self
+
+impl[C: Config] Copy for Addr[C]
+
+pub def indices[C: Config] idx:i64 -> (Addr[C], i64)
+  addr = C.unpack_addr idx
+  (addr, addr.index)

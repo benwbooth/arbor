@@ -1,0 +1,233 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import axum
+import client.amended as amended
+import client.rawheaders as rawheaders
+import client.state
+import client.prepare as prepare
+import client.sendreq as sendreq
+import client.await100 as await100
+import client.sendbody as sendbody
+import client.recvresp as recvresp
+import client.recvbody as recvbody
+import client.redirect as redirect
+import client.state as state
+pub from axum import HeaderValue
+pub from axum import StatusCode
+pub from lib import CloseReason
+pub from ureq_proto.body import BodyReader
+pub from ureq_proto.body import BodyWriter
+pub from ureq_proto.util import ArrayVec
+pub from client.amended  import AmendedRequest
+pub from client.rawheaders  import header_raw
+
+## Max number of headers to parse from an HTTP response
+pub const MAX_RESPONSE_HEADERS: i64 = 128
+## A state machine for an HTTP request/response cycle.
+##
+## This type represents a state machine that transitions through various
+## states during the lifecycle of an HTTP request/response.
+##
+## The type parameters are:
+## - `State`: The current state of the state machine (e.g., `Prepare`, `SendRequest`, etc.)
+##
+## See the [state graph][crate::client] in the client module documentation for a
+## visual representation of the state transitions.
+pub struct Call[State]
+  pub inner: Inner
+  pub _ph: ()
+
+## Internal state of a Call.
+##
+## This struct contains the actual state data for a Call, independent of the
+## state type parameter. It's exposed as pub(crate) to allow tests to inspect
+## the state.
+@derive(Debug)
+pub struct Inner
+  pub request: AmendedRequest
+  pub analyzed: bool
+  pub state: BodyState
+  pub close_reason: ArrayVec[CloseReason, __cg571723716_2]
+  pub force_recv_body: bool
+  pub force_send_body: bool
+  pub await_100_continue: bool
+  pub status: Option[StatusCode]
+  pub location: Option[HeaderValue]
+
+impl Inner
+  pub def is_redirect self -> bool
+    match self.status
+      Some(v) ->
+        v.is_redirection and (v != StatusCode.NOT_MODIFIED)
+      None ->
+        false
+
+
+## State of the request/response body.
+##
+## This struct tracks the current phase of the request/response cycle
+## and manages the body writers and readers.
+@derive(Debug, Default)
+pub struct BodyState
+  pub phase: RequestPhase
+  pub writer: BodyWriter
+  pub reader: Option[BodyReader]
+  pub allow_non_standard_methods: bool
+  pub stop_on_chunk_boundary: bool
+
+impl BodyState
+  pub def default -> BodyState
+    BodyState
+      phase: RequestPhase.default_val
+      writer: BodyWriter.default_val
+      reader: None
+      allow_non_standard_methods: false
+      stop_on_chunk_boundary: false
+  pub def default_val -> BodyState = BodyState.default
+
+impl BodyState
+  pub def need_response_body self -> bool
+    not (self.reader is Some(BodyReader.NoBody) | Some(BodyReader.LengthDelimited(0)))
+
+
+## Phases of sending an HTTP request.
+##
+## This enum represents the different phases of sending an HTTP request:
+## - `SendLine`: Sending the request line (method, path, version)
+## - `SendHeaders`: Sending the request headers
+## - `SendBody`: Sending the request body
+@derive(Eq, Default)
+pub enum RequestPhase
+  Line
+  Headers(i64)
+  Body
+
+impl RequestPhase
+  pub def is_prelude self -> bool
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      if (self == RequestPhase.Line)
+        matched = true
+        match_result = Some (true)
+    if not matched
+      match self
+        RequestPhase.Headers(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    match_result ?? false
+
+  pub def is_body self -> bool
+    self == RequestPhase.Body
+
+
+impl[S] Call[S]
+  pub def wrap inner:Inner -> Call[S] where S: Named
+    wrapped = Call { inner: inner, _ph: () }
+    log.debug "$wrapped"
+    wrapped
+
+
+## Possible state transitions after sending a request.
+##
+## After sending the request headers, the call can transition to one of three states:
+## - `Await100`: If the request included an `Expect: 100-continue` header
+## - `SendBody`: If the request has a body to send
+## - `RecvResponse`: If the request has no body (e.g., GET, HEAD)
+##
+## See the [state graph][crate::client] for a visual representation.
+pub enum SendRequestResult
+  ## Expect-100/Continue mechanic.
+  Await100(Call[Await100])
+  ## Send the request body.
+  SendBody(Call[SendBody])
+  ## Receive the response.
+  RecvResponse(Call[RecvResponse])
+
+## Possible state transitions after awaiting a 100 Continue response.
+##
+## After awaiting a 100 Continue response, the call can transition to one of two states:
+## - `SendBody`: If the server sent a 100 Continue response or the timeout expired
+## - `RecvResponse`: If the server sent a different response
+##
+## See the [state graph][crate::client] for a visual representation.
+pub enum Await100Result
+  ## Send the request body.
+  SendBody(Call[SendBody])
+  ## Receive server response.
+  RecvResponse(Call[RecvResponse])
+
+## Possible state transitions after receiving a response.
+##
+## After receiving a response (status and headers), the call can transition to one of three states:
+## - `RecvBody`: If the response has a body to receive
+## - `Redirect`: If the response is a redirect
+## - `Cleanup`: If the response has no body and is not a redirect
+##
+## See the [state graph][crate::client] for a visual representation.
+pub enum RecvResponseResult
+  ## Receive a response body.
+  RecvBody(Call[RecvBody])
+  ## Follow a redirect.
+  Redirect(Call[Redirect])
+  ## Run cleanup.
+  Cleanup(Call[Cleanup])
+
+## Possible state transitions after receiving a response body.
+##
+## After receiving a response body, the call can transition to one of two states:
+## - `Redirect`: If the response is a redirect
+## - `Cleanup`: If the response is not a redirect
+##
+## See the [state graph][crate::client] for a visual representation.
+pub enum RecvBodyResult
+  ## Follow a redirect
+  Redirect(Call[Redirect])
+  ## Go to cleanup
+  Cleanup(Call[Cleanup])
+
+## Strategy for preserving authorization headers during redirects.
+##
+## This enum defines how authorization headers should be handled when following
+## redirects:
+##
+## * `Never`: Never preserve the `authorization` header in redirects. This is the default.
+## * `SameHost`: Preserve the `authorization` header when the redirect is to the same host
+## and uses the same scheme (or switches to a more secure one, i.e., from HTTP to HTTPS,
+## but not the reverse).
+@derive(Debug, Eq)
+pub enum RedirectAuthHeaders
+  ## Never preserve the `authorization` header on redirect. This is the default.
+  Never
+  ## Preserve the `authorization` header when the redirect is to the same host. Both hosts must use
+  ## the same scheme (or switch to a more secure one, i.e we can redirect from `http` to `https`,
+  ## but not the reverse).
+  SameHost
+
+impl Call[Cleanup]
+  ## Tell if we must close the connection.
+  pub def must_close_connection self -> bool
+    self.close_reason.is_some
+
+  ## If we are closing the connection, give a reason.
+  pub def close_reason self -> Option[String]
+    self.inner.close_reason.first.map (fn (s) = s.explain)
+
+
+impl[State: Named] fmt.Debug for Call[State]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "Call<${State.name}>"
+
+impl fmt.Debug for RequestPhase
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      RequestPhase.Line ->
+        f += "SendLine"
+      RequestPhase.Headers(_) ->
+        f += "SendHeaders"
+      RequestPhase.Body ->
+        f += "SendBody"
+
+pub const __cg571723716_2 = 6

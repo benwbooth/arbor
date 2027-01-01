@@ -1,0 +1,167 @@
+## Auto-ported from common_poll.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import rustix.buffer
+pub from rs.server_impl.handle import State
+pub from rs.server_impl import ClientId
+pub from rs.server_impl import Data
+pub from rs.server_impl import GlobalHandler
+pub from rs.server_impl import GlobalId
+pub from rs.server_impl import Handle
+pub from rs.server_impl import InnerClientId
+pub from rs.server_impl import InnerGlobalId
+pub from rs.server_impl import InnerHandle
+pub from rs.server_impl import InnerObjectId
+pub from rs.server_impl import ObjectId
+pub from wayland_backend.core_interfaces import WL_DISPLAY_INTERFACE
+pub from wayland_backend.core_interfaces import WL_REGISTRY_INTERFACE
+pub from wayland_backend.r_protocol import same_interface
+pub from wayland_backend.r_protocol import Argument
+pub from wayland_backend.r_protocol import Message
+pub from wayland_backend.rs.map import Object
+pub from wayland_backend.types.server import InitError
+import rustix.event.epoll as epoll
+pub from rustix.event import Timespec
+pub from smallvec import SmallVec
+
+@derive(Debug)
+pub struct InnerBackend[D]
+  pub state: Mutex[State[D]]
+
+impl[D] InnerBackend[D]
+  pub def new -> Result[InnerBackend[D], InitError]
+    mut poll_fd = (((epoll.create epoll.CreateFlags.CLOEXEC).map_err (fn (_e) = "$_e")).map_err InitError.Io)?
+    Ok (InnerBackend { state: Mutex.new (State.new poll_fd) })
+
+  pub def flush self client:Option[ClientId] -> Result[(), String]
+    self.state.with_lock (fn (guard) = guard.flush client)
+
+  pub def handle self -> Handle
+    Handle { handle: InnerHandle { state: self.state } }
+
+  pub def poll_fd self -> BorrowedFd
+    mut raw_fd = 0
+    BorrowedFd.borrow_raw raw_fd
+
+  pub def dispatch_client self inout data:D client_id:InnerClientId -> Result[i64, String]
+    ret = self.dispatch_events_for data client_id
+    cleanup = self.state.with_lock (fn (guard) = guard.cleanup)
+    cleanup self.handle data
+    ret
+
+  pub def dispatch_all_clients self inout data:D -> Result[i64, String]
+    poll_fd = self.poll_fd
+    mut dispatched = 0
+    mut events = Vec__with_capacity[epoll.Event] 32
+    while true
+      mut buffer = rustix.buffer.spare_capacity events
+      (epoll.wait poll_fd.as_fd buffer (Some Timespec.default_val))?
+      if events.is_empty
+        break
+      for event in events.drain (0..9223372036854775807)
+        mut id = InnerClientId.from_u64 event.data.u64
+        if let Ok(count) = self.dispatch_events_for data id
+          dispatched += count
+      cleanup = self.state.with_lock (fn (guard) = guard.cleanup)
+      cleanup self.handle data
+    Ok dispatched
+
+  pub def dispatch_events_for self inout data:D client_id:InnerClientId -> Result[i64, String]
+    mut dispatched = 0
+    handle = self.handle
+    lock = self.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    while true
+      action = do
+        if let Ok(mut client) = state.clients.get_client_mut client_id
+          match_val = match client.next_request
+            Ok(mut v) -> v
+            Err(mut e) if e.kind == "WouldBlock" ->
+              if dispatched > 0
+                break
+                ()
+              else
+                return Err e
+                ()
+            Err(mut e) ->
+              (epoll.delete state.poll_fd client)?
+              return Err e
+              ()
+          mut (message, object) = match_val
+          dispatched += 1
+          if same_interface object.interface WL_DISPLAY_INTERFACE
+            client.handle_display_request message state.registry
+            continue
+            ()
+          elif same_interface object.interface WL_REGISTRY_INTERFACE
+            if let Some((mut client, mut global, mut object, mut handler)) = client.handle_registry_request message state.registry
+              DispatchAction.Bind object client global handler
+            else
+              continue
+              ()
+          else
+            mut object_id = InnerObjectId { id: message.sender_id, serial: object.data.serial, interface: object.interface, client_id: client.id }
+            opcode = message.opcode
+            match_val_2 = match client.process_request object message
+              Some(args) -> args
+              None -> continue
+            (arguments, is_destructor, created_id) = match_val_2
+            DispatchAction.Request object object_id opcode arguments is_destructor created_id
+        else
+          return Err "Invalid client ID"
+          ()
+      match action
+        DispatchAction.Request(mut object, mut object_id, opcode, arguments, is_destructor, created_id) ->
+          ret = object.data.user_data.request handle data (ClientId { id: client_id }) (Message { sender_id: ObjectId { id: object_id }, opcode: opcode, args: arguments })
+          if (is_destructor and true)
+            object.data.user_data.destroyed handle data (ClientId { id: client_id }) (ObjectId { id: object_id })
+          if lock_held
+            lock.raw_store state
+            lock.unlock
+          state = lock.raw_lock
+          lock_held = true
+          if (is_destructor and true)
+            if let Ok(client) = state.clients.get_client_mut client_id
+              client.send_delete_id object_id
+          match (created_id, ret)
+            (Some(mut child_id), Some(mut child_data)) ->
+              if let Ok(client) = state.clients.get_client_mut client_id
+                call_res = client.map.with child_id.id fn (obj_in)
+                  mut obj = obj_in
+                  obj.data.user_data = child_data
+                call_res.unwrap
+            (None, None) -> ()
+            (Some(mut child_id), None) ->
+              if let Ok(client) = state.clients.get_client client_id
+                if not client.killed
+                  panic "Callback creating object $child_id did not provide any object data."
+            (None, Some(_)) -> panic "An object data was returned from a callback not creating any object"
+            _ -> ()
+          if lock_held
+            lock.raw_store state
+            lock.unlock
+          state = lock.raw_lock
+          lock_held = true
+        DispatchAction.Bind(mut object, client, global, handler) ->
+          child_data = handler.bind handle data (ClientId { id: client }) (GlobalId { id: global }) (ObjectId { id: object })
+          if lock_held
+            lock.raw_store state
+            lock.unlock
+          state = lock.raw_lock
+          lock_held = true
+          if let Ok(client) = state.clients.get_client_mut client
+            call_res_2 = client.map.with object.id fn (obj_in)
+              mut obj = obj_in
+              obj.data.user_data = child_data
+            call_res_2.unwrap
+    Ok dispatched
+
+
+pub enum DispatchAction[D]
+  Request(object: Object[Data[D]], object_id: InnerObjectId, opcode: u16, arguments: Array[Array[Argument[ObjectId, OwnedFd]]], is_destructor: bool, created_id: Option[InnerObjectId])
+  Bind(object: InnerObjectId, client: InnerClientId, global: InnerGlobalId, handler: dyn GlobalHandler)

@@ -1,0 +1,1737 @@
+## Auto-ported from document.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from winnow.stream import Offset
+pub from winnow.stream import Stream
+pub from winnow.stream import TokenSlice
+pub from parser import EventReceiver
+pub from lib import ErrorSink
+pub from lib import Expected
+pub from lib import ParseError
+pub from toml_parser.decoder import Encoding
+pub from toml_parser.lexer import Token
+pub from toml_parser.lexer import TokenKind
+
+pub enum State
+  NeedsValue
+  NeedsComma
+
+
+@derive(Debug)
+pub enum State
+  NeedsKey
+  NeedsEquals
+  NeedsValue
+  NeedsComma
+
+
+impl State
+  pub def expected self -> Array[Expected]
+    match self
+      State.NeedsKey ->
+        [Expected.Description "key"]
+      State.NeedsEquals ->
+        [Expected.Literal "="]
+      State.NeedsValue ->
+        [Expected.Description "value"]
+      State.NeedsComma ->
+        [Expected.Literal ","]
+
+
+
+## Parse lexed tokens into [`Event`][super::Event]s
+pub def parse_document tokens:Array[Token] inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  mut tokens = TokenSlice.new tokens
+  document tokens receiver error
+  eof tokens receiver error
+
+## Parse lexed tokens into [`Event`][super::Event]s
+pub def parse_key tokens:Array[Token] inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  mut tokens = TokenSlice.new tokens
+  key tokens "invalid key" receiver error
+  eof tokens receiver error
+
+## Parse lexed tokens into [`Event`][super::Event]s
+pub def parse_simple_key tokens:Array[Token] inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  mut tokens = TokenSlice.new tokens
+  simple_key tokens "invalid key" receiver error
+  eof tokens receiver error
+
+## Parse lexed tokens into [`Event`][super::Event]s
+pub def parse_value tokens:Array[Token] inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  mut tokens = TokenSlice.new tokens
+  value tokens receiver error
+  eof tokens receiver error
+
+pub type Stream = TokenSlice[Token]
+## Parse a TOML Document
+##
+## Only the order of [`Event`][super::Event]s is validated and not [`Event`][super::Event] content nor semantics like duplicate
+## keys.
+##
+## ```abnf
+## toml = expression *( newline expression )
+##
+## expression =  ws [ comment ]
+## expression =/ ws keyval ws [ comment ]
+## expression =/ ws table ws [ comment ]
+##
+## ;; Key-Value pairs
+##
+## keyval = key keyval-sep val
+## key = simple-key / dotted-key
+## val = string / boolean / array / inline-table / date-time / float / integer
+##
+## simple-key = quoted-key / unquoted-key
+##
+## ;; Quoted and dotted key
+##
+## quoted-key = basic-string / literal-string
+## dotted-key = simple-key 1*( dot-sep simple-key )
+##
+## dot-sep   = ws %x2E ws  ; . Period
+## keyval-sep = ws %x3D ws ; =
+##
+## ;; Array
+##
+## array = array-open [ array-values ] ws-comment-newline array-close
+##
+## array-open =  %x5B ; [
+## array-close = %x5D ; ]
+##
+## array-values =  ws-comment-newline val ws-comment-newline array-sep array-values
+## array-values =/ ws-comment-newline val ws-comment-newline [ array-sep ]
+##
+## array-sep = %x2C  ; , Comma
+##
+## ;; Table
+##
+## table = std-table / array-table
+##
+## ;; Standard Table
+##
+## std-table = std-table-open key std-table-close
+##
+## ;; Inline Table
+##
+## inline-table = inline-table-open [ inline-table-keyvals ] ws-comment-newline inline-table-close
+##
+## inline-table-keyvals =  ws-comment-newline keyval ws-comment-newline inline-table-sep inline-table-keyvals
+## inline-table-keyvals =/ ws-comment-newline keyval ws-comment-newline [ inline-table-sep ]
+##
+## ;; Array Table
+##
+## array-table = array-table-open key array-table-close
+## ```
+pub def document inout tokens:Stream inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  while let Some(current_token) = tokens.next_token
+    match current_token.kind
+      TokenKind.LeftSquareBracket ->
+        on_table tokens current_token receiver error
+      TokenKind.RightSquareBracket ->
+        on_missing_std_table tokens current_token receiver error
+      TokenKind.LiteralString ->
+        on_expression_key tokens current_token (Some Encoding.LiteralString) receiver error
+      TokenKind.BasicString ->
+        on_expression_key tokens current_token (Some Encoding.BasicString) receiver error
+      TokenKind.MlLiteralString ->
+        on_expression_key tokens current_token (Some Encoding.MlLiteralString) receiver error
+      TokenKind.MlBasicString ->
+        on_expression_key tokens current_token (Some Encoding.MlBasicString) receiver error
+      TokenKind.Atom ->
+        on_expression_key tokens current_token None receiver error
+      TokenKind.Equals ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        on_expression_key_val_sep tokens current_token receiver error
+      TokenKind.Dot ->
+        on_expression_dot tokens current_token receiver error
+      TokenKind.Comma ->
+        on_missing_expression_key tokens current_token receiver error
+      TokenKind.RightCurlyBracket ->
+        on_missing_expression_key tokens current_token receiver error
+      TokenKind.LeftCurlyBracket ->
+        on_missing_expression_key tokens current_token receiver error
+      TokenKind.Whitespace ->
+        receiver.whitespace current_token.span error
+      TokenKind.Newline ->
+        receiver.newline current_token.span error
+      TokenKind.Comment ->
+        on_comment tokens current_token receiver error
+      TokenKind.Eof ->
+        break
+
+## Start a table from the open token
+##
+## This eats to EOL
+##
+## ```abnf
+## ;; Table
+##
+## table = std-table / array-table
+##
+## ;; Standard Table
+##
+## std-table = std-table-open key std-table-close
+##
+## ;; Array Table
+##
+## array-table = array-table-open key array-table-close
+## ```
+pub def on_table inout tokens:Stream open_token:Token inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  is_array_table = do
+    if let Some(second_open_token) = next_token_if tokens (fn (k) = k == TokenKind.LeftSquareBracket)
+      mut span = open_token.span.append second_open_token.span
+      receiver.array_table_open span error
+      true
+    else
+      mut span = open_token.span
+      receiver.std_table_open span error
+      false
+  opt_whitespace tokens receiver error
+  valid_key = key tokens "invalid table" receiver error
+  opt_whitespace tokens receiver error
+  mut success = false
+  if let Some(close_token) = next_token_if tokens (fn (k) = k == TokenKind.RightSquareBracket)
+    if (is_array_table and true)
+      if let Some(second_close_token) = next_token_if tokens (fn (k) = k == TokenKind.RightSquareBracket)
+        mut span = close_token.span.append second_close_token.span
+        receiver.array_table_close span error
+        success = true
+      else
+        mut context = open_token.span.append close_token.span
+        ctx = (ParseError.new "unclosed array table")
+        error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err context).with_expected [Expected.Literal "]"]).with_unexpected close_token.span.after)
+    else
+      receiver.std_table_close close_token.span error
+      success = true
+  elif (valid_key and true)
+    last_key_token = (tokens.previous_tokens.find (fn (t) = t.kind != TokenKind.Whitespace)) ?? open_token
+    mut context = open_token.span.append last_key_token.span
+    if (is_array_table and true)
+      ctx_2 = (ParseError.new "unclosed array table")
+      error.report_error (((if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err context).with_expected [Expected.Literal "]]"]).with_unexpected last_key_token.span.after)
+    else
+      ctx_3 = (ParseError.new "unclosed table")
+      error.report_error (((if (ctx_3.is_ok) == true then Ok (ctx_3.unwrap) else Err context).with_expected [Expected.Literal "]"]).with_unexpected last_key_token.span.after)
+  if (success and true)
+    ws_comment_newline tokens receiver error
+  else
+    ignore_to_newline tokens receiver error
+
+## Parse a TOML key
+##
+## ```abnf
+## ;; Key-Value pairs
+##
+## key = simple-key / dotted-key
+##
+## simple-key = quoted-key / unquoted-key
+##
+## ;; Quoted and dotted key
+##
+## quoted-key = basic-string / literal-string
+## dotted-key = simple-key 1*( dot-sep simple-key )
+##
+## dot-sep   = ws %x2E ws  ; . Period
+## ```
+pub def key inout tokens:Stream invalid_description:String inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> bool
+  while let Some(current_token) = tokens.next_token
+    mut encoding = match current_token.kind
+      TokenKind.RightSquareBracket ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        seek tokens -1
+        return false
+        ()
+      TokenKind.Comment ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        seek tokens -1
+        return false
+        ()
+      TokenKind.Equals ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        seek tokens -1
+        return false
+        ()
+      TokenKind.Comma ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        seek tokens -1
+        return false
+        ()
+      TokenKind.LeftSquareBracket ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        seek tokens -1
+        return false
+        ()
+      TokenKind.LeftCurlyBracket ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        seek tokens -1
+        return false
+        ()
+      TokenKind.RightCurlyBracket ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        seek tokens -1
+        return false
+        ()
+      TokenKind.Newline ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        seek tokens -1
+        return false
+        ()
+      TokenKind.Eof ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        seek tokens -1
+        return false
+        ()
+      TokenKind.Whitespace ->
+        receiver.whitespace current_token.span error
+        continue
+        ()
+      TokenKind.Dot ->
+        mut fake_key = current_token.span.before
+        mut encoding = None
+        receiver.simple_key fake_key encoding error
+        receiver.key_sep current_token.span error
+        continue
+        ()
+      TokenKind.LiteralString -> Some Encoding.LiteralString
+      TokenKind.BasicString -> Some Encoding.BasicString
+      TokenKind.MlLiteralString -> Some Encoding.MlLiteralString
+      TokenKind.MlBasicString -> Some Encoding.MlBasicString
+      TokenKind.Atom -> None
+    receiver.simple_key current_token.span encoding error
+    return opt_dot_keys tokens receiver error
+  call_res = tokens.previous_tokens.find fn (t)
+    scrutinee = t.kind
+    not ((scrutinee == TokenKind.Whitespace) or (scrutinee == TokenKind.Comment) or (scrutinee == TokenKind.Newline) or (scrutinee == TokenKind.Eof))
+  mut previous_span = (call_res.map (fn (t) = t.span)) ?? ""
+  ctx = (ParseError.new invalid_description)
+  error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err previous_span).with_expected [Expected.Description "key"]).with_unexpected previous_span.after)
+  false
+
+## Start an expression from a key compatible token  type
+##
+## ```abnf
+## expression =  ws [ comment ]
+## expression =/ ws keyval ws [ comment ]
+## expression =/ ws table ws [ comment ]
+##
+## ;; Key-Value pairs
+##
+## keyval = key keyval-sep val
+## ```
+pub def on_expression_key inout tokens:Stream key_token:Token encoding:Option[Encoding] inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  receiver.simple_key key_token.span encoding error
+  opt_dot_keys tokens receiver error
+  opt_whitespace tokens receiver error
+  let Some(mut eq_token) = next_token_if tokens (fn (k) = k == TokenKind.Equals) else
+    if let Some(peek_token) = tokens.first
+      mut span = peek_token.span.before
+      ctx = (ParseError.new "key with no value")
+      error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err span).with_expected [Expected.Literal "="]).with_unexpected span)
+    ignore_to_newline tokens receiver error
+    return ()
+  on_expression_key_val_sep tokens eq_token receiver error
+
+pub def on_expression_dot inout tokens:Stream dot_token:Token inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  receiver.simple_key dot_token.span.before None error
+  seek tokens -1
+  opt_dot_keys tokens receiver error
+  opt_whitespace tokens receiver error
+  let Some(mut eq_token) = next_token_if tokens (fn (k) = k == TokenKind.Equals) else
+    if let Some(peek_token) = tokens.first
+      mut span = peek_token.span.before
+      ctx = (ParseError.new "missing value for key")
+      error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err span).with_expected [Expected.Literal "="]).with_unexpected span)
+    ignore_to_newline tokens receiver error
+    return ()
+  on_expression_key_val_sep tokens eq_token receiver error
+
+pub def on_expression_key_val_sep inout tokens:Stream eq_token:Token inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  receiver.key_val_sep eq_token.span error
+  opt_whitespace tokens receiver error
+  value tokens receiver error
+  ws_comment_newline tokens receiver error
+
+## Parse a TOML simple key
+##
+## ```abnf
+## ;; Key-Value pairs
+##
+## simple-key = quoted-key / unquoted-key
+##
+## ;; Quoted and dotted key
+##
+## quoted-key = basic-string / literal-string
+## ```
+pub def simple_key inout tokens:Stream invalid_description:String inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  let Some(mut current_token) = tokens.next_token else
+    call_res = tokens.previous_tokens.find fn (t)
+      scrutinee = t.kind
+      not ((scrutinee == TokenKind.Whitespace) or (scrutinee == TokenKind.Comment) or (scrutinee == TokenKind.Newline) or (scrutinee == TokenKind.Eof))
+    mut previous_span = (call_res.map (fn (t) = t.span)) ?? ""
+    ctx = (ParseError.new invalid_description)
+    error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err previous_span).with_expected [Expected.Description "key"]).with_unexpected previous_span.after)
+    return ()
+  EXPECTED_KEYS: Array[Expected] = [Expected.Description Encoding.LiteralString.description, Expected.Description Encoding.BasicString.description, Expected.Description UNQUOTED_STRING]
+  mut kind = match current_token.kind
+    TokenKind.Dot ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.RightSquareBracket ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.Comment ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.Equals ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.Comma ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.LeftSquareBracket ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.LeftCurlyBracket ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.RightCurlyBracket ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.Newline ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.Eof ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.Whitespace ->
+      on_missing_key tokens current_token invalid_description receiver error
+      return ()
+      ()
+    TokenKind.LiteralString -> Some Encoding.LiteralString
+    TokenKind.BasicString -> Some Encoding.BasicString
+    TokenKind.MlLiteralString ->
+      ctx_2 = (ParseError.new invalid_description)
+      error.report_error (((if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err current_token.span).with_expected EXPECTED_KEYS).with_unexpected current_token.span)
+      Some Encoding.MlLiteralString
+    TokenKind.MlBasicString ->
+      ctx_3 = (ParseError.new invalid_description)
+      error.report_error (((if (ctx_3.is_ok) == true then Ok (ctx_3.unwrap) else Err current_token.span).with_expected EXPECTED_KEYS).with_unexpected current_token.span)
+      Some Encoding.MlBasicString
+    TokenKind.Atom -> None
+  receiver.simple_key current_token.span kind error
+
+## Start a key from the first key compatible token type
+##
+## Returns the last key on success
+##
+## This will swallow the trailing [`TokenKind::Whitespace`]
+##
+## ```abnf
+## key = simple-key / dotted-key
+##
+## simple-key = quoted-key / unquoted-key
+##
+## ;; Quoted and dotted key
+##
+## quoted-key = basic-string / literal-string
+## dotted-key = simple-key 1*( dot-sep simple-key )
+##
+## dot-sep   = ws %x2E ws  ; . Period
+## ```
+pub def opt_dot_keys inout tokens:Stream inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> bool
+  opt_whitespace tokens receiver error
+  mut success = true
+  mut _brk_dot = false
+  mut _cnt_dot = false
+  while let Some(dot_token) = next_token_if tokens (fn (k) = k == TokenKind.Dot)
+    receiver.key_sep dot_token.span error
+    while let Some(current_token) = tokens.next_token
+      mut kind = match current_token.kind
+        TokenKind.Equals ->
+          mut fake_key = current_token.span.before
+          mut encoding = None
+          receiver.simple_key fake_key encoding error
+          seek tokens -1
+          success = false
+          _brk_dot = true
+          break
+          ()
+        TokenKind.Comma ->
+          mut fake_key = current_token.span.before
+          mut encoding = None
+          receiver.simple_key fake_key encoding error
+          seek tokens -1
+          success = false
+          _brk_dot = true
+          break
+          ()
+        TokenKind.LeftSquareBracket ->
+          mut fake_key = current_token.span.before
+          mut encoding = None
+          receiver.simple_key fake_key encoding error
+          seek tokens -1
+          success = false
+          _brk_dot = true
+          break
+          ()
+        TokenKind.RightSquareBracket ->
+          mut fake_key = current_token.span.before
+          mut encoding = None
+          receiver.simple_key fake_key encoding error
+          seek tokens -1
+          success = false
+          _brk_dot = true
+          break
+          ()
+        TokenKind.LeftCurlyBracket ->
+          mut fake_key = current_token.span.before
+          mut encoding = None
+          receiver.simple_key fake_key encoding error
+          seek tokens -1
+          success = false
+          _brk_dot = true
+          break
+          ()
+        TokenKind.RightCurlyBracket ->
+          mut fake_key = current_token.span.before
+          mut encoding = None
+          receiver.simple_key fake_key encoding error
+          seek tokens -1
+          success = false
+          _brk_dot = true
+          break
+          ()
+        TokenKind.Comment ->
+          mut fake_key = current_token.span.before
+          mut encoding = None
+          receiver.simple_key fake_key encoding error
+          seek tokens -1
+          success = false
+          _brk_dot = true
+          break
+          ()
+        TokenKind.Newline ->
+          mut fake_key = current_token.span.before
+          mut encoding = None
+          receiver.simple_key fake_key encoding error
+          seek tokens -1
+          success = false
+          _brk_dot = true
+          break
+          ()
+        TokenKind.Eof ->
+          mut fake_key = current_token.span.before
+          mut encoding = None
+          receiver.simple_key fake_key encoding error
+          seek tokens -1
+          success = false
+          _brk_dot = true
+          break
+          ()
+        TokenKind.Whitespace ->
+          receiver.whitespace current_token.span error
+          continue
+          ()
+        TokenKind.Dot ->
+          mut fake_key = current_token.span.before
+          mut encoding = None
+          receiver.simple_key fake_key encoding error
+          receiver.key_sep current_token.span error
+          continue
+          ()
+        TokenKind.LiteralString -> Some Encoding.LiteralString
+        TokenKind.BasicString -> Some Encoding.BasicString
+        TokenKind.MlLiteralString -> Some Encoding.MlLiteralString
+        TokenKind.MlBasicString -> Some Encoding.MlBasicString
+        TokenKind.Atom -> None
+      receiver.simple_key current_token.span kind error
+      opt_whitespace tokens receiver error
+      _cnt_dot = true
+      break
+    if _brk_dot
+      break
+    if _cnt_dot
+      _cnt_dot = false
+      continue
+    mut fake_key = dot_token.span.after
+    mut encoding = None
+    receiver.simple_key fake_key encoding error
+  success
+
+## Parse a value
+##
+## ```abnf
+## val = string / boolean / array / inline-table / date-time / float / integer
+## ```
+pub def value inout tokens:Stream inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  mut match_result = None
+  while true
+    let Some(mut current_token) = tokens.next_token else
+      call_res = tokens.previous_tokens.find fn (t)
+        scrutinee = t.kind
+        not ((scrutinee == TokenKind.Whitespace) or (scrutinee == TokenKind.Comment) or (scrutinee == TokenKind.Newline) or (scrutinee == TokenKind.Eof))
+      mut previous_span = (call_res.map (fn (t) = t.span)) ?? ""
+      ctx = (ParseError.new "missing value")
+      error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err previous_span).with_expected [Expected.Description "value"]).with_unexpected previous_span.after)
+      return ()
+    if current_token.kind != TokenKind.Equals
+      match_result = Some (current_token)
+      break
+    ctx_2 = (ParseError.new "extra `=`")
+    error.report_error (((if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span)
+    receiver.error current_token.span error
+  mut current_token = match_result.unwrap
+  match current_token.kind
+    TokenKind.Comment ->
+      mut fake_key = current_token.span.before
+      mut encoding = None
+      receiver.scalar fake_key encoding error
+      seek tokens -1
+    TokenKind.Comma ->
+      mut fake_key = current_token.span.before
+      mut encoding = None
+      receiver.scalar fake_key encoding error
+      seek tokens -1
+    TokenKind.Newline ->
+      mut fake_key = current_token.span.before
+      mut encoding = None
+      receiver.scalar fake_key encoding error
+      seek tokens -1
+    TokenKind.Eof ->
+      mut fake_key = current_token.span.before
+      mut encoding = None
+      receiver.scalar fake_key encoding error
+      seek tokens -1
+    TokenKind.Whitespace ->
+      mut fake_key = current_token.span.before
+      mut encoding = None
+      receiver.scalar fake_key encoding error
+      seek tokens -1
+    TokenKind.Equals ->
+      panic "unreachable"
+    TokenKind.LeftCurlyBracket ->
+      on_inline_table_open tokens current_token receiver error
+    TokenKind.RightCurlyBracket ->
+      ctx_3 = (ParseError.new "missing inline table opening")
+      error.report_error (((if (ctx_3.is_ok) == true then Ok (ctx_3.unwrap) else Err current_token.span).with_expected [Expected.Literal "{"]).with_unexpected current_token.span.before)
+      receiver.inline_table_open current_token.span.before error
+      receiver.inline_table_close current_token.span error
+    TokenKind.LeftSquareBracket ->
+      on_array_open tokens current_token receiver error
+    TokenKind.RightSquareBracket ->
+      ctx_4 = (ParseError.new "missing array opening")
+      error.report_error (((if (ctx_4.is_ok) == true then Ok (ctx_4.unwrap) else Err current_token.span).with_expected [Expected.Literal "["]).with_unexpected current_token.span.before)
+      receiver.array_open current_token.span.before error
+      receiver.array_close current_token.span error
+    TokenKind.LiteralString ->
+      on_scalar tokens current_token receiver error
+    TokenKind.BasicString ->
+      on_scalar tokens current_token receiver error
+    TokenKind.MlLiteralString ->
+      on_scalar tokens current_token receiver error
+    TokenKind.MlBasicString ->
+      on_scalar tokens current_token receiver error
+    TokenKind.Dot ->
+      on_scalar tokens current_token receiver error
+    TokenKind.Atom ->
+      on_scalar tokens current_token receiver error
+
+## Parse a scalar value
+##
+## ```abnf
+## val = string / boolean / array / inline-table / date-time / float / integer
+## ```
+pub def on_scalar inout tokens:Stream scalar:Token inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  mut span = scalar.span
+  mut encoding = match scalar.kind
+    TokenKind.Comment ->
+      panic "unreachable"
+    TokenKind.Comma ->
+      panic "unreachable"
+    TokenKind.Newline ->
+      panic "unreachable"
+    TokenKind.Eof ->
+      panic "unreachable"
+    TokenKind.Whitespace ->
+      panic "unreachable"
+    TokenKind.Equals ->
+      panic "unreachable"
+    TokenKind.LeftCurlyBracket ->
+      panic "unreachable"
+    TokenKind.RightCurlyBracket ->
+      panic "unreachable"
+    TokenKind.LeftSquareBracket ->
+      panic "unreachable"
+    TokenKind.RightSquareBracket ->
+      panic "unreachable"
+    TokenKind.LiteralString -> Some Encoding.LiteralString
+    TokenKind.BasicString -> Some Encoding.BasicString
+    TokenKind.MlLiteralString -> Some Encoding.MlLiteralString
+    TokenKind.MlBasicString -> Some Encoding.MlBasicString
+    TokenKind.Dot ->
+      while let Some(next_token) = tokens.first
+        match next_token.kind
+          TokenKind.Comment ->
+            break
+          TokenKind.Comma ->
+            break
+          TokenKind.Newline ->
+            break
+          TokenKind.Eof ->
+            break
+          TokenKind.Equals ->
+            break
+          TokenKind.LeftCurlyBracket ->
+            break
+          TokenKind.RightCurlyBracket ->
+            break
+          TokenKind.LeftSquareBracket ->
+            break
+          TokenKind.RightSquareBracket ->
+            break
+          TokenKind.LiteralString ->
+            break
+          TokenKind.BasicString ->
+            break
+          TokenKind.MlLiteralString ->
+            break
+          TokenKind.MlBasicString ->
+            break
+          TokenKind.Whitespace ->
+            if let Some(second) = tokens.get 1
+              if second.kind == TokenKind.Atom
+                span = span.append second.span
+                tokens.next_slice 2
+                continue
+            break
+          TokenKind.Dot ->
+            span = span.append next_token.span
+            tokens.next_token
+          TokenKind.Atom ->
+            span = span.append next_token.span
+            tokens.next_token
+      None
+    TokenKind.Atom ->
+      while let Some(next_token) = tokens.first
+        match next_token.kind
+          TokenKind.Comment ->
+            break
+          TokenKind.Comma ->
+            break
+          TokenKind.Newline ->
+            break
+          TokenKind.Eof ->
+            break
+          TokenKind.Equals ->
+            break
+          TokenKind.LeftCurlyBracket ->
+            break
+          TokenKind.RightCurlyBracket ->
+            break
+          TokenKind.LeftSquareBracket ->
+            break
+          TokenKind.RightSquareBracket ->
+            break
+          TokenKind.LiteralString ->
+            break
+          TokenKind.BasicString ->
+            break
+          TokenKind.MlLiteralString ->
+            break
+          TokenKind.MlBasicString ->
+            break
+          TokenKind.Whitespace ->
+            if let Some(second) = tokens.get 1
+              if second.kind == TokenKind.Atom
+                span = span.append second.span
+                tokens.next_slice 2
+                continue
+            break
+          TokenKind.Dot ->
+            span = span.append next_token.span
+            tokens.next_token
+          TokenKind.Atom ->
+            span = span.append next_token.span
+            tokens.next_token
+      None
+  receiver.scalar span encoding error
+
+## Parse an array
+##
+## ```abnf
+## ;; Array
+##
+## array = array-open [ array-values ] ws-comment-newline array-close
+##
+## array-values =  ws-comment-newline val ws-comment-newline array-sep array-values
+## array-values =/ ws-comment-newline val ws-comment-newline [ array-sep ]
+## ```
+pub def on_array_open inout tokens:Stream array_open:Token inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  if not (receiver.array_open array_open.span error)
+    ignore_to_value_close tokens TokenKind.RightSquareBracket receiver error
+    return ()
+  mut state = State.NeedsValue
+  while let Some(current_token) = tokens.next_token
+    match current_token.kind
+      TokenKind.Comment ->
+        on_comment tokens current_token receiver error
+      TokenKind.Whitespace ->
+        receiver.whitespace current_token.span error
+      TokenKind.Newline ->
+        receiver.newline current_token.span error
+      TokenKind.Eof ->
+        break
+      TokenKind.Comma ->
+        match state
+          State.NeedsValue ->
+            ctx = (ParseError.new "extra comma in array")
+            error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err array_open.span).with_expected [Expected.Description "value"]).with_unexpected current_token.span)
+            receiver.error current_token.span error
+          State.NeedsComma ->
+            receiver.value_sep current_token.span error
+            state = State.NeedsValue
+      TokenKind.Equals ->
+        ctx_2 = (ParseError.new "unexpected `=` in array")
+        error.report_error (((if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err array_open.span).with_expected [Expected.Description "value", Expected.Literal "]"]).with_unexpected current_token.span)
+        receiver.error current_token.span error
+      TokenKind.LeftCurlyBracket ->
+        if not (state == State.NeedsValue)
+          ctx_3 = (ParseError.new "missing comma between array elements")
+          error.report_error (((if (ctx_3.is_ok) == true then Ok (ctx_3.unwrap) else Err array_open.span).with_expected [Expected.Literal ","]).with_unexpected current_token.span.before)
+          receiver.value_sep current_token.span.before error
+        on_inline_table_open tokens current_token receiver error
+        state = State.NeedsComma
+      TokenKind.RightCurlyBracket ->
+        if not (state == State.NeedsValue)
+          ctx_4 = (ParseError.new "missing comma between array elements")
+          error.report_error (((if (ctx_4.is_ok) == true then Ok (ctx_4.unwrap) else Err array_open.span).with_expected [Expected.Literal ","]).with_unexpected current_token.span.before)
+          receiver.value_sep current_token.span.before error
+        ctx_5 = (ParseError.new "missing inline table opening")
+        error.report_error (((if (ctx_5.is_ok) == true then Ok (ctx_5.unwrap) else Err current_token.span).with_expected [Expected.Literal "{"]).with_unexpected current_token.span.before)
+        receiver.inline_table_open current_token.span.before error
+        receiver.inline_table_close current_token.span error
+        state = State.NeedsComma
+      TokenKind.LeftSquareBracket ->
+        if not (state == State.NeedsValue)
+          ctx_6 = (ParseError.new "missing comma between array elements")
+          error.report_error (((if (ctx_6.is_ok) == true then Ok (ctx_6.unwrap) else Err array_open.span).with_expected [Expected.Literal ","]).with_unexpected current_token.span.before)
+          receiver.value_sep current_token.span.before error
+        on_array_open tokens current_token receiver error
+        state = State.NeedsComma
+      TokenKind.RightSquareBracket ->
+        receiver.array_close current_token.span error
+        return ()
+      TokenKind.LiteralString ->
+        if not (state == State.NeedsValue)
+          ctx_7 = (ParseError.new "missing comma between array elements")
+          error.report_error (((if (ctx_7.is_ok) == true then Ok (ctx_7.unwrap) else Err array_open.span).with_expected [Expected.Literal ","]).with_unexpected current_token.span.before)
+          receiver.value_sep current_token.span.before error
+        on_scalar tokens current_token receiver error
+        state = State.NeedsComma
+      TokenKind.BasicString ->
+        if not (state == State.NeedsValue)
+          ctx_8 = (ParseError.new "missing comma between array elements")
+          error.report_error (((if (ctx_8.is_ok) == true then Ok (ctx_8.unwrap) else Err array_open.span).with_expected [Expected.Literal ","]).with_unexpected current_token.span.before)
+          receiver.value_sep current_token.span.before error
+        on_scalar tokens current_token receiver error
+        state = State.NeedsComma
+      TokenKind.MlLiteralString ->
+        if not (state == State.NeedsValue)
+          ctx_9 = (ParseError.new "missing comma between array elements")
+          error.report_error (((if (ctx_9.is_ok) == true then Ok (ctx_9.unwrap) else Err array_open.span).with_expected [Expected.Literal ","]).with_unexpected current_token.span.before)
+          receiver.value_sep current_token.span.before error
+        on_scalar tokens current_token receiver error
+        state = State.NeedsComma
+      TokenKind.MlBasicString ->
+        if not (state == State.NeedsValue)
+          ctx_10 = (ParseError.new "missing comma between array elements")
+          error.report_error (((if (ctx_10.is_ok) == true then Ok (ctx_10.unwrap) else Err array_open.span).with_expected [Expected.Literal ","]).with_unexpected current_token.span.before)
+          receiver.value_sep current_token.span.before error
+        on_scalar tokens current_token receiver error
+        state = State.NeedsComma
+      TokenKind.Dot ->
+        if not (state == State.NeedsValue)
+          ctx_11 = (ParseError.new "missing comma between array elements")
+          error.report_error (((if (ctx_11.is_ok) == true then Ok (ctx_11.unwrap) else Err array_open.span).with_expected [Expected.Literal ","]).with_unexpected current_token.span.before)
+          receiver.value_sep current_token.span.before error
+        on_scalar tokens current_token receiver error
+        state = State.NeedsComma
+      TokenKind.Atom ->
+        if not (state == State.NeedsValue)
+          ctx_12 = (ParseError.new "missing comma between array elements")
+          error.report_error (((if (ctx_12.is_ok) == true then Ok (ctx_12.unwrap) else Err array_open.span).with_expected [Expected.Literal ","]).with_unexpected current_token.span.before)
+          receiver.value_sep current_token.span.before error
+        on_scalar tokens current_token receiver error
+        state = State.NeedsComma
+  call_res = tokens.previous_tokens.find fn (t)
+    scrutinee = t.kind
+    not ((scrutinee == TokenKind.Whitespace) or (scrutinee == TokenKind.Comment) or (scrutinee == TokenKind.Newline) or (scrutinee == TokenKind.Eof))
+  previous_span = (call_res.map (fn (t) = t.span)) ?? ""
+  ctx_13 = (ParseError.new "unclosed array")
+  error.report_error (((if (ctx_13.is_ok) == true then Ok (ctx_13.unwrap) else Err array_open.span).with_expected [Expected.Literal "]"]).with_unexpected previous_span.after)
+  receiver.array_close previous_span.after error
+
+## Parse an inline table
+##
+## ```abnf
+## ;; Inline Table
+##
+## inline-table = inline-table-open [ inline-table-keyvals ] ws-comment-newline inline-table-close
+##
+## inline-table-keyvals =  ws-comment-newline keyval ws-comment-newline inline-table-sep inline-table-keyvals
+## inline-table-keyvals =/ ws-comment-newline keyval ws-comment-newline [ inline-table-sep ]
+## ```
+pub def on_inline_table_open inout tokens:Stream inline_table_open:Token inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  if not (receiver.inline_table_open inline_table_open.span error)
+    ignore_to_value_close tokens TokenKind.RightCurlyBracket receiver error
+    return ()
+  mut state = State.NeedsKey
+  while let Some(current_token) = tokens.next_token
+    match current_token.kind
+      TokenKind.Comment ->
+        on_comment tokens current_token receiver error
+      TokenKind.Whitespace ->
+        receiver.whitespace current_token.span error
+      TokenKind.Newline ->
+        receiver.newline current_token.span error
+      TokenKind.Eof ->
+        break
+      TokenKind.Comma ->
+        match state
+          State.NeedsKey ->
+            ctx = (ParseError.new "extra comma in inline table")
+            error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+          State.NeedsEquals ->
+            ctx_2 = (ParseError.new "extra comma in inline table")
+            error.report_error (((if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+          State.NeedsValue ->
+            ctx_3 = (ParseError.new "extra comma in inline table")
+            error.report_error (((if (ctx_3.is_ok) == true then Ok (ctx_3.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+          State.NeedsComma ->
+            receiver.value_sep current_token.span error
+            state = State.NeedsKey
+      TokenKind.Equals ->
+        match state
+          State.NeedsKey ->
+            mut fake_key = current_token.span.before
+            mut encoding = None
+            receiver.simple_key fake_key encoding error
+            receiver.key_val_sep current_token.span error
+            state = State.NeedsValue
+          State.NeedsEquals ->
+            receiver.key_val_sep current_token.span error
+            state = State.NeedsValue
+          State.NeedsValue ->
+            ctx_4 = (ParseError.new "extra assignment between key-value pairs")
+            error.report_error (((if (ctx_4.is_ok) == true then Ok (ctx_4.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+          State.NeedsComma ->
+            ctx_5 = (ParseError.new "extra assignment between key-value pairs")
+            error.report_error (((if (ctx_5.is_ok) == true then Ok (ctx_5.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+      TokenKind.LeftCurlyBracket ->
+        match state
+          State.NeedsKey ->
+            ctx_6 = (ParseError.new "missing key for inline table element")
+            error.report_error (((if (ctx_6.is_ok) == true then Ok (ctx_6.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+            ignore_to_value_close tokens TokenKind.RightCurlyBracket receiver error
+          State.NeedsComma ->
+            ctx_7 = (ParseError.new "missing key for inline table element")
+            error.report_error (((if (ctx_7.is_ok) == true then Ok (ctx_7.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+            ignore_to_value_close tokens TokenKind.RightCurlyBracket receiver error
+          State.NeedsEquals ->
+            ctx_8 = (ParseError.new "missing assignment between key-value pairs")
+            error.report_error (((if (ctx_8.is_ok) == true then Ok (ctx_8.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            on_inline_table_open tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsValue ->
+            on_inline_table_open tokens current_token receiver error
+            state = State.NeedsComma
+      TokenKind.RightCurlyBracket ->
+        match state
+          State.NeedsKey ->
+            ()
+          State.NeedsEquals ->
+            receiver.key_val_sep current_token.span.before error
+            receiver.scalar current_token.span.before (Some Encoding.LiteralString) error
+          State.NeedsValue ->
+            receiver.scalar current_token.span.before (Some Encoding.LiteralString) error
+          State.NeedsComma ->
+            ()
+        receiver.inline_table_close current_token.span error
+        return ()
+      TokenKind.LeftSquareBracket ->
+        match state
+          State.NeedsKey ->
+            ctx_9 = (ParseError.new "missing key for inline table element")
+            error.report_error (((if (ctx_9.is_ok) == true then Ok (ctx_9.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+            ignore_to_value_close tokens TokenKind.RightSquareBracket receiver error
+          State.NeedsComma ->
+            ctx_10 = (ParseError.new "missing key for inline table element")
+            error.report_error (((if (ctx_10.is_ok) == true then Ok (ctx_10.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+            ignore_to_value_close tokens TokenKind.RightSquareBracket receiver error
+          State.NeedsEquals ->
+            ctx_11 = (ParseError.new "missing assignment between key-value pairs")
+            error.report_error (((if (ctx_11.is_ok) == true then Ok (ctx_11.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            on_array_open tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsValue ->
+            on_array_open tokens current_token receiver error
+            state = State.NeedsComma
+      TokenKind.RightSquareBracket ->
+        match state
+          State.NeedsKey ->
+            ctx_12 = (ParseError.new "invalid inline table element")
+            error.report_error (((if (ctx_12.is_ok) == true then Ok (ctx_12.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+          State.NeedsEquals ->
+            ctx_13 = (ParseError.new "invalid inline table element")
+            error.report_error (((if (ctx_13.is_ok) == true then Ok (ctx_13.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+          State.NeedsComma ->
+            ctx_14 = (ParseError.new "invalid inline table element")
+            error.report_error (((if (ctx_14.is_ok) == true then Ok (ctx_14.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            receiver.error current_token.span error
+          State.NeedsValue ->
+            ctx_15 = (ParseError.new "missing array opening")
+            error.report_error (((if (ctx_15.is_ok) == true then Ok (ctx_15.unwrap) else Err current_token.span).with_expected [Expected.Literal "["]).with_unexpected current_token.span.before)
+            receiver.array_open current_token.span.before error
+            receiver.array_close current_token.span error
+            state = State.NeedsComma
+      TokenKind.LiteralString ->
+        match state
+          State.NeedsKey ->
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+          State.NeedsEquals ->
+            ctx_16 = (ParseError.new "missing assignment between key-value pairs")
+            error.report_error (((if (ctx_16.is_ok) == true then Ok (ctx_16.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsValue ->
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsComma ->
+            ctx_17 = (ParseError.new "missing comma between key-value pairs")
+            error.report_error (((if (ctx_17.is_ok) == true then Ok (ctx_17.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+      TokenKind.BasicString ->
+        match state
+          State.NeedsKey ->
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+          State.NeedsEquals ->
+            ctx_18 = (ParseError.new "missing assignment between key-value pairs")
+            error.report_error (((if (ctx_18.is_ok) == true then Ok (ctx_18.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsValue ->
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsComma ->
+            ctx_19 = (ParseError.new "missing comma between key-value pairs")
+            error.report_error (((if (ctx_19.is_ok) == true then Ok (ctx_19.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+      TokenKind.MlLiteralString ->
+        match state
+          State.NeedsKey ->
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+          State.NeedsEquals ->
+            ctx_20 = (ParseError.new "missing assignment between key-value pairs")
+            error.report_error (((if (ctx_20.is_ok) == true then Ok (ctx_20.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsValue ->
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsComma ->
+            ctx_21 = (ParseError.new "missing comma between key-value pairs")
+            error.report_error (((if (ctx_21.is_ok) == true then Ok (ctx_21.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+      TokenKind.MlBasicString ->
+        match state
+          State.NeedsKey ->
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+          State.NeedsEquals ->
+            ctx_22 = (ParseError.new "missing assignment between key-value pairs")
+            error.report_error (((if (ctx_22.is_ok) == true then Ok (ctx_22.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsValue ->
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsComma ->
+            ctx_23 = (ParseError.new "missing comma between key-value pairs")
+            error.report_error (((if (ctx_23.is_ok) == true then Ok (ctx_23.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+      TokenKind.Dot ->
+        match state
+          State.NeedsKey ->
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+          State.NeedsEquals ->
+            ctx_24 = (ParseError.new "missing assignment between key-value pairs")
+            error.report_error (((if (ctx_24.is_ok) == true then Ok (ctx_24.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsValue ->
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsComma ->
+            ctx_25 = (ParseError.new "missing comma between key-value pairs")
+            error.report_error (((if (ctx_25.is_ok) == true then Ok (ctx_25.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+      TokenKind.Atom ->
+        match state
+          State.NeedsKey ->
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+          State.NeedsEquals ->
+            ctx_26 = (ParseError.new "missing assignment between key-value pairs")
+            error.report_error (((if (ctx_26.is_ok) == true then Ok (ctx_26.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsValue ->
+            on_scalar tokens current_token receiver error
+            state = State.NeedsComma
+          State.NeedsComma ->
+            ctx_27 = (ParseError.new "missing comma between key-value pairs")
+            error.report_error (((if (ctx_27.is_ok) == true then Ok (ctx_27.unwrap) else Err inline_table_open.span).with_expected state.expected).with_unexpected current_token.span.before)
+            if current_token.kind == TokenKind.Dot
+              receiver.simple_key current_token.span.before current_token.kind.encoding error
+              seek tokens -1
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+            else
+              receiver.simple_key current_token.span current_token.kind.encoding error
+              opt_dot_keys tokens receiver error
+              state = State.NeedsEquals
+  call_res = tokens.previous_tokens.find fn (t)
+    scrutinee = t.kind
+    not ((scrutinee == TokenKind.Whitespace) or (scrutinee == TokenKind.Comment) or (scrutinee == TokenKind.Newline) or (scrutinee == TokenKind.Eof))
+  previous_span = (call_res.map (fn (t) = t.span)) ?? ""
+  match state
+    State.NeedsKey ->
+      ()
+    State.NeedsEquals ->
+      receiver.key_val_sep previous_span.after error
+      receiver.scalar previous_span.after (Some Encoding.LiteralString) error
+    State.NeedsValue ->
+      receiver.scalar previous_span.after (Some Encoding.LiteralString) error
+    State.NeedsComma ->
+      ()
+  ctx_28 = (ParseError.new "unclosed inline table")
+  error.report_error (((if (ctx_28.is_ok) == true then Ok (ctx_28.unwrap) else Err inline_table_open.span).with_expected [Expected.Literal "}"]).with_unexpected previous_span.after)
+  receiver.inline_table_close previous_span.after error
+
+## Parse whitespace, if present
+##
+## ```abnf
+## ws = *wschar
+## ```
+pub def opt_whitespace inout tokens:Stream inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  if let Some(ws_token) = next_token_if tokens (fn (k) = k == TokenKind.Whitespace)
+    receiver.whitespace ws_token.span error
+
+## Parse EOL decor, if present
+##
+## ```abnf
+## toml = expression *( newline expression )
+##
+## expression =  ws [ on_comment ]
+## expression =/ ws keyval ws [ on_comment ]
+## expression =/ ws table ws [ on_comment ]
+##
+## ;; Whitespace
+##
+## ws = *wschar
+## wschar =  %x20  ; Space
+## wschar =/ %x09  ; Horizontal tab
+##
+## ;; Newline
+##
+## newline =  %x0A     ; LF
+## newline =/ %x0D.0A  ; CRLF
+##
+## ;; Comment
+##
+## comment = comment-start-symbol *non-eol
+## ```
+pub def ws_comment_newline inout tokens:Stream inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  mut first = None
+  while let Some(current_token) = tokens.next_token
+    mut first = first.get_or_insert current_token.span
+    match current_token.kind
+      TokenKind.Dot ->
+        mut context = first.append current_token.span
+        ctx = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.Equals ->
+        mut context = first.append current_token.span
+        ctx_2 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.Comma ->
+        mut context = first.append current_token.span
+        ctx_3 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_3.is_ok) == true then Ok (ctx_3.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.LeftSquareBracket ->
+        mut context = first.append current_token.span
+        ctx_4 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_4.is_ok) == true then Ok (ctx_4.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.RightSquareBracket ->
+        mut context = first.append current_token.span
+        ctx_5 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_5.is_ok) == true then Ok (ctx_5.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.LeftCurlyBracket ->
+        mut context = first.append current_token.span
+        ctx_6 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_6.is_ok) == true then Ok (ctx_6.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.RightCurlyBracket ->
+        mut context = first.append current_token.span
+        ctx_7 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_7.is_ok) == true then Ok (ctx_7.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.LiteralString ->
+        mut context = first.append current_token.span
+        ctx_8 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_8.is_ok) == true then Ok (ctx_8.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.BasicString ->
+        mut context = first.append current_token.span
+        ctx_9 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_9.is_ok) == true then Ok (ctx_9.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.MlLiteralString ->
+        mut context = first.append current_token.span
+        ctx_10 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_10.is_ok) == true then Ok (ctx_10.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.MlBasicString ->
+        mut context = first.append current_token.span
+        ctx_11 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_11.is_ok) == true then Ok (ctx_11.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.Atom ->
+        mut context = first.append current_token.span
+        ctx_12 = (ParseError.new "unexpected key or value")
+        error.report_error (((if (ctx_12.is_ok) == true then Ok (ctx_12.unwrap) else Err context).with_expected [Expected.Literal "\n", Expected.Literal "#"]).with_unexpected current_token.span.before)
+        receiver.error current_token.span error
+        ignore_to_newline tokens receiver error
+        break
+      TokenKind.Comment ->
+        on_comment tokens current_token receiver error
+        break
+      TokenKind.Whitespace ->
+        receiver.whitespace current_token.span error
+        continue
+      TokenKind.Newline ->
+        receiver.newline current_token.span error
+        break
+      TokenKind.Eof ->
+        break
+
+## Start EOL from [`TokenKind::Comment`]
+pub def on_comment inout tokens:Stream comment_token:Token inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  receiver.comment comment_token.span error
+  let Some(mut current_token) = tokens.next_token else
+    return ()
+  match current_token.kind
+    TokenKind.Dot ->
+      mut context = comment_token.span.append current_token.span
+      ctx = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.Equals ->
+      mut context = comment_token.span.append current_token.span
+      ctx_2 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.Comma ->
+      mut context = comment_token.span.append current_token.span
+      ctx_3 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_3.is_ok) == true then Ok (ctx_3.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.LeftSquareBracket ->
+      mut context = comment_token.span.append current_token.span
+      ctx_4 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_4.is_ok) == true then Ok (ctx_4.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.RightSquareBracket ->
+      mut context = comment_token.span.append current_token.span
+      ctx_5 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_5.is_ok) == true then Ok (ctx_5.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.LeftCurlyBracket ->
+      mut context = comment_token.span.append current_token.span
+      ctx_6 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_6.is_ok) == true then Ok (ctx_6.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.RightCurlyBracket ->
+      mut context = comment_token.span.append current_token.span
+      ctx_7 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_7.is_ok) == true then Ok (ctx_7.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.Whitespace ->
+      mut context = comment_token.span.append current_token.span
+      ctx_8 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_8.is_ok) == true then Ok (ctx_8.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.Comment ->
+      mut context = comment_token.span.append current_token.span
+      ctx_9 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_9.is_ok) == true then Ok (ctx_9.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.LiteralString ->
+      mut context = comment_token.span.append current_token.span
+      ctx_10 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_10.is_ok) == true then Ok (ctx_10.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.BasicString ->
+      mut context = comment_token.span.append current_token.span
+      ctx_11 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_11.is_ok) == true then Ok (ctx_11.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.MlLiteralString ->
+      mut context = comment_token.span.append current_token.span
+      ctx_12 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_12.is_ok) == true then Ok (ctx_12.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.MlBasicString ->
+      mut context = comment_token.span.append current_token.span
+      ctx_13 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_13.is_ok) == true then Ok (ctx_13.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.Atom ->
+      mut context = comment_token.span.append current_token.span
+      ctx_14 = (ParseError.new "unexpected content between comment and newline")
+      error.report_error (((if (ctx_14.is_ok) == true then Ok (ctx_14.unwrap) else Err context).with_expected [Expected.Literal "\n"]).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      ignore_to_newline tokens receiver error
+    TokenKind.Newline ->
+      receiver.newline current_token.span error
+    TokenKind.Eof ->
+      ()
+
+pub def eof inout tokens:Stream inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  let Some(mut current_token) = tokens.next_token else
+    return ()
+  match current_token.kind
+    TokenKind.Dot ->
+      ctx = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.Equals ->
+      ctx_2 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_2.is_ok) == true then Ok (ctx_2.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.Comma ->
+      ctx_3 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_3.is_ok) == true then Ok (ctx_3.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.LeftSquareBracket ->
+      ctx_4 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_4.is_ok) == true then Ok (ctx_4.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.RightSquareBracket ->
+      ctx_5 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_5.is_ok) == true then Ok (ctx_5.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.LeftCurlyBracket ->
+      ctx_6 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_6.is_ok) == true then Ok (ctx_6.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.RightCurlyBracket ->
+      ctx_7 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_7.is_ok) == true then Ok (ctx_7.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.LiteralString ->
+      ctx_8 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_8.is_ok) == true then Ok (ctx_8.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.BasicString ->
+      ctx_9 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_9.is_ok) == true then Ok (ctx_9.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.MlLiteralString ->
+      ctx_10 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_10.is_ok) == true then Ok (ctx_10.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.MlBasicString ->
+      ctx_11 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_11.is_ok) == true then Ok (ctx_11.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.Atom ->
+      ctx_12 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_12.is_ok) == true then Ok (ctx_12.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.Comment ->
+      ctx_13 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_13.is_ok) == true then Ok (ctx_13.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.Whitespace ->
+      ctx_14 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_14.is_ok) == true then Ok (ctx_14.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.Newline ->
+      ctx_15 = (ParseError.new "unexpected content")
+      error.report_error (((if (ctx_15.is_ok) == true then Ok (ctx_15.unwrap) else Err current_token.span).with_expected []).with_unexpected current_token.span.before)
+      receiver.error current_token.span error
+      while let Some(current_token) = tokens.next_token
+        if current_token.kind == TokenKind.Eof
+          continue
+        receiver.error current_token.span error
+    TokenKind.Eof ->
+      ()
+
+pub def ignore_to_newline inout tokens:Stream inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  while let Some(current_token) = tokens.next_token
+    match current_token.kind
+      TokenKind.Dot ->
+        receiver.error current_token.span error
+      TokenKind.Equals ->
+        receiver.error current_token.span error
+      TokenKind.Comma ->
+        receiver.error current_token.span error
+      TokenKind.LeftSquareBracket ->
+        receiver.error current_token.span error
+      TokenKind.RightSquareBracket ->
+        receiver.error current_token.span error
+      TokenKind.LeftCurlyBracket ->
+        receiver.error current_token.span error
+      TokenKind.RightCurlyBracket ->
+        receiver.error current_token.span error
+      TokenKind.LiteralString ->
+        receiver.error current_token.span error
+      TokenKind.BasicString ->
+        receiver.error current_token.span error
+      TokenKind.MlLiteralString ->
+        receiver.error current_token.span error
+      TokenKind.MlBasicString ->
+        receiver.error current_token.span error
+      TokenKind.Atom ->
+        receiver.error current_token.span error
+      TokenKind.Comment ->
+        on_comment tokens current_token receiver error
+        break
+      TokenKind.Whitespace ->
+        receiver.whitespace current_token.span error
+      TokenKind.Newline ->
+        receiver.newline current_token.span error
+        break
+      TokenKind.Eof ->
+        break
+
+## Don't bother recovering until the matching [`TokenKind`]
+##
+## Attempts to ignore nested `[]`, `{}`.
+pub def ignore_to_value_close inout tokens:Stream closing_kind:TokenKind inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  mut array_count: i64 = 0
+  mut inline_table_count: i64 = 0
+  while let Some(current_token) = tokens.next_token
+    match current_token.kind
+      TokenKind.Dot ->
+        receiver.error current_token.span error
+      TokenKind.Equals ->
+        receiver.error current_token.span error
+      TokenKind.Comma ->
+        receiver.error current_token.span error
+      TokenKind.LiteralString ->
+        receiver.error current_token.span error
+      TokenKind.BasicString ->
+        receiver.error current_token.span error
+      TokenKind.MlLiteralString ->
+        receiver.error current_token.span error
+      TokenKind.MlBasicString ->
+        receiver.error current_token.span error
+      TokenKind.Atom ->
+        receiver.error current_token.span error
+      TokenKind.Comment ->
+        on_comment tokens current_token receiver error
+      TokenKind.Whitespace ->
+        receiver.whitespace current_token.span error
+      TokenKind.Newline ->
+        receiver.newline current_token.span error
+      TokenKind.LeftSquareBracket ->
+        receiver.error current_token.span error
+        array_count += 1
+      TokenKind.RightSquareBracket ->
+        if (array_count == 0) and (current_token.kind == closing_kind)
+          receiver.array_close current_token.span error
+          break
+        else
+          receiver.error current_token.span error
+          lhs_val = 1
+          array_count = if (array_count > lhs_val) == true then (array_count - lhs_val) else 0
+      TokenKind.LeftCurlyBracket ->
+        receiver.error current_token.span error
+        inline_table_count += 1
+      TokenKind.RightCurlyBracket ->
+        if (inline_table_count == 0) and (current_token.kind == closing_kind)
+          receiver.inline_table_close current_token.span error
+          break
+        else
+          receiver.error current_token.span error
+          lhs_val_2 = 1
+          inline_table_count = if (inline_table_count > lhs_val_2) == true then (inline_table_count - lhs_val_2) else 0
+      TokenKind.Eof ->
+        break
+
+pub def on_missing_key inout tokens:Stream token:Token invalid_description:String inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  ctx = (ParseError.new invalid_description)
+  error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err token.span).with_expected [Expected.Description "key"]).with_unexpected token.span.before)
+  if token.kind == TokenKind.Eof
+    ()
+  elif token.kind == TokenKind.Newline
+    receiver.newline token.span error
+  elif token.kind == TokenKind.Comment
+    on_comment tokens token receiver error
+  else
+    receiver.error token.span error
+
+pub def on_missing_expression_key inout tokens:Stream token:Token inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  ctx = (ParseError.new "invalid key-value pair")
+  error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err token.span).with_expected [Expected.Description "key"]).with_unexpected token.span.before)
+  receiver.error token.span error
+  ignore_to_newline tokens receiver error
+
+pub def on_missing_std_table inout tokens:Stream token:Token inout receiver:dyn EventReceiver inout error:dyn ErrorSink -> ()
+  ctx = (ParseError.new "missing table open")
+  error.report_error (((if (ctx.is_ok) == true then Ok (ctx.unwrap) else Err token.span).with_expected [Expected.Literal "["]).with_unexpected token.span.before)
+  receiver.error token.span error
+  ignore_to_newline tokens receiver error
+
+pub def next_token_if[F] inout tokens:Stream pred:F -> Option[Token]
+  match tokens.first
+    Some(mut next) if pred next.kind -> tokens.next_token
+    _ -> None
+
+pub def seek inout stream:Stream offset:i64 -> ()
+  current = stream.checkpoint
+  stream.reset_to_start
+  mut start = stream.checkpoint
+  old_offset = current.offset_from start
+  mut new_offset = trunc_i64 ((trunc_i64 old_offset) + offset)
+  if new_offset < stream.eof_offset
+    stream.next_slice new_offset
+  else
+    stream.finish
+
+pub const UNQUOTED_STRING: String = "unquoted string"

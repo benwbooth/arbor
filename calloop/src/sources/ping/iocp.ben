@@ -1,0 +1,185 @@
+## Auto-ported from iocp.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import log
+import polling
+pub from calloop.sources import EventSource
+pub from polling.os.iocp import CompletionPacket
+pub from polling.os.iocp import PollerIocpExt
+pub from polling import Poller
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from polling import Event
+
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+pub def make_ping -> Result[(Ping, PingSource), String]
+  state = State { counter: Mutex.new (Counter { notified: false, poll_state: None }) }
+  Ok (Ping { state: state }, PingSource { state: state })
+
+## The event to trigger.
+pub struct Ping
+  pub state: State
+
+impl fmt.Debug for Ping
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    debug_ping self.state "Ping" f
+
+## The event source.
+pub struct PingSource
+  pub state: State
+
+impl fmt.Debug for PingSource
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    debug_ping self.state "PingSource" f
+
+impl Ping
+  ## Send a ping to the `PingSource`.
+  pub def ping self -> ()
+    mut counter = self.state.counter.with_lock (fn (guard) = guard)
+    counter.notified = true
+    poll_state = match counter.poll_state
+      Some(ps) -> ps
+      None ->
+        log.warn "ping was not registered with the event loop"
+        return ()
+        ()
+    if let Err(e) = poll_state.notify
+      log.warn "failed to post packet to IOCP: $e"
+
+
+impl Ping
+  pub def drop inout self -> ()
+    if (Arc.strong_count self.state) <= 2
+      mut counter = self.state.counter.with_lock (fn (guard) = guard)
+      if let Some(poll_state) = counter.poll_state
+        if let Err(e) = poll_state.notify
+          log.warn "failed to post packet to IOCP during drop: $e"
+
+impl EventSource for PingSource
+  type Error = PingError
+  type Event = ()
+  type Metadata = ()
+  type Ret = ()
+  def process_events[F] inout self _readiness:Readiness token:Token callback:F -> Result[PostAction, Self.Error]
+    mut counter = self.state.counter.with_lock (fn (guard) = guard)
+    mut poll_state = match counter.poll_state
+      Some(ps) -> ps
+      None ->
+        return Ok PostAction.Disable
+        ()
+    poll_state.inserted = false
+    token_val: i64 = token.inner
+    if poll_state.packet.event.key != token_val
+      log.warn "token does not match; expected ${_ben_fmt_hex (poll_state.packet.event.key as i64) 0 false}, got ${_ben_fmt_hex (token_val as i64) 0 false}"
+      return Ok PostAction.Continue
+    if counter.notified
+      counter.notified = false
+      callback () ()
+    mut action = if ((Arc.strong_count self.state) <= 1) == true then PostAction.Remove else PostAction.Continue
+    Ok action
+  def register inout self inout poll:Poll inout token_factory:TokenFactory -> Result[(), String]
+    mut token = token_factory.token
+    mut counter = self.state.counter.with_lock (fn (guard) = guard)
+    if counter.poll_state.is_some
+      return Err (io.Error.app_from "AlreadyExists")
+    mut packet = do
+      mut token = token.inner
+      mut event = polling.Event.readable token
+      CompletionPacket.new event
+    mut poll_state = (PollState.new poll.poller packet counter.notified)?
+    counter.poll_state = Some poll_state
+    Ok ()
+  def reregister inout self inout poll:Poll inout token_factory:TokenFactory -> Result[(), String]
+    mut token = token_factory.token
+    mut counter = self.state.counter.with_lock (fn (guard) = guard)
+    mut poll_state = match counter.poll_state
+      Some(ps) -> ps
+      None -> return Err (io.Error.app_from "NotFound")
+    if not (Arc.ptr_eq poll_state.poller poll.poller)
+      return Err "attempted to reregister() a PingSource with a different poller"
+    mut token = token.inner
+    mut event = Event.readable token
+    if event.key != poll_state.packet.event.key
+      poll_state.packet = CompletionPacket.new event
+      if poll_state.inserted
+        poll_state.inserted = false
+        poll_state.notify?
+    Ok ()
+  def unregister inout self inout _poll:Poll -> Result[(), String]
+    mut counter = self.state.counter.with_lock (fn (guard) = guard)
+    if counter.poll_state.take.is_none
+      log.trace "unregistered a source that wasn't registered"
+    Ok ()
+
+## Inner state of the pipe.
+pub struct State
+  ## The counter used to keep track of our state.
+  pub counter: Mutex[Counter]
+
+## Inner counter of the pipe.
+pub struct Counter
+  ## Are we notified?
+  pub notified: bool
+  ## The `Poller`-related state.
+  ##
+  ## This is `None` if we aren't inserted into the `Poller` yet.
+  pub poll_state: Option[PollState]
+
+## The `Poller` combined with some associated state.
+pub struct PollState
+  ## The `Poller` that we are registered in.
+  pub poller: Poller
+  ## Are we inserted into the poller?
+  pub inserted: bool
+  ## The completion packet to send.
+  pub packet: CompletionPacket
+
+impl PollState
+  ## Create a new `PollState` based on the `Poller` and the `packet`.
+  ##
+  ## If `notified` is `true`, a packet is inserted into the poller.
+  pub def new poller:Poller packet:CompletionPacket notified:bool -> Result[PollState, String]
+    mut poll_state = PollState { poller: poller, packet: packet, inserted: false }
+    if (notified and true)
+      poll_state.notify?
+    Ok poll_state
+
+  ## Notify the poller.
+  pub def notify inout self -> Result[(), String]
+    if not self.inserted
+      (self.poller.post self.packet)?
+      self.inserted = true
+    Ok ()
+
+
+pub def debug_ping state:State name:String inout f:fmt.Formatter -> fmt.Result
+  mut counter = match state.counter.try_lock
+    Ok(mut counter) -> counter
+    Err(TryLockError.WouldBlock) -> return ((f.debug_tuple "Ping").field "<locked>").finish
+    Err(TryLockError.Poisoned(_)) -> return ((f.debug_tuple "Ping").field "<poisoned>").finish
+    _ -> panic "non-exhaustive match"
+  mut s = f.debug_struct name
+  s.field "notified" counter.notified
+  match counter.poll_state
+    Some(mut poll_state) ->
+      s.field "packet" poll_state.packet.event
+      s.field "inserted" poll_state.inserted
+    None ->
+      s.field "packet" "<not registered>"
+  s.finish

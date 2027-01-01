@@ -1,0 +1,700 @@
+## Auto-ported from params.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sqlite
+pub from lib import BindIndex
+pub from lib import Result
+pub from lib import Statement
+pub from lib import ToSql
+pub from params.sealed  import Sealed
+
+## Trait used for [sets of parameter][params] passed into SQL
+## statements/queries.
+##
+## [params]: https://www.sqlite.org/c3ref/bind_blob.html
+##
+## Note: Currently, this trait can only be implemented inside this crate.
+## Additionally, it's methods (which are `doc(hidden)`) should currently not be
+## considered part of the stable API, although it's possible they will
+## stabilize in the future.
+##
+## # Passing parameters to SQLite
+##
+## Many functions in this library let you pass parameters to SQLite. Doing this
+## lets you avoid any risk of SQL injection, and is simpler than escaping
+## things manually. Aside from deprecated functions and a few helpers, this is
+## indicated by the function taking a generic argument that implements `Params`
+## (this trait).
+##
+## ## Positional parameters
+##
+## For cases where you want to pass a list of parameters where the number of
+## parameters is known at compile time, this can be done in one of the
+## following ways:
+##
+## - For small lists of parameters up to 16 items, they may alternatively be
+## passed as a tuple, as in `thing.query((1, "foo"))`.
+## This is somewhat inconvenient for a single item, since you need a
+## weird-looking trailing comma: `thing.query(("example",))`. That case is
+## perhaps more cleanly expressed as `thing.query(["example"])`.
+##
+## - Using the [`rusqlite::params!`](crate::params!) macro, e.g.
+## `thing.query(rusqlite::params![1, "foo", bar])`. This is mostly useful for
+## heterogeneous lists where the number of parameters greater than 16, or
+## homogeneous lists of parameters where the number of parameters exceeds 32.
+##
+## - For small homogeneous lists of parameters, they can either be passed as:
+##
+## - an array, as in `thing.query([1i32, 2, 3, 4])` or `thing.query(["foo",
+## "bar", "baz"])`.
+##
+## - a reference to an array of references, as in `thing.query(&["foo",
+## "bar", "baz"])` or `thing.query(&[&1i32, &2, &3])`.
+## (Note: in this case we don't implement this for slices for coherence
+## reasons, so it really is only for the "reference to array" types —
+## hence why the number of parameters must be <= 32, or you need to
+## reach for `rusqlite::params!`)
+##
+## Unfortunately, in the current design it's not possible to allow this for
+## references to arrays of non-references (e.g. `&[1i32, 2, 3]`). Code like
+## this should instead either use `params!`, an array literal, a `&[&dyn
+## ToSql]` or if none of those work, [`ParamsFromIter`].
+##
+## - As a slice of `ToSql` trait object references, e.g. `&[&dyn ToSql]`. This
+## is mostly useful for passing parameter lists around as arguments without
+## having every function take a generic `P: Params`.
+##
+## ### Example (positional)
+##
+## ```rust,no_run
+## # use rusqlite::{Connection, Result, params};
+## fn update_rows(conn: &Connection) -> Result<()> {
+## let mut stmt = conn.prepare("INSERT INTO test (a, b) VALUES (?1, ?2)")?;
+##
+## // Using a tuple:
+## stmt.execute((0, "foobar"))?;
+##
+## // Using `rusqlite::params!`:
+## stmt.execute(params![1i32, "blah"])?;
+##
+## // array literal — non-references
+## stmt.execute([2i32, 3i32])?;
+##
+## // array literal — references
+## stmt.execute(["foo", "bar"])?;
+##
+## // Slice literal, references:
+## stmt.execute(&[&2i32, &3i32])?;
+##
+## // Note: The types behind the references don't have to be `Sized`
+## stmt.execute(&["foo", "bar"])?;
+##
+## // However, this doesn't work (see above):
+## // stmt.execute(&[1i32, 2i32])?;
+## Ok(())
+## }
+## ```
+##
+## ## Named parameters
+##
+## SQLite lets you name parameters using a number of conventions (":foo",
+## "@foo", "$foo"). You can pass named parameters in to SQLite using rusqlite
+## in a few ways:
+##
+## - Using the [`rusqlite::named_params!`](crate::named_params!) macro, as in
+## `stmt.execute(named_params!{ ":name": "foo", ":age": 99 })`. Similar to
+## the `params` macro, this is most useful for heterogeneous lists of
+## parameters, or lists where the number of parameters exceeds 32.
+##
+## - As a slice of `&[(&str, &dyn ToSql)]`. This is what essentially all of
+## these boil down to in the end, conceptually at least. In theory, you can
+## pass this as `stmt`.
+##
+## - As array references, similar to the positional params. This looks like
+## `thing.query(&[(":foo", &1i32), (":bar", &2i32)])` or
+## `thing.query(&[(":foo", "abc"), (":bar", "def")])`.
+##
+## Note: Unbound named parameters will be left to the value they previously
+## were bound with, falling back to `NULL` for parameters which have never been
+## bound.
+##
+## ### Example (named)
+##
+## ```rust,no_run
+## # use rusqlite::{Connection, Result, named_params};
+## fn insert(conn: &Connection) -> Result<()> {
+## let mut stmt = conn.prepare("INSERT INTO test (key, value) VALUES (:key, :val)")?;
+## // Using `rusqlite::params!`:
+## stmt.execute(named_params! { ":key": "one", ":val": 2 })?;
+## // Alternatively:
+## stmt.execute(&[(":key", "three"), (":val", "four")])?;
+## // Or:
+## stmt.execute(&[(":key", &100), (":val", &200)])?;
+## Ok(())
+## }
+## ```
+##
+## ## No parameters
+##
+## You can just use an empty tuple or the empty array literal to run a query
+## that accepts no parameters.
+##
+## ### Example (no parameters)
+##
+## The empty tuple:
+##
+## ```rust,no_run
+## # use rusqlite::{Connection, Result, params};
+## fn delete_all_users(conn: &Connection) -> Result<()> {
+## // You may also use `()`.
+## conn.execute("DELETE FROM users", ())?;
+## Ok(())
+## }
+## ```
+##
+## The empty array:
+##
+## ```rust,no_run
+## # use rusqlite::{Connection, Result, params};
+## fn delete_all_users(conn: &Connection) -> Result<()> {
+## // Just use an empty array (e.g. `[]`) for no params.
+## conn.execute("DELETE FROM users", [])?;
+## Ok(())
+## }
+## ```
+##
+## ## Dynamic parameter list
+##
+## If you have a number of parameters which is unknown at compile time (for
+## example, building a dynamic query at runtime), you have two choices:
+##
+## - Use a `&[&dyn ToSql]`. This is often annoying to construct if you don't
+## already have this type on-hand.
+## - Use the [`ParamsFromIter`] type. This essentially lets you wrap an
+## iterator some `T: ToSql` with something that implements `Params`. The
+## usage of this looks like `rusqlite::params_from_iter(something)`.
+##
+## A lot of the considerations here are similar either way, so you should see
+## the [`ParamsFromIter`] documentation for more info / examples.
+## Supertraits: Sealed
+pub protocol Params
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+
+impl Sealed for Array[sqlite.SqliteValue]
+
+impl Params for Array[sqlite.SqliteValue]
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    stmt.ensure_parameter_count 0
+
+impl[S: BindIndex, T] Sealed for Array[(S, T)]
+
+impl[S: BindIndex, T] Params for Array[(S, T)]
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    stmt.bind_parameters_named self
+
+impl Sealed for ()
+
+impl Params for ()
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    stmt.ensure_parameter_count 0
+
+impl[T] Sealed for T
+
+impl[T] Params for T
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 1)?
+    (stmt.raw_bind_parameter 1 self.0)?
+    Ok ()
+
+impl[A, B] Sealed for (A, B)
+
+impl[A, B] Params for (A, B)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 2)?
+    assert (0 < 2)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 2)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    Ok ()
+
+impl[A, B, C] Sealed for (A, B, C)
+
+impl[A, B, C] Params for (A, B, C)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 3)?
+    assert (0 < 3)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 3)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 3)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    Ok ()
+
+impl[A, B, C, D] Sealed for (A, B, C, D)
+
+impl[A, B, C, D] Params for (A, B, C, D)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 4)?
+    assert (0 < 4)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 4)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 4)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 4)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    Ok ()
+
+impl[A, B, C, D, E] Sealed for (A, B, C, D, E)
+
+impl[A, B, C, D, E] Params for (A, B, C, D, E)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 5)?
+    assert (0 < 5)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 5)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 5)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 5)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 5)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    Ok ()
+
+impl[A, B, C, D, E, F] Sealed for (A, B, C, D, E, F)
+
+impl[A, B, C, D, E, F] Params for (A, B, C, D, E, F)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 6)?
+    assert (0 < 6)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 6)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 6)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 6)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 6)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 6)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    Ok ()
+
+impl[A, B, C, D, E, F, G] Sealed for (A, B, C, D, E, F, G)
+
+impl[A, B, C, D, E, F, G] Params for (A, B, C, D, E, F, G)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 7)?
+    assert (0 < 7)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 7)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 7)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 7)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 7)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 7)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    assert (6 < 7)
+    (stmt.raw_bind_parameter (6 + 1) self.6)?
+    Ok ()
+
+impl[A, B, C, D, E, F, G, H] Sealed for (A, B, C, D, E, F, G, H)
+
+impl[A, B, C, D, E, F, G, H] Params for (A, B, C, D, E, F, G, H)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 8)?
+    assert (0 < 8)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 8)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 8)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 8)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 8)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 8)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    assert (6 < 8)
+    (stmt.raw_bind_parameter (6 + 1) self.6)?
+    assert (7 < 8)
+    (stmt.raw_bind_parameter (7 + 1) self.7)?
+    Ok ()
+
+impl[A, B, C, D, E, F, G, H, I] Sealed for (A, B, C, D, E, F, G, H, I)
+
+impl[A, B, C, D, E, F, G, H, I] Params for (A, B, C, D, E, F, G, H, I)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 9)?
+    assert (0 < 9)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 9)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 9)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 9)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 9)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 9)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    assert (6 < 9)
+    (stmt.raw_bind_parameter (6 + 1) self.6)?
+    assert (7 < 9)
+    (stmt.raw_bind_parameter (7 + 1) self.7)?
+    assert (8 < 9)
+    (stmt.raw_bind_parameter (8 + 1) self.8)?
+    Ok ()
+
+impl[A, B, C, D, E, F, G, H, I, J] Sealed for (A, B, C, D, E, F, G, H, I, J)
+
+impl[A, B, C, D, E, F, G, H, I, J] Params for (A, B, C, D, E, F, G, H, I, J)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 10)?
+    assert (0 < 10)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 10)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 10)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 10)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 10)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 10)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    assert (6 < 10)
+    (stmt.raw_bind_parameter (6 + 1) self.6)?
+    assert (7 < 10)
+    (stmt.raw_bind_parameter (7 + 1) self.7)?
+    assert (8 < 10)
+    (stmt.raw_bind_parameter (8 + 1) self.8)?
+    assert (9 < 10)
+    (stmt.raw_bind_parameter (9 + 1) self.9)?
+    Ok ()
+
+impl[A, B, C, D, E, F, G, H, I, J, K] Sealed for (A, B, C, D, E, F, G, H, I, J, K)
+
+impl[A, B, C, D, E, F, G, H, I, J, K] Params for (A, B, C, D, E, F, G, H, I, J, K)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 11)?
+    assert (0 < 11)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 11)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 11)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 11)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 11)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 11)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    assert (6 < 11)
+    (stmt.raw_bind_parameter (6 + 1) self.6)?
+    assert (7 < 11)
+    (stmt.raw_bind_parameter (7 + 1) self.7)?
+    assert (8 < 11)
+    (stmt.raw_bind_parameter (8 + 1) self.8)?
+    assert (9 < 11)
+    (stmt.raw_bind_parameter (9 + 1) self.9)?
+    assert (10 < 11)
+    (stmt.raw_bind_parameter (10 + 1) self.10)?
+    Ok ()
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L] Sealed for (A, B, C, D, E, F, G, H, I, J, K, L)
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L] Params for (A, B, C, D, E, F, G, H, I, J, K, L)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 12)?
+    assert (0 < 12)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 12)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 12)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 12)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 12)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 12)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    assert (6 < 12)
+    (stmt.raw_bind_parameter (6 + 1) self.6)?
+    assert (7 < 12)
+    (stmt.raw_bind_parameter (7 + 1) self.7)?
+    assert (8 < 12)
+    (stmt.raw_bind_parameter (8 + 1) self.8)?
+    assert (9 < 12)
+    (stmt.raw_bind_parameter (9 + 1) self.9)?
+    assert (10 < 12)
+    (stmt.raw_bind_parameter (10 + 1) self.10)?
+    assert (11 < 12)
+    (stmt.raw_bind_parameter (11 + 1) self.11)?
+    Ok ()
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L, M] Sealed for (A, B, C, D, E, F, G, H, I, J, K, L, M)
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L, M] Params for (A, B, C, D, E, F, G, H, I, J, K, L, M)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 13)?
+    assert (0 < 13)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 13)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 13)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 13)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 13)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 13)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    assert (6 < 13)
+    (stmt.raw_bind_parameter (6 + 1) self.6)?
+    assert (7 < 13)
+    (stmt.raw_bind_parameter (7 + 1) self.7)?
+    assert (8 < 13)
+    (stmt.raw_bind_parameter (8 + 1) self.8)?
+    assert (9 < 13)
+    (stmt.raw_bind_parameter (9 + 1) self.9)?
+    assert (10 < 13)
+    (stmt.raw_bind_parameter (10 + 1) self.10)?
+    assert (11 < 13)
+    (stmt.raw_bind_parameter (11 + 1) self.11)?
+    assert (12 < 13)
+    (stmt.raw_bind_parameter (12 + 1) self.12)?
+    Ok ()
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L, M, N] Sealed for (A, B, C, D, E, F, G, H, I, J, K, L, M, N)
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L, M, N] Params for (A, B, C, D, E, F, G, H, I, J, K, L, M, N)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 14)?
+    assert (0 < 14)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 14)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 14)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 14)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 14)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 14)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    assert (6 < 14)
+    (stmt.raw_bind_parameter (6 + 1) self.6)?
+    assert (7 < 14)
+    (stmt.raw_bind_parameter (7 + 1) self.7)?
+    assert (8 < 14)
+    (stmt.raw_bind_parameter (8 + 1) self.8)?
+    assert (9 < 14)
+    (stmt.raw_bind_parameter (9 + 1) self.9)?
+    assert (10 < 14)
+    (stmt.raw_bind_parameter (10 + 1) self.10)?
+    assert (11 < 14)
+    (stmt.raw_bind_parameter (11 + 1) self.11)?
+    assert (12 < 14)
+    (stmt.raw_bind_parameter (12 + 1) self.12)?
+    assert (13 < 14)
+    (stmt.raw_bind_parameter (13 + 1) self.13)?
+    Ok ()
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L, M, N, O] Sealed for (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O)
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L, M, N, O] Params for (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 15)?
+    assert (0 < 15)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 15)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 15)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 15)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 15)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 15)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    assert (6 < 15)
+    (stmt.raw_bind_parameter (6 + 1) self.6)?
+    assert (7 < 15)
+    (stmt.raw_bind_parameter (7 + 1) self.7)?
+    assert (8 < 15)
+    (stmt.raw_bind_parameter (8 + 1) self.8)?
+    assert (9 < 15)
+    (stmt.raw_bind_parameter (9 + 1) self.9)?
+    assert (10 < 15)
+    (stmt.raw_bind_parameter (10 + 1) self.10)?
+    assert (11 < 15)
+    (stmt.raw_bind_parameter (11 + 1) self.11)?
+    assert (12 < 15)
+    (stmt.raw_bind_parameter (12 + 1) self.12)?
+    assert (13 < 15)
+    (stmt.raw_bind_parameter (13 + 1) self.13)?
+    assert (14 < 15)
+    (stmt.raw_bind_parameter (14 + 1) self.14)?
+    Ok ()
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P] Sealed for (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P)
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P] Params for (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P)
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    (stmt.ensure_parameter_count 16)?
+    assert (0 < 16)
+    (stmt.raw_bind_parameter (0 + 1) self.0)?
+    assert (1 < 16)
+    (stmt.raw_bind_parameter (1 + 1) self.1)?
+    assert (2 < 16)
+    (stmt.raw_bind_parameter (2 + 1) self.2)?
+    assert (3 < 16)
+    (stmt.raw_bind_parameter (3 + 1) self.3)?
+    assert (4 < 16)
+    (stmt.raw_bind_parameter (4 + 1) self.4)?
+    assert (5 < 16)
+    (stmt.raw_bind_parameter (5 + 1) self.5)?
+    assert (6 < 16)
+    (stmt.raw_bind_parameter (6 + 1) self.6)?
+    assert (7 < 16)
+    (stmt.raw_bind_parameter (7 + 1) self.7)?
+    assert (8 < 16)
+    (stmt.raw_bind_parameter (8 + 1) self.8)?
+    assert (9 < 16)
+    (stmt.raw_bind_parameter (9 + 1) self.9)?
+    assert (10 < 16)
+    (stmt.raw_bind_parameter (10 + 1) self.10)?
+    assert (11 < 16)
+    (stmt.raw_bind_parameter (11 + 1) self.11)?
+    assert (12 < 16)
+    (stmt.raw_bind_parameter (12 + 1) self.12)?
+    assert (13 < 16)
+    (stmt.raw_bind_parameter (13 + 1) self.13)?
+    assert (14 < 16)
+    (stmt.raw_bind_parameter (14 + 1) self.14)?
+    assert (15 < 16)
+    (stmt.raw_bind_parameter (15 + 1) self.15)?
+    Ok ()
+
+impl[T] Sealed for Array[T]
+
+impl[T] Params for Array[T]
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    stmt.bind_parameters self
+
+## Adapter type which allows any iterator over [`ToSql`] values to implement
+## [`Params`].
+##
+## This struct is created by the [`params_from_iter`] function.
+##
+## This can be useful if you have something like an `&[String]` (of unknown
+## length), and you want to use them with an API that wants something
+## implementing `Params`. This way, you can avoid having to allocate storage
+## for something like a `&[&dyn ToSql]`.
+##
+## This essentially is only ever actually needed when dynamically generating
+## SQL — static SQL (by definition) has the number of parameters known
+## statically. As dynamically generating SQL is itself pretty advanced, this
+## API is itself for advanced use cases (See "Realistic use case" in the
+## examples).
+##
+## # Example
+##
+## ## Basic usage
+##
+## ```rust,no_run
+## use rusqlite::{Connection, Result, params_from_iter};
+## use std::collections::BTreeSet;
+##
+## fn query(conn: &Connection, ids: &BTreeSet<String>) -> Result<()> {
+## assert_eq!(ids.len(), 3, "Unrealistic sample code");
+##
+## let mut stmt = conn.prepare("SELECT * FROM users WHERE id IN (?1, ?2, ?3)")?;
+## let _rows = stmt.query(params_from_iter(ids.iter()))?;
+##
+## // use _rows...
+## Ok(())
+## }
+## ```
+##
+## ## Realistic use case
+##
+## Here's how you'd use `ParamsFromIter` to call [`Statement::exists`] with a
+## dynamic number of parameters.
+##
+## ```rust,no_run
+## use rusqlite::{Connection, Result};
+##
+## pub fn any_active_users(conn: &Connection, usernames: &[String]) -> Result<bool> {
+## if usernames.is_empty() {
+## return Ok(false);
+## }
+##
+## // Note: `repeat_vars` never returns anything attacker-controlled, so
+## // it's fine to use it in a dynamically-built SQL string.
+## let vars = repeat_vars(usernames.len());
+##
+## let sql = format!(
+## // In practice this would probably be better as an `EXISTS` query.
+## "SELECT 1 FROM user WHERE is_active AND name IN ({}) LIMIT 1",
+## vars,
+## );
+## let mut stmt = conn.prepare(&sql)?;
+## stmt.exists(rusqlite::params_from_iter(usernames))
+## }
+##
+## // Helper function to return a comma-separated sequence of `?`.
+## // - `repeat_vars(0) => panic!(...)`
+## // - `repeat_vars(1) => "?"`
+## // - `repeat_vars(2) => "?,?"`
+## // - `repeat_vars(3) => "?,?,?"`
+## // - ...
+## fn repeat_vars(count: usize) -> String {
+## assert_ne!(count, 0);
+## let mut s = "?,".repeat(count);
+## // Remove trailing comma
+## s.pop();
+## s
+## }
+## ```
+##
+## That is fairly complex, and even so would need even more work to be fully
+## production-ready:
+##
+## - production code should ensure `usernames` isn't so large that it will
+## surpass [`conn.limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)`][limits],
+## chunking if too large. (Note that the limits api requires rusqlite to have
+## the "limits" feature).
+##
+## - `repeat_vars` can be implemented in a way that avoids needing to allocate
+## a String.
+##
+## - Etc...
+##
+## [limits]: crate::Connection::limit
+##
+## This complexity reflects the fact that `ParamsFromIter` is mainly intended
+## for advanced use cases — most of the time you should know how many
+## parameters you have statically (and if you don't, you're either doing
+## something tricky, or should take a moment to think about the design).
+@derive(Debug)
+pub struct ParamsFromIter[I]
+  pub _0: I
+
+pub def ParamsFromIter[I] _0:I -> ParamsFromIter[I]
+  ParamsFromIter { _0 }
+
+## Constructor function for a [`ParamsFromIter`]. See its documentation for
+## more.
+pub def params_from_iter[I] iter:I -> ParamsFromIter[I]
+  ParamsFromIter iter
+
+impl[I] Sealed for ParamsFromIter[I]
+
+impl[I] Params for ParamsFromIter[I]
+  def __bind_in self inout stmt:Statement -> Result[(), String]
+    stmt.bind_parameters self._0

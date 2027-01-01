@@ -1,0 +1,475 @@
+## Auto-ported from term.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import fs
+import libc
+import utils
+pub import console.unix_term
+pub from console.kb import Key
+pub from console.utils import Style
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub def read_line_internal slf:Term initial:String -> Result[String, String]
+  mut prefix_len = initial.length
+  mut chars: Array[String] = _ben_utf8_chars initial
+  while true
+    match slf.read_key?
+      Key.Backspace ->
+        if prefix_len < chars.length
+          if let Some(mut ch) = chars.pop_opt
+            (slf.clear_chars (utils.char_width ch))?
+        slf.flush?
+      Key.Char(mut chr) ->
+        chars.push chr
+        mut bytes_char = [0; 4]
+        chr.encode_utf8 bytes_char
+        (slf.write_str (chr.encode_utf8 bytes_char))?
+        slf.flush?
+      Key.Enter ->
+        (slf.write_through "\n$initial".bytes)?
+        break
+      _ ->
+        ()
+  Ok ((chars.skip prefix_len).string.join "")
+
+
+## Supertraits: AsRawFd
+pub protocol TermWrite
+
+impl[T: AsRawFd] TermWrite for T
+
+## Supertraits: AsRawFd
+pub protocol TermRead
+
+impl[T: AsRawFd] TermRead for T
+
+@derive(Debug)
+pub struct ReadWritePair
+  pub read: Mutex[dyn TermRead]
+  pub write: Mutex[dyn TermWrite]
+  pub style: Style
+
+## Where the term is writing.
+@derive(Debug)
+pub enum TermTarget
+  Stdout
+  Stderr
+  ReadWritePair(ReadWritePair)
+
+@derive(Debug)
+pub struct TermInner
+  pub target: TermTarget
+  pub buffer: Option[Mutex[Array[u8]]]
+  pub prompt: Mutex[String]
+  pub prompt_guard: Mutex[()]
+
+## The family of the terminal.
+@derive(Debug, Eq)
+pub enum TermFamily
+  ## Redirected to a file or file like thing.
+  File
+  ## A standard unix terminal.
+  UnixTerm
+  ## A cmd.exe like windows console.
+  WindowsConsole
+  ## A dummy terminal (for instance on wasm)
+  Dummy
+
+## Gives access to the terminal features.
+@derive(Debug)
+pub struct TermFeatures
+  pub _0: Term
+
+pub def TermFeatures _0:Term -> TermFeatures
+  TermFeatures { _0 }
+
+impl TermFeatures
+  ## Check if this is a real user attended terminal (`isatty`)
+  pub def is_attended self -> bool
+    is_a_terminal self._0
+
+  ## Check if colors are supported by this terminal.
+  ##
+  ## This does not check if colors are enabled.  Currently all terminals
+  ## are considered to support colors
+  pub def colors_supported self -> bool
+    is_a_color_terminal self._0
+
+  ## Check if true colors are supported by this terminal.
+  pub def true_colors_supported self -> bool
+    is_a_true_color_terminal self._0
+
+  ## Check if this terminal is an msys terminal.
+  ##
+  ## This is sometimes useful to disable features that are known to not
+  ## work on msys terminals or require special handling.
+  pub def is_msys_tty self -> bool
+    false
+
+  ## Check if this terminal wants emojis.
+  pub def wants_emoji self -> bool
+    self.is_attended and wants_emoji
+
+  ## Return the family of the terminal.
+  pub def family self -> TermFamily
+    if not self.is_attended
+      return TermFamily.File
+    TermFamily.UnixTerm
+
+
+## Abstraction around a terminal.
+##
+## A terminal can be cloned.  If a buffer is used it's shared across all
+## clones which means it largely acts as a handle.
+@derive(Debug)
+pub struct Term
+  pub inner: TermInner
+  pub is_msys_tty: bool
+  pub is_tty: bool
+
+impl Term
+  pub def with_inner inner:TermInner -> Term
+    mut term = Term { inner: inner, is_msys_tty: false, is_tty: false }
+    term.is_msys_tty = term.features.is_msys_tty
+    term.is_tty = term.features.is_attended
+    term
+
+  ## Return a new unbuffered terminal.
+  pub def stdout -> Term
+    Term.with_inner (TermInner { target: TermTarget.Stdout, buffer: None, prompt: Mutex.new "", prompt_guard: Mutex.new () })
+
+  ## Return a new unbuffered terminal to stderr.
+  pub def stderr -> Term
+    Term.with_inner (TermInner { target: TermTarget.Stderr, buffer: None, prompt: Mutex.new "", prompt_guard: Mutex.new () })
+
+  ## Return a new buffered terminal.
+  pub def buffered_stdout -> Term
+    Term.with_inner (TermInner { target: TermTarget.Stdout, buffer: Some (Mutex.new []), prompt: Mutex.new "", prompt_guard: Mutex.new () })
+
+  ## Return a new buffered terminal to stderr.
+  pub def buffered_stderr -> Term
+    Term.with_inner (TermInner { target: TermTarget.Stderr, buffer: Some (Mutex.new []), prompt: Mutex.new "", prompt_guard: Mutex.new () })
+
+  ## Return a terminal for the given Read/Write pair styled like stderr.
+  pub def read_write_pair[R, W] read:R write:W -> Term where R: AsRawFd, W: AsRawFd
+    Term.read_write_pair_with_style read write Style.new.for_stderr
+
+  ## Return a terminal for the given Read/Write pair.
+  pub def read_write_pair_with_style[R, W] read:R write:W style:Style -> Term where R: AsRawFd, W: AsRawFd
+    Term.with_inner (TermInner { target: TermTarget.ReadWritePair (ReadWritePair ReadWritePair.default_val), buffer: None, prompt: Mutex.new "", prompt_guard: Mutex.new () })
+
+  ## Return the style for this terminal.
+  pub def style self -> Style
+    match self.inner.target
+      TermTarget.Stderr -> Style.new.for_stderr
+      TermTarget.Stdout -> Style.new.for_stdout
+      TermTarget.ReadWritePair(ReadWritePair(_)) -> style
+      _ -> panic "non-exhaustive match"
+
+  ## Return the target of this terminal.
+  pub def target self -> TermTarget
+    self.inner.target
+
+  pub def write_str self s:String -> Result[(), String]
+    match self.inner.buffer
+      Some(buffer) ->
+        buffer.with_lock (fn (guard) = guard.write_all s.bytes)
+      None ->
+        self.write_through s.bytes
+
+  ## Write a string to the terminal and add a newline.
+  pub def write_line self s:String -> Result[(), String]
+    lock = self.inner.prompt
+    mut prompt = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store prompt
+        lock.unlock
+    if not prompt.is_empty
+      self.clear_line?
+    match self.inner.buffer
+      Some(mutex) ->
+        lock_2 = mutex
+        mut buffer = lock_2.raw_lock
+        mut lock_held_2 = true
+        defer
+          if lock_held_2
+            lock_2.raw_store buffer
+            lock_2.unlock
+        buffer.extend_from_slice s.bytes
+        buffer.push 10
+        buffer.extend_from_slice prompt.bytes
+        Ok ()
+      None ->
+        self.write_through "$s\n$prompt".bytes
+
+  ## Read a single character from the terminal.
+  ##
+  ## This does not echo the character and blocks until a single character
+  ## or complete key chord is entered.  If the terminal is not user attended
+  ## the return value will be an error.
+  pub def read_char self -> Result[String, String]
+    if not self.is_tty
+      return Err "Not a terminal"
+    while true
+      match self.read_key?
+        Key.Char(mut c) ->
+          return Ok c
+        Key.Enter ->
+          return Ok "\n"
+        _ ->
+          ()
+    ()
+
+  ## Read a single key from the terminal.
+  ##
+  ## This does not echo anything.  If the terminal is not user attended
+  ## the return value will always be the unknown key.
+  pub def read_key self -> Result[Key, String]
+    if not self.is_tty
+      Ok Key.Unknown
+    else
+      read_single_key false
+
+  pub def read_key_raw self -> Result[Key, String]
+    if not self.is_tty
+      Ok Key.Unknown
+    else
+      read_single_key true
+
+  ## Read one line of input.
+  ##
+  ## This does not include the trailing newline.  If the terminal is not
+  ## user attended the return value will always be an empty string.
+  pub def read_line self -> Result[String, String]
+    self.read_line_initial_text ""
+
+  ## Read one line of input with initial text.
+  ##
+  ## This method blocks until no other thread is waiting for this read_line
+  ## before reading a line from the terminal.
+  ## This does not include the trailing newline.  If the terminal is not
+  ## user attended the return value will always be an empty string.
+  pub def read_line_initial_text self initial:String -> Result[String, String]
+    if not self.is_tty
+      return Ok ""
+    self.inner.prompt.set initial
+    lock = self.inner.prompt_guard
+    mut _guard = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store _guard
+        lock.unlock
+    (self.write_str initial)?
+    ret = read_line_internal self initial
+    self.inner.prompt.set ""
+    ret
+
+  ## Read a line of input securely.
+  ##
+  ## This is similar to `read_line` but will not echo the output.  This
+  ## also switches the terminal into a different mode where not all
+  ## characters might be accepted.
+  pub def read_secure_line self -> Result[String, String]
+    if not self.is_tty
+      return Ok ""
+    match read_secure
+      Ok(mut rv) ->
+        (self.write_line "")?
+        Ok rv
+      Err(mut err) ->
+        Err err
+
+  ## Flush internal buffers.
+  ##
+  ## This forces the contents of the internal buffer to be written to
+  ## the terminal.  This is unnecessary for unbuffered terminals which
+  ## will automatically flush.
+  pub def flush self -> Result[(), String]
+    if let Some(mut buffer) = self.inner.buffer
+      lock = buffer
+      mut buffer = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store buffer
+          lock.unlock
+      if not buffer.is_empty
+        (self.write_through buffer[:])?
+        buffer.clear
+    Ok ()
+
+  ## Check if the terminal is indeed a terminal.
+  pub def is_term self -> bool
+    self.is_tty
+
+  ## Check for common terminal features.
+  pub def features self -> TermFeatures
+    TermFeatures self
+
+  ## Return the terminal size in rows and columns or gets sensible defaults.
+  pub def size self -> (u16, u16)
+    self.size_checked ?? (24, DEFAULT_WIDTH)
+
+  ## Return the terminal size in rows and columns.
+  ##
+  ## If the size cannot be reliably determined `None` is returned.
+  pub def size_checked self -> Option[(u16, u16)]
+    terminal_size self
+
+  ## Move the cursor to row `x` and column `y`. Values are 0-based.
+  pub def move_cursor_to self x:i64 y:i64 -> Result[(), String]
+    move_cursor_to self x y
+
+  ## Move the cursor up by `n` lines, if possible.
+  ##
+  ## If there are less than `n` lines above the current cursor position,
+  ## the cursor is moved to the top line of the terminal (i.e., as far up as possible).
+  pub def move_cursor_up self n:i64 -> Result[(), String]
+    move_cursor_up self n
+
+  ## Move the cursor down by `n` lines, if possible.
+  ##
+  ## If there are less than `n` lines below the current cursor position,
+  ## the cursor is moved to the bottom line of the terminal (i.e., as far down as possible).
+  pub def move_cursor_down self n:i64 -> Result[(), String]
+    move_cursor_down self n
+
+  ## Move the cursor `n` characters to the left, if possible.
+  ##
+  ## If there are fewer than `n` characters to the left of the current cursor position,
+  ## the cursor is moved to the beginning of the line (i.e., as far to the left as possible).
+  pub def move_cursor_left self n:i64 -> Result[(), String]
+    move_cursor_left self n
+
+  ## Move the cursor `n` characters to the right.
+  ##
+  ## If there are fewer than `n` characters to the right of the current cursor position,
+  ## the cursor is moved to the end of the current line (i.e., as far to the right as possible).
+  pub def move_cursor_right self n:i64 -> Result[(), String]
+    move_cursor_right self n
+
+  ## Clear the current line.
+  ##
+  ## Position the cursor at the beginning of the current line.
+  pub def clear_line self -> Result[(), String]
+    clear_line self
+
+  ## Clear the last `n` lines before the current line.
+  ##
+  ## Position the cursor at the beginning of the first line that was cleared.
+  pub def clear_last_lines self n:i64 -> Result[(), String]
+    (self.move_cursor_up n)?
+    for _ in 0..n
+      self.clear_line?
+      (self.move_cursor_down 1)?
+    (self.move_cursor_up n)?
+    Ok ()
+
+  ## Clear the entire screen.
+  ##
+  ## Move the cursor to the upper left corner of the screen.
+  pub def clear_screen self -> Result[(), String]
+    clear_screen self
+
+  ## Clear everything from the current cursor position to the end of the screen.
+  ## The cursor stays in its position.
+  pub def clear_to_end_of_screen self -> Result[(), String]
+    clear_to_end_of_screen self
+
+  ## Clear the last `n` characters of the current line.
+  pub def clear_chars self n:i64 -> Result[(), String]
+    clear_chars self n
+
+  ## Set the terminal title.
+  pub def set_title[T] self title:T -> ()
+    if not self.is_tty
+      return ()
+    set_title title
+
+  ## Make the cursor visible again.
+  pub def show_cursor self -> Result[(), String]
+    show_cursor self
+
+  ## Hide the cursor.
+  pub def hide_cursor self -> Result[(), String]
+    hide_cursor self
+
+  pub def write_through self bytes:Array[u8] -> Result[(), String]
+    self.write_through_common bytes
+
+  pub def write_through_common self bytes:Array[u8] -> Result[(), String]
+    match self.inner.target
+      TermTarget.Stdout ->
+        (fs.stdout.write_all bytes)?
+        fs.stdout.flush?
+      TermTarget.Stderr ->
+        (fs.stderr.write_all bytes)?
+        fs.stderr.flush?
+      TermTarget.ReadWritePair(ReadWritePair(_)) ->
+        lock = write
+        mut write = lock.raw_lock
+        mut lock_held = true
+        defer
+          if lock_held
+            lock.raw_store write
+            lock.unlock
+        (write.write_all bytes)?
+        write.flush?
+      _ -> ()
+    Ok ()
+
+
+## A fast way to check if the application has a user attended for stdout.
+##
+## This means that stdout is connected to a terminal instead of a
+## file or redirected by other means. This is a shortcut for
+## checking the `is_attended` feature on the stdout terminal.
+pub def user_attended -> bool
+  Term.stdout.features.is_attended
+
+## A fast way to check if the application has a user attended for stderr.
+##
+## This means that stderr is connected to a terminal instead of a
+## file or redirected by other means. This is a shortcut for
+## checking the `is_attended` feature on the stderr terminal.
+pub def user_attended_stderr -> bool
+  Term.stderr.features.is_attended
+
+impl AsRawFd for Term
+  def as_raw_fd self -> RawFd
+    match self.inner.target
+      TermTarget.Stdout -> libc.STDOUT_FILENO
+      TermTarget.Stderr -> libc.STDERR_FILENO
+      TermTarget.ReadWritePair(ReadWritePair(_)) -> write.with_lock (fn (guard) = guard.as_raw_fd)
+      _ -> panic "non-exhaustive match"
+
+impl Term
+  pub def write inout self buf:Array[u8] -> Result[i64, String]
+    match_val = match self.inner.buffer
+      Some(buffer) -> buffer.with_lock (fn (guard) = guard.write_all buf)
+      None -> self.write_through buf
+    match_val?
+    Ok buf.length
+  pub def flush inout self -> Result[(), String]
+    Term.flush self

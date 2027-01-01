@@ -1,0 +1,1075 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sqlite
+import rusqlite.version as version
+pub from rusqlite.app_ffi import sqlite3_context
+pub from rusqlite.app_ffi import sqlite3_free
+pub from rusqlite.app_ffi import sqlite3_value
+pub from rusqlite.context import set_result
+pub from rusqlite.app_error import check
+pub from rusqlite.app_error import error_from_sqlite_code
+pub from rusqlite.app_error import to_sqlite_error
+pub from lib import app_ffi
+pub from rusqlite.app_ffi import sqlite3_vtab
+pub from rusqlite.app_ffi import sqlite3_vtab_cursor
+pub from rusqlite.types import RawValue
+pub from rusqlite.types import ToSql
+pub from rusqlite.types import ValueRef
+pub from rusqlite.types import ValueIter
+pub from rusqlite.types import Values
+pub from rusqlite.util import alloc
+pub from rusqlite.util import free_boxed_value
+pub from rusqlite.util import from_raw_parts
+pub from rusqlite.util import from_raw_parts_mut
+pub from lib import Connection
+pub from lib import Error
+pub from lib import InnerConnection
+pub from lib import Name
+pub from lib import Result
+pub from lib import str_to_cstring
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## Virtual table kind
+pub enum VTabKind
+  ## Non-eponymous
+  Default
+  ## [`create`](CreateVTab::create) == [`connect`](VTab::connect)
+  ##
+  ## See [SQLite doc](https://sqlite.org/vtab.html#eponymous_virtual_tables)
+  Eponymous
+  ## No [`create`](CreateVTab::create) / [`destroy`](CreateVTab::destroy) or
+  ## not used
+  ##
+  ## SQLite >= 3.9.0
+  ##
+  ## See [SQLite doc](https://sqlite.org/vtab.html#eponymous_only_virtual_tables)
+  EponymousOnly
+
+## Virtual table module
+##
+## (See [SQLite doc](https://sqlite.org/c3ref/module.html))
+@repr(C)
+pub struct Module[T: VTab]
+  pub base: sqlite3_module
+  pub phantom: ()
+
+pub struct ModuleZeroHack
+  pub raw: i64
+
+impl ModuleZeroHack
+  pub def bytes self -> Array[u8] = self.raw
+  pub def r_module self -> sqlite3_module = self.raw
+
+pub const ZERO_MODULE: sqlite3_module = (ModuleZeroHack { bytes: [0; sizeof sqlite3_module] }).r_module
+impl[T: VTab] Module[T]
+  ## Create an eponymous only virtual table implementation.
+  ##
+  ## Step 2 of [Creating New Virtual Table Implementations](https://sqlite.org/vtab.html#creating_new_virtual_table_implementations).
+  pub def eponymous_only_module -> Module[T]
+    mut updated = ZERO_MODULE
+    updated.iVersion = 1
+    updated.xCreate = None
+    updated.xConnect = Some rust_connect
+    updated.xBestIndex = Some rust_best_index
+    updated.xDisconnect = Some rust_disconnect
+    updated.xDestroy = None
+    updated.xOpen = Some rust_open
+    updated.xClose = Some rust_close
+    updated.xFilter = Some rust_filter
+    updated.xNext = Some rust_next
+    updated.xEof = Some rust_eof
+    updated.xColumn = Some rust_column
+    updated.xRowid = Some rust_rowid
+    updated.xUpdate = None
+    updated.xBegin = None
+    updated.xSync = None
+    updated.xCommit = None
+    updated.xRollback = None
+    updated.xFindFunction = None
+    updated.xRename = None
+    Module { base: updated, phantom: () }
+
+  ## Create a read-only virtual table implementation.
+  ##
+  ## Step 2 of [Creating New Virtual Table Implementations](https://sqlite.org/vtab.html#creating_new_virtual_table_implementations).
+  pub def read_only_module -> Module[T] where T: CreateVTab
+    mut r_module = Module.eponymous_only_module
+    match T.KIND
+      VTabKind.EponymousOnly ->
+        r_module
+      VTabKind.Eponymous ->
+        r_module.base.xCreate = r_module.base.xConnect
+        r_module.base.xDestroy = r_module.base.xDisconnect
+        r_module
+      _ ->
+        r_module.base.xCreate = Some rust_create
+        r_module.base.xDestroy = Some rust_destroy
+        r_module
+
+  ## Create a modifiable virtual table implementation.
+  ##
+  ## Step 2 of [Creating New Virtual Table Implementations](https://sqlite.org/vtab.html#creating_new_virtual_table_implementations).
+  pub def update_module -> Module[T] where T: UpdateVTab
+    mut r_module = Module.read_only_module
+    r_module.base.xUpdate = Some rust_update
+    r_module
+
+  ## Create a modifiable virtual table implementation with support for transactions.
+  ##
+  ## Step 2 of [Creating New Virtual Table Implementations](https://sqlite.org/vtab.html#creating_new_virtual_table_implementations).
+  pub def update_module_with_tx -> Module[T] where T: TransactionVTab
+    mut r_module = Module.update_module
+    r_module.base.xBegin = Some rust_begin
+    r_module.base.xSync = Some rust_sync
+    r_module.base.xCommit = Some rust_commit
+    r_module.base.xRollback = Some rust_rollback
+    r_module
+
+  ## No `xRowid`
+  pub def without_rowid self_in:Module -> Module[T]
+    mut self = self_in
+    self.base.xRowid = None
+    self
+
+  ## No `xSync`
+  pub def without_sync self_in:Module -> Module[T] where T: TransactionVTab
+    mut self = self_in
+    self.base.xSync = None
+    self
+
+
+## Virtual table configuration options
+@derive(Debug, Eq)
+pub enum VTabConfig
+  ## Equivalent to `SQLITE_VTAB_CONSTRAINT_SUPPORT`
+  ConstraintSupport = 1
+  ## Equivalent to `SQLITE_VTAB_INNOCUOUS`
+  Innocuous = 2
+  ## Equivalent to `SQLITE_VTAB_DIRECTONLY`
+  DirectOnly = 3
+  ## Equivalent to `SQLITE_VTAB_USES_ALL_SCHEMAS`
+  UsesAllSchemas = 4
+
+impl VTabConfig
+  pub def to_i64 self -> i64
+    match self
+      VTabConfig.ConstraintSupport -> 1
+      VTabConfig.Innocuous -> 2
+      VTabConfig.DirectOnly -> 3
+      VTabConfig.UsesAllSchemas -> 4
+
+## `feature = "vtab"`
+pub struct VTabConnection
+  pub _0: i64
+
+pub def VTabConnection _0:i64 -> VTabConnection
+  VTabConnection { _0 }
+
+impl VTabConnection
+  ## Configure various facets of the virtual table interface
+  pub def config inout self config:VTabConfig -> Result[(), String]
+    check (sqlite3_vtab_config self._0 config.to_i64)
+
+  ## Get access to the underlying SQLite database connection handle.
+  ##
+  ## # Warning
+  ##
+  ## You should not need to use this function. If you do need to, please
+  ## [open an issue on the rusqlite repository](https://github.com/rusqlite/rusqlite/issues) and describe
+  ## your use case.
+  ##
+  ## # Safety
+  ##
+  ## This function is unsafe because it gives you raw access
+  ## to the SQLite connection, and what you do with it could impact the
+  ## safety of this `Connection`.
+  pub def handle inout self -> i64
+    self._0
+
+
+## Eponymous-only virtual table instance trait.
+##
+## # Safety
+##
+## The first item in a struct implementing `VTab` must be
+## `rusqlite::sqlite3_vtab`, and the struct must be `#[repr(C)]`.
+##
+## ```rust,ignore
+## #[repr(C)]
+## struct MyTab {
+## /// Base class. Must be first
+## base: rusqlite::vtab::sqlite3_vtab,
+## /* Virtual table implementations will typically add additional fields */
+## }
+## ```
+##
+## (See [SQLite doc](https://sqlite.org/c3ref/vtab.html))
+pub protocol VTab
+  type Aux
+  type Cursor
+  ## Establish a new connection to an existing virtual table.
+  ##
+  ## (See [SQLite doc](https://sqlite.org/vtab.html#the_xconnect_method))
+  def connect inout db:VTabConnection aux:Option[Self.Aux] module_name:Array[u8] database_name:Array[u8] table_name:Array[u8] args:Array[Array[u8]] -> Result[(String, VTab), String]
+  ## Determine the best way to access the virtual table.
+  ## (See [SQLite doc](https://sqlite.org/vtab.html#the_xbestindex_method))
+  ## Returning `Ok(false)` means unusable / `SQLITE_CONSTRAINT`.
+  def best_index self inout info:IndexInfo -> Result[bool, String]
+  ## Create a new cursor used for accessing a virtual table.
+  ## (See [SQLite doc](https://sqlite.org/vtab.html#the_xopen_method))
+  def open inout self -> Result[Self.Cursor, String]
+
+## Read-only virtual table instance trait.
+##
+## (See [SQLite doc](https://sqlite.org/c3ref/vtab.html))
+## Supertraits: VTab
+pub protocol CreateVTab
+  ## For [`EponymousOnly`](VTabKind::EponymousOnly),
+  ## [`create`](CreateVTab::create) and [`destroy`](CreateVTab::destroy) are
+  ## not called
+  const KIND: VTabKind = VTabKind.default_val
+  ## Create a new instance of a virtual table in response to a CREATE VIRTUAL
+  ## TABLE statement. The `db` parameter is a pointer to the SQLite
+  ## database connection that is executing the CREATE VIRTUAL TABLE
+  ## statement.
+  ##
+  ## Call [`connect`](VTab::connect) by default.
+  ## (See [SQLite doc](https://sqlite.org/vtab.html#the_xcreate_method))
+  def create inout db:VTabConnection aux:Option[Self.Aux] module_name:Array[u8] database_name:Array[u8] table_name:Array[u8] args:Array[Array[u8]] -> Result[(String, CreateVTab), String]
+    Self.connect db aux module_name database_name table_name args
+  ## Destroy the underlying table implementation. This method undoes the work
+  ## of [`create`](CreateVTab::create).
+  ##
+  ## Do nothing by default.
+  ## (See [SQLite doc](https://sqlite.org/vtab.html#the_xdestroy_method))
+  def destroy self -> Result[(), String]
+    Ok ()
+
+## Writable virtual table instance trait.
+##
+## (See [SQLite doc](https://sqlite.org/vtab.html#xupdate))
+## Supertraits: CreateVTab
+pub protocol UpdateVTab
+  ## Delete rowid or PK
+  def delete inout self arg:ValueRef -> Result[(), String]
+  ## Insert: `args[0] == NULL: old rowid or PK, args[1]: new rowid or PK,
+  ## args[2]: ...`
+  ##
+  ## Return the new rowid.
+  def insert inout self args:Inserts -> Result[i64, String]
+  ## Update: `args[0] != NULL: old rowid or PK, args[1]: new row id or PK,
+  ## args[2]: ...`
+  def update inout self args:Updates -> Result[(), String]
+
+## Writable virtual table instance with transaction support trait.
+##
+## See [SQLite doc](https://sqlite.org/vtab.html#the_xbegin_method)
+## Supertraits: UpdateVTab
+pub protocol TransactionVTab
+  ## Start a new transaction
+  def begin inout self -> Result[(), String]
+    Ok ()
+  ## Begin two-phase commit
+  def sync inout self -> Result[(), String]
+    Ok ()
+  ## Commit the current transaction
+  def commit inout self -> Result[(), String]
+    Ok ()
+  ## Abandon the current transaction
+  def rollback inout self -> Result[(), String]
+    Ok ()
+
+## Index constraint operator.
+## See [Virtual Table Constraint Operator Codes](https://sqlite.org/c3ref/c_index_constraint_eq.html) for details.
+@derive(Debug, Eq)
+pub enum IndexConstraintOp
+  SQLITE_INDEX_CONSTRAINT_EQ
+  SQLITE_INDEX_CONSTRAINT_GT
+  SQLITE_INDEX_CONSTRAINT_LE
+  SQLITE_INDEX_CONSTRAINT_LT
+  SQLITE_INDEX_CONSTRAINT_GE
+  SQLITE_INDEX_CONSTRAINT_MATCH
+  SQLITE_INDEX_CONSTRAINT_LIKE
+  SQLITE_INDEX_CONSTRAINT_GLOB
+  SQLITE_INDEX_CONSTRAINT_REGEXP
+  SQLITE_INDEX_CONSTRAINT_NE
+  SQLITE_INDEX_CONSTRAINT_ISNOT
+  SQLITE_INDEX_CONSTRAINT_ISNOTNULL
+  SQLITE_INDEX_CONSTRAINT_ISNULL
+  SQLITE_INDEX_CONSTRAINT_IS
+  SQLITE_INDEX_CONSTRAINT_LIMIT
+  SQLITE_INDEX_CONSTRAINT_OFFSET
+  SQLITE_INDEX_CONSTRAINT_FUNCTION(u8)
+
+impl From[u8] for IndexConstraintOp
+  def r_from code:u8 -> IndexConstraintOp
+    match code
+      2 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_EQ
+      4 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_GT
+      8 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_LE
+      16 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_LT
+      32 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_GE
+      64 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_MATCH
+      65 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_LIKE
+      66 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_GLOB
+      67 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_REGEXP
+      68 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_NE
+      69 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_ISNOT
+      70 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_ISNOTNULL
+      71 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_ISNULL
+      72 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_IS
+      73 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_LIMIT
+      74 ->
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_OFFSET
+      _ ->
+        mut v = code
+        IndexConstraintOp.SQLITE_INDEX_CONSTRAINT_FUNCTION v
+
+pub newtype IndexFlags = i32
+## Pass information into and receive the reply from the
+## [`VTab::best_index`] method.
+##
+## (See [SQLite doc](http://sqlite.org/c3ref/index_info.html))
+@derive(Debug)
+pub struct IndexInfo
+  pub _0: i64
+
+pub def IndexInfo _0:i64 -> IndexInfo
+  IndexInfo { _0 }
+
+impl IndexInfo
+  ## Iterate on index constraint and its associated usage.
+  pub def constraints_and_usages inout self -> IndexConstraintAndUsageIter
+    constraints = from_raw_parts self._0.aConstraint self._0.nConstraint
+    constraint_usages = from_raw_parts_mut self._0.aConstraintUsage self._0.nConstraint
+    IndexConstraintAndUsageIter { iter: constraints.zip constraint_usages }
+
+  ## Record WHERE clause constraints.
+  pub def constraints self -> IndexConstraintIter
+    constraints = from_raw_parts self._0.aConstraint self._0.nConstraint
+    IndexConstraintIter { iter: constraints }
+
+  ## Information about the ORDER BY clause.
+  pub def order_bys self -> OrderByIter
+    order_bys = from_raw_parts self._0.aOrderBy self._0.nOrderBy
+    OrderByIter { iter: order_bys }
+
+  ## Number of terms in the ORDER BY clause
+  pub def num_of_order_by self -> i64
+    trunc_i64 self._0.nOrderBy
+
+  ## Information about what parameters to pass to [`VTabCursor::filter`].
+  pub def constraint_usage inout self constraint_idx:i64 -> IndexConstraintUsage
+    mut constraint_usages = from_raw_parts_mut self._0.aConstraintUsage self._0.nConstraint
+    IndexConstraintUsage constraint_usages[constraint_idx]
+
+  ## Number used to identify the index
+  pub def set_idx_num inout self idx_num:i32 -> ()
+    self._0.idxNum = idx_num
+
+  ## String used to identify the index
+  pub def set_idx_str inout self idx_str:String -> ()
+    if self._0.needToFreeIdxStr == 1
+      sqlite3_free self._0.idxStr
+    self._0.idxStr = alloc idx_str
+    self._0.needToFreeIdxStr = 1
+
+  ## String used to identify the index
+  pub def set_idx_cstr inout self idx_str:String -> ()
+    if self._0.needToFreeIdxStr == 1
+      sqlite3_free self._0.idxStr
+    self._0.idxStr = idx_str.cast_mut
+    self._0.needToFreeIdxStr = 0
+
+  ## True if output is already ordered
+  pub def set_order_by_consumed inout self order_by_consumed:bool -> ()
+    self._0.orderByConsumed = c_int.r_from order_by_consumed
+
+  ## Estimated cost of using this index
+  pub def set_estimated_cost inout self estimated_ost:f64 -> ()
+    self._0.estimatedCost = estimated_ost
+
+  ## Estimated number of rows returned.
+  pub def set_estimated_rows inout self estimated_rows:i64 -> ()
+    self._0.estimatedRows = estimated_rows
+
+  ## Mask of `SQLITE_INDEX_SCAN_*` flags.
+  pub def set_idx_flags inout self flags:IndexFlags -> ()
+    self._0.idxFlags = flags
+
+  ## Mask of columns used by statement
+  pub def col_used self -> u64
+    self._0.colUsed
+
+  ## Determine the collation for a virtual table constraint
+  pub def collation self constraint_idx:i64 -> Result[String, String]
+    mut idx = trunc_i32 constraint_idx
+    mut collation = sqlite3_vtab_collation self._0 idx
+    if collation == 0
+      return Err (err SQLITE_MISUSE "{constraint_idx} is out of range")
+    c_str = do
+      unsafe
+        ffi.read_cstr collation
+    Ok (c_str.to_str?)
+
+  ## Determine if a virtual table query is DISTINCT
+  pub def distinct self -> DistinctMode
+    match sqlite3_vtab_distinct self._0
+      0 ->
+        DistinctMode.Ordered
+      1 ->
+        DistinctMode.Grouped
+      2 ->
+        DistinctMode.Distinct
+      3 ->
+        DistinctMode.DistinctOrdered
+      _ ->
+        DistinctMode.Ordered
+
+  ## Constraint value
+  pub def rhs_value self constraint_idx:i64 -> Result[Option[ValueRef], String]
+    mut idx = trunc_i32 constraint_idx
+    mut p_value: i64 = 0
+    mut rc = sqlite3_vtab_rhs_value self._0 idx p_value
+    if rc == SQLITE_NOTFOUND
+      return Ok None
+    (check rc)?
+    assert (not (p_value == 0))
+    Ok (Some (ValueRef.from_value p_value))
+
+  ## Identify IN constraints
+  pub def is_in_constraint self constraint_idx:i64 -> Result[bool, String]
+    (self.check_constraint_index constraint_idx)?
+    mut idx = trunc_i32 constraint_idx
+    Ok ((sqlite3_vtab_in self._0 idx -1) != 0)
+
+  ## Handle IN constraints
+  pub def set_in_constraint inout self constraint_idx:i64 filter_all:bool -> Result[bool, String]
+    (self.check_constraint_index constraint_idx)?
+    mut idx = trunc_i32 constraint_idx
+    Ok ((sqlite3_vtab_in self._0 idx (c_int.r_from filter_all)) != 0)
+
+  pub def check_constraint_index self idx:i64 -> Result[(), String]
+    if idx >= (trunc_i64 self._0.nConstraint)
+      return Err (err SQLITE_MISUSE "{idx} is out of range")
+    Ok ()
+
+
+## Determine if a virtual table query is DISTINCT
+@derive(Debug, Eq)
+pub enum DistinctMode
+  ## This is the default expectation.
+  Ordered
+  ## This mode is used when the query planner is doing a GROUP BY.
+  Grouped
+  ## This mode is used for a DISTINCT query.
+  Distinct
+  ## This mode is used for queries that have both DISTINCT and ORDER BY clauses.
+  DistinctOrdered
+
+## Iterate on index constraint and its associated usage.
+pub struct IndexConstraintAndUsageIter
+  pub iter: Zip[Iter[sqlite3_index_constraint], IterMut[sqlite3_index_constraint_usage]]
+
+impl Iterator for IndexConstraintAndUsageIter
+  type Item = (IndexConstraint, IndexConstraintUsage)
+  def next inout self -> Option[(IndexConstraint, IndexConstraintUsage)]
+    self.iter.next.map fn (raw_in)
+      mut raw = raw_in
+      (IndexConstraint raw.0, IndexConstraintUsage raw.1)
+  def size_hint self -> (i64, Option[i64])
+    self.iter.size_hint
+
+## `feature = "vtab"`
+pub struct IndexConstraintIter
+  pub iter: Iter[sqlite3_index_constraint]
+
+impl Iterator for IndexConstraintIter
+  type Item = IndexConstraint
+  def next inout self -> Option[IndexConstraint]
+    self.iter.next.map IndexConstraint
+  def size_hint self -> (i64, Option[i64])
+    self.iter.size_hint
+
+## WHERE clause constraint.
+pub struct IndexConstraint
+  pub _0: sqlite3_index_constraint
+
+pub def IndexConstraint _0:sqlite3_index_constraint -> IndexConstraint
+  IndexConstraint { _0 }
+
+impl IndexConstraint
+  ## Column constrained.  -1 for ROWID
+  pub def column self -> i32
+    self._0.iColumn
+
+  ## Constraint operator
+  pub def operator self -> IndexConstraintOp
+    IndexConstraintOp.r_from self._0.op
+
+  ## True if this constraint is usable
+  pub def is_usable self -> bool
+    self._0.usable != 0
+
+
+## Information about what parameters to pass to
+## [`VTabCursor::filter`].
+pub struct IndexConstraintUsage
+  pub _0: sqlite3_index_constraint_usage
+
+pub def IndexConstraintUsage _0:sqlite3_index_constraint_usage -> IndexConstraintUsage
+  IndexConstraintUsage { _0 }
+
+impl IndexConstraintUsage
+  ## if `argv_index` > 0, constraint is part of argv to
+  ## [`VTabCursor::filter`]
+  pub def set_argv_index inout self argv_index:i32 -> ()
+    self._0.argvIndex = argv_index
+
+  ## if `omit`, do not code a test for this constraint
+  pub def set_omit inout self omit:bool -> ()
+    self._0.omit = c_uchar.r_from omit
+
+
+## `feature = "vtab"`
+pub struct OrderByIter
+  pub iter: Iter[sqlite3_index_orderby]
+
+impl Iterator for OrderByIter
+  type Item = OrderBy
+  def next inout self -> Option[OrderBy]
+    self.iter.next.map OrderBy
+  def size_hint self -> (i64, Option[i64])
+    self.iter.size_hint
+
+## A column of the ORDER BY clause.
+pub struct OrderBy
+  pub _0: sqlite3_index_orderby
+
+pub def OrderBy _0:sqlite3_index_orderby -> OrderBy
+  OrderBy { _0 }
+
+impl OrderBy
+  ## Column number
+  pub def column self -> i32
+    self._0.iColumn
+
+  ## True for DESC.  False for ASC.
+  pub def is_order_by_desc self -> bool
+    self._0.desc != 0
+
+
+## Virtual table cursor trait.
+##
+## # Safety
+##
+## Implementations must be like:
+## ```rust,ignore
+## #[repr(C)]
+## struct MyTabCursor {
+## /// Base class. Must be first
+## base: rusqlite::vtab::sqlite3_vtab_cursor,
+## /* Virtual table implementations will typically add additional fields */
+## }
+## ```
+##
+## (See [SQLite doc](https://sqlite.org/c3ref/vtab_cursor.html))
+pub protocol VTabCursor
+  ## Begin a search of a virtual table.
+  ## (See [SQLite doc](https://sqlite.org/vtab.html#the_xfilter_method))
+  def filter inout self idx_num:i32 idx_str:Option[String] args:Filters -> Result[(), String]
+  ## Advance cursor to the next row of a result set initiated by
+  ## [`filter`](VTabCursor::filter). (See [SQLite doc](https://sqlite.org/vtab.html#the_xnext_method))
+  def next inout self -> Result[(), String]
+  ## Must return `false` if the cursor currently points to a valid row of
+  ## data, or `true` otherwise.
+  ## (See [SQLite doc](https://sqlite.org/vtab.html#the_xeof_method))
+  def eof self -> bool
+  ## Find the value for the `i`-th column of the current row.
+  ## `i` is zero-based so the first column is numbered 0.
+  ## May return its result back to SQLite using one of the specified `ctx`.
+  ## (See [SQLite doc](https://sqlite.org/vtab.html#the_xcolumn_method))
+  def column self inout ctx:Context i:i32 -> Result[(), String]
+  ## Return the rowid of row that the cursor is currently pointing at.
+  ## (See [SQLite doc](https://sqlite.org/vtab.html#the_xrowid_method))
+  def rowid self -> Result[i64, String]
+
+## Context is used by [`VTabCursor::column`] to specify the
+## cell value.
+pub struct Context
+  pub _0: i64
+
+pub def Context _0:i64 -> Context
+  Context { _0 }
+
+impl Context
+  ## Set current cell value
+  pub def set_result[T] inout self value:T -> Result[(), String]
+    mut t = value.to_sql?
+    set_result self._0 [] t
+
+  ## Determine if column access is for UPDATE
+  pub def no_change self -> bool
+    (sqlite3_vtab_nochange self._0) != 0
+
+  ## Get the db connection handle via [sqlite3_context_db_handle](https://www.sqlite.org/c3ref/context_db_handle.html)
+  ##
+  ## # Safety
+  ##
+  ## This function is unsafe because improper use may impact the Connection.
+  pub def get_connection self -> Result[ConnectionRef, String]
+    block_val = do
+      mut handle = sqlite3_context_db_handle self._0
+      (Connection.from_handle handle)?
+    Ok (ConnectionRef { conn: block_val, phantom: () })
+
+
+## A reference to a connection handle with a lifetime bound to context.
+pub struct ConnectionRef
+  pub conn: sqlite.Connection
+  pub phantom: ()
+
+impl Deref for ConnectionRef
+  type Target = sqlite.Connection
+  def deref self -> sqlite.Connection
+    self.conn
+
+## Wrapper to [`VTabCursor::filter`] arguments, the values
+## requested by [`VTab::best_index`].
+pub struct Filters
+  pub values: Values
+
+impl Deref for Filters
+  type Target = Values
+  def deref self -> Self.Target
+    self.values
+
+impl Filters
+  ## Find all elements on the right-hand side of an IN constraint
+  pub def in_values self idx:i64 -> Result[InValues, String]
+    list = self.args[idx]
+    Ok (InValues { list: list, phantom: (), first: true, item: None })
+
+
+## IN values
+pub struct InValues
+  pub list: i64
+  pub phantom: ()
+  pub first: bool
+  pub item: Option[RawValue]
+
+impl fallible_streaming_iterator.FallibleStreamingIterator for InValues
+  type Error = Error
+  type Item = RawValue
+  def advance inout self -> Result[(), String]
+    mut val: i64 = 0
+    mut rc = do
+      if self.first
+        self.first = false
+        sqlite3_vtab_in_first self.list val
+      else
+        sqlite3_vtab_in_next self.list val
+    match rc
+      ffi.SQLITE_OK ->
+        self.item = Some (RawValue.from_ptr val)
+        Ok ()
+      ffi.SQLITE_DONE ->
+        self.item = None
+        Ok ()
+      _ ->
+        Err (error_from_sqlite_code rc None)
+  def get self -> Option[Self.Item]
+    self.item
+
+## Wrapper to [`UpdateVTab::insert`] arguments
+pub struct Inserts
+  pub values: Values
+
+impl Deref for Inserts
+  type Target = Values
+  def deref self -> Self.Target
+    self.values
+
+impl Inserts
+  ## Determine the virtual table conflict policy
+  ##
+  ## # Safety
+  ## This function is unsafe because it uses raw pointer
+  pub def on_conflict self db:i64 -> ConflictMode
+    ConflictMode.r_from (sqlite3_vtab_on_conflict db)
+
+
+## Wrapper to [`UpdateVTab::update`] arguments
+pub struct Updates
+  pub values: Values
+
+impl Deref for Updates
+  type Target = Values
+  def deref self -> Self.Target
+    self.values
+
+impl Updates
+  ## Returns `true` if and only
+  ## - if the column corresponding to `idx` is unchanged by the UPDATE operation that the [`UpdateVTab::update`] method call was invoked to implement
+  ## - and if and the prior [`VTabCursor::column`] method call that was invoked to extract the value for that column returned without setting a result.
+  pub def no_change self idx:i64 -> bool
+    (sqlite3_value_nochange self.values.args[idx]) != 0
+
+  ## Determine the virtual table conflict policy
+  ##
+  ## # Safety
+  ## This function is unsafe because it uses raw pointer
+  pub def on_conflict self db:i64 -> ConflictMode
+    ConflictMode.r_from (sqlite3_vtab_on_conflict db)
+
+
+## Conflict resolution modes
+@derive(Debug, Eq)
+pub enum ConflictMode
+  ## `SQLITE_ROLLBACK`
+  Rollback
+  ## `SQLITE_IGNORE`
+  Ignore
+  ## `SQLITE_FAIL`
+  Fail
+  ## `SQLITE_ABORT`
+  Abort
+  ## `SQLITE_REPLACE`
+  Replace
+
+impl From[i32] for ConflictMode
+  def r_from value:i32 -> ConflictMode
+    match value
+      ffi.SQLITE_ROLLBACK ->
+        ConflictMode.Rollback
+      ffi.SQLITE_IGNORE ->
+        ConflictMode.Ignore
+      ffi.SQLITE_FAIL ->
+        ConflictMode.Fail
+      ffi.SQLITE_ABORT ->
+        ConflictMode.Abort
+      ffi.SQLITE_REPLACE ->
+        ConflictMode.Replace
+      _ ->
+        panic "sqlite3_vtab_on_conflict returned invalid value"
+
+impl sqlite.Connection
+  ## Register a virtual table implementation.
+  ##
+  ## Step 3 of [Creating New Virtual Table
+  ## Implementations](https://sqlite.org/vtab.html#creating_new_virtual_table_implementations).
+  pub def create_module[T: VTab, M: Name] self module_name:M r_module:Module[T] aux:Option[Aux] -> Result[(), String]
+    self.db.create_module module_name r_module aux
+
+
+impl InnerConnection
+  pub def create_module[T: VTab, M: Name] inout self module_name:M r_module:Module[T] aux:Option[Aux] -> Result[(), String]
+    if (version.version_number < 3009000) and r_module.base.xCreate.is_none
+      return Err (Error.ModuleError "Eponymous-only virtual table not supported by SQLite version ${version.version}")
+    c_name = module_name.as_cstr?
+    mut r = match aux
+      Some(mut aux) ->
+        boxed_aux: Ptr[Aux] = 0
+        sqlite3_create_module_v2 self.db c_name r_module.base boxed_aux (Some free_boxed_value)
+      None -> sqlite3_create_module_v2 self.db c_name r_module.base 0 None
+    self.decode_result r
+
+
+## Escape double-quote (`"`) character occurrences by
+## doubling them (`""`).
+pub def escape_double_quote identifier:String -> String
+  if identifier.contains "\""
+    Owned (identifier.replace "\"" "\"\"")
+  else
+    Borrowed identifier
+
+## Dequote string
+pub def dequote s_in:String -> String
+  mut s = s_in
+  mut chars = _ben_utf8_chars s
+  let (Some(mut first), Some(mut last)) = (chars.next, chars.next_back) else
+    return Borrowed s
+  if ((((first == "\"") or (first == "'")) or (first == "`")) or (first == "[")) and ((last == first) or ((first == "[") and (last == "]")))
+    s = chars
+    if (first != "[") and (s.contains first)
+      mut owned = String.with_capacity s.length
+      mut escaped = false
+      for _c in _ben_utf8_chars s
+        mut c = _c
+        if c == first
+          if not escaped
+            escaped = true
+            continue
+          escaped = false
+        elif (escaped and true)
+          return Borrowed s
+        owned += c
+      if not escaped
+        return Owned owned
+  Borrowed s
+
+## The boolean can be one of:
+## ```text
+## 1 yes true on
+## 0 no false off
+## ```
+pub def parse_boolean s:String -> Option[bool]
+  if (((s.eq_ignore_ascii_case "yes") or (s.eq_ignore_ascii_case "on")) or (s.eq_ignore_ascii_case "true")) or (s.eq "1")
+    Some true
+  elif (((s.eq_ignore_ascii_case "no") or (s.eq_ignore_ascii_case "off")) or (s.eq_ignore_ascii_case "false")) or (s.eq "0")
+    Some false
+  else
+    None
+
+## `<param_name>=['"`[]?<param_value>['"`]]?` => `(<param_name>, <param_value>)`
+pub def parameter c_slice:Array[u8] -> Result[(String, String), String]
+  arg = ((Ok c_slice)?).trim
+  split_src = arg
+  delim = "="
+  split_idx = str_index_of split_src delim
+  match if split_idx >= 0 then Some (split_src[0:split_idx], split_src[(split_idx + delim.length):]) else None
+    Some((mut key, mut value)) ->
+      param_val = key.trim
+      value_val = dequote value.trim
+      Ok (param_val, value_val)
+    _ -> Err (Error.ModuleError "illegal argument: '$arg'")
+
+pub def rust_create[T] db:i64 aux:i64 argc:i32 argv:i64 pp_vtab:i64 err_msg:i64 -> i32 where T: CreateVTab
+  mut conn = VTabConnection db
+  args = from_raw_parts argv argc
+  mut vec = args.map fn (cs_in)
+    mut cs = cs_in
+    c_str = do
+      unsafe
+        ffi.read_cstr cs
+    c_str.to_bytes
+  match T.create conn aux vec[0] vec[1] vec[2] vec[3:]
+    Ok((mut sql, mut vtab)) ->
+      mut rc = sqlite3_declare_vtab db sql
+      if rc == SQLITE_OK
+        _boxed_vtab22: Ptr[T] = 0
+        pp_vtab = _boxed_vtab22
+        SQLITE_OK
+      else
+        mut err = error_from_sqlite_code rc None
+        to_sqlite_error err err_msg
+    Err(mut err) -> to_sqlite_error err err_msg
+    _ -> panic "non-exhaustive match"
+
+pub def rust_connect[T] db:i64 aux:i64 argc:i32 argv:i64 pp_vtab:i64 err_msg:i64 -> i32 where T: VTab
+  mut conn = VTabConnection db
+  args = from_raw_parts argv argc
+  mut vec = args.map fn (cs_in)
+    mut cs = cs_in
+    c_str = do
+      unsafe
+        ffi.read_cstr cs
+    c_str.to_bytes
+  match T.connect conn aux vec[0] vec[1] vec[2] vec[3:]
+    Ok((mut sql, mut vtab)) ->
+      mut rc = sqlite3_declare_vtab db sql
+      if rc == SQLITE_OK
+        _boxed_vtab31: Ptr[T] = 0
+        pp_vtab = _boxed_vtab31
+        SQLITE_OK
+      else
+        mut err = error_from_sqlite_code rc None
+        to_sqlite_error err err_msg
+    Err(mut err) -> to_sqlite_error err err_msg
+    _ -> panic "non-exhaustive match"
+
+pub def rust_best_index[T] vtab:i64 info:i64 -> i32 where T: VTab
+  vt = vtab
+  mut idx_info = IndexInfo info
+  match vt.best_index idx_info
+    Ok(true) -> SQLITE_OK
+    Ok(false) -> SQLITE_CONSTRAINT
+    mut err -> vtab_error vtab err
+
+pub def rust_disconnect[T] vtab:i64 -> i32 where T: VTab
+  if vtab == 0
+    return SQLITE_OK
+  SQLITE_OK
+
+pub def rust_destroy[T] vtab:i64 -> i32 where T: CreateVTab
+  if vtab == 0
+    return SQLITE_OK
+  mut vt = vtab
+  match vt.destroy
+    Ok(()) -> SQLITE_OK
+    mut err -> vtab_error vtab err
+
+pub def rust_open[T] vtab:i64 pp_cursor:i64 -> i32 where T: VTab
+  vt = vtab
+  scrutinee = vt.open
+  match scrutinee
+    Ok(mut cursor) ->
+      boxed_cursor: Ptr[Cursor] = 0
+      pp_cursor = boxed_cursor
+      SQLITE_OK
+    _ ->
+      mut err = scrutinee
+      vtab_error vtab err
+
+pub def rust_close[C] cursor:i64 -> i32 where C: VTabCursor
+  mut cr = cursor
+  SQLITE_OK
+
+pub def rust_filter[C] cursor:i64 idx_num:i32 idx_str:i64 argc:i32 argv:i64 -> i32 where C: VTabCursor
+  mut idx_name = do
+    if idx_str == 0
+      None
+    else
+      c_str = do
+        unsafe
+          ffi.read_cstr idx_str
+      mut c_slice = c_str.to_bytes
+      Some (str.from_utf8_unchecked c_slice)
+  values = Values.from_raw_parts argv argc
+  cr = cursor
+  cursor_error cursor (cr.filter idx_num idx_name (Filters { values: values }))
+
+pub def rust_next[C] cursor:i64 -> i32 where C: VTabCursor
+  cr = cursor
+  cursor_error cursor cr.next
+
+pub def rust_eof[C] cursor:i64 -> i32 where C: VTabCursor
+  cr = cursor
+  c_int.r_from cr.eof
+
+pub def rust_column[C] cursor:i64 ctx:i64 i:i32 -> i32 where C: VTabCursor
+  cr = cursor
+  mut ctxt = Context ctx
+  result_error ctx (cr.column ctxt i)
+
+pub def rust_rowid[C] cursor:i64 p_rowid:i64 -> i32 where C: VTabCursor
+  cr = cursor
+  scrutinee = cr.rowid
+  match scrutinee
+    Ok(rowid) ->
+      p_rowid = rowid
+      SQLITE_OK
+    _ ->
+      mut err = scrutinee
+      cursor_error cursor err
+
+pub def rust_update[T] vtab:i64 argc:i32 argv:i64 p_rowid:i64 -> i32 where T: UpdateVTab
+  assert (argc >= 1)
+  mut vt = vtab
+  mut args = from_raw_parts_mut argv argc
+  mut r = do
+    if args.length == 1
+      vt.delete (ValueRef.from_value args[0])
+    elif (sqlite3_value_type args[0]) == SQLITE_NULL
+      values = Values { args: args }
+      match vt.insert (Inserts { values: values })
+        Ok(rowid) ->
+          p_rowid = rowid
+          Ok ()
+        Err(mut e) ->
+          Err e
+    else
+      values = Values { args: args }
+      vt.update (Updates { values: values })
+  vtab_error vtab r
+
+pub def rust_begin[T] vtab:i64 -> i32 where T: TransactionVTab
+  vt = vtab
+  vtab_error vtab vt.begin
+
+pub def rust_sync[T] vtab:i64 -> i32 where T: TransactionVTab
+  vt = vtab
+  vtab_error vtab vt.sync
+
+pub def rust_commit[T] vtab:i64 -> i32 where T: TransactionVTab
+  vt = vtab
+  vtab_error vtab vt.commit
+
+pub def rust_rollback[T] vtab:i64 -> i32 where T: TransactionVTab
+  vt = vtab
+  vtab_error vtab vt.rollback
+
+## Virtual table cursors can set an error message by assigning a string to
+## `zErrMsg`.
+pub def cursor_error[T] cursor:i64 result:Result[T, String] -> i32
+  vtab_error cursor.pVtab result
+
+## Virtual tables can set an error message by assigning a string to
+## `zErrMsg`.
+pub def vtab_error[T] vtab:i64 result:Result[T, String] -> i32
+  match result
+    Ok(_) -> SQLITE_OK
+    Err(Error.SqliteFailure(err, s)) ->
+      if let Some(mut err_msg) = s
+        set_err_msg vtab err_msg
+      err.extended_code
+    Err(err) ->
+      set_err_msg vtab "$err"
+      SQLITE_ERROR
+
+## Virtual tables methods can set an error message by assigning a string to
+## `zErrMsg`.
+pub def set_err_msg vtab:i64 err_msg:String -> ()
+  if not (vtab.zErrMsg == 0)
+    sqlite3_free vtab.zErrMsg
+  vtab.zErrMsg = alloc err_msg
+
+## To raise an error, the `column` method should use this method to set the
+## error message and return the error code.
+pub def result_error[T] ctx:i64 result:Result[T, String] -> i32
+  match result
+    Ok(_) -> SQLITE_OK
+    Err(Error.SqliteFailure(err, s)) ->
+      scrutinee = err.extended_code
+      match scrutinee
+        ffi.SQLITE_TOOBIG ->
+          sqlite3_result_error_toobig ctx
+        ffi.SQLITE_NOMEM ->
+          sqlite3_result_error_nomem ctx
+        _ ->
+          mut code = scrutinee
+          sqlite3_result_error_code ctx code
+          call_res = s.map fn (s_in)
+            mut s = s_in
+            str_to_cstring s
+          if let Some(Ok(mut cstr)) = call_res
+            sqlite3_result_error ctx cstr -1
+      err.extended_code
+    Err(err) ->
+      sqlite3_result_error_code ctx SQLITE_ERROR
+      if let Ok(cstr) = str_to_cstring "$err"
+        sqlite3_result_error ctx cstr -1
+      SQLITE_ERROR

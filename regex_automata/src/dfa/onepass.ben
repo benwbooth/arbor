@@ -1,0 +1,2434 @@
+## Auto-ported from onepass.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import sync
+import process
+import regex
+import pty
+import dfa.onepass.BuildErrorKind
+pub from regex_automata.dfa.remapper import Remapper
+pub from regex_automata.dfa import DEAD
+import regex_automata.nfa.thompson as thompson
+pub from regex_automata.nfa.thompson import NFA
+pub from regex_automata.util.alphabet import ByteClasses
+pub from regex_automata.util.captures import Captures
+pub from regex_automata.util.escape import DebugByte
+pub from regex_automata.util.int import Usize
+pub from regex_automata.util.int import U32
+pub from regex_automata.util.int import U64
+pub from regex_automata.util.int import U8
+pub from regex_automata.util.look import Look
+pub from regex_automata.util.look import LookSet
+pub from regex_automata.util.look import UnicodeWordBoundaryError
+pub from regex_automata.util.primitives import NonMaxUsize
+pub from regex_automata.util.primitives import PatternID
+pub from regex_automata.util.primitives import StateID
+pub from regex_automata.util.search import Anchored
+pub from regex_automata.util.search import Input
+pub from regex_automata.util.search import Match
+pub from regex_automata.util.search import MatchError
+pub from regex_automata.util.search import MatchKind
+pub from regex_automata.util.search import Span
+pub from regex_automata.util.sparse_set import SparseSet
+
+pub def debug_state_transitions inout f:Formatter dfa:DFA sid:StateID -> Result
+  for entry in (dfa.sparse_transitions sid).enumerate
+    mut i = entry.0
+    mut start = (entry.1).0
+    mut r_end = (entry.1).1
+    mut trans = (entry.1).2
+    next = trans.state_id
+    if i > 0
+      f += ", "
+    if start == r_end
+      f += "${DebugByte start} => ${next.as_usize}"
+    else
+      f += "${DebugByte start}-${DebugByte r_end} => ${next.as_usize}"
+    if trans.match_wins
+      f += " (MW)"
+    if not trans.epsilons.is_empty
+      f += " (${trans.epsilons})"
+  Ok ()
+
+
+## The configuration used for building a [one-pass DFA](DFA).
+##
+## A one-pass DFA configuration is a simple data object that is typically used
+## with [`Builder::configure`]. It can be cheaply cloned.
+##
+## A default configuration can be created either with `Config::new`, or
+## perhaps more conveniently, with [`DFA::config`].
+@derive(Debug, Default)
+pub struct Config
+  pub match_kind: Option[MatchKind]
+  pub starts_for_each_pattern: Option[bool]
+  pub byte_classes: Option[bool]
+  pub size_limit: Option[Option[i64]]
+
+impl Config
+  pub def default -> Config
+    Config
+      match_kind: None
+      starts_for_each_pattern: None
+      byte_classes: None
+      size_limit: None
+  pub def default_val -> Config = Config.default
+
+impl Config
+  ## Return a new default one-pass DFA configuration.
+  pub def new -> Config
+    Config.default_val
+
+  ## Set the desired match semantics.
+  ##
+  ## The default is [`MatchKind::LeftmostFirst`], which corresponds to the
+  ## match semantics of Perl-like regex engines. That is, when multiple
+  ## patterns would match at the same leftmost position, the pattern that
+  ## appears first in the concrete syntax is chosen.
+  ##
+  ## Currently, the only other kind of match semantics supported is
+  ## [`MatchKind::All`]. This corresponds to "classical DFA" construction
+  ## where all possible matches are visited.
+  ##
+  ## When it comes to the one-pass DFA, it is rarer for preference order and
+  ## "longest match" to actually disagree. Since if they did disagree, then
+  ## the regex typically isn't one-pass. For example, searching `Samwise`
+  ## for `Sam|Samwise` will report `Sam` for leftmost-first matching and
+  ## `Samwise` for "longest match" or "all" matching. However, this regex is
+  ## not one-pass if taken literally. The equivalent regex, `Sam(?:|wise)`
+  ## is one-pass and `Sam|Samwise` may be optimized to it.
+  ##
+  ## The other main difference is that "all" match semantics don't support
+  ## non-greedy matches. "All" match semantics always try to match as much
+  ## as possible.
+  pub def match_kind self_in:Config kind:MatchKind -> Config
+    mut self = self_in
+    self.match_kind = Some kind
+    self
+
+  ## Whether to compile a separate start state for each pattern in the
+  ## one-pass DFA.
+  ##
+  ## When enabled, a separate **anchored** start state is added for each
+  ## pattern in the DFA. When this start state is used, then the DFA will
+  ## only search for matches for the pattern specified, even if there are
+  ## other patterns in the DFA.
+  ##
+  ## The main downside of this option is that it can potentially increase
+  ## the size of the DFA and/or increase the time it takes to build the DFA.
+  ##
+  ## You might want to enable this option when you want to both search for
+  ## anchored matches of any pattern or to search for anchored matches of
+  ## one particular pattern while using the same DFA. (Otherwise, you would
+  ## need to compile a new DFA for each pattern.)
+  ##
+  ## By default this is disabled.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to build a multi-regex and then search for
+  ## matches for a any of the patterns or matches for a specific pattern.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## dfa::onepass::DFA, Anchored, Input, Match, PatternID,
+  ## };
+  ##
+  ## let re = DFA::builder()
+  ## .configure(DFA::config().starts_for_each_pattern(true))
+  ## .build_many(&["[a-z]+", "[0-9]+"])?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ## let haystack = "123abc";
+  ## let input = Input::new(haystack).anchored(Anchored::Yes);
+  ##
+  ## // A normal multi-pattern search will show pattern 1 matches.
+  ## re.try_search(&mut cache, &input, &mut caps)?;
+  ## assert_eq!(Some(Match::must(1, 0..3)), caps.get_match());
+  ##
+  ## // If we only want to report pattern 0 matches, then we'll get no
+  ## // match here.
+  ## let input = input.anchored(Anchored::Pattern(PatternID::must(0)));
+  ## re.try_search(&mut cache, &input, &mut caps)?;
+  ## assert_eq!(None, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def starts_for_each_pattern self_in:Config yes:bool -> Config
+    mut self = self_in
+    self.starts_for_each_pattern = Some yes
+    self
+
+  ## Whether to attempt to shrink the size of the DFA's alphabet or not.
+  ##
+  ## This option is enabled by default and should never be disabled unless
+  ## one is debugging a one-pass DFA.
+  ##
+  ## When enabled, the DFA will use a map from all possible bytes to their
+  ## corresponding equivalence class. Each equivalence class represents a
+  ## set of bytes that does not discriminate between a match and a non-match
+  ## in the DFA. For example, the pattern `[ab]+` has at least two
+  ## equivalence classes: a set containing `a` and `b` and a set containing
+  ## every byte except for `a` and `b`. `a` and `b` are in the same
+  ## equivalence class because they never discriminate between a match and a
+  ## non-match.
+  ##
+  ## The advantage of this map is that the size of the transition table
+  ## can be reduced drastically from (approximately) `#states * 256 *
+  ## sizeof(StateID)` to `#states * k * sizeof(StateID)` where `k` is the
+  ## number of equivalence classes (rounded up to the nearest power of 2).
+  ## As a result, total space usage can decrease substantially. Moreover,
+  ## since a smaller alphabet is used, DFA compilation becomes faster as
+  ## well.
+  ##
+  ## **WARNING:** This is only useful for debugging DFAs. Disabling this
+  ## does not yield any speed advantages. Namely, even when this is
+  ## disabled, a byte class map is still used while searching. The only
+  ## difference is that every byte will be forced into its own distinct
+  ## equivalence class. This is useful for debugging the actual generated
+  ## transitions because it lets one see the transitions defined on actual
+  ## bytes instead of the equivalence classes.
+  pub def byte_classes self_in:Config yes:bool -> Config
+    mut self = self_in
+    self.byte_classes = Some yes
+    self
+
+  ## Set a size limit on the total heap used by a one-pass DFA.
+  ##
+  ## This size limit is expressed in bytes and is applied during
+  ## construction of a one-pass DFA. If the DFA's heap usage exceeds
+  ## this configured limit, then construction is stopped and an error is
+  ## returned.
+  ##
+  ## The default is no limit.
+  ##
+  ## # Example
+  ##
+  ## This example shows a one-pass DFA that fails to build because of
+  ## a configured size limit. This particular example also serves as a
+  ## cautionary tale demonstrating just how big DFAs with large Unicode
+  ## character classes can get.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::{dfa::onepass::DFA, Match};
+  ##
+  ## // 6MB isn't enough!
+  ## DFA::builder()
+  ## .configure(DFA::config().size_limit(Some(6_000_000)))
+  ## .build(r"\w{20}")
+  ## .unwrap_err();
+  ##
+  ## // ... but 7MB probably is!
+  ## // (Note that DFA sizes aren't necessarily stable between releases.)
+  ## let re = DFA::builder()
+  ## .configure(DFA::config().size_limit(Some(7_000_000)))
+  ## .build(r"\w{20}")?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ## let haystack = "A".repeat(20);
+  ## re.captures(&mut cache, &haystack, &mut caps);
+  ## assert_eq!(Some(Match::must(0, 0..20)), caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## While one needs a little more than 3MB to represent `\w{20}`, it
+  ## turns out that you only need a little more than 4KB to represent
+  ## `(?-u:\w{20})`. So only use Unicode if you need it!
+  pub def size_limit self_in:Config limit:Option[i64] -> Config
+    mut self = self_in
+    self.size_limit = Some limit
+    self
+
+  ## Returns the match semantics set in this configuration.
+  pub def get_match_kind self -> MatchKind
+    self.match_kind ?? MatchKind.LeftmostFirst
+
+  ## Returns whether this configuration has enabled anchored starting states
+  ## for every pattern in the DFA.
+  pub def get_starts_for_each_pattern self -> bool
+    self.starts_for_each_pattern ?? false
+
+  ## Returns whether this configuration has enabled byte classes or not.
+  ## This is typically a debugging oriented option, as disabling it confers
+  ## no speed benefit.
+  pub def get_byte_classes self -> bool
+    self.byte_classes ?? true
+
+  ## Returns the DFA size limit of this configuration if one was set.
+  ## The size limit is total number of bytes on the heap that a DFA is
+  ## permitted to use. If the DFA exceeds this limit during construction,
+  ## then construction is stopped and an error is returned.
+  pub def get_size_limit self -> Option[i64]
+    self.size_limit ?? None
+
+  ## Overwrite the default configuration such that the options in `o` are
+  ## always used. If an option in `o` is not set, then the corresponding
+  ## option in `self` is used. If it's not set in `self` either, then it
+  ## remains not set.
+  pub def overwrite self o:Config -> Config
+    Config { match_kind: o.match_kind.or_else (fn () = self.match_kind), starts_for_each_pattern: o.starts_for_each_pattern.or_else (fn () = self.starts_for_each_pattern), byte_classes: o.byte_classes.or_else (fn () = self.byte_classes), size_limit: o.size_limit.or_else (fn () = self.size_limit) }
+
+
+## A builder for a [one-pass DFA](DFA).
+##
+## This builder permits configuring options for the syntax of a pattern, the
+## NFA construction and the DFA construction. This builder is different from a
+## general purpose regex builder in that it permits fine grain configuration
+## of the construction process. The trade off for this is complexity, and
+## the possibility of setting a configuration that might not make sense. For
+## example, there are two different UTF-8 modes:
+##
+## * [`syntax::Config::utf8`](crate::util::syntax::Config::utf8) controls
+## whether the pattern itself can contain sub-expressions that match invalid
+## UTF-8.
+## * [`thompson::Config::utf8`] controls whether empty matches that split a
+## Unicode codepoint are reported or not.
+##
+## Generally speaking, callers will want to either enable all of these or
+## disable all of these.
+##
+## # Example
+##
+## This example shows how to disable UTF-8 mode in the syntax and the NFA.
+## This is generally what you want for matching on arbitrary bytes.
+##
+## ```
+## # if cfg!(miri) { return Ok(()); } // miri takes too long
+## use regex_automata::{
+## dfa::onepass::DFA,
+## nfa::thompson,
+## util::syntax,
+## Match,
+## };
+##
+## let re = DFA::builder()
+## .syntax(syntax::Config::new().utf8(false))
+## .thompson(thompson::Config::new().utf8(false))
+## .build(r"foo(?-u:[^b])ar.*")?;
+## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+##
+## let haystack = b"foo\xFFarzz\xE2\x98\xFF\n";
+## re.captures(&mut cache, haystack, &mut caps);
+## // Notice that `(?-u:[^b])` matches invalid UTF-8,
+## // but the subsequent `.*` does not! Disabling UTF-8
+## // on the syntax permits this.
+## //
+## // N.B. This example does not show the impact of
+## // disabling UTF-8 mode on a one-pass DFA Config,
+## //  since that only impacts regexes that can
+## // produce matches of length 0.
+## assert_eq!(Some(Match::must(0, 0..8)), caps.get_match());
+##
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+@derive(Debug)
+pub struct Builder
+  pub config: Config
+  pub thompson: thompson.Compiler
+
+impl Builder
+  ## Create a new one-pass DFA builder with the default configuration.
+  pub def new -> Builder
+    Builder { config: Config.default_val, thompson: thompson.Compiler.new }
+
+  ## Build a one-pass DFA from the given pattern.
+  ##
+  ## If there was a problem parsing or compiling the pattern, then an error
+  ## is returned.
+  pub def build self pattern:String -> Result[DFA, BuildError]
+    self.build_many [pattern]
+
+  ## Build a one-pass DFA from the given patterns.
+  ##
+  ## When matches are returned, the pattern ID corresponds to the index of
+  ## the pattern in the slice given.
+  pub def build_many[P] self patterns:Array[P] -> Result[DFA, BuildError]
+    mut nfa = ((self.thompson.build_many patterns).map_err BuildError.nfa)?
+    self.build_from_nfa nfa
+
+  ## Build a DFA from the given NFA.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to build a DFA if you already have an NFA in
+  ## hand.
+  ##
+  ## ```
+  ## use regex_automata::{dfa::onepass::DFA, nfa::thompson::NFA, Match};
+  ##
+  ## // This shows how to set non-default options for building an NFA.
+  ## let nfa = NFA::compiler()
+  ## .configure(NFA::config().shrink(true))
+  ## .build(r"[a-z0-9]+")?;
+  ## let re = DFA::builder().build_from_nfa(nfa)?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ## re.captures(&mut cache, "foo123bar", &mut caps);
+  ## assert_eq!(Some(Match::must(0, 0..9)), caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def build_from_nfa self nfa:NFA -> Result[DFA, BuildError]
+    (InternalBuilder.new self.config nfa).build
+
+  ## Apply the given one-pass DFA configuration options to this builder.
+  pub def configure inout self config:Config -> Builder
+    self.config = self.config.overwrite config
+    self
+
+  ## Set the syntax configuration for this builder using
+  ## [`syntax::Config`](crate::util::syntax::Config).
+  ##
+  ## This permits setting things like case insensitivity, Unicode and multi
+  ## line mode.
+  ##
+  ## These settings only apply when constructing a one-pass DFA directly
+  ## from a pattern.
+  pub def syntax inout self config:Config -> Builder
+    self.thompson.syntax config
+    self
+
+  ## Set the Thompson NFA configuration for this builder using
+  ## [`nfa::thompson::Config`](crate::nfa::thompson::Config).
+  ##
+  ## This permits setting things like whether additional time should be
+  ## spent shrinking the size of the NFA.
+  ##
+  ## These settings only apply when constructing a DFA directly from a
+  ## pattern.
+  pub def thompson inout self config:thompson.Config -> Builder
+    self.thompson.configure config
+    self
+
+
+## An internal builder for encapsulating the state necessary to build a
+## one-pass DFA. Typical use is just `InternalBuilder::new(..).build()`.
+##
+## There is no separate pass for determining whether the NFA is one-pass or
+## not. We just try to build the DFA. If during construction we discover that
+## it is not one-pass, we bail out. This is likely to lead to some undesirable
+## expense in some cases, so it might make sense to try an identify common
+## patterns in the NFA that make it definitively not one-pass. That way, we
+## can avoid ever trying to build a one-pass DFA in the first place. For
+## example, '\w*\s' is not one-pass, and since '\w' is Unicode-aware by
+## default, it's probably not a trivial cost to try and build a one-pass DFA
+## for it and then fail.
+##
+## Note that some (immutable) fields are duplicated here. For example, the
+## 'nfa' and 'classes' fields are both in the 'DFA'. They are the same thing,
+## but we duplicate them because it makes composition easier below. Otherwise,
+## since the borrow checker can't see through method calls, the mutable borrow
+## we use to mutate the DFA winds up preventing borrowing from any other part
+## of the DFA, even though we aren't mutating those parts. We only do this
+## because the duplication is cheap.
+@derive(Debug)
+pub struct InternalBuilder
+  ## The DFA we're building.
+  pub dfa: DFA
+  ## An unordered collection of NFA state IDs that we haven't yet tried to
+  ## build into a DFA state yet.
+  ##
+  ## This collection does not ultimately wind up including every NFA state
+  ## ID. Instead, each ID represents a "start" state for a sub-graph of the
+  ## NFA. The set of NFA states we then use to build a DFA state consists
+  ## of that "start" state and all states reachable from it via epsilon
+  ## transitions.
+  pub uncompiled_nfa_ids: Array[StateID]
+  ## A map from NFA state ID to DFA state ID. This is useful for easily
+  ## determining whether an NFA state has been used as a "starting" point
+  ## to build a DFA state yet. If it hasn't, then it is mapped to DEAD,
+  ## and since DEAD is specially added and never corresponds to any NFA
+  ## state, it follows that a mapping to DEAD implies the NFA state has
+  ## no corresponding DFA state yet.
+  pub nfa_to_dfa_id: Array[StateID]
+  ## A stack used to traverse the NFA states that make up a single DFA
+  ## state. Traversal occurs until the stack is empty, and we only push to
+  ## the stack when the state ID isn't in 'seen'. Actually, even more than
+  ## that, if we try to push something on to this stack that is already in
+  ## 'seen', then we bail out on construction completely, since it implies
+  ## that the NFA is not one-pass.
+  pub stack: Array[(StateID, Epsilons)]
+  ## The set of NFA states that we've visited via 'stack'.
+  pub seen: SparseSet
+  ## Whether a match NFA state has been observed while constructing a
+  ## one-pass DFA state. Once a match state is seen, assuming we are using
+  ## leftmost-first match semantics, then we don't add any more transitions
+  ## to the DFA state we're building.
+  pub matched: bool
+  ## The config passed to the builder.
+  ##
+  ## This is duplicated in dfa.config.
+  pub config: Config
+  ## The NFA we're building a one-pass DFA from.
+  ##
+  ## This is duplicated in dfa.nfa.
+  pub nfa: NFA
+  ## The equivalence classes that make up the alphabet for this DFA>
+  ##
+  ## This is duplicated in dfa.classes.
+  pub classes: ByteClasses
+
+impl InternalBuilder
+  ## Create a new builder with an initial empty DFA.
+  pub def new config:Config nfa:NFA -> InternalBuilder
+    classes = if (not config.get_byte_classes) == true then ByteClasses.singletons else nfa.byte_classes
+    alphabet_len = (classes.alphabet_len.checked_sub 1).unwrap
+    stride2 = classes.stride2
+    dfa = DFA { config: config, nfa: nfa, table: [], starts: [], min_match_id: StateID.MAX, classes: classes, alphabet_len: alphabet_len, stride2: stride2, pateps_offset: alphabet_len, explicit_slot_start: (nfa.pattern_len.checked_mul 2).unwrap }
+    InternalBuilder { dfa: dfa, uncompiled_nfa_ids: [], nfa_to_dfa_id: [DEAD; nfa.states.length], stack: [], seen: SparseSet.new nfa.states.length, matched: false, config: config, nfa: nfa, classes: classes }
+
+  ## Build the DFA from the NFA given to this builder. If the NFA is not
+  ## one-pass, then return an error. An error may also be returned if a
+  ## particular limit is exceeded. (Some limits, like the total heap memory
+  ## used, are configurable. Others, like the total patterns or slots, are
+  ## hard-coded based on representational limitations.)
+  pub def build self_in:InternalBuilder -> Result[DFA, BuildError]
+    mut self = self_in
+    (self.nfa.look_set_any.available.map_err BuildError.word)?
+    for _look in self.nfa.look_set_any
+      mut look = _look
+      if look.as_repr > Look.WordUnicodeNegate.as_repr
+        return Err (BuildError.unsupported_look look)
+    if self.nfa.pattern_len.as_u64 > PatternEpsilons.PATTERN_ID_LIMIT
+      return Err (BuildError.too_many_patterns PatternEpsilons.PATTERN_ID_LIMIT)
+    if self.nfa.group_info.explicit_slot_len > Slots.LIMIT
+      return Err (BuildError.not_one_pass "too many explicit capturing groups (max is 16)")
+    assert_eq DEAD (self.add_empty_state?)
+    explicit_slot_start = self.nfa.pattern_len * 2
+    (self.add_start_state None self.nfa.start_anchored)?
+    if self.config.get_starts_for_each_pattern
+      for _pid in self.nfa.patterns
+        mut pid = _pid
+        (self.add_start_state (Some pid) (self.nfa.start_pattern pid).unwrap)?
+    while let Some(nfa_id) = self.uncompiled_nfa_ids.pop_opt
+      mut dfa_id = self.nfa_to_dfa_id[nfa_id]
+      self.matched = false
+      self.seen.clear
+      (self.stack_push nfa_id Epsilons.empty)?
+      while let Some((mut id, mut epsilons)) = self.stack.pop_opt
+        scrutinee = self.nfa.state id
+        mut matched_2 = false
+        if not matched_2
+          mut trans = scrutinee.trans
+          matched_2 = true
+          (self.compile_transition dfa_id trans epsilons)?
+        if not matched_2
+          match scrutinee
+            thompson.State.Sparse(sparse) ->
+              matched_2 = true
+              for _trans in sparse.transitions
+                mut trans = _trans
+                (self.compile_transition dfa_id trans epsilons)?
+            _ -> ()
+        if not matched_2
+          match scrutinee
+            thompson.State.Dense(dense) ->
+              matched_2 = true
+              for _trans in dense
+                mut trans = _trans
+                (self.compile_transition dfa_id trans epsilons)?
+            _ -> ()
+        if not matched_2
+          mut look = scrutinee.look
+          mut next = scrutinee.next
+          matched_2 = true
+          mut looks = epsilons.looks.insert look
+          (self.stack_push next (epsilons.set_looks looks))?
+        if not matched_2
+          mut alternates = scrutinee.alternates
+          matched_2 = true
+          for _sid in alternates.rev
+            mut sid = _sid
+            (self.stack_push sid epsilons)?
+        if not matched_2
+          mut alt1 = scrutinee.alt1
+          mut alt2 = scrutinee.alt2
+          matched_2 = true
+          (self.stack_push alt2 epsilons)?
+          (self.stack_push alt1 epsilons)?
+        if not matched_2
+          mut next = scrutinee.next
+          mut slot = scrutinee.slot
+          matched_2 = true
+          slot = slot.as_usize
+          mut epsilons = do
+            if slot < explicit_slot_start
+              epsilons
+            else
+              mut offset = slot - explicit_slot_start
+              epsilons.set_slots (epsilons.slots.insert offset)
+          (self.stack_push next epsilons)?
+        if not matched_2
+          if (scrutinee == thompson.State.Fail)
+            matched_2 = true
+            continue
+        if not matched_2
+          mut pattern_id = scrutinee.pattern_id
+          matched_2 = true
+          if self.matched
+            return Err (BuildError.not_one_pass "multiple epsilon transitions to match state")
+          self.matched = true
+          self.dfa.set_pattern_epsilons dfa_id ((PatternEpsilons.empty.set_pattern_id pattern_id).set_epsilons epsilons)
+    self.shuffle_states
+    self.dfa.starts.shrink_to_fit
+    self.dfa.table.shrink_to_fit
+    Ok self.dfa
+
+  ## Shuffle all match states to the end of the transition table and set
+  ## 'min_match_id' to the ID of the first such match state.
+  ##
+  ## The point of this is to make it extremely cheap to determine whether
+  ## a state is a match state or not. We need to check on this on every
+  ## transition during a search, so it being cheap is important. This
+  ## permits us to check it by simply comparing two state identifiers, as
+  ## opposed to looking for the pattern ID in the state's `PatternEpsilons`.
+  ## (Which requires a memory load and some light arithmetic.)
+  pub def shuffle_states inout self -> ()
+    mut remapper = Remapper.new self.dfa
+    mut next_dest = self.dfa.last_state_id
+    for _i in (0..self.dfa.state_len).rev
+      mut i = _i
+      mut id = StateID.must i
+      is_match = (self.dfa.pattern_epsilons id).pattern_id.is_some
+      if not is_match
+        continue
+      remapper.swap self.dfa next_dest id
+      self.dfa.min_match_id = next_dest
+      next_dest = (self.dfa.prev_state_id next_dest).expect "match states should be a proper subset of all states"
+    remapper.remap self.dfa
+
+  ## Compile the given NFA transition into the DFA state given.
+  ##
+  ## 'Epsilons' corresponds to any conditional epsilon transitions that need
+  ## to be satisfied to follow this transition, and any slots that need to
+  ## be saved if the transition is followed.
+  ##
+  ## If this transition indicates that the NFA is not one-pass, then
+  ## this returns an error. (This occurs, for example, if the DFA state
+  ## already has a transition defined for the same input symbols as the
+  ## given transition, *and* the result of the old and new transitions is
+  ## different.)
+  pub def compile_transition inout self dfa_id:StateID trans:thompson.Transition epsilons:Epsilons -> Result[(), BuildError]
+    mut next_dfa_id = (self.add_dfa_state_for_nfa_state trans.next)?
+    for _byte in ((self.classes.representatives (trans.start..=trans.r_end)).filter_map) (fn (r) = r.as_u8)
+      mut byte = _byte
+      oldtrans = self.dfa.transition dfa_id byte
+      mut newtrans = Transition.new self.matched next_dfa_id epsilons
+      if oldtrans.state_id == DEAD
+        self.dfa.set_transition dfa_id byte newtrans
+      elif oldtrans != newtrans
+        return Err (BuildError.not_one_pass "conflicting transition")
+    Ok ()
+
+  ## Add a start state to the DFA corresponding to the given NFA starting
+  ## state ID.
+  ##
+  ## If adding a state would blow any limits (configured or hard-coded),
+  ## then an error is returned.
+  ##
+  ## If the starting state is an anchored state for a particular pattern,
+  ## then callers must provide the pattern ID for that starting state.
+  ## Callers must also ensure that the first starting state added is the
+  ## start state for all patterns, and then each anchored starting state for
+  ## each pattern (if necessary) added in order. Otherwise, this panics.
+  pub def add_start_state inout self pid:Option[PatternID] nfa_id:StateID -> Result[StateID, BuildError]
+    match pid
+      None ->
+        assert self.dfa.starts.is_empty
+      Some(pid) ->
+        assert (self.dfa.starts.length == pid.one_more)
+    mut dfa_id = (self.add_dfa_state_for_nfa_state nfa_id)?
+    self.dfa.starts.push dfa_id
+    Ok dfa_id
+
+  ## Add a new DFA state corresponding to the given NFA state. If adding a
+  ## state would blow any limits (configured or hard-coded), then an error
+  ## is returned. If a DFA state already exists for the given NFA state,
+  ## then that DFA state's ID is returned and no new states are added.
+  ##
+  ## It is not expected that this routine is called for every NFA state.
+  ## Instead, an NFA state ID will usually correspond to the "start" state
+  ## for a sub-graph of the NFA, where all states in the sub-graph are
+  ## reachable via epsilon transitions (conditional or unconditional). That
+  ## sub-graph of NFA states is ultimately what produces a single DFA state.
+  pub def add_dfa_state_for_nfa_state inout self nfa_id:StateID -> Result[StateID, BuildError]
+    mut existing_dfa_id = self.nfa_to_dfa_id[nfa_id]
+    if existing_dfa_id != DEAD
+      return Ok existing_dfa_id
+    mut dfa_id = self.add_empty_state?
+    self.nfa_to_dfa_id[nfa_id] = dfa_id
+    self.uncompiled_nfa_ids.push nfa_id
+    Ok dfa_id
+
+  ## Unconditionally add a new empty DFA state. If adding it would exceed
+  ## any limits (configured or hard-coded), then an error is returned. The
+  ## ID of the new state is returned on success.
+  ##
+  ## The added state is *not* a match state.
+  pub def add_empty_state inout self -> Result[StateID, BuildError]
+    mut state_limit = Transition.STATE_ID_LIMIT
+    mut next_id = self.dfa.table.length >> self.dfa.stride2
+    mut id = ((StateID.new next_id).map_err (fn (_) = BuildError.too_many_states state_limit))?
+    if id.as_u64 > Transition.STATE_ID_LIMIT
+      return Err (BuildError.too_many_states state_limit)
+    self.dfa.table.extend ((iter.repeat (Transition 0)).take self.dfa.stride)
+    self.dfa.set_pattern_epsilons id PatternEpsilons.empty
+    if let Some(mut size_limit) = self.config.get_size_limit
+      if self.dfa.memory_usage > size_limit
+        return Err (BuildError.exceeded_size_limit size_limit)
+    Ok id
+
+  ## Push the given NFA state ID and its corresponding epsilons (slots and
+  ## conditional epsilon transitions) on to a stack for use in a depth first
+  ## traversal of a sub-graph of the NFA.
+  ##
+  ## If the given NFA state ID has already been pushed on to the stack, then
+  ## it indicates the regex is not one-pass and this correspondingly returns
+  ## an error.
+  pub def stack_push inout self nfa_id:StateID epsilons:Epsilons -> Result[(), BuildError]
+    if not (self.seen.insert nfa_id)
+      return Err (BuildError.not_one_pass "multiple epsilon transitions to same state")
+    self.stack.push (nfa_id, epsilons)
+    Ok ()
+
+
+## A one-pass DFA for executing a subset of anchored regex searches while
+## resolving capturing groups.
+##
+## A one-pass DFA can be built from an NFA that is one-pass. An NFA is
+## one-pass when there is never any ambiguity about how to continue a search.
+## For example, `a*a` is not one-pass because during a search, it's not
+## possible to know whether to continue matching the `a*` or to move on to
+## the single `a`. However, `a*b` is one-pass, because for every byte in the
+## input, it's always clear when to move on from `a*` to `b`.
+##
+## # Only anchored searches are supported
+##
+## In this crate, especially for DFAs, unanchored searches are implemented by
+## treating the pattern as if it had a `(?s-u:.)*?` prefix. While the prefix
+## is one-pass on its own, adding anything after it, e.g., `(?s-u:.)*?a` will
+## make the overall pattern not one-pass. Why? Because the `(?s-u:.)` matches
+## any byte, and there is therefore ambiguity as to when the prefix should
+## stop matching and something else should start matching.
+##
+## Therefore, one-pass DFAs do not support unanchored searches. In addition
+## to many regexes simply not being one-pass, it implies that one-pass DFAs
+## have limited utility. With that said, when a one-pass DFA can be used, it
+## can potentially provide a dramatic speed up over alternatives like the
+## [`BoundedBacktracker`](crate::nfa::thompson::backtrack::BoundedBacktracker)
+## and the [`PikeVM`](crate::nfa::thompson::pikevm::PikeVM). In particular,
+## a one-pass DFA is the only DFA capable of reporting the spans of matching
+## capturing groups.
+##
+## To clarify, when we say that unanchored searches are not supported, what
+## that actually means is:
+##
+## * The high level routines, [`DFA::is_match`] and [`DFA::captures`], always
+## do anchored searches.
+## * Since iterators are most useful in the context of unanchored searches,
+## there is no `DFA::captures_iter` method.
+## * For lower level routines like [`DFA::try_search`], an error will be
+## returned if the given [`Input`] is configured to do an unanchored search or
+## search for an invalid pattern ID. (Note that an [`Input`] is configured to
+## do an unanchored search by default, so just giving a `Input::new` is
+## guaranteed to return an error.)
+##
+## # Other limitations
+##
+## In addition to the [configurable heap limit](Config::size_limit) and
+## the requirement that a regex pattern be one-pass, there are some other
+## limitations:
+##
+## * There is an internal limit on the total number of explicit capturing
+## groups that appear across all patterns. It is somewhat small and there is
+## no way to configure it. If your pattern(s) exceed this limit, then building
+## a one-pass DFA will fail.
+## * If the number of patterns exceeds an internal unconfigurable limit, then
+## building a one-pass DFA will fail. This limit is quite large and you're
+## unlikely to hit it.
+## * If the total number of states exceeds an internal unconfigurable limit,
+## then building a one-pass DFA will fail. This limit is quite large and
+## you're unlikely to hit it.
+##
+## # Other examples of regexes that aren't one-pass
+##
+## One particularly unfortunate example is that enabling Unicode can cause
+## regexes that were one-pass to no longer be one-pass. Consider the regex
+## `(?-u)\w*\s` for example. It is one-pass because there is exactly no
+## overlap between the ASCII definitions of `\w` and `\s`. But `\w*\s`
+## (i.e., with Unicode enabled) is *not* one-pass because `\w` and `\s` get
+## translated to UTF-8 automatons. And while the *codepoints* in `\w` and `\s`
+## do not overlap, the underlying UTF-8 encodings do. Indeed, because of the
+## overlap between UTF-8 automata, the use of Unicode character classes will
+## tend to vastly increase the likelihood of a regex not being one-pass.
+##
+## # How does one know if a regex is one-pass or not?
+##
+## At the time of writing, the only way to know is to try and build a one-pass
+## DFA. The one-pass property is checked while constructing the DFA.
+##
+## This does mean that you might potentially waste some CPU cycles and memory
+## by optimistically trying to build a one-pass DFA. But this is currently the
+## only way. In the future, building a one-pass DFA might be able to use some
+## heuristics to detect common violations of the one-pass property and bail
+## more quickly.
+##
+## # Resource usage
+##
+## Unlike a general DFA, a one-pass DFA has stricter bounds on its resource
+## usage. Namely, construction of a one-pass DFA has a time and space
+## complexity of `O(n)`, where `n ~ nfa.states().len()`. (A general DFA's time
+## and space complexity is `O(2^n)`.) This smaller time bound is achieved
+## because there is at most one DFA state created for each NFA state. If
+## additional DFA states would be required, then the pattern is not one-pass
+## and construction will fail.
+##
+## Note though that currently, this DFA uses a fully dense representation.
+## This means that while its space complexity is no worse than an NFA, it may
+## in practice use more memory because of higher constant factors. The reason
+## for this trade off is two-fold. Firstly, a dense representation makes the
+## search faster. Secondly, the bigger an NFA, the more unlikely it is to be
+## one-pass. Therefore, most one-pass DFAs are usually pretty small.
+##
+## # Example
+##
+## This example shows that the one-pass DFA implements Unicode word boundaries
+## correctly while simultaneously reporting spans for capturing groups that
+## participate in a match. (This is the only DFA that implements full support
+## for Unicode word boundaries.)
+##
+## ```
+## # if cfg!(miri) { return Ok(()); } // miri takes too long
+## use regex_automata::{dfa::onepass::DFA, Match, Span};
+##
+## let re = DFA::new(r"\b(?P<first>\w+)[[:space:]]+(?P<last>\w+)\b")?;
+## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+##
+## re.captures(&mut cache, "Шерлок Холмс", &mut caps);
+## assert_eq!(Some(Match::must(0, 0..23)), caps.get_match());
+## assert_eq!(Some(Span::from(0..12)), caps.get_group_by_name("first"));
+## assert_eq!(Some(Span::from(13..23)), caps.get_group_by_name("last"));
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+##
+## # Example: iteration
+##
+## Unlike other regex engines in this crate, this one does not provide
+## iterator search functions. This is because a one-pass DFA only supports
+## anchored searches, and so iterator functions are generally not applicable.
+##
+## However, if you know that all of your matches are
+## directly adjacent, then an iterator can be used. The
+## [`util::iter::Searcher`](crate::util::iter::Searcher) type can be used for
+## this purpose:
+##
+## ```
+## # if cfg!(miri) { return Ok(()); } // miri takes too long
+## use regex_automata::{
+## dfa::onepass::DFA,
+## util::iter::Searcher,
+## Anchored, Input, Span,
+## };
+##
+## let re = DFA::new(r"\w(\d)\w")?;
+## let (mut cache, caps) = (re.create_cache(), re.create_captures());
+## let input = Input::new("a1zb2yc3x").anchored(Anchored::Yes);
+##
+## let mut it = Searcher::new(input).into_captures_iter(caps, |input, caps| {
+## Ok(re.try_search(&mut cache, input, caps)?)
+## }).infallible();
+## let caps0 = it.next().unwrap();
+## assert_eq!(Some(Span::from(1..2)), caps0.get_group(1));
+##
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+pub struct DFA
+  ## The configuration provided by the caller.
+  pub config: Config
+  ## The NFA used to build this DFA.
+  ##
+  ## NOTE: We probably don't need to store the NFA here, but we use enough
+  ## bits from it that it's convenient to do so. And there really isn't much
+  ## cost to doing so either, since an NFA is reference counted internally.
+  pub nfa: NFA
+  ## The transition table. Given a state ID 's' and a byte of haystack 'b',
+  ## the next state is `table[sid + classes[byte]]`.
+  ##
+  ## The stride of this table (i.e., the number of columns) is always
+  ## a power of 2, even if the alphabet length is smaller. This makes
+  ## converting between state IDs and state indices very cheap.
+  ##
+  ## Note that the stride always includes room for one extra "transition"
+  ## that isn't actually a transition. It is a 'PatternEpsilons' that is
+  ## used for match states only. Because of this, the maximum number of
+  ## active columns in the transition table is 257, which means the maximum
+  ## stride is 512 (the next power of 2 greater than or equal to 257).
+  pub table: Array[Transition]
+  ## The DFA state IDs of the starting states.
+  ##
+  ## `starts[0]` is always present and corresponds to the starting state
+  ## when searching for matches of any pattern in the DFA.
+  ##
+  ## `starts[i]` where i>0 corresponds to the starting state for the pattern
+  ## ID 'i-1'. These starting states are optional.
+  pub starts: Array[StateID]
+  ## Every state ID >= this value corresponds to a match state.
+  ##
+  ## This is what a search uses to detect whether a state is a match state
+  ## or not. It requires only a simple comparison instead of bit-unpacking
+  ## the PatternEpsilons from every state.
+  pub min_match_id: StateID
+  ## The alphabet of this DFA, split into equivalence classes. Bytes in the
+  ## same equivalence class can never discriminate between a match and a
+  ## non-match.
+  pub classes: ByteClasses
+  ## The number of elements in each state in the transition table. This may
+  ## be less than the stride, since the stride is always a power of 2 and
+  ## the alphabet length can be anything up to and including 256.
+  pub alphabet_len: i64
+  ## The number of columns in the transition table, expressed as a power of
+  ## 2.
+  pub stride2: i64
+  ## The offset at which the PatternEpsilons for a match state is stored in
+  ## the transition table.
+  ##
+  ## PERF: One wonders whether it would be better to put this in a separate
+  ## allocation, since only match states have a non-empty PatternEpsilons
+  ## and the number of match states tends be dwarfed by the number of
+  ## non-match states. So this would save '8*len(non_match_states)' for each
+  ## DFA. The question is whether moving this to a different allocation will
+  ## lead to a perf hit during searches. You might think dealing with match
+  ## states is rare, but some regexes spend a lot of time in match states
+  ## gobbling up input. But... match state handling is already somewhat
+  ## expensive, so maybe this wouldn't do much? Either way, it's worth
+  ## experimenting.
+  pub pateps_offset: i64
+  ## The first explicit slot index. This refers to the first slot appearing
+  ## immediately after the last implicit slot. It is always 'patterns.len()
+  ## * 2'.
+  ##
+  ## We record this because we only store the explicit slots in our DFA
+  ## transition table that need to be saved. Implicit slots are handled
+  ## automatically as part of the search.
+  pub explicit_slot_start: i64
+
+impl DFA
+  ## Parse the given regular expression using the default configuration and
+  ## return the corresponding one-pass DFA.
+  ##
+  ## If you want a non-default configuration, then use the [`Builder`] to
+  ## set your own configuration.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{dfa::onepass::DFA, Match};
+  ##
+  ## let re = DFA::new("foo[0-9]+bar")?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ##
+  ## re.captures(&mut cache, "foo12345barzzz", &mut caps);
+  ## assert_eq!(Some(Match::must(0, 0..11)), caps.get_match());
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def new pattern:String -> Result[DFA, BuildError]
+    DFA.builder.build pattern
+
+  ## Like `new`, but parses multiple patterns into a single "multi regex."
+  ## This similarly uses the default regex configuration.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{dfa::onepass::DFA, Match};
+  ##
+  ## let re = DFA::new_many(&["[a-z]+", "[0-9]+"])?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ##
+  ## re.captures(&mut cache, "abc123", &mut caps);
+  ## assert_eq!(Some(Match::must(0, 0..3)), caps.get_match());
+  ##
+  ## re.captures(&mut cache, "123abc", &mut caps);
+  ## assert_eq!(Some(Match::must(1, 0..3)), caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def new_many[P] patterns:Array[P] -> Result[DFA, BuildError]
+    DFA.builder.build_many patterns
+
+  ## Like `new`, but builds a one-pass DFA directly from an NFA. This is
+  ## useful if you already have an NFA, or even if you hand-assembled the
+  ## NFA.
+  ##
+  ## # Example
+  ##
+  ## This shows how to hand assemble a regular expression via its HIR,
+  ## compile an NFA from it and build a one-pass DFA from the NFA.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## dfa::onepass::DFA,
+  ## nfa::thompson::NFA,
+  ## Match,
+  ## };
+  ## use regex_syntax::hir::{Hir, Class, ClassBytes, ClassBytesRange};
+  ##
+  ## let hir = Hir::class(Class::Bytes(ClassBytes::new(vec![
+  ## ClassBytesRange::new(b'0', b'9'),
+  ## ClassBytesRange::new(b'A', b'Z'),
+  ## ClassBytesRange::new(b'_', b'_'),
+  ## ClassBytesRange::new(b'a', b'z'),
+  ## ])));
+  ##
+  ## let config = NFA::config().nfa_size_limit(Some(1_000));
+  ## let nfa = NFA::compiler().configure(config).build_from_hir(&hir)?;
+  ##
+  ## let re = DFA::new_from_nfa(nfa)?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ## let expected = Some(Match::must(0, 0..1));
+  ## re.captures(&mut cache, "A", &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def new_from_nfa nfa:NFA -> Result[DFA, BuildError]
+    DFA.builder.build_from_nfa nfa
+
+  ## Create a new one-pass DFA that matches every input.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{dfa::onepass::DFA, Match};
+  ##
+  ## let dfa = DFA::always_match()?;
+  ## let mut cache = dfa.create_cache();
+  ## let mut caps = dfa.create_captures();
+  ##
+  ## let expected = Match::must(0, 0..0);
+  ## dfa.captures(&mut cache, "", &mut caps);
+  ## assert_eq!(Some(expected), caps.get_match());
+  ## dfa.captures(&mut cache, "foo", &mut caps);
+  ## assert_eq!(Some(expected), caps.get_match());
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def always_match -> Result[DFA, BuildError]
+    mut nfa = thompson.NFA.always_match
+    Builder.new.build_from_nfa nfa
+
+  ## Create a new one-pass DFA that never matches any input.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::dfa::onepass::DFA;
+  ##
+  ## let dfa = DFA::never_match()?;
+  ## let mut cache = dfa.create_cache();
+  ## let mut caps = dfa.create_captures();
+  ##
+  ## dfa.captures(&mut cache, "", &mut caps);
+  ## assert_eq!(None, caps.get_match());
+  ## dfa.captures(&mut cache, "foo", &mut caps);
+  ## assert_eq!(None, caps.get_match());
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def never_match -> Result[DFA, BuildError]
+    mut nfa = thompson.NFA.never_match
+    Builder.new.build_from_nfa nfa
+
+  ## Return a default configuration for a DFA.
+  ##
+  ## This is a convenience routine to avoid needing to import the `Config`
+  ## type when customizing the construction of a DFA.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to change the match semantics of this DFA from
+  ## its default "leftmost first" to "all." When using "all," non-greediness
+  ## doesn't apply and neither does preference order matching. Instead, the
+  ## longest match possible is always returned. (Although, by construction,
+  ## it's impossible for a one-pass DFA to have a different answer for
+  ## "preference order" vs "longest match.")
+  ##
+  ## ```
+  ## use regex_automata::{dfa::onepass::DFA, Match, MatchKind};
+  ##
+  ## let re = DFA::builder()
+  ## .configure(DFA::config().match_kind(MatchKind::All))
+  ## .build(r"(abc)+?")?;
+  ## let mut cache = re.create_cache();
+  ## let mut caps = re.create_captures();
+  ##
+  ## re.captures(&mut cache, "abcabc", &mut caps);
+  ## // Normally, the non-greedy repetition would give us a 0..3 match.
+  ## assert_eq!(Some(Match::must(0, 0..6)), caps.get_match());
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def config -> Config
+    Config.new
+
+  ## Return a builder for configuring the construction of a DFA.
+  ##
+  ## This is a convenience routine to avoid needing to import the
+  ## [`Builder`] type in common cases.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to use the builder to disable UTF-8 mode.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::{
+  ## dfa::onepass::DFA,
+  ## nfa::thompson,
+  ## util::syntax,
+  ## Match,
+  ## };
+  ##
+  ## let re = DFA::builder()
+  ## .syntax(syntax::Config::new().utf8(false))
+  ## .thompson(thompson::Config::new().utf8(false))
+  ## .build(r"foo(?-u:[^b])ar.*")?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ##
+  ## let haystack = b"foo\xFFarzz\xE2\x98\xFF\n";
+  ## let expected = Some(Match::must(0, 0..8));
+  ## re.captures(&mut cache, haystack, &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def builder -> Builder
+    Builder.new
+
+  ## Create a new empty set of capturing groups that is guaranteed to be
+  ## valid for the search APIs on this DFA.
+  ##
+  ## A `Captures` value created for a specific DFA cannot be used with any
+  ## other DFA.
+  ##
+  ## This is a convenience function for [`Captures::all`]. See the
+  ## [`Captures`] documentation for an explanation of its alternative
+  ## constructors that permit the DFA to do less work during a search, and
+  ## thus might make it faster.
+  pub def create_captures self -> Captures
+    Captures.all self.nfa.group_info
+
+  ## Create a new cache for this DFA.
+  ##
+  ## The cache returned should only be used for searches for this
+  ## DFA. If you want to reuse the cache for another DFA, then you
+  ## must call [`Cache::reset`] with that DFA (or, equivalently,
+  ## [`DFA::reset_cache`]).
+  pub def create_cache self -> Cache
+    Cache.new self
+
+  ## Reset the given cache such that it can be used for searching with the
+  ## this DFA (and only this DFA).
+  ##
+  ## A cache reset permits reusing memory already allocated in this cache
+  ## with a different DFA.
+  ##
+  ## # Example
+  ##
+  ## This shows how to re-purpose a cache for use with a different DFA.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::{dfa::onepass::DFA, Match};
+  ##
+  ## let re1 = DFA::new(r"\w")?;
+  ## let re2 = DFA::new(r"\W")?;
+  ## let mut caps1 = re1.create_captures();
+  ## let mut caps2 = re2.create_captures();
+  ##
+  ## let mut cache = re1.create_cache();
+  ## assert_eq!(
+  ## Some(Match::must(0, 0..2)),
+  ## { re1.captures(&mut cache, "Δ", &mut caps1); caps1.get_match() },
+  ## );
+  ##
+  ## // Using 'cache' with re2 is not allowed. It may result in panics or
+  ## // incorrect results. In order to re-purpose the cache, we must reset
+  ## // it with the one-pass DFA we'd like to use it with.
+  ## //
+  ## // Similarly, after this reset, using the cache with 're1' is also not
+  ## // allowed.
+  ## re2.reset_cache(&mut cache);
+  ## assert_eq!(
+  ## Some(Match::must(0, 0..3)),
+  ## { re2.captures(&mut cache, "☃", &mut caps2); caps2.get_match() },
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def reset_cache self inout cache:Cache -> ()
+    cache.reset self
+
+  ## Return the config for this one-pass DFA.
+  pub def get_config self -> Config
+    self.config
+
+  ## Returns a reference to the underlying NFA.
+  pub def get_nfa self -> NFA
+    self.nfa
+
+  ## Returns the total number of patterns compiled into this DFA.
+  ##
+  ## In the case of a DFA that contains no patterns, this returns `0`.
+  pub def pattern_len self -> i64
+    self.get_nfa.pattern_len
+
+  ## Returns the total number of states in this one-pass DFA.
+  ##
+  ## Note that unlike dense or sparse DFAs, a one-pass DFA does not expose
+  ## a low level DFA API. Therefore, this routine has little use other than
+  ## being informational.
+  pub def state_len self -> i64
+    self.table.length >> self.stride2
+
+  ## Returns the total number of elements in the alphabet for this DFA.
+  ##
+  ## That is, this returns the total number of transitions that each
+  ## state in this DFA must have. The maximum alphabet size is 256, which
+  ## corresponds to each possible byte value.
+  ##
+  ## The alphabet size may be less than 256 though, and unless
+  ## [`Config::byte_classes`] is disabled, it is typically must less than
+  ## 256. Namely, bytes are grouped into equivalence classes such that no
+  ## two bytes in the same class can distinguish a match from a non-match.
+  ## For example, in the regex `^[a-z]+$`, the ASCII bytes `a-z` could
+  ## all be in the same equivalence class. This leads to a massive space
+  ## savings.
+  ##
+  ## Note though that the alphabet length does _not_ necessarily equal the
+  ## total stride space taken up by a single DFA state in the transition
+  ## table. Namely, for performance reasons, the stride is always the
+  ## smallest power of two that is greater than or equal to the alphabet
+  ## length. For this reason, [`DFA::stride`] or [`DFA::stride2`] are
+  ## often more useful. The alphabet length is typically useful only for
+  ## informational purposes.
+  ##
+  ## Note also that unlike dense or sparse DFAs, a one-pass DFA does
+  ## not have a special end-of-input (EOI) transition. This is because
+  ## a one-pass DFA handles look-around assertions explicitly (like the
+  ## [`PikeVM`](crate::nfa::thompson::pikevm::PikeVM)) and does not build
+  ## them into the transitions of the DFA.
+  pub def alphabet_len self -> i64
+    self.alphabet_len
+
+  ## Returns the total stride for every state in this DFA, expressed as the
+  ## exponent of a power of 2. The stride is the amount of space each state
+  ## takes up in the transition table, expressed as a number of transitions.
+  ## (Unused transitions map to dead states.)
+  ##
+  ## The stride of a DFA is always equivalent to the smallest power of
+  ## 2 that is greater than or equal to the DFA's alphabet length. This
+  ## definition uses extra space, but possibly permits faster translation
+  ## between state identifiers and their corresponding offsets in this DFA's
+  ## transition table.
+  ##
+  ## For example, if the DFA's stride is 16 transitions, then its `stride2`
+  ## is `4` since `2^4 = 16`.
+  ##
+  ## The minimum `stride2` value is `1` (corresponding to a stride of `2`)
+  ## while the maximum `stride2` value is `9` (corresponding to a stride
+  ## of `512`). The maximum in theory should be `8`, but because of some
+  ## implementation quirks that may be relaxed in the future, it is one more
+  ## than `8`. (Do note that a maximal stride is incredibly rare, as it
+  ## would imply that there is almost no redundant in the regex pattern.)
+  ##
+  ## Note that unlike dense or sparse DFAs, a one-pass DFA does not expose
+  ## a low level DFA API. Therefore, this routine has little use other than
+  ## being informational.
+  pub def stride2 self -> i64
+    self.stride2
+
+  ## Returns the total stride for every state in this DFA. This corresponds
+  ## to the total number of transitions used by each state in this DFA's
+  ## transition table.
+  ##
+  ## Please see [`DFA::stride2`] for more information. In particular, this
+  ## returns the stride as the number of transitions, where as `stride2`
+  ## returns it as the exponent of a power of 2.
+  ##
+  ## Note that unlike dense or sparse DFAs, a one-pass DFA does not expose
+  ## a low level DFA API. Therefore, this routine has little use other than
+  ## being informational.
+  pub def stride self -> i64
+    1 << self.stride2
+
+  ## Returns the memory usage, in bytes, of this DFA.
+  ##
+  ## The memory usage is computed based on the number of bytes used to
+  ## represent this DFA.
+  ##
+  ## This does **not** include the stack size used up by this DFA. To
+  ## compute that, use `std::mem::size_of::<onepass::DFA>()`.
+  pub def memory_usage self -> i64
+    (self.table.length * (sizeof Transition)) + (self.starts.length * (sizeof StateID))
+
+
+impl DFA
+  ## Executes an anchored leftmost forward search, and returns true if and
+  ## only if this one-pass DFA matches the given haystack.
+  ##
+  ## This routine may short circuit if it knows that scanning future
+  ## input will never lead to a different result. In particular, if the
+  ## underlying DFA enters a match state, then this routine will return
+  ## `true` immediately without inspecting any future input. (Consider how
+  ## this might make a difference given the regex `a+` on the haystack
+  ## `aaaaaaaaaaaaaaa`. This routine can stop after it sees the first `a`,
+  ## but routines like `find` need to continue searching because `+` is
+  ## greedy by default.)
+  ##
+  ## The given `Input` is forcefully set to use [`Anchored::Yes`] if the
+  ## given configuration was [`Anchored::No`] (which is the default).
+  ##
+  ## # Panics
+  ##
+  ## This routine panics if the search could not complete. This can occur
+  ## in the following circumstances:
+  ##
+  ## * When the provided `Input` configuration is not supported. For
+  ## example, by providing an unsupported anchor mode. Concretely,
+  ## this occurs when using [`Anchored::Pattern`] without enabling
+  ## [`Config::starts_for_each_pattern`].
+  ##
+  ## When a search panics, callers cannot know whether a match exists or
+  ## not.
+  ##
+  ## Use [`DFA::try_search`] if you want to handle these panics as error
+  ## values instead.
+  ##
+  ## # Example
+  ##
+  ## This shows basic usage:
+  ##
+  ## ```
+  ## use regex_automata::dfa::onepass::DFA;
+  ##
+  ## let re = DFA::new("foo[0-9]+bar")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## assert!(re.is_match(&mut cache, "foo12345bar"));
+  ## assert!(!re.is_match(&mut cache, "foobar"));
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## # Example: consistency with search APIs
+  ##
+  ## `is_match` is guaranteed to return `true` whenever `captures` returns
+  ## a match. This includes searches that are executed entirely within a
+  ## codepoint:
+  ##
+  ## ```
+  ## use regex_automata::{dfa::onepass::DFA, Input};
+  ##
+  ## let re = DFA::new("a*")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## assert!(!re.is_match(&mut cache, Input::new("☃").span(1..2)));
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## Notice that when UTF-8 mode is disabled, then the above reports a
+  ## match because the restriction against zero-width matches that split a
+  ## codepoint has been lifted:
+  ##
+  ## ```
+  ## use regex_automata::{dfa::onepass::DFA, nfa::thompson::NFA, Input};
+  ##
+  ## let re = DFA::builder()
+  ## .thompson(NFA::config().utf8(false))
+  ## .build("a*")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## assert!(re.is_match(&mut cache, Input::new("☃").span(1..2)));
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def is_match[I] self inout cache:Cache input:I -> bool
+    mut input = input.earliest true
+    if input.get_anchored is Anchored.No
+      input.set_anchored Anchored.Yes
+    (self.try_search_slots cache input []).unwrap.is_some
+
+  ## Executes an anchored leftmost forward search, and returns a `Match` if
+  ## and only if this one-pass DFA matches the given haystack.
+  ##
+  ## This routine only includes the overall match span. To get access to the
+  ## individual spans of each capturing group, use [`DFA::captures`].
+  ##
+  ## The given `Input` is forcefully set to use [`Anchored::Yes`] if the
+  ## given configuration was [`Anchored::No`] (which is the default).
+  ##
+  ## # Panics
+  ##
+  ## This routine panics if the search could not complete. This can occur
+  ## in the following circumstances:
+  ##
+  ## * When the provided `Input` configuration is not supported. For
+  ## example, by providing an unsupported anchor mode. Concretely,
+  ## this occurs when using [`Anchored::Pattern`] without enabling
+  ## [`Config::starts_for_each_pattern`].
+  ##
+  ## When a search panics, callers cannot know whether a match exists or
+  ## not.
+  ##
+  ## Use [`DFA::try_search`] if you want to handle these panics as error
+  ## values instead.
+  ##
+  ## # Example
+  ##
+  ## Leftmost first match semantics corresponds to the match with the
+  ## smallest starting offset, but where the end offset is determined by
+  ## preferring earlier branches in the original regular expression. For
+  ## example, `Sam|Samwise` will match `Sam` in `Samwise`, but `Samwise|Sam`
+  ## will match `Samwise` in `Samwise`.
+  ##
+  ## Generally speaking, the "leftmost first" match is how most backtracking
+  ## regular expressions tend to work. This is in contrast to POSIX-style
+  ## regular expressions that yield "leftmost longest" matches. Namely,
+  ## both `Sam|Samwise` and `Samwise|Sam` match `Samwise` when using
+  ## leftmost longest semantics. (This crate does not currently support
+  ## leftmost longest semantics.)
+  ##
+  ## ```
+  ## use regex_automata::{dfa::onepass::DFA, Match};
+  ##
+  ## let re = DFA::new("foo[0-9]+")?;
+  ## let mut cache = re.create_cache();
+  ## let expected = Match::must(0, 0..8);
+  ## assert_eq!(Some(expected), re.find(&mut cache, "foo12345"));
+  ##
+  ## // Even though a match is found after reading the first byte (`a`),
+  ## // the leftmost first match semantics demand that we find the earliest
+  ## // match that prefers earlier parts of the pattern over later parts.
+  ## let re = DFA::new("abc|a")?;
+  ## let mut cache = re.create_cache();
+  ## let expected = Match::must(0, 0..3);
+  ## assert_eq!(Some(expected), re.find(&mut cache, "abc"));
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def find[I] self inout cache:Cache input:I -> Option[Match]
+    mut input = input
+    if input.get_anchored is Anchored.No
+      input.set_anchored Anchored.Yes
+    if self.get_nfa.pattern_len == 1
+      mut slots = [None, None]
+      mut pid = (self.try_search_slots cache input slots).unwrap?
+      start = slots[0].unwrap.get
+      r_end = slots[1].unwrap.get
+      return Some (Match.new pid (Span { start: start, r_end: r_end }))
+    ginfo = self.get_nfa.group_info
+    slots_len = ginfo.implicit_slot_len
+    mut slots = [None; slots_len]
+    mut pid = (self.try_search_slots cache input slots).unwrap?
+    start = slots[pid.as_usize * 2].unwrap.get
+    r_end = slots[(pid.as_usize * 2) + 1].unwrap.get
+    Some (Match.new pid (Span { start: start, r_end: r_end }))
+
+  ## Executes an anchored leftmost forward search and writes the spans
+  ## of capturing groups that participated in a match into the provided
+  ## [`Captures`] value. If no match was found, then [`Captures::is_match`]
+  ## is guaranteed to return `false`.
+  ##
+  ## The given `Input` is forcefully set to use [`Anchored::Yes`] if the
+  ## given configuration was [`Anchored::No`] (which is the default).
+  ##
+  ## # Panics
+  ##
+  ## This routine panics if the search could not complete. This can occur
+  ## in the following circumstances:
+  ##
+  ## * When the provided `Input` configuration is not supported. For
+  ## example, by providing an unsupported anchor mode. Concretely,
+  ## this occurs when using [`Anchored::Pattern`] without enabling
+  ## [`Config::starts_for_each_pattern`].
+  ##
+  ## When a search panics, callers cannot know whether a match exists or
+  ## not.
+  ##
+  ## Use [`DFA::try_search`] if you want to handle these panics as error
+  ## values instead.
+  ##
+  ## # Example
+  ##
+  ## This shows a simple example of a one-pass regex that extracts
+  ## capturing group spans.
+  ##
+  ## ```
+  ## use regex_automata::{dfa::onepass::DFA, Match, Span};
+  ##
+  ## let re = DFA::new(
+  ## // Notice that we use ASCII here. The corresponding Unicode regex
+  ## // is sadly not one-pass.
+  ## "(?P<first>[[:alpha:]]+)[[:space:]]+(?P<last>[[:alpha:]]+)",
+  ## )?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ##
+  ## re.captures(&mut cache, "Bruce Springsteen", &mut caps);
+  ## assert_eq!(Some(Match::must(0, 0..17)), caps.get_match());
+  ## assert_eq!(Some(Span::from(0..5)), caps.get_group(1));
+  ## assert_eq!(Some(Span::from(6..17)), caps.get_group_by_name("last"));
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def captures[I] self inout cache:Cache input:I inout caps:Captures -> ()
+    mut input = input
+    if input.get_anchored is Anchored.No
+      input.set_anchored Anchored.Yes
+    (self.try_search cache input caps).unwrap
+
+  ## Executes an anchored leftmost forward search and writes the spans
+  ## of capturing groups that participated in a match into the provided
+  ## [`Captures`] value. If no match was found, then [`Captures::is_match`]
+  ## is guaranteed to return `false`.
+  ##
+  ## The differences with [`DFA::captures`] are:
+  ##
+  ## 1. This returns an error instead of panicking if the search fails.
+  ## 2. Accepts an `&Input` instead of a `Into<Input>`. This permits reusing
+  ## the same input for multiple searches, which _may_ be important for
+  ## latency.
+  ## 3. This does not automatically change the [`Anchored`] mode from `No`
+  ## to `Yes`. Instead, if [`Input::anchored`] is `Anchored::No`, then an
+  ## error is returned.
+  ##
+  ## # Errors
+  ##
+  ## This routine errors if the search could not complete. This can occur
+  ## in the following circumstances:
+  ##
+  ## * When the provided `Input` configuration is not supported. For
+  ## example, by providing an unsupported anchor mode. Concretely,
+  ## this occurs when using [`Anchored::Pattern`] without enabling
+  ## [`Config::starts_for_each_pattern`].
+  ##
+  ## When a search returns an error, callers cannot know whether a match
+  ## exists or not.
+  ##
+  ## # Example: specific pattern search
+  ##
+  ## This example shows how to build a multi-regex that permits searching
+  ## for specific patterns. Note that this is somewhat less useful than
+  ## in other regex engines, since a one-pass DFA by definition has no
+  ## ambiguity about which pattern can match at a position. That is, if it
+  ## were possible for two different patterns to match at the same starting
+  ## position, then the multi-regex would not be one-pass and construction
+  ## would have failed.
+  ##
+  ## Nevertheless, this can still be useful if you only care about matches
+  ## for a specific pattern, and want the DFA to report "no match" even if
+  ## some other pattern would have matched.
+  ##
+  ## Note that in order to make use of this functionality,
+  ## [`Config::starts_for_each_pattern`] must be enabled. It is disabled
+  ## by default since it may result in higher memory usage.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## dfa::onepass::DFA, Anchored, Input, Match, PatternID,
+  ## };
+  ##
+  ## let re = DFA::builder()
+  ## .configure(DFA::config().starts_for_each_pattern(true))
+  ## .build_many(&["[a-z]+", "[0-9]+"])?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ## let haystack = "123abc";
+  ## let input = Input::new(haystack).anchored(Anchored::Yes);
+  ##
+  ## // A normal multi-pattern search will show pattern 1 matches.
+  ## re.try_search(&mut cache, &input, &mut caps)?;
+  ## assert_eq!(Some(Match::must(1, 0..3)), caps.get_match());
+  ##
+  ## // If we only want to report pattern 0 matches, then we'll get no
+  ## // match here.
+  ## let input = input.anchored(Anchored::Pattern(PatternID::must(0)));
+  ## re.try_search(&mut cache, &input, &mut caps)?;
+  ## assert_eq!(None, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## # Example: specifying the bounds of a search
+  ##
+  ## This example shows how providing the bounds of a search can produce
+  ## different results than simply sub-slicing the haystack.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::{dfa::onepass::DFA, Anchored, Input, Match};
+  ##
+  ## // one-pass DFAs fully support Unicode word boundaries!
+  ## // A sad joke is that a Unicode aware regex like \w+\s is not one-pass.
+  ## // :-(
+  ## let re = DFA::new(r"\b[0-9]{3}\b")?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ## let haystack = "foo123bar";
+  ##
+  ## // Since we sub-slice the haystack, the search doesn't know about
+  ## // the larger context and assumes that `123` is surrounded by word
+  ## // boundaries. And of course, the match position is reported relative
+  ## // to the sub-slice as well, which means we get `0..3` instead of
+  ## // `3..6`.
+  ## let expected = Some(Match::must(0, 0..3));
+  ## let input = Input::new(&haystack[3..6]).anchored(Anchored::Yes);
+  ## re.try_search(&mut cache, &input, &mut caps)?;
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## // But if we provide the bounds of the search within the context of the
+  ## // entire haystack, then the search can take the surrounding context
+  ## // into account. (And if we did find a match, it would be reported
+  ## // as a valid offset into `haystack` instead of its sub-slice.)
+  ## let expected = None;
+  ## let input = Input::new(haystack).range(3..6).anchored(Anchored::Yes);
+  ## re.try_search(&mut cache, &input, &mut caps)?;
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def try_search self inout cache:Cache input:Input inout caps:Captures -> Result[(), MatchError]
+    mut pid = (self.try_search_slots cache input caps.slots_mut)?
+    caps.set_pattern pid
+    Ok ()
+
+  ## Executes an anchored leftmost forward search and writes the spans
+  ## of capturing groups that participated in a match into the provided
+  ## `slots`, and returns the matching pattern ID. The contents of the
+  ## slots for patterns other than the matching pattern are unspecified. If
+  ## no match was found, then `None` is returned and the contents of all
+  ## `slots` is unspecified.
+  ##
+  ## This is like [`DFA::try_search`], but it accepts a raw slots slice
+  ## instead of a `Captures` value. This is useful in contexts where you
+  ## don't want or need to allocate a `Captures`.
+  ##
+  ## It is legal to pass _any_ number of slots to this routine. If the regex
+  ## engine would otherwise write a slot offset that doesn't fit in the
+  ## provided slice, then it is simply skipped. In general though, there are
+  ## usually three slice lengths you might want to use:
+  ##
+  ## * An empty slice, if you only care about which pattern matched.
+  ## * A slice with
+  ## [`pattern_len() * 2`](crate::dfa::onepass::DFA::pattern_len)
+  ## slots, if you only care about the overall match spans for each matching
+  ## pattern.
+  ## * A slice with
+  ## [`slot_len()`](crate::util::captures::GroupInfo::slot_len) slots, which
+  ## permits recording match offsets for every capturing group in every
+  ## pattern.
+  ##
+  ## # Errors
+  ##
+  ## This routine errors if the search could not complete. This can occur
+  ## in the following circumstances:
+  ##
+  ## * When the provided `Input` configuration is not supported. For
+  ## example, by providing an unsupported anchor mode. Concretely,
+  ## this occurs when using [`Anchored::Pattern`] without enabling
+  ## [`Config::starts_for_each_pattern`].
+  ##
+  ## When a search returns an error, callers cannot know whether a match
+  ## exists or not.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to find the overall match offsets in a
+  ## multi-pattern search without allocating a `Captures` value. Indeed, we
+  ## can put our slots right on the stack.
+  ##
+  ## ```
+  ## use regex_automata::{dfa::onepass::DFA, Anchored, Input, PatternID};
+  ##
+  ## let re = DFA::new_many(&[
+  ## r"[a-zA-Z]+",
+  ## r"[0-9]+",
+  ## ])?;
+  ## let mut cache = re.create_cache();
+  ## let input = Input::new("123").anchored(Anchored::Yes);
+  ##
+  ## // We only care about the overall match offsets here, so we just
+  ## // allocate two slots for each pattern. Each slot records the start
+  ## // and end of the match.
+  ## let mut slots = [None; 4];
+  ## let pid = re.try_search_slots(&mut cache, &input, &mut slots)?;
+  ## assert_eq!(Some(PatternID::must(1)), pid);
+  ##
+  ## // The overall match offsets are always at 'pid * 2' and 'pid * 2 + 1'.
+  ## // See 'GroupInfo' for more details on the mapping between groups and
+  ## // slot indices.
+  ## let slot_start = pid.unwrap().as_usize() * 2;
+  ## let slot_end = slot_start + 1;
+  ## assert_eq!(Some(0), slots[slot_start].map(|s| s.get()));
+  ## assert_eq!(Some(3), slots[slot_end].map(|s| s.get()));
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def try_search_slots self inout cache:Cache input:Input inout slots:Array[Option[NonMaxUsize]] -> Result[Option[PatternID], MatchError]
+    utf8empty = self.get_nfa.has_empty and self.get_nfa.is_utf8
+    if not utf8empty
+      return self.try_search_slots_imp cache input slots
+    min = self.get_nfa.group_info.implicit_slot_len
+    if slots.length >= min
+      return self.try_search_slots_imp cache input slots
+    if self.get_nfa.pattern_len == 1
+      mut enough = [None, None]
+      mut got = (self.try_search_slots_imp cache input enough)?
+      slots.copy_from_slice enough[:slots.length]
+      return Ok got
+    mut enough = [None; min]
+    mut got = (self.try_search_slots_imp cache input enough)?
+    slots.copy_from_slice enough[:slots.length]
+    Ok got
+
+  pub def try_search_slots_imp self inout cache:Cache input:Input inout slots:Array[Option[NonMaxUsize]] -> Result[Option[PatternID], MatchError]
+    utf8empty = self.get_nfa.has_empty and self.get_nfa.is_utf8
+    match (self.search_imp cache input slots)?
+      None -> return Ok None
+      Some(mut pid) if not utf8empty -> return Ok (Some pid)
+      Some(mut pid) ->
+        slot_start = pid.as_usize * 2
+        slot_end = slot_start + 1
+        mut start = slots[slot_start].unwrap.get
+        r_end = slots[slot_end].unwrap.get
+        if (start == r_end) and (not (input.is_char_boundary start))
+          return Ok None
+        Ok (Some pid)
+
+
+impl DFA
+  pub def search_imp self inout cache:Cache input:Input inout slots:Array[Option[NonMaxUsize]] -> Result[Option[PatternID], MatchError]
+    if input.is_done
+      return Ok None
+    lhs_val = slots.length
+    lhs_val_2 = self.explicit_slot_start
+    mut explicit_slots_len = cmp.min Slots.LIMIT (cmp.min (if (lhs_val > lhs_val_2) == true then (lhs_val - lhs_val_2) else 0) cache.explicit_slots.length)
+    cache.setup_search explicit_slots_len
+    for _slot in cache.explicit_slots
+      mut slot = _slot
+      slot = None
+    for found_idx in 0..slots.length
+      slots[found_idx] = None
+    for pid in self.nfa.patterns
+      i = pid.as_usize * 2
+      if i >= slots.length
+        break
+      slots[i] = NonMaxUsize.new input.start
+    mut pid = None
+    mut next_sid = match input.get_anchored
+      Anchored.Yes -> self.start
+      Anchored.Pattern(mut pid) ->
+        (self.start_pattern pid)?
+      Anchored.No ->
+        if not self.nfa.is_always_start_anchored
+          return Err (MatchError.unsupported_anchored Anchored.No)
+        self.start
+    leftmost_first = self.config.get_match_kind is MatchKind.LeftmostFirst
+    for _at in input.start..input.r_end
+      mut at = _at
+      mut sid = next_sid
+      trans = self.transition sid input.haystack[at]
+      next_sid = trans.state_id
+      epsilons = trans.epsilons
+      if sid >= self.min_match_id
+        if self.find_match cache input at sid slots pid
+          if input.get_earliest or (leftmost_first and trans.match_wins)
+            return Ok pid
+      if (sid == DEAD) or ((not epsilons.looks.is_empty) and (not (self.nfa.look_matcher.matches_set_inline epsilons.looks input.haystack at)))
+        return Ok pid
+      epsilons.slots.apply at cache.explicit_slots
+    if next_sid >= self.min_match_id
+      self.find_match cache input input.r_end next_sid slots pid
+    Ok pid
+
+  ## Assumes 'sid' is a match state and looks for whether a match can
+  ## be reported. If so, appropriate offsets are written to 'slots' and
+  ## 'matched_pid' is set to the matching pattern ID.
+  ##
+  ## Even when 'sid' is a match state, it's possible that a match won't
+  ## be reported. For example, when the conditional epsilon transitions
+  ## leading to the match state aren't satisfied at the given position in
+  ## the haystack.
+  pub def find_match self inout cache:Cache input:Input at:i64 sid:StateID inout slots:Array[Option[NonMaxUsize]] inout matched_pid:Option[PatternID] -> bool
+    assert (sid >= self.min_match_id)
+    pateps = self.pattern_epsilons sid
+    epsilons = pateps.epsilons
+    if (not epsilons.looks.is_empty) and (not (self.nfa.look_matcher.matches_set_inline epsilons.looks input.haystack at))
+      return false
+    mut pid = pateps.pattern_id_unchecked
+    slot_end = (pid.as_usize * 2) + 1
+    if slot_end < slots.length
+      slots[slot_end] = NonMaxUsize.new at
+    if self.explicit_slot_start < slots.length
+      mut cache_slots = cache.explicit_slots
+      slots[self.explicit_slot_start:][:cache_slots.length].copy_from_slice cache_slots
+      epsilons.slots.apply at slots[self.explicit_slot_start:]
+    matched_pid = Some pid
+    true
+
+
+impl DFA
+  ## Returns the anchored start state for matching any pattern in this DFA.
+  pub def start self -> StateID
+    self.starts[0]
+
+  ## Returns the anchored start state for matching the given pattern. If
+  ## 'starts_for_each_pattern'
+  ## was not enabled, then this returns an error. If the given pattern is
+  ## not in this DFA, then `Ok(None)` is returned.
+  pub def start_pattern self pid:PatternID -> Result[StateID, MatchError]
+    if not self.config.get_starts_for_each_pattern
+      return Err (MatchError.unsupported_anchored (Anchored.Pattern pid))
+    Ok ((self.starts.get pid.one_more) ?? DEAD)
+
+  ## Returns the transition from the given state ID and byte of input. The
+  ## transition includes the next state ID, the slots that should be saved
+  ## and any conditional epsilon transitions that must be satisfied in order
+  ## to take this transition.
+  pub def transition self sid:StateID byte:u8 -> Transition
+    offset = sid.as_usize << self.stride2
+    r_class = (self.classes.get byte).as_usize
+    self.table[offset + r_class]
+
+  ## Set the transition from the given state ID and byte of input to the
+  ## transition given.
+  pub def set_transition inout self sid:StateID byte:u8 to:Transition -> ()
+    offset = sid.as_usize << self.stride2
+    r_class = (self.classes.get byte).as_usize
+    self.table[offset + r_class] = to
+
+  ## Return an iterator of "sparse" transitions for the given state ID.
+  ## "sparse" in this context means that consecutive transitions that are
+  ## equivalent are returned as one group, and transitions to the DEAD state
+  ## are ignored.
+  ##
+  ## This winds up being useful for debug printing, since it's much terser
+  ## to display runs of equivalent transitions than the transition for every
+  ## possible byte value. Indeed, in practice, it's very common for runs
+  ## of equivalent transitions to appear.
+  pub def sparse_transitions self sid:StateID -> SparseTransitionIter
+    start = sid.as_usize << self.stride2
+    r_end = start + self.alphabet_len
+    SparseTransitionIter { it: self.table[start:r_end].enumerate, cur: None }
+
+  ## Return the pattern epsilons for the given state ID.
+  ##
+  ## If the given state ID does not correspond to a match state ID, then the
+  ## pattern epsilons returned is empty.
+  pub def pattern_epsilons self sid:StateID -> PatternEpsilons
+    offset = sid.as_usize << self.stride2
+    PatternEpsilons self.table[offset + self.pateps_offset]._0
+
+  ## Set the pattern epsilons for the given state ID.
+  pub def set_pattern_epsilons inout self sid:StateID pateps:PatternEpsilons -> ()
+    offset = sid.as_usize << self.stride2
+    self.table[offset + self.pateps_offset] = Transition pateps._0
+
+  ## Returns the state ID prior to the one given. This returns None if the
+  ## given ID is the first DFA state.
+  pub def prev_state_id self id:StateID -> Option[StateID]
+    if id == DEAD
+      None
+    else
+      Some (StateID.new_unchecked (id.as_usize.checked_sub 1).unwrap)
+
+  ## Returns the state ID of the last state in this DFA's transition table.
+  ## "last" in this context means the last state to appear in memory, i.e.,
+  ## the one with the greatest ID.
+  pub def last_state_id self -> StateID
+    StateID.new_unchecked ((self.table.length >> self.stride2).checked_sub 1).unwrap
+
+  ## Move the transitions from 'id1' to 'id2' and vice versa.
+  ##
+  ## WARNING: This does not update the rest of the transition table to have
+  ## transitions to 'id1' changed to 'id2' and vice versa. This merely moves
+  ## the states in memory.
+  pub def swap_states inout self id1:StateID id2:StateID -> ()
+    o1 = id1.as_usize << self.stride2
+    o2 = id2.as_usize << self.stride2
+    for b in 0..self.stride
+      self.table.swap (o1 + b) (o2 + b)
+
+  ## Map all state IDs in this DFA (transition table + start states)
+  ## according to the closure given.
+  pub def remap inout self map:fn (StateID) -> StateID -> ()
+    for i in 0..self.state_len
+      offset = i << self.stride2
+      for b in 0..self.alphabet_len
+        mut next = self.table[offset + b].state_id
+        self.table[offset + b].set_state_id (map next)
+    for i in 0..self.starts.length
+      self.starts[i] = map self.starts[i]
+
+
+impl Debug for DFA
+  def fmt self inout f:Formatter -> Result
+    f += "onepass::DFA(" + "\n"
+    for _index in 0..self.state_len
+      mut index = _index
+      mut sid = StateID.must index
+      pateps = self.pattern_epsilons sid
+      if sid == DEAD
+        f += "D "
+      elif pateps.pattern_id.is_some
+        f += "* "
+      else
+        f += "  "
+      f += "${sid.as_usize}"
+      if not pateps.is_empty
+        f += " ($pateps)"
+      f += ": "
+      (debug_state_transitions f self sid)?
+      f += "\n"
+    f += "" + "\n"
+    for (mut i, mut sid) in self.starts.enumerate
+      if i == 0
+        f += "START(ALL): ${sid.as_usize}" + "\n"
+      else
+        f += "START(pattern: ${i - 1}): ${sid.as_usize}" + "\n"
+    f += "state length: ${self.state_len}" + "\n"
+    f += "pattern length: ${self.pattern_len}" + "\n"
+    f += ")" + "\n"
+    Ok ()
+
+## An iterator over groups of consecutive equivalent transitions in a single
+## state.
+@derive(Debug)
+pub struct SparseTransitionIter
+  pub it: Enumerate[Iter[Transition]]
+  pub cur: Option[(u8, u8, Transition)]
+
+impl Iterator for SparseTransitionIter
+  type Item = (u8, u8, Transition)
+  def next inout self -> Option[(u8, u8, Transition)]
+    while let Some((mut b, mut trans)) = self.it.next
+      b = b.as_u8
+      match_val = match self.cur
+        Some(t) -> t
+        None ->
+          self.cur = Some (b, b, trans)
+          continue
+          ()
+      (prev_start, prev_end, prev_trans) = match_val
+      if prev_trans == trans
+        self.cur = Some (prev_start, b, prev_trans)
+      else
+        self.cur = Some (b, b, trans)
+        if prev_trans.state_id != DEAD
+          return Some (prev_start, prev_end, prev_trans)
+    if let Some((mut start, mut r_end, mut trans)) = self.cur.take
+      if trans.state_id != DEAD
+        return Some (start, r_end, trans)
+    None
+
+## A cache represents mutable state that a one-pass [`DFA`] requires during a
+## search.
+##
+## For a given one-pass DFA, its corresponding cache may be created either via
+## [`DFA::create_cache`], or via [`Cache::new`]. They are equivalent in every
+## way, except the former does not require explicitly importing `Cache`.
+##
+## A particular `Cache` is coupled with the one-pass DFA from which it was
+## created. It may only be used with that one-pass DFA. A cache and its
+## allocations may be re-purposed via [`Cache::reset`], in which case, it can
+## only be used with the new one-pass DFA (and not the old one).
+@derive(Debug)
+pub struct Cache
+  ## Scratch space used to store slots during a search. Basically, we use
+  ## the caller provided slots to store slots known when a match occurs.
+  ## But after a match occurs, we might continue a search but ultimately
+  ## fail to extend the match. When continuing the search, we need some
+  ## place to store candidate capture offsets without overwriting the slot
+  ## offsets recorded for the most recently seen match.
+  pub explicit_slots: Array[Option[NonMaxUsize]]
+  ## The number of slots in the caller-provided 'Captures' value for the
+  ## current search. This is always at most 'explicit_slots.len()', but
+  ## might be less than it, if the caller provided fewer slots to fill.
+  pub explicit_slot_len: i64
+
+impl Cache
+  ## Create a new [`onepass::DFA`](DFA) cache.
+  ##
+  ## A potentially more convenient routine to create a cache is
+  ## [`DFA::create_cache`], as it does not require also importing the
+  ## `Cache` type.
+  ##
+  ## If you want to reuse the returned `Cache` with some other one-pass DFA,
+  ## then you must call [`Cache::reset`] with the desired one-pass DFA.
+  pub def new re:DFA -> Cache
+    mut cache = Cache { explicit_slots: [], explicit_slot_len: 0 }
+    cache.reset re
+    cache
+
+  ## Reset this cache such that it can be used for searching with a
+  ## different [`onepass::DFA`](DFA).
+  ##
+  ## A cache reset permits reusing memory already allocated in this cache
+  ## with a different one-pass DFA.
+  ##
+  ## # Example
+  ##
+  ## This shows how to re-purpose a cache for use with a different one-pass
+  ## DFA.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::{dfa::onepass::DFA, Match};
+  ##
+  ## let re1 = DFA::new(r"\w")?;
+  ## let re2 = DFA::new(r"\W")?;
+  ## let mut caps1 = re1.create_captures();
+  ## let mut caps2 = re2.create_captures();
+  ##
+  ## let mut cache = re1.create_cache();
+  ## assert_eq!(
+  ## Some(Match::must(0, 0..2)),
+  ## { re1.captures(&mut cache, "Δ", &mut caps1); caps1.get_match() },
+  ## );
+  ##
+  ## // Using 'cache' with re2 is not allowed. It may result in panics or
+  ## // incorrect results. In order to re-purpose the cache, we must reset
+  ## // it with the one-pass DFA we'd like to use it with.
+  ## //
+  ## // Similarly, after this reset, using the cache with 're1' is also not
+  ## // allowed.
+  ## re2.reset_cache(&mut cache);
+  ## assert_eq!(
+  ## Some(Match::must(0, 0..3)),
+  ## { re2.captures(&mut cache, "☃", &mut caps2); caps2.get_match() },
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def reset inout self re:DFA -> ()
+    mut explicit_slot_len = re.get_nfa.group_info.explicit_slot_len
+    self.explicit_slots.resize explicit_slot_len None
+    self.explicit_slot_len = explicit_slot_len
+
+  ## Returns the heap memory usage, in bytes, of this cache.
+  ##
+  ## This does **not** include the stack size used up by this cache. To
+  ## compute that, use `std::mem::size_of::<Cache>()`.
+  pub def memory_usage self -> i64
+    self.explicit_slots.length * (sizeof Option[NonMaxUsize])
+
+  pub def explicit_slots inout self -> Array[Option[NonMaxUsize]]
+    self.explicit_slots[:self.explicit_slot_len]
+
+  pub def setup_search inout self explicit_slot_len:i64 -> ()
+    self.explicit_slot_len = explicit_slot_len
+
+
+## Represents a single transition in a one-pass DFA.
+##
+## The high 21 bits corresponds to the state ID. The bit following corresponds
+## to the special "match wins" flag. The remaining low 42 bits corresponds to
+## the transition epsilons, which contains the slots that should be saved when
+## this transition is followed and the conditional epsilon transitions that
+## must be satisfied in order to follow this transition.
+@derive(Eq)
+pub struct Transition
+  pub _0: u64
+
+pub def Transition _0:u64 -> Transition
+  Transition { _0 }
+
+impl Transition
+  pub def STATE_ID_BITS -> u64
+    return 21
+  pub def STATE_ID_SHIFT -> u64
+    return 64 - Transition.STATE_ID_BITS
+  pub def STATE_ID_LIMIT -> u64
+    return 1 << Transition.STATE_ID_BITS
+  pub def MATCH_WINS_SHIFT -> u64
+    return 64 - (Transition.STATE_ID_BITS + 1)
+  pub def INFO_MASK -> u64
+    return 0x000003FFFFFFFFFF
+  ## Return a new transition to the given state ID with the given epsilons.
+  pub def new match_wins:bool sid:StateID epsilons:Epsilons -> Transition
+    _match_wins24 = if (match_wins) == true then (1 << Transition.MATCH_WINS_SHIFT) else 0
+    sid_val = sid.as_u64 << Transition.STATE_ID_SHIFT
+    Transition ((sid_val | _match_wins24) | epsilons._0)
+
+  ## Returns true if and only if this transition points to the DEAD state.
+  pub def is_dead self -> bool
+    self.state_id == DEAD
+
+  ## Return whether this transition has a "match wins" property.
+  ##
+  ## When a transition has this property, it means that if a match has been
+  ## found and the search uses leftmost-first semantics, then that match
+  ## should be returned immediately instead of continuing on.
+  ##
+  ## The "match wins" name comes from RE2, which uses a pretty much
+  ## identical mechanism for implementing leftmost-first semantics.
+  pub def match_wins self -> bool
+    ((self._0 >> Transition.MATCH_WINS_SHIFT) & 1) == 1
+
+  ## Return the "next" state ID that this transition points to.
+  pub def state_id self -> StateID
+    StateID.new_unchecked (self._0 >> Transition.STATE_ID_SHIFT).as_usize
+
+  ## Set the "next" state ID in this transition.
+  pub def set_state_id inout self sid:StateID -> ()
+    self = Transition.new self.match_wins sid self.epsilons
+
+  ## Return the epsilons embedded in this transition.
+  pub def epsilons self -> Epsilons
+    Epsilons (self._0 & Transition.INFO_MASK)
+
+
+impl Debug for Transition
+  def fmt self inout f:Formatter -> Result
+    if self.is_dead
+      f += "0"
+      return Ok ()
+    f += "${self.state_id.as_usize}"
+    if self.match_wins
+      f += "-MW"
+    if not self.epsilons.is_empty
+      f += "-${self.epsilons}"
+    Ok ()
+
+## A representation of a match state's pattern ID along with the epsilons for
+## when a match occurs.
+##
+## A match state in a one-pass DFA, unlike in a more general DFA, has exactly
+## one pattern ID. If it had more, then the original NFA would not have been
+## one-pass.
+##
+## The "epsilons" part of this corresponds to what was found in the epsilon
+## transitions between the transition taken in the last byte of input and the
+## ultimate match state. This might include saving slots and/or conditional
+## epsilon transitions that must be satisfied before one can report the match.
+##
+## Technically, every state has room for a 'PatternEpsilons', but it is only
+## ever non-empty for match states.
+pub struct PatternEpsilons
+  pub _0: u64
+
+pub def PatternEpsilons _0:u64 -> PatternEpsilons
+  PatternEpsilons { _0 }
+
+impl PatternEpsilons
+  pub def PATTERN_ID_BITS -> u64
+    return 22
+  pub def PATTERN_ID_SHIFT -> u64
+    return 64 - PatternEpsilons.PATTERN_ID_BITS
+  pub def PATTERN_ID_NONE -> u64
+    return 0x00000000003FFFFF
+  pub def PATTERN_ID_LIMIT -> u64
+    return PatternEpsilons.PATTERN_ID_NONE
+  pub def PATTERN_ID_MASK -> u64
+    return 0xFFFFFC0000000000
+  pub def EPSILONS_MASK -> u64
+    return 0x000003FFFFFFFFFF
+  ## Return a new empty pattern epsilons that has no pattern ID and has no
+  ## epsilons. This is suitable for non-match states.
+  pub def empty -> PatternEpsilons
+    PatternEpsilons (PatternEpsilons.PATTERN_ID_NONE << PatternEpsilons.PATTERN_ID_SHIFT)
+
+  ## Whether this pattern epsilons is empty or not. It's empty when it has
+  ## no pattern ID and an empty epsilons.
+  pub def is_empty self -> bool
+    self.pattern_id.is_none and self.epsilons.is_empty
+
+  ## Return the pattern ID in this pattern epsilons if one exists.
+  pub def pattern_id self -> Option[PatternID]
+    pid = self._0 >> PatternEpsilons.PATTERN_ID_SHIFT
+    if pid == PatternEpsilons.PATTERN_ID_LIMIT
+      None
+    else
+      Some (PatternID.new_unchecked pid.as_usize)
+
+  ## Returns the pattern ID without checking whether it's valid. If this is
+  ## called and there is no pattern ID in this `PatternEpsilons`, then this
+  ## will likely produce an incorrect result or possibly even a panic or
+  ## an overflow. But safety will not be violated.
+  ##
+  ## This is useful when you know a particular state is a match state. If
+  ## it's a match state, then it must have a pattern ID.
+  pub def pattern_id_unchecked self -> PatternID
+    pid = self._0 >> PatternEpsilons.PATTERN_ID_SHIFT
+    PatternID.new_unchecked pid.as_usize
+
+  ## Return a new pattern epsilons with the given pattern ID, but the same
+  ## epsilons.
+  pub def set_pattern_id self pid:PatternID -> PatternEpsilons
+    PatternEpsilons ((pid.as_u64 << PatternEpsilons.PATTERN_ID_SHIFT) | (self._0 & PatternEpsilons.EPSILONS_MASK))
+
+  ## Return the epsilons part of this pattern epsilons.
+  pub def epsilons self -> Epsilons
+    Epsilons (self._0 & PatternEpsilons.EPSILONS_MASK)
+
+  ## Return a new pattern epsilons with the given epsilons, but the same
+  ## pattern ID.
+  pub def set_epsilons self epsilons:Epsilons -> PatternEpsilons
+    PatternEpsilons ((self._0 & PatternEpsilons.PATTERN_ID_MASK) | ((u64.r_from epsilons._0) & PatternEpsilons.EPSILONS_MASK))
+
+
+impl Debug for PatternEpsilons
+  def fmt self inout f:Formatter -> Result
+    if self.is_empty
+      f += "N/A"
+      return Ok ()
+    if let Some(pid) = self.pattern_id
+      f += "${pid.as_usize}"
+    if not self.epsilons.is_empty
+      if self.pattern_id.is_some
+        f += "/"
+      f += "${self.epsilons}"
+    Ok ()
+
+## Epsilons represents all of the NFA epsilons transitions that went into a
+## single transition in a single DFA state. In this case, it only represents
+## the epsilon transitions that have some kind of non-consuming side effect:
+## either the transition requires storing the current position of the search
+## into a slot, or the transition is conditional and requires the current
+## position in the input to satisfy an assertion before the transition may be
+## taken.
+##
+## This folds the cumulative effect of a group of NFA states (all connected
+## by epsilon transitions) down into a single set of bits. While these bits
+## can represent all possible conditional epsilon transitions, it only permits
+## storing up to a somewhat small number of slots.
+##
+## Epsilons is represented as a 42-bit integer. For example, it is packed into
+## the lower 42 bits of a `Transition`. (Where the high 22 bits contains a
+## `StateID` and a special "match wins" property.)
+pub struct Epsilons
+  pub _0: u64
+
+pub def Epsilons _0:u64 -> Epsilons
+  Epsilons { _0 }
+
+impl Epsilons
+  pub def SLOT_MASK -> u64
+    return 0x000003FFFFFFFC00
+  pub def SLOT_SHIFT -> u64
+    return 10
+  pub def LOOK_MASK -> u64
+    return 0x00000000000003FF
+  ## Create a new empty epsilons. It has no slots and no assertions that
+  ## need to be satisfied.
+  pub def empty -> Epsilons
+    Epsilons 0
+
+  ## Returns true if this epsilons contains no slots and no assertions.
+  pub def is_empty self -> bool
+    self._0 == 0
+
+  ## Returns the slot epsilon transitions.
+  pub def slots self -> Slots
+    Slots (self._0 >> Epsilons.SLOT_SHIFT).low_u32
+
+  ## Set the slot epsilon transitions.
+  pub def set_slots self slots:Slots -> Epsilons
+    Epsilons (((u64.r_from slots._0) << Epsilons.SLOT_SHIFT) | (self._0 & Epsilons.LOOK_MASK))
+
+  ## Return the set of look-around assertions in these epsilon transitions.
+  pub def looks self -> LookSet
+    LookSet { bits: (self._0 & Epsilons.LOOK_MASK).low_u32 }
+
+  ## Set the look-around assertions on these epsilon transitions.
+  pub def set_looks self look_set:LookSet -> Epsilons
+    Epsilons ((self._0 & Epsilons.SLOT_MASK) | ((u64.r_from look_set.bits) & Epsilons.LOOK_MASK))
+
+
+impl Debug for Epsilons
+  def fmt self inout f:Formatter -> Result
+    mut wrote = false
+    if not self.slots.is_empty
+      f += "${self.slots}"
+      wrote = true
+    if not self.looks.is_empty
+      if (wrote and true)
+        f += "/"
+      f += "${self.looks}"
+      wrote = true
+    if not wrote
+      f += "N/A"
+    Ok ()
+
+## The set of epsilon transitions indicating that the current position in a
+## search should be saved to a slot.
+##
+## This *only* represents explicit slots. So for example, the pattern
+## `[a-z]+([0-9]+)([a-z]+)` has:
+##
+## * 3 capturing groups, thus 6 slots.
+## * 1 implicit capturing group, thus 2 implicit slots.
+## * 2 explicit capturing groups, thus 4 explicit slots.
+##
+## While implicit slots are represented by epsilon transitions in an NFA, we
+## do not explicitly represent them here. Instead, implicit slots are assumed
+## to be present and handled automatically in the search code. Therefore,
+## that means we only need to represent explicit slots in our epsilon
+## transitions.
+##
+## Its representation is a bit set. The bit 'i' is set if and only if there
+## exists an explicit slot at index 'c', where 'c = (#patterns * 2) + i'. That
+## is, the bit 'i' corresponds to the first explicit slot and the first
+## explicit slot appears immediately following the last implicit slot. (If
+## this is confusing, see `GroupInfo` for more details on how slots works.)
+##
+## A single `Slots` represents all the active slots in a sub-graph of an NFA,
+## where all the states are connected by epsilon transitions. In effect, when
+## traversing the one-pass DFA during a search, all slots set in a particular
+## transition must be captured by recording the current search position.
+##
+## The API of `Slots` requires the caller to handle the explicit slot offset.
+## That is, a `Slots` doesn't know where the explicit slots start for a
+## particular NFA. Thus, if the callers see's the bit 'i' is set, then they
+## need to do the arithmetic above to find 'c', which is the real actual slot
+## index in the corresponding NFA.
+pub struct Slots
+  pub _0: u32
+
+pub def Slots _0:u32 -> Slots
+  Slots { _0 }
+
+impl Slots
+  pub def LIMIT -> i64
+    return 32
+  ## Insert the slot at the given bit index.
+  pub def insert self slot:i64 -> Slots
+    assert (slot < Slots.LIMIT)
+    Slots (self._0 | (1 << slot.as_u32))
+
+  ## Remove the slot at the given bit index.
+  pub def remove self slot:i64 -> Slots
+    assert (slot < Slots.LIMIT)
+    Slots (self._0 & (~(1 << slot.as_u32)))
+
+  ## Returns true if and only if this set contains no slots.
+  pub def is_empty self -> bool
+    self._0 == 0
+
+  ## Returns an iterator over all of the set bits in this set.
+  pub def iter self -> SlotsIter
+    SlotsIter { slots: self }
+
+  ## For the position `at` in the current haystack, copy it to
+  ## `caller_explicit_slots` for all slots that are in this set.
+  ##
+  ## Callers may pass a slice of any length. Slots in this set bigger than
+  ## the length of the given explicit slots are simply skipped.
+  ##
+  ## The slice *must* correspond only to the explicit slots and the first
+  ## element of the slice must always correspond to the first explicit slot
+  ## in the corresponding NFA.
+  pub def apply self at:i64 inout caller_explicit_slots:Array[Option[NonMaxUsize]] -> ()
+    if self.is_empty
+      return ()
+    mut at = NonMaxUsize.new at
+    for slot in self
+      if slot >= caller_explicit_slots.length
+        break
+      caller_explicit_slots[slot] = at
+
+
+impl Debug for Slots
+  def fmt self inout f:Formatter -> Result
+    f += "S"
+    for slot in self
+      f += "-$slot"
+    Ok ()
+
+## An iterator over all of the bits set in a slot set.
+##
+## This returns the bit index that is set, so callers may need to offset it
+## to get the actual NFA slot index.
+@derive(Debug)
+pub struct SlotsIter
+  pub slots: Slots
+
+impl Iterator for SlotsIter
+  type Item = i64
+  def next inout self -> Option[i64]
+    mut slot = self.slots._0.trailing_zeros.as_usize
+    if slot >= Slots.LIMIT
+      return None
+    self.slots = self.slots.remove slot
+    Some slot
+
+## An error that occurred during the construction of a one-pass DFA.
+##
+## This error does not provide many introspection capabilities. There are
+## generally only two things you can do with it:
+##
+## * Obtain a human readable message via its `std::fmt::Display` impl.
+## * Access an underlying [`thompson::BuildError`] type from its `source`
+## method via the `std::error::Error` trait. This error only occurs when using
+## convenience routines for building a one-pass DFA directly from a pattern
+## string.
+##
+## When the `std` feature is enabled, this implements the `std::error::Error`
+## trait.
+@derive(Debug)
+pub struct BuildError
+  pub kind: BuildErrorKind
+
+## The kind of error that occurred during the construction of a one-pass DFA.
+@derive(Debug)
+pub enum BuildErrorKind
+  NFA(BuildError)
+  Word(UnicodeWordBoundaryError)
+  TooManyStates(limit: u64)
+  TooManyPatterns(limit: u64)
+  UnsupportedLook(look: Look)
+  ExceededSizeLimit(limit: i64)
+  NotOnePass(msg: String)
+
+impl BuildError
+  pub def nfa err:BuildError -> BuildError
+    BuildError { kind: BuildErrorKind.NFA err }
+
+  pub def word err:UnicodeWordBoundaryError -> BuildError
+    BuildError { kind: BuildErrorKind.Word err }
+
+  pub def too_many_states limit:u64 -> BuildError
+    BuildError { kind: BuildErrorKind.TooManyStates limit }
+
+  pub def too_many_patterns limit:u64 -> BuildError
+    BuildError { kind: BuildErrorKind.TooManyPatterns limit }
+
+  pub def unsupported_look look:Look -> BuildError
+    BuildError { kind: BuildErrorKind.UnsupportedLook look }
+
+  pub def exceeded_size_limit limit:i64 -> BuildError
+    BuildError { kind: BuildErrorKind.ExceededSizeLimit limit }
+
+  pub def not_one_pass msg:String -> BuildError
+    BuildError { kind: BuildErrorKind.NotOnePass msg }
+
+
+impl BuildError
+  pub def source self -> Option[String]
+    match self.kind
+      NFA(mut err) ->
+        Some err
+      Word(mut err) ->
+        Some err
+      _ ->
+        None
+
+impl Display for BuildError
+  def fmt self inout f:Formatter -> Result
+    match self.kind
+      NFA(_) ->
+        f += "error building NFA"
+      Word(_) ->
+        f += "NFA contains Unicode word boundary"
+      TooManyStates(limit) ->
+        f += "one-pass DFA exceeded a limit of $limit for number of states"
+      TooManyPatterns(limit) ->
+        f += "one-pass DFA exceeded a limit of $limit for number of patterns"
+      UnsupportedLook(look) ->
+        f += "one-pass DFA does not support the $look assertion"
+      ExceededSizeLimit(limit) ->
+        f += "one-pass DFA exceeded size limit of $limit during building"
+      NotOnePass(msg) ->
+        f += "one-pass DFA could not be built because pattern is not one-pass: $msg"

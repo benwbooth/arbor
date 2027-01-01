@@ -1,0 +1,184 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import message.inbound as inbound
+import message.outbound as outbound
+pub from rustls.enums import AlertDescription
+pub from rustls.enums import ContentType
+pub from rustls.enums import HandshakeType
+pub from rustls.enums import ProtocolVersion
+pub from rustls.app_error import InvalidMessage
+pub from rustls.msgs.alert import AlertMessagePayload
+pub from rustls.msgs.base import Payload
+pub from rustls.msgs.ccs import ChangeCipherSpecPayload
+pub from rustls.msgs.codec import Codec
+pub from rustls.msgs.codec import Reader
+pub from rustls.msgs.enums import AlertLevel
+pub from rustls.msgs.enums import KeyUpdateRequest
+pub from rustls.msgs.handshake import HandshakeMessagePayload
+pub from rustls.msgs.handshake import HandshakePayload
+pub from message.inbound  import BorrowedPayload
+pub from message.inbound  import InboundOpaqueMessage
+pub from message.inbound  import InboundPlainMessage
+pub from message.outbound  import read_opaque_message_header
+pub from message.outbound  import OutboundChunks
+pub from message.outbound  import OutboundOpaqueMessage
+pub from message.outbound  import OutboundPlainMessage
+pub from message.outbound  import PrefixedPayload
+
+@derive(Debug)
+pub enum MessagePayload
+  Alert(AlertMessagePayload)
+  Handshake(parsed: HandshakeMessagePayload, encoded: Payload)
+  HandshakeFlight(Payload)
+  ChangeCipherSpec(ChangeCipherSpecPayload)
+  ApplicationData(Payload)
+
+impl MessagePayload
+  pub def encode self inout bytes:Array[u8] -> ()
+    match self
+      MessagePayload.Alert(x) ->
+        x.encode bytes
+      MessagePayload.Handshake(_, encoded) ->
+        bytes.extend encoded.bytes
+      MessagePayload.HandshakeFlight(x) ->
+        bytes.extend x.bytes
+      MessagePayload.ChangeCipherSpec(x) ->
+        x.encode bytes
+      MessagePayload.ApplicationData(x) ->
+        x.encode bytes
+
+  pub def handshake parsed:HandshakeMessagePayload -> MessagePayload
+    MessagePayload.Handshake parsed (Payload.new parsed.get_encoding)
+
+  pub def new typ:ContentType vers:ProtocolVersion payload:Array[u8] -> Result[MessagePayload, InvalidMessage]
+    mut r = Reader.init payload
+    match typ
+      ContentType.ApplicationData ->
+        Ok (MessagePayload.ApplicationData (Payload.Borrowed payload))
+      ContentType.Alert ->
+        (AlertMessagePayload.read r).map MessagePayload.Alert
+      ContentType.Handshake ->
+        (HandshakeMessagePayload.read_version r vers).map (fn (parsed) = MessagePayload.Handshake parsed (Payload.Borrowed payload))
+      ContentType.ChangeCipherSpec ->
+        (ChangeCipherSpecPayload.read r).map MessagePayload.ChangeCipherSpec
+      _ ->
+        Err InvalidMessage.InvalidContentType
+
+  pub def content_type self -> ContentType
+    match self
+      MessagePayload.Alert(_) ->
+        ContentType.Alert
+      MessagePayload.Handshake(_, _) ->
+        ContentType.Handshake
+      MessagePayload.HandshakeFlight(_) ->
+        ContentType.Handshake
+      MessagePayload.ChangeCipherSpec(_) ->
+        ContentType.ChangeCipherSpec
+      MessagePayload.ApplicationData(_) ->
+        ContentType.ApplicationData
+
+  pub def into_owned self -> MessagePayload
+    match self
+      MessagePayload.Alert(mut x) ->
+        MessagePayload.Alert x
+      MessagePayload.Handshake(parsed, encoded) ->
+        MessagePayload.Handshake parsed encoded
+      MessagePayload.HandshakeFlight(x) ->
+        MessagePayload.HandshakeFlight x
+      MessagePayload.ChangeCipherSpec(mut x) ->
+        MessagePayload.ChangeCipherSpec x
+      MessagePayload.ApplicationData(x) ->
+        MessagePayload.ApplicationData x
+
+
+impl From[Message] for PlainMessage
+  def r_from msg:Message -> PlainMessage
+    typ = msg.payload.content_type
+    payload = match msg.payload
+      MessagePayload.ApplicationData(payload) -> payload
+      _ ->
+        mut buf = []
+        msg.payload.encode buf
+        Payload.Owned buf
+    PlainMessage { typ: typ, version: msg.version, payload: payload }
+
+## A decrypted TLS frame
+##
+## This type owns all memory for its interior parts. It can be decrypted from an OpaqueMessage
+## or encrypted into an OpaqueMessage, and it is also used for joining and fragmenting.
+@derive(Debug)
+pub struct PlainMessage
+  pub typ: ContentType
+  pub version: ProtocolVersion
+  pub payload: Payload
+
+impl PlainMessage
+  pub def into_unencrypted_opaque self -> OutboundOpaqueMessage
+    OutboundOpaqueMessage { version: self.version, typ: self.typ, payload: PrefixedPayload.r_from self.payload.bytes }
+
+  pub def borrow_inbound self -> InboundPlainMessage
+    InboundPlainMessage { version: self.version, typ: self.typ, payload: self.payload.bytes }
+
+  pub def borrow_outbound self -> OutboundPlainMessage
+    OutboundPlainMessage { version: self.version, typ: self.typ, payload: self.payload.bytes }
+
+
+## A message with decoded payload
+@derive(Debug)
+pub struct Message
+  pub version: ProtocolVersion
+  pub payload: MessagePayload
+
+impl Message
+  pub def is_handshake_type self hstyp:HandshakeType -> bool
+    if let MessagePayload.Handshake(parsed, _) = self.payload
+      parsed.0.handshake_type == hstyp
+    else
+      false
+
+  pub def build_alert level:AlertLevel desc:AlertDescription -> Message
+    Message { version: ProtocolVersion.TLSv1_2, payload: MessagePayload.Alert (AlertMessagePayload { level: level, description: desc }) }
+
+  pub def build_key_update_notify -> Message
+    Message { version: ProtocolVersion.TLSv1_3, payload: MessagePayload.handshake (HandshakeMessagePayload (HandshakePayload.KeyUpdate KeyUpdateRequest.UpdateNotRequested)) }
+
+  pub def build_key_update_request -> Message
+    Message { version: ProtocolVersion.TLSv1_3, payload: MessagePayload.handshake (HandshakeMessagePayload (HandshakePayload.KeyUpdate KeyUpdateRequest.UpdateRequested)) }
+
+  pub def into_owned self -> Message
+    unpacked = self
+    mut version = unpacked.version
+    mut payload = unpacked.payload
+    Message { version: version, payload: payload }
+
+
+impl TryFrom[PlainMessage] for Message
+  type Error = InvalidMessage
+  def try_from plain:PlainMessage -> Result[Message, Self.Error]
+    Ok (Message { version: plain.version, payload: (MessagePayload.new plain.typ plain.version plain.payload.bytes)? })
+
+## Parses a plaintext message into a well-typed [`Message`].
+##
+## A [`PlainMessage`] must contain plaintext content. Encrypted content should be stored in an
+## [`InboundOpaqueMessage`] and decrypted before being stored into a [`PlainMessage`].
+impl TryFrom[InboundPlainMessage] for Message
+  type Error = InvalidMessage
+  def try_from plain:InboundPlainMessage -> Result[Message, Self.Error]
+    Ok (Message { version: plain.version, payload: (MessagePayload.new plain.typ plain.version plain.payload)? })
+
+@derive(Debug)
+pub enum MessageError
+  TooShortForHeader
+  TooShortForLength
+  InvalidEmptyPayload
+  MessageTooLarge
+  InvalidContentType
+  UnknownProtocolVersion
+
+## Content type, version and size.
+pub const HEADER_SIZE: i64 = (1 + 2) + 2
+## Maximum message payload size.
+## That's 2^14 payload bytes and a 2KB allowance for ciphertext overheads.
+pub const MAX_PAYLOAD: u16 = 16384 + 2048
+## Maximum on-the-wire message size.
+pub const MAX_WIRE_SIZE: i64 = (trunc_i64 MAX_PAYLOAD) + HEADER_SIZE

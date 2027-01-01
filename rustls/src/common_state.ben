@@ -1,0 +1,752 @@
+## Auto-ported from common_state.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import rustls.quic as quic
+import rustls.record_layer as record_layer
+pub from pki_types import CertificateDer
+pub from rustls.conn.kernel import KernelState
+pub from rustls.app_crypto import SupportedKxGroup
+pub from rustls.enums import AlertDescription
+pub from rustls.enums import ContentType
+pub from rustls.enums import HandshakeType
+pub from rustls.enums import ProtocolVersion
+pub from rustls.app_error import Error
+pub from rustls.app_error import InvalidMessage
+pub from rustls.app_error import PeerMisbehaved
+pub from rustls.hash_hs import HandshakeHash
+pub from rustls.app_log import debug
+pub from rustls.app_log import error
+pub from rustls.app_log import warn
+pub from rustls.msgs.alert import AlertMessagePayload
+pub from rustls.msgs.base import Payload
+pub from rustls.msgs.codec import Codec
+pub from rustls.msgs.enums import AlertLevel
+pub from rustls.msgs.enums import KeyUpdateRequest
+pub from rustls.msgs.fragmenter import MessageFragmenter
+pub from rustls.msgs.handshake import CertificateChain
+pub from rustls.msgs.handshake import HandshakeMessagePayload
+pub from rustls.msgs.handshake import ProtocolName
+pub from rustls.msgs.message import Message
+pub from rustls.msgs.message import MessagePayload
+pub from rustls.msgs.message import OutboundChunks
+pub from rustls.msgs.message import OutboundOpaqueMessage
+pub from rustls.msgs.message import OutboundPlainMessage
+pub from rustls.msgs.message import PlainMessage
+pub from rustls.record_layer import PreEncryptAction
+pub from rustls.suites import PartiallyExtractedSecrets
+pub from rustls.suites import SupportedCipherSuite
+pub from rustls.tls12 import ConnectionSecrets
+pub from rustls.unbuffered import EncryptError
+pub from rustls.unbuffered import InsufficientSizeError
+pub from rustls.vecbuf import ChunkVecBuffer
+
+## Connection state common to both client and server connections.
+pub struct CommonState
+  pub negotiated_version: Option[ProtocolVersion]
+  pub handshake_kind: Option[HandshakeKind]
+  pub side: Side
+  pub record_layer: record_layer.RecordLayer
+  pub suite: Option[SupportedCipherSuite]
+  pub kx_state: KxState
+  pub alpn_protocol: Option[ProtocolName]
+  pub aligned_handshake: bool
+  pub may_send_application_data: bool
+  pub may_receive_application_data: bool
+  pub early_traffic: bool
+  pub sent_fatal_alert: bool
+  ## Set when a write cannot be encrypted because the traffic keys are
+  ## exhausted, so subsequent writes fail too.
+  pub write_failed: bool
+  ## If we signaled end of stream.
+  pub has_sent_close_notify: bool
+  ## If the peer has signaled end of stream.
+  pub has_received_close_notify: bool
+  pub has_seen_eof: bool
+  pub peer_certificates: Option[CertificateChain]
+  pub message_fragmenter: MessageFragmenter
+  pub received_plaintext: ChunkVecBuffer
+  pub sendable_tls: ChunkVecBuffer
+  pub queued_key_update_message: Option[Array[u8]]
+  ## Protocol whose key schedule should be used. Unused for TLS < 1.3.
+  pub r_protocol: Protocol
+  pub quic: quic.Quic
+  pub enable_secret_extraction: bool
+  pub temper_counters: TemperCounters
+  pub refresh_traffic_keys_pending: bool
+  pub fips: bool
+  pub tls13_tickets_received: u32
+
+impl CommonState
+  pub def new side:Side -> CommonState
+    CommonState { negotiated_version: None, handshake_kind: None, side: side, record_layer: record_layer.RecordLayer.new, suite: None, kx_state: KxState.default_val, alpn_protocol: None, aligned_handshake: true, may_send_application_data: false, may_receive_application_data: false, early_traffic: false, sent_fatal_alert: false, write_failed: false, has_sent_close_notify: false, has_received_close_notify: false, has_seen_eof: false, peer_certificates: None, message_fragmenter: MessageFragmenter.default_val, received_plaintext: ChunkVecBuffer.new (Some DEFAULT_RECEIVED_PLAINTEXT_LIMIT), sendable_tls: ChunkVecBuffer.new (Some DEFAULT_BUFFER_LIMIT), queued_key_update_message: None, r_protocol: Protocol.Tcp, quic: quic.Quic.default_val, enable_secret_extraction: false, temper_counters: TemperCounters.default_val, refresh_traffic_keys_pending: false, fips: false, tls13_tickets_received: 0 }
+
+  ## Returns true if the caller should call [`Connection::write_tls`] as soon as possible.
+  ##
+  ## [`Connection::write_tls`]: crate::Connection::write_tls
+  pub def wants_write self -> bool
+    not self.sendable_tls.is_empty
+
+  ## Returns true if the connection is currently performing the TLS handshake.
+  ##
+  ## During this time plaintext written to the connection is buffered in memory. After
+  ## [`Connection::process_new_packets()`] has been called, this might start to return `false`
+  ## while the final handshake packets still need to be extracted from the connection's buffers.
+  ##
+  ## [`Connection::process_new_packets()`]: crate::Connection::process_new_packets
+  pub def is_handshaking self -> bool
+    not (self.may_send_application_data and self.may_receive_application_data)
+
+  ## Retrieves the certificate chain or the raw public key used by the peer to authenticate.
+  ##
+  ## The order of the certificate chain is as it appears in the TLS
+  ## protocol: the first certificate relates to the peer, the
+  ## second certifies the first, the third certifies the second, and
+  ## so on.
+  ##
+  ## When using raw public keys, the first and only element is the raw public key.
+  ##
+  ## This is made available for both full and resumed handshakes.
+  ##
+  ## For clients, this is the certificate chain or the raw public key of the server.
+  ##
+  ## For servers, this is the certificate chain or the raw public key of the client,
+  ## if client authentication was completed.
+  ##
+  ## The return value is None until this value is available.
+  ##
+  ## Note: the return type of the 'certificate', when using raw public keys is `CertificateDer<'static>`
+  ## even though this should technically be a `SubjectPublicKeyInfoDer<'static>`.
+  ## This choice simplifies the API and ensures backwards compatibility.
+  pub def peer_certificates self -> Option[Array[CertificateDer]]
+    self.peer_certificates
+
+  ## Retrieves the protocol agreed with the peer via ALPN.
+  ##
+  ## A return value of `None` after handshake completion
+  ## means no protocol was agreed (because no protocols
+  ## were offered or accepted by the peer).
+  pub def alpn_protocol self -> Option[Array[u8]]
+    self.get_alpn_protocol
+
+  ## Retrieves the ciphersuite agreed with the peer.
+  ##
+  ## This returns None until the ciphersuite is agreed.
+  pub def negotiated_cipher_suite self -> Option[SupportedCipherSuite]
+    self.suite
+
+  ## Retrieves the key exchange group agreed with the peer.
+  ##
+  ## This function may return `None` depending on the state of the connection,
+  ## the type of handshake, and the protocol version.
+  ##
+  ## If [`CommonState::is_handshaking()`] is true this function will return `None`.
+  ## Similarly, if the [`CommonState::handshake_kind()`] is [`HandshakeKind::Resumed`]
+  ## and the [`CommonState::protocol_version()`] is TLS 1.2, then no key exchange will have
+  ## occurred and this function will return `None`.
+  pub def negotiated_key_exchange_group self -> Option[dyn SupportedKxGroup]
+    match self.kx_state
+      KxState.Complete(mut group) ->
+        Some group
+      _ ->
+        None
+
+  ## Retrieves the protocol version agreed with the peer.
+  ##
+  ## This returns `None` until the version is agreed.
+  pub def protocol_version self -> Option[ProtocolVersion]
+    self.negotiated_version
+
+  ## Which kind of handshake was performed.
+  ##
+  ## This tells you whether the handshake was a resumption or not.
+  ##
+  ## This will return `None` before it is known which sort of
+  ## handshake occurred.
+  pub def handshake_kind self -> Option[HandshakeKind]
+    self.handshake_kind
+
+  pub def is_tls13 self -> bool
+    scrutinee = self.negotiated_version
+    (scrutinee.is_some) and ((scrutinee.unwrap) == ProtocolVersion.TLSv1_3)
+
+  pub def process_main_protocol[Data] inout self msg:Message state_in:dyn State inout data:Data sendable_plaintext:Option[ChunkVecBuffer] -> Result[dyn State, Error]
+    mut state = state_in
+    if self.may_receive_application_data and (not self.is_tls13)
+      mut reject_ty = match self.side
+        Side.Client -> HandshakeType.HelloRequest
+        Side.Server -> HandshakeType.ClientHello
+      if msg.is_handshake_type reject_ty
+        self.temper_counters.received_renegotiation_request?
+        self.send_warning_alert AlertDescription.NoRenegotiation
+        return Ok state
+    mut cx = Context { common: self, data: data, sendable_plaintext: sendable_plaintext }
+    scrutinee = state.handle cx msg
+    mut matched = false
+    mut match_result: Option[Result[dyn State, Error]] = None
+    if not matched
+      if (scrutinee.is_ok)
+        mut next = (scrutinee.unwrap)
+        matched = true
+        state = next
+        match_result = Some (Ok state)
+    if not matched
+      match scrutinee
+        Err(inner) ->
+          mut e = inner
+          match inner
+            Error.InappropriateMessage(_, _) ->
+              matched = true
+              match_result = Some (Err (self.send_fatal_alert AlertDescription.UnexpectedMessage e))
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Err(inner_2) ->
+          mut e = inner_2
+          match inner_2
+            Error.InappropriateHandshakeMessage(_, _) ->
+              matched = true
+              match_result = Some (Err (self.send_fatal_alert AlertDescription.UnexpectedMessage e))
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Err(inner_3) ->
+          mut e = inner_3
+          matched = true
+          match_result = Some (Err e)
+        _ -> ()
+    match_result.unwrap
+
+  ## Ask for a TLS 1.3 key update before encrypting `payload`, if one of its records would
+  ## take the last sequence number allowed by the current keys.
+  ##
+  ## The key update then takes that sequence number instead.
+  pub def request_key_update_for inout self payload:OutboundChunks -> ()
+    records = (self.message_fragmenter.fragment_payload ContentType.ApplicationData ProtocolVersion.TLSv1_2 payload).length
+    if (((records > 0) and (self.negotiated_version == (Some ProtocolVersion.TLSv1_3))) and (self.record_layer.write_seq > 0)) and ((self.record_layer.pre_encrypt_action (trunc_u64 records)) != PreEncryptAction.Nothing)
+      self.refresh_traffic_keys_pending = true
+
+  pub def write_plaintext inout self payload:OutboundChunks inout outgoing_tls:Array[u8] -> Result[i64, EncryptError]
+    if payload.is_empty
+      return Ok 0
+    mut fragments = self.message_fragmenter.fragment_payload ContentType.ApplicationData ProtocolVersion.TLSv1_2 payload
+    for f in 0..fragments.length
+      match self.record_layer.pre_encrypt_action (trunc_u64 f)
+        PreEncryptAction.Nothing ->
+          ()
+        PreEncryptAction.RefreshOrClose ->
+          match self.negotiated_version
+            Some(ProtocolVersion.TLSv1_3) -> self.refresh_traffic_keys_pending = true
+            _ ->
+              log.error "traffic keys exhausted, closing connection to prevent security failure"
+              self.send_close_notify
+              return Err EncryptError.EncryptExhausted
+        PreEncryptAction.Refuse ->
+          return Err EncryptError.EncryptExhausted
+    self.perhaps_write_key_update
+    (self.check_required_size outgoing_tls fragments)?
+    mut fragments = self.message_fragmenter.fragment_payload ContentType.ApplicationData ProtocolVersion.TLSv1_2 payload
+    Ok (self.write_fragments outgoing_tls fragments)
+
+  pub def check_aligned_handshake inout self -> Result[(), Error]
+    if not self.aligned_handshake
+      Err (self.send_fatal_alert AlertDescription.UnexpectedMessage PeerMisbehaved.KeyEpochWithPendingFragment)
+    else
+      Ok ()
+
+  ## Fragment `m`, encrypt the fragments, and then queue
+  ## the encrypted fragments for sending.
+  pub def send_msg_encrypt inout self m:PlainMessage -> ()
+    iter = self.message_fragmenter.fragment_message m
+    for _m in iter
+      mut m = _m
+      self.send_single_fragment m
+
+  ## Like send_msg_encrypt, but operate on an appdata directly.
+  ##
+  ## If `stop_for_key_update` is true, this stops before a TLS 1.3 record that would take
+  ## the last sequence number allowed by the current keys, so that the caller can first send
+  ## a `key_update` request with that sequence number. In that case, the return value is the
+  ## number of bytes sent so far.
+  pub def send_appdata_encrypt inout self payload:OutboundChunks limit:Limit stop_for_key_update:bool -> Result[i64, Error]
+    mut len = match limit
+      Limit.Yes -> self.sendable_tls.apply_limit payload.length
+      Limit.No -> payload.length
+    iter = self.message_fragmenter.fragment_payload ContentType.ApplicationData ProtocolVersion.TLSv1_2 (payload.split_at len).0
+    if let Some(mut last) = (trunc_u64 iter.length).checked_sub 1
+      if not (self.check_pre_encrypt_action last)
+        return if (self.write_failed) == true then (Err Error.EncryptError) else (Ok len)
+    mut sent = 0
+    for _m in iter
+      mut m = _m
+      if ((stop_for_key_update and (self.negotiated_version == (Some ProtocolVersion.TLSv1_3))) and (self.record_layer.write_seq > 0)) and ((self.record_layer.pre_encrypt_action 1) != PreEncryptAction.Nothing)
+        self.refresh_traffic_keys_pending = true
+        return Ok sent
+      sent += m.payload.length
+      self.send_single_fragment m
+    Ok len
+
+  pub def send_single_fragment inout self m:OutboundPlainMessage -> ()
+    if m.typ == ContentType.Alert
+      mut em = self.record_layer.encrypt_outgoing m
+      self.queue_tls_message em
+      return ()
+    if not (self.check_pre_encrypt_action 0)
+      return ()
+    mut em = self.record_layer.encrypt_outgoing m
+    self.queue_tls_message em
+
+  ## Take the remedial action needed before encrypting the record `add` records after the next.
+  ##
+  ## Returns `false` if that record must not be encrypted.
+  pub def check_pre_encrypt_action inout self add:u64 -> bool
+    match self.record_layer.pre_encrypt_action add
+      PreEncryptAction.Nothing ->
+        true
+      PreEncryptAction.RefreshOrClose ->
+        match self.negotiated_version
+          Some(ProtocolVersion.TLSv1_3) ->
+            self.refresh_traffic_keys_pending = true
+            true
+          _ ->
+            log.error "traffic keys exhausted, closing connection to prevent security failure"
+            self.send_close_notify
+            self.write_failed = true
+            false
+      PreEncryptAction.Refuse ->
+        false
+
+  pub def send_plain_non_buffering inout self payload:OutboundChunks limit:Limit stop_for_key_update:bool -> Result[i64, Error]
+    assert self.may_send_application_data
+    assert self.record_layer.is_encrypting
+    if payload.is_empty
+      return Ok 0
+    self.send_appdata_encrypt payload limit stop_for_key_update
+
+  ## Mark the connection as ready to send application data.
+  ##
+  ## Also flush `sendable_plaintext` if it is `Some`.
+  pub def start_outgoing_traffic inout self inout sendable_plaintext:Option[ChunkVecBuffer] -> ()
+    self.may_send_application_data = true
+    if let Some(mut sendable_plaintext) = sendable_plaintext
+      self.flush_plaintext sendable_plaintext
+
+  ## Mark the connection as ready to send and receive application data.
+  ##
+  ## Also flush `sendable_plaintext` if it is `Some`.
+  pub def start_traffic inout self inout sendable_plaintext:Option[ChunkVecBuffer] -> ()
+    self.may_receive_application_data = true
+    self.start_outgoing_traffic sendable_plaintext
+
+  ## Send any buffered plaintext.  Plaintext is buffered if
+  ## written during handshake.
+  pub def flush_plaintext inout self inout sendable_plaintext:ChunkVecBuffer -> ()
+    if not self.may_send_application_data
+      return ()
+    while let Some(buf) = sendable_plaintext.pop_opt
+      if (self.send_plain_non_buffering buf.as_slice Limit.No false).is_err
+        break
+
+  pub def queue_tls_message inout self m:OutboundOpaqueMessage -> ()
+    self.perhaps_write_key_update
+    self.sendable_tls.append m.encode
+
+  pub def perhaps_write_key_update inout self -> ()
+    if let Some(mut message) = self.queued_key_update_message.take
+      self.sendable_tls.append message
+
+  ## Send a raw TLS message, fragmenting it if needed.
+  pub def send_msg inout self m:Message must_encrypt:bool -> ()
+    if let Protocol.Quic = self.r_protocol
+      if let MessagePayload.Alert(mut alert) = m.payload
+        self.quic.alert = Some alert.description
+      else
+        assert (m.payload is MessagePayload.Handshake(_, _) | MessagePayload.HandshakeFlight(_))
+        mut bytes = []
+        m.payload.encode bytes
+        self.quic.hs_queue.push_back (must_encrypt, bytes)
+      return ()
+    if not must_encrypt
+      mut msg = m
+      iter = self.message_fragmenter.fragment_message msg
+      for m in iter
+        self.queue_tls_message m.to_unencrypted_opaque
+    else
+      self.send_msg_encrypt m
+
+  pub def take_received_plaintext inout self bytes:Payload -> ()
+    self.temper_counters.received_app_data
+    self.received_plaintext.append bytes.into_vec
+
+  pub def start_encryption_tls12 inout self secrets:ConnectionSecrets side:Side -> ()
+    mut (dec, enc) = secrets.make_cipher_pair side
+    self.record_layer.prepare_message_encrypter enc secrets.suite.common.confidentiality_limit
+    self.record_layer.prepare_message_decrypter dec
+
+  pub def missing_extension inout self why:PeerMisbehaved -> Error
+    self.send_fatal_alert AlertDescription.MissingExtension why
+
+  pub def send_warning_alert inout self desc:AlertDescription -> ()
+    log.warn "Sending warning alert $desc"
+    self.send_warning_alert_no_log desc
+
+  pub def process_alert inout self alert:AlertMessagePayload -> Result[(), Error]
+    if let AlertLevel.Unknown(_) = alert.level
+      return Err (self.send_fatal_alert AlertDescription.IllegalParameter (Error.AlertReceived alert.description))
+    if self.may_receive_application_data and (alert.description == AlertDescription.CloseNotify)
+      self.has_received_close_notify = true
+      return Ok ()
+    mut err = Error.AlertReceived alert.description
+    if alert.level == AlertLevel.Warning
+      self.temper_counters.received_warning_alert?
+      if self.is_tls13 and (alert.description != AlertDescription.UserCanceled)
+        return Err (self.send_fatal_alert AlertDescription.DecodeError err)
+      if (alert.description != AlertDescription.UserCanceled) or false
+        log.warn "TLS alert warning received: $alert"
+      return Ok ()
+    Err err
+
+  pub def send_cert_verify_error_alert inout self err:Error -> Error
+    match_val = match err
+      Error.InvalidCertificate(e) -> e
+      Error.PeerMisbehaved(_) -> AlertDescription.IllegalParameter
+      _ -> AlertDescription.HandshakeFailure
+    self.send_fatal_alert match_val err
+
+  pub def send_fatal_alert inout self desc:AlertDescription err:Error -> Error
+    assert (not self.sent_fatal_alert)
+    mut m = Message.build_alert AlertLevel.Fatal desc
+    self.send_msg m self.record_layer.is_encrypting
+    self.sent_fatal_alert = true
+    err
+
+  ## Queues a `close_notify` warning alert to be sent in the next
+  ## [`Connection::write_tls`] call.  This informs the peer that the
+  ## connection is being closed.
+  ##
+  ## Does nothing if any `close_notify` or fatal alert was already sent.
+  ##
+  ## [`Connection::write_tls`]: crate::Connection::write_tls
+  pub def send_close_notify inout self -> ()
+    if self.sent_fatal_alert
+      return ()
+    log.debug "Sending warning alert ${AlertDescription.CloseNotify}"
+    self.sent_fatal_alert = true
+    self.has_sent_close_notify = true
+    self.send_warning_alert_no_log AlertDescription.CloseNotify
+
+  pub def eager_send_close_notify inout self inout outgoing_tls:Array[u8] -> Result[i64, EncryptError]
+    self.send_close_notify
+    (self.check_required_size outgoing_tls [])?
+    Ok (self.write_fragments outgoing_tls [])
+
+  pub def send_warning_alert_no_log inout self desc:AlertDescription -> ()
+    mut m = Message.build_alert AlertLevel.Warning desc
+    self.send_msg m self.record_layer.is_encrypting
+
+  pub def check_required_size self inout outgoing_tls:Array[u8] fragments:Iterator -> Result[(), EncryptError]
+    mut required_size = self.sendable_tls.length
+    for m in fragments
+      required_size += m.encoded_len self.record_layer
+    if required_size > outgoing_tls.length
+      return Err (EncryptError.InsufficientSize (InsufficientSizeError { required_size: required_size }))
+    Ok ()
+
+  pub def write_fragments inout self inout outgoing_tls:Array[u8] fragments:Iterator -> i64
+    mut written = 0
+    while let Some(message) = self.sendable_tls.pop_opt
+      len = message.length
+      outgoing_tls[written:(written + len)].copy_from_slice message
+      written += len
+    for _m in fragments
+      mut m = _m
+      mut em = (self.record_layer.encrypt_outgoing m).encode
+      len = em.length
+      outgoing_tls[written:(written + len)].copy_from_slice em
+      written += len
+    written
+
+  pub def set_max_fragment_size inout self new:Option[i64] -> Result[(), Error]
+    self.message_fragmenter.set_max_fragment_size new
+
+  pub def get_alpn_protocol self -> Option[Array[u8]]
+    self.alpn_protocol.map AsRef.as_ref
+
+  ## Returns true if the caller should call [`Connection::read_tls`] as soon
+  ## as possible.
+  ##
+  ## If there is pending plaintext data to read with [`Connection::reader`],
+  ## this returns false.  If your application respects this mechanism,
+  ## only one full TLS message will be buffered by rustls.
+  ##
+  ## [`Connection::reader`]: crate::Connection::reader
+  ## [`Connection::read_tls`]: crate::Connection::read_tls
+  pub def wants_read self -> bool
+    (self.received_plaintext.is_empty and (not self.has_received_close_notify)) and (self.may_send_application_data or self.sendable_tls.is_empty)
+
+  pub def current_io_state self -> IoState
+    IoState { tls_bytes_to_write: self.sendable_tls.length, plaintext_bytes_to_read: self.received_plaintext.length, peer_has_closed: self.has_received_close_notify }
+
+  pub def is_quic self -> bool
+    self.r_protocol == Protocol.Quic
+
+  pub def should_update_key inout self key_update_request:KeyUpdateRequest -> Result[bool, Error]
+    self.temper_counters.received_key_update_request?
+    match key_update_request
+      KeyUpdateRequest.UpdateNotRequested ->
+        Ok false
+      KeyUpdateRequest.UpdateRequested ->
+        Ok self.queued_key_update_message.is_none
+      _ ->
+        Err (self.send_fatal_alert AlertDescription.IllegalParameter InvalidMessage.InvalidKeyUpdate)
+
+  pub def enqueue_key_update_notification inout self -> ()
+    message = PlainMessage.r_from Message.build_key_update_notify
+    self.queued_key_update_message = Some (self.record_layer.encrypt_outgoing message.borrow_outbound).encode
+
+  pub def received_tls13_change_cipher_spec inout self -> Result[(), Error]
+    self.temper_counters.received_tls13_change_cipher_spec
+
+
+impl CommonState
+  ## Send plaintext application data, fragmenting and
+  ## encrypting it as it goes out.
+  ##
+  ## If internal buffers are too small, or if the traffic keys must be
+  ## updated first, this function will not accept all the data.
+  pub def buffer_plaintext inout self payload:OutboundChunks inout sendable_plaintext:ChunkVecBuffer -> Result[i64, Error]
+    self.perhaps_write_key_update
+    self.send_plain payload Limit.Yes sendable_plaintext
+
+  pub def send_early_plaintext inout self data:Array[u8] -> Result[i64, Error]
+    assert self.early_traffic
+    assert self.record_layer.is_encrypting
+    if data.is_empty
+      return Ok 0
+    self.send_appdata_encrypt data Limit.Yes false
+
+  ## Encrypt and send some plaintext `data`.  `limit` controls
+  ## whether the per-connection buffer limits apply.
+  ##
+  ## Returns the number of bytes written from `data`: this might
+  ## be less than `data.len()` if buffer limits were exceeded.
+  pub def send_plain inout self payload:OutboundChunks limit:Limit inout sendable_plaintext:ChunkVecBuffer -> Result[i64, Error]
+    if not self.may_send_application_data
+      mut len = match limit
+        Limit.Yes -> sendable_plaintext.append_limited_copy payload
+        Limit.No -> sendable_plaintext.append payload.to_vec
+      return Ok len
+    self.send_plain_non_buffering payload limit true
+
+
+## Describes which sort of handshake happened.
+@derive(Debug, Eq)
+pub enum HandshakeKind
+  ## A full handshake.
+  ##
+  ## This is the typical TLS connection initiation process when resumption is
+  ## not yet unavailable, and the initial `ClientHello` was accepted by the server.
+  Full
+  ## A full TLS1.3 handshake, with an extra round-trip for a `HelloRetryRequest`.
+  ##
+  ## The server can respond with a `HelloRetryRequest` if the initial `ClientHello`
+  ## is unacceptable for several reasons, the most likely if no supported key
+  ## shares were offered by the client.
+  FullWithHelloRetryRequest
+  ## A resumed handshake.
+  ##
+  ## Resumed handshakes involve fewer round trips and less cryptography than
+  ## full ones, but can only happen when the peers have previously done a full
+  ## handshake together, and then remember data about it.
+  Resumed
+
+## Values of this structure are returned from [`Connection::process_new_packets`]
+## and tell the caller the current I/O state of the TLS connection.
+##
+## [`Connection::process_new_packets`]: crate::Connection::process_new_packets
+@derive(Debug, Eq)
+pub struct IoState
+  pub tls_bytes_to_write: i64
+  pub plaintext_bytes_to_read: i64
+  pub peer_has_closed: bool
+
+impl IoState
+  ## How many bytes could be written by [`Connection::write_tls`] if called
+  ## right now.  A non-zero value implies [`CommonState::wants_write`].
+  ##
+  ## [`Connection::write_tls`]: crate::Connection::write_tls
+  pub def tls_bytes_to_write self -> i64
+    self.tls_bytes_to_write
+
+  ## How many plaintext bytes could be obtained via [`std::io::Read`]
+  ## without further I/O.
+  pub def plaintext_bytes_to_read self -> i64
+    self.plaintext_bytes_to_read
+
+  ## True if the peer has sent us a close_notify alert.  This is
+  ## the TLS mechanism to securely half-close a TLS connection,
+  ## and signifies that the peer will not send any further data
+  ## on this connection.
+  ##
+  ## This is also signalled via returning `Ok(0)` from
+  ## [`std::io::Read`], after all the received bytes have been
+  ## retrieved.
+  pub def peer_has_closed self -> bool
+    self.peer_has_closed
+
+
+pub protocol State[Data]
+  def handle self inout cx:Context[Data] message:Message -> Result[dyn State, Error]
+  def export_keying_material self inout _output:Array[u8] _label:Array[u8] _context:Option[Array[u8]] -> Result[(), Error]
+    Err Error.HandshakeNotComplete
+  def extract_secrets self -> Result[PartiallyExtractedSecrets, Error]
+    Err Error.HandshakeNotComplete
+  def send_key_update_request inout self inout _common:CommonState -> Result[(), Error]
+    Err Error.HandshakeNotComplete
+  def handle_decrypt_error self -> ()
+    ()
+  def into_external_state self -> Result[dyn KernelState, Error]
+    Err Error.HandshakeNotComplete
+  def into_owned self -> dyn State
+
+pub struct Context[Data]
+  pub common: CommonState
+  pub data: Data
+  ## Buffered plaintext. This is `Some` if any plaintext was written during handshake and `None`
+  ## otherwise.
+  pub sendable_plaintext: Option[ChunkVecBuffer]
+
+## Side of the connection.
+@derive(Debug, Eq)
+pub enum Side
+  ## A client initiates the connection.
+  Client
+  ## A server waits for a client to connect.
+  Server
+
+impl Side
+  pub def peer self -> Side
+    match self
+      Side.Client ->
+        Side.Server
+      Side.Server ->
+        Side.Client
+
+
+@derive(Eq, Debug)
+pub enum Protocol
+  Tcp
+  Quic
+
+impl Protocol
+  pub def supports_version self version:ProtocolVersion -> bool
+    match self
+      Protocol.Quic ->
+        version == ProtocolVersion.TLSv1_3
+      Protocol.Tcp ->
+        true
+
+
+pub enum Limit
+  Yes
+  No
+
+## Tracking technically-allowed protocol actions
+## that we limit to avoid denial-of-service vectors.
+pub struct TemperCounters
+  pub allowed_warning_alerts: u8
+  pub allowed_renegotiation_requests: u8
+  pub allowed_key_update_requests: u8
+  pub allowed_middlebox_ccs: u8
+
+impl TemperCounters
+  pub def received_warning_alert inout self -> Result[(), Error]
+    match self.allowed_warning_alerts
+      0 ->
+        Err PeerMisbehaved.TooManyWarningAlertsReceived
+      _ ->
+        self.allowed_warning_alerts -= 1
+        Ok ()
+
+  pub def received_renegotiation_request inout self -> Result[(), Error]
+    match self.allowed_renegotiation_requests
+      0 ->
+        Err PeerMisbehaved.TooManyRenegotiationRequests
+      _ ->
+        self.allowed_renegotiation_requests -= 1
+        Ok ()
+
+  pub def received_key_update_request inout self -> Result[(), Error]
+    match self.allowed_key_update_requests
+      0 ->
+        Err PeerMisbehaved.TooManyKeyUpdateRequests
+      _ ->
+        self.allowed_key_update_requests -= 1
+        Ok ()
+
+  pub def received_tls13_change_cipher_spec inout self -> Result[(), Error]
+    match self.allowed_middlebox_ccs
+      0 ->
+        Err PeerMisbehaved.IllegalMiddleboxChangeCipherSpec
+      _ ->
+        self.allowed_middlebox_ccs -= 1
+        Ok ()
+
+  pub def received_app_data inout self -> ()
+    self.allowed_key_update_requests = TemperCounters.INITIAL_KEY_UPDATE_REQUESTS
+
+  pub def INITIAL_KEY_UPDATE_REQUESTS -> u8
+    return 32
+
+impl TemperCounters
+  pub def default -> TemperCounters
+    TemperCounters { allowed_warning_alerts: 4, allowed_renegotiation_requests: 1, allowed_key_update_requests: TemperCounters.INITIAL_KEY_UPDATE_REQUESTS, allowed_middlebox_ccs: 2 }
+
+  pub def default_val -> TemperCounters = TemperCounters.default
+
+@derive(Debug, Default)
+pub enum KxState
+  None
+  Start(dyn SupportedKxGroup)
+  Complete(dyn SupportedKxGroup)
+
+impl KxState
+  pub def complete inout self -> ()
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match self
+        KxState.Start(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    assert (match_result ?? false)
+    if let KxState.Start(mut group) = self
+      self = KxState.Complete group
+pub struct HandshakeFlight[const TLS13: bool]
+  pub transcript: HandshakeHash
+  pub body: Array[u8]
+
+impl[const TLS13: bool] HandshakeFlight[TLS13]
+  pub def new inout transcript:HandshakeHash -> HandshakeFlight[TLS13]
+    HandshakeFlight { transcript: transcript, body: [] }
+
+  pub def add inout self hs:HandshakeMessagePayload -> ()
+    start_len = self.body.length
+    hs.encode self.body
+    self.transcript.add self.body[start_len:]
+
+  pub def finish self inout common:CommonState -> ()
+    match_val = match TLS13
+      true -> ProtocolVersion.TLSv1_3
+      false -> ProtocolVersion.TLSv1_2
+    common.send_msg (Message { version: match_val, payload: MessagePayload.HandshakeFlight (Payload.new self.body) }) TLS13
+
+
+pub type HandshakeFlightTls12 = HandshakeFlight[__cg1180570698_1]
+pub type HandshakeFlightTls13 = HandshakeFlight[__cg1180570698_2]
+pub const DEFAULT_RECEIVED_PLAINTEXT_LIMIT: i64 = 16 * 1024
+pub const DEFAULT_BUFFER_LIMIT: i64 = 64 * 1024
+pub const __cg1180570698_1 = false
+pub const __cg1180570698_2 = true

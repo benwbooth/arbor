@@ -1,0 +1,579 @@
+## Auto-ported from slot.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import fs
+import sync
+import sharded_slab.cfg as cfg
+import app_sync
+pub from page import FreeList
+pub from sharded_slab.app_sync.atomic import AtomicUsize
+pub from sharded_slab.app_sync.atomic import Ordering
+import sharded_slab.app_sync.hint as hint
+pub from sharded_slab.app_sync import UnsafeCell
+pub from sharded_slab.clear import Clear
+pub from lib import Pack
+pub from lib import Tid
+
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+pub struct Slot[T, C]
+  pub lifecycle: sync.AtomicUsize
+  ## The offset of the next item on the free list.
+  pub next: i64
+  ## The data stored in the slot.
+  pub item: T
+  pub _cfg: ()
+
+@derive(Debug)
+pub struct Guard[T, C: Config]
+  pub slot: i64
+
+@derive(Debug)
+pub struct InitGuard[T, C: Config]
+  pub slot: i64
+  pub curr_lifecycle: i64
+  pub released: bool
+
+@repr(C)
+pub struct Generation[C]
+  pub value: i64
+  pub _cfg: ()
+
+@repr(C)
+pub struct RefCount[C]
+  pub value: i64
+  pub _cfg: ()
+
+pub struct Lifecycle[C]
+  pub state: State
+  pub _cfg: ()
+
+pub struct LifecycleGen[C]
+  pub _0: Generation[C]
+
+pub def LifecycleGen[C] _0:Generation[C] -> LifecycleGen[C]
+  LifecycleGen { _0 }
+
+@derive(Debug, Eq)
+pub enum State
+  Present = 0b00
+  Marked = 0b01
+  Removing = 0b11
+
+impl State
+  pub def to_i64 self -> i64
+    match self
+      State.Present -> 0b00
+      State.Marked -> 0b01
+      State.Removing -> 0b11
+
+impl[C: Config] Pack[C] for Generation[C]
+  pub def LEN -> i64
+    return (cfg.WIDTH - C.RESERVED_BITS) - Generation.SHIFT
+  type Prev = Tid[C]
+  def from_usize u:i64 -> Generation[C]
+    assert (u <= Generation.BITS)
+    Generation.new u
+  def as_usize self -> i64
+    self.value
+
+impl[C: Config] Generation[C]
+  pub def new value:i64 -> Generation[C]
+    Generation { value: value, _cfg: () }
+
+
+impl[T, C] Slot[T, C] where C: Config
+  pub def next self -> i64
+    callback = fn (next)
+      next
+    callback self.next
+
+  pub def value self -> T
+    callback = fn (item:T)
+      item
+    callback self.item
+
+  pub def set_next self next:i64 -> ()
+    helper = fn (n_in)
+      mut n = n_in
+      n = next
+      ()
+    self.next.with_mut fn (n_in)
+      mut n = n_in
+      n = next
+      ()
+
+  pub def get self r_gen:Generation[C] -> Option[Guard[T, C]]
+    mut lifecycle = self.lifecycle.load 0
+    while true
+      state = Lifecycle__from_packed[C] lifecycle
+      current_gen = (LifecycleGen__from_packed[C] lifecycle).0
+      refs = RefCount__from_packed[C] lifecycle
+      test_println "-> get {:?}; current_gen={:?}; lifecycle={:#x}; state={:?}; refs={:?};" r_gen current_gen lifecycle state refs
+      if (r_gen != current_gen) or (state != Lifecycle.PRESENT)
+        test_println "-> get: no longer exists!"
+        return None
+      new_refs = refs.incr?
+      match self.lifecycle.compare_exchange lifecycle (new_refs.pack lifecycle) 0 0
+        Ok(_) ->
+          test_println "-> {:?}" new_refs
+          return Some (Guard { slot: ptr.NonNull.app_from self })
+        Err(actual) ->
+          test_println "-> get: retrying; lifecycle={:#x};" actual
+          lifecycle = actual
+    ()
+
+  ## Marks this slot to be released, returning `true` if the slot can be
+  ## mutated *now* and `false` otherwise.
+  ##
+  ## This method checks if there are any references to this slot. If there _are_ valid
+  ## references, it just marks them for modification and returns and the next thread calling
+  ## either `clear_storage` or `remove_value` will try and modify the storage
+  pub def mark_release self r_gen:Generation[C] -> Option[bool]
+    mut lifecycle = self.lifecycle.load 0
+    mut curr_gen = 0
+    while true
+      curr_gen = (LifecycleGen.from_packed lifecycle).0
+      test_println "-> mark_release; gen={:?}; current_gen={:?};" r_gen curr_gen
+      if r_gen != curr_gen
+        return None
+      state = (Lifecycle__from_packed[C] lifecycle).state
+      test_println "-> mark_release; state={:?};" state
+      match state
+        State.Removing ->
+          test_println "--> mark_release; cannot release (already removed!)"
+          return None
+        State.Marked ->
+          test_println "--> mark_release; already marked;"
+          break
+        State.Present ->
+          ()
+      mut new_lifecycle = Lifecycle.MARKED.pack lifecycle
+      test_println "-> mark_release; old_lifecycle={:#x}; new_lifecycle={:#x};" lifecycle new_lifecycle
+      match self.lifecycle.compare_exchange lifecycle new_lifecycle 0 0
+        Ok(_) ->
+          break
+        Err(actual) ->
+          test_println "-> mark_release; retrying"
+          lifecycle = actual
+    refs = RefCount__from_packed[C] lifecycle
+    test_println "-> mark_release: marked; refs={:?};" refs
+    Some (refs.value == 0)
+
+  ## Mutates this slot.
+  ##
+  ## This method spins until no references to this slot are left, and calls the mutator
+  pub def release_with[F, M, R] self r_gen:Generation[C] offset:i64 free:F mutator:M -> R where F: FreeList
+    mut lifecycle = self.lifecycle.load 0
+    mut advanced = false
+    mut spin_exp = 0
+    mut next_gen = r_gen.advance
+    while true
+      current_gen = (LifecycleGen.from_packed lifecycle).0
+      test_println "-> release_with; lifecycle={:#x}; expected_gen={:?}; current_gen={:?}; next_gen={:?};" lifecycle r_gen current_gen next_gen
+      if (not advanced) and (r_gen != current_gen)
+        test_println "-> already removed!"
+        return mutator None
+      match self.lifecycle.compare_exchange lifecycle ((LifecycleGen next_gen).pack lifecycle) 0 0
+        Ok(mut actual) ->
+          advanced = true
+          refs = RefCount__from_packed[C] actual
+          test_println "-> advanced gen; lifecycle={:#x}; refs={:?};" actual refs
+          if refs.value == 0
+            test_println "-> ok to remove!"
+            value = self.item.with_mut (fn (item) = mutator (Some item))
+            free.push offset self
+            return value
+          test_println ("-> refs={:?}; spin...") refs
+          exponential_backoff spin_exp
+        Err(actual) ->
+          test_println "-> retrying; lifecycle={:#x};" actual
+          lifecycle = actual
+          spin_exp = 0
+    ()
+
+  ## Initialize a slot
+  ##
+  ## This method initializes and sets up the state for a slot. When being used in `Pool`, we
+  ## only need to ensure that the `Slot` is in the right `state, while when being used in a
+  ## `Slab` we want to insert a value into it, as the memory is not initialized
+  pub def init self -> Option[InitGuard[T, C]]
+    mut lifecycle = self.lifecycle.load 0
+    r_gen = (LifecycleGen__from_packed[C] lifecycle).0
+    refs = RefCount__from_packed[C] lifecycle
+    test_println "-> initialize_state; state={:?}; gen={:?}; refs={:?};" (Lifecycle__from_packed[C] lifecycle) r_gen refs
+    if refs.value != 0
+      test_println "-> initialize while referenced! cancelling"
+      return None
+    Some (InitGuard { slot: ptr.NonNull.app_from self, curr_lifecycle: lifecycle, released: false })
+
+
+impl[T, C] Slot[Option[T], C] where C: Config
+  pub def is_empty self -> bool
+    callback = fn (item:T)
+      item.is_none
+    callback self.item
+
+  ## Insert a value into a slot
+  ##
+  ## We first initialize the state and then insert the pased in value into the slot.
+  pub def insert self inout value:Option[T] -> Option[Generation[C]]
+    assert self.is_empty
+    assert value.is_some
+    mut guard = self.init?
+    mut r_gen = guard.generation
+    msw_val = guard.value_mut
+    guard.value_mut = value
+    value = msw_val
+    guard.release
+    test_println "-> inserted at {:?}" r_gen
+    Some r_gen
+
+  ## Tries to remove the value in the slot, returning `true` if the value was
+  ## removed.
+  ##
+  ## This method tries to remove the value in the slot. If there are existing references, then
+  ## the slot is marked for removal and the next thread calling either this method or
+  ## `remove_value` will do the work instead.
+  pub def try_remove_value[F: FreeList] self r_gen:Generation[C] offset:i64 free:F -> bool
+    should_remove = match self.mark_release r_gen
+      Some(should_remove) -> should_remove
+      None ->
+        test_println "-> try_remove_value; nothing exists at generation={:?}" r_gen
+        return false
+        ()
+    test_println "-> try_remove_value; marked!"
+    if (should_remove and true)
+      test_println "-> try_remove_value; can remove now"
+      self.remove_value r_gen offset free
+    true
+
+  pub def remove_value[F: FreeList] self r_gen:Generation[C] offset:i64 free:F -> Option[T]
+    self.release_with r_gen offset free (fn (item) = item.and_then Option.take)
+
+
+impl[T, C] Slot[T, C] where T: Clear, C: Config
+  pub def new next:i64 -> Slot[T, C]
+    Slot { lifecycle: sync.AtomicUsize.new Lifecycle.REMOVING.as_usize, item: UnsafeCell.new T.default_val, next: UnsafeCell.new next, _cfg: () }
+
+  ## Try to clear this slot's storage
+  ##
+  ## If there are references to this slot, then we mark this slot for clearing and let the last
+  ## thread do the work for us.
+  pub def try_clear_storage[F: FreeList] self r_gen:Generation[C] offset:i64 free:F -> bool
+    should_clear = match self.mark_release r_gen
+      Some(should_clear) -> should_clear
+      None ->
+        test_println "-> try_clear_storage; nothing exists at generation={:?}" r_gen
+        return false
+        ()
+    test_println "-> try_clear_storage; marked!"
+    if (should_clear and true)
+      test_println "-> try_remove_value; can clear now"
+      return self.clear_storage r_gen offset free
+    true
+
+  ## Clear this slot's storage
+  ##
+  ## This method blocks until all references have been dropped and clears the storage.
+  pub def clear_storage[F: FreeList] self r_gen:Generation[C] offset:i64 free:F -> bool
+    self.release_with r_gen offset free fn (item)
+      call_res = item.map fn (inner_in)
+        mut inner = inner_in
+        Clear.clear inner
+      cleared = call_res.is_some
+      test_println "-> cleared: {}" cleared
+      cleared
+
+
+impl[T, C: Config] Slot[T, C]
+  pub def release self -> bool
+    mut lifecycle = self.lifecycle.load 0
+    while true
+      refs = RefCount__from_packed[C] lifecycle
+      state = (Lifecycle__from_packed[C] lifecycle).state
+      mut r_gen = (LifecycleGen__from_packed[C] lifecycle).0
+      dropping = (refs.value == 1) and (state == State.Marked)
+      mut new_lifecycle = if (dropping) == true then ((LifecycleGen r_gen).pack State.Removing.to_i64) else (refs.decr.pack lifecycle)
+      test_println "-> drop guard: state={:?}; gen={:?}; refs={:?}; lifecycle={:#x}; new_lifecycle={:#x}; dropping={:?}" state r_gen refs lifecycle new_lifecycle dropping
+      match self.lifecycle.compare_exchange lifecycle new_lifecycle 0 0
+        Ok(_) ->
+          test_println "-> drop guard: done;  dropping={:?}" dropping
+          return dropping
+        Err(actual) ->
+          test_println "-> drop guard; retry, actual={:#x}" actual
+          lifecycle = actual
+    ()
+
+
+impl[T, C: Config] fmt.Debug for Slot[T, C]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut lifecycle = self.lifecycle.load 0
+    formatted = ("0x" + (_ben_fmt_hex (lifecycle as i64) 0 false))
+    ((((((f.debug_struct "Slot").field "lifecycle" "$formatted").field "state" (Lifecycle__from_packed[C] lifecycle).state).field "gen" (LifecycleGen__from_packed[C] lifecycle).0).field "refs" (RefCount__from_packed[C] lifecycle)).field "next" self.next).finish
+
+impl[C] fmt.Debug for Generation[C]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_tuple "Generation").field self.value).finish
+
+impl[C: Config] Generation[C]
+  pub def advance self -> Generation[C]
+    Generation.from_usize ((self.value + 1) % Generation.BITS)
+
+
+impl[C: Config] PartialEq for Generation[C]
+  def eq self other:Generation[C] -> bool
+    self.value == other.value
+
+impl[C: Config] Eq for Generation[C]
+
+impl[C: Config] PartialOrd for Generation[C]
+  def partial_cmp self other:Generation[C] -> Option[Ordering]
+    Some (if (self.value < other.value) == true then -1 else (if (self.value > other.value) == true then 1 else 0))
+
+impl[C: Config] Ord for Generation[C]
+  def cmp self other:Generation[C] -> Ordering
+    if (self.value < other.value) == true then -1 else (if (self.value > other.value) == true then 1 else 0)
+
+impl[C: Config] Generation[C]
+  pub def clone self -> Generation[C]
+    self
+
+impl[C: Config] Copy for Generation[C]
+
+impl[T, C: Config] Guard[T, C]
+  ## Releases the guard, returning `true` if the slot should be cleared.
+  ##
+  ## ## Safety
+  ##
+  ## This dereferences a raw pointer to the slot. The caller is responsible
+  ## for ensuring that the `Guard` does not outlive the slab that contains
+  ## the pointed slot. Failure to do so means this pointer may dangle.
+  pub def release self -> bool
+    self.slot.release
+
+  ## Returns a borrowed reference to the slot.
+  ##
+  ## ## Safety
+  ##
+  ## This dereferences a raw pointer to the slot. The caller is responsible
+  ## for ensuring that the `Guard` does not outlive the slab that contains
+  ## the pointed slot. Failure to do so means this pointer may dangle.
+  pub def slot self -> Slot[T, C]
+    self.slot
+
+  ## Returns a borrowed reference to the slot's value.
+  ##
+  ## ## Safety
+  ##
+  ## This dereferences a raw pointer to the slot. The caller is responsible
+  ## for ensuring that the `Guard` does not outlive the slab that contains
+  ## the pointed slot. Failure to do so means this pointer may dangle.
+  pub def value self -> T
+    callback = (fn (item) = item)
+    callback self.slot.item
+
+
+impl[C: Config] Lifecycle[C]
+  pub def MARKED -> Lifecycle[C]
+    return Lifecycle { state: State.Marked, _cfg: () }
+  pub def REMOVING -> Lifecycle[C]
+    return Lifecycle { state: State.Removing, _cfg: () }
+  pub def PRESENT -> Lifecycle[C]
+    return Lifecycle { state: State.Present, _cfg: () }
+
+impl[C: Config] Pack[C] for Lifecycle[C]
+  pub def LEN -> i64
+    return 2
+  type Prev = ()
+  def from_usize u:i64 -> Lifecycle[C]
+    match_val = do
+      scrutinee = u & Lifecycle.MASK
+      match scrutinee
+        0b00 -> State.Present
+        0b01 -> State.Marked
+        0b11 -> State.Removing
+        _ ->
+          bad = scrutinee
+          panic "weird lifecycle $bad"
+    Lifecycle { state: match_val, _cfg: () }
+  def as_usize self -> i64
+    self.state.to_i64
+
+impl[C] PartialEq for Lifecycle[C]
+  def eq self other:Lifecycle[C] -> bool
+    self.state == other.state
+
+impl[C] Eq for Lifecycle[C]
+
+impl[C] fmt.Debug for Lifecycle[C]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_tuple "Lifecycle").field self.state).finish
+
+impl[C: Config] Pack[C] for RefCount[C]
+  pub def LEN -> i64
+    return cfg.WIDTH - (Lifecycle.LEN + Generation.LEN)
+  type Prev = Lifecycle[C]
+  def from_usize value:i64 -> RefCount[C]
+    assert (value <= RefCount.BITS)
+    RefCount { value: value, _cfg: () }
+  def as_usize self -> i64
+    self.value
+
+impl[C: Config] RefCount[C]
+  pub def MAX -> i64
+    return RefCount.BITS - 1
+  pub def incr self -> Option[RefCount[C]]
+    if self.value >= RefCount.MAX
+      test_println "-> get: {}; MAX={}" self.value RefCount.MAX
+      return None
+    Some (RefCount.from_usize (self.value + 1))
+
+  pub def decr self -> RefCount[C]
+    RefCount.from_usize (self.value - 1)
+
+
+impl[C] fmt.Debug for RefCount[C]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_tuple "RefCount").field self.value).finish
+
+impl[C: Config] PartialEq for RefCount[C]
+  def eq self other:RefCount[C] -> bool
+    self.value == other.value
+
+impl[C: Config] Eq for RefCount[C]
+
+impl[C: Config] PartialOrd for RefCount[C]
+  def partial_cmp self other:RefCount[C] -> Option[Ordering]
+    Some (if (self.value < other.value) == true then -1 else (if (self.value > other.value) == true then 1 else 0))
+
+impl[C: Config] Ord for RefCount[C]
+  def cmp self other:RefCount[C] -> Ordering
+    if (self.value < other.value) == true then -1 else (if (self.value > other.value) == true then 1 else 0)
+
+impl[C: Config] RefCount[C]
+  pub def clone self -> RefCount[C]
+    self
+
+impl[C: Config] Copy for RefCount[C]
+
+impl[C: Config] Pack[C] for LifecycleGen[C]
+  pub def LEN -> i64
+    return Generation.LEN
+  type Prev = RefCount[C]
+  def from_usize value:i64 -> LifecycleGen[C]
+    LifecycleGen (Generation.from_usize value)
+  def as_usize self -> i64
+    self._0.as_usize
+
+impl[T, C: Config] InitGuard[T, C]
+  pub def generation self -> Generation[C]
+    (LifecycleGen__from_packed[C] self.curr_lifecycle).0
+
+  ## Returns a borrowed reference to the slot's value.
+  ##
+  ## ## Safety
+  ##
+  ## This dereferences a raw pointer to the slot. The caller is responsible
+  ## for ensuring that the `InitGuard` does not outlive the slab that
+  ## contains the pointed slot. Failure to do so means this pointer may
+  ## dangle.
+  pub def value self -> T
+    callback = (fn (val) = val)
+    callback self.slot.item
+
+  ## Returns a mutably borrowed reference to the slot's value.
+  ##
+  ## ## Safety
+  ##
+  ## This dereferences a raw pointer to the slot. The caller is responsible
+  ## for ensuring that the `InitGuard` does not outlive the slab that
+  ## contains the pointed slot. Failure to do so means this pointer may
+  ## dangle.
+  ##
+  ## It's safe to reference the slot mutably, though, because creating an
+  ## `InitGuard` ensures there are no outstanding immutable references.
+  pub def value_mut inout self -> T
+    self.slot.item.with_mut (fn (val) = val)
+
+  ## Releases the guard, returning `true` if the slot should be cleared.
+  ##
+  ## ## Safety
+  ##
+  ## This dereferences a raw pointer to the slot. The caller is responsible
+  ## for ensuring that the `InitGuard` does not outlive the slab that
+  ## contains the pointed slot. Failure to do so means this pointer may
+  ## dangle.
+  pub def release inout self -> bool
+    self.release2 0
+
+  ## Downgrades the guard to an immutable guard
+  ##
+  ## ## Safety
+  ##
+  ## This dereferences a raw pointer to the slot. The caller is responsible
+  ## for ensuring that the `InitGuard` does not outlive the slab that
+  ## contains the pointed slot. Failure to do so means this pointer may
+  ## dangle.
+  pub def downgrade inout self -> Guard[T, C]
+    self.release2 ((RefCount__from_usize[C] 1).pack 0)
+    Guard { slot: self.slot }
+
+  pub def release2 inout self new_refs:i64 -> bool
+    test_println "InitGuard::release; curr_lifecycle={:?}; downgrading={}" (Lifecycle__from_packed[C] self.curr_lifecycle) (new_refs != 0)
+    if self.released
+      test_println "-> already released!"
+      return false
+    self.released = true
+    mut curr_lifecycle = self.curr_lifecycle
+    slot = self.slot
+    mut new_lifecycle = (LifecycleGen__from_packed[C] self.curr_lifecycle).pack (Lifecycle.PRESENT.pack new_refs)
+    match slot.lifecycle.compare_exchange curr_lifecycle new_lifecycle 0 0
+      Ok(_) ->
+        test_println "--> advanced to PRESENT; done"
+        return false
+      Err(mut actual) ->
+        test_println "--> lifecycle changed; actual={:?}" (Lifecycle__from_packed[C] actual)
+        curr_lifecycle = actual
+    while true
+      refs = RefCount__from_packed[C] curr_lifecycle
+      state = (Lifecycle__from_packed[C] curr_lifecycle).state
+      test_println "-> InitGuard::release; lifecycle={:#x}; state={:?}; refs={:?};" curr_lifecycle state refs
+      assert ((state == State.Marked) or thread.panicking)
+      assert ((refs.value == 0) or thread.panicking)
+      mut new_lifecycle = (LifecycleGen self.generation).pack State.Removing.to_i64
+      match slot.lifecycle.compare_exchange curr_lifecycle new_lifecycle 0 0
+        Ok(_) ->
+          test_println "-> InitGuard::RELEASE: done!"
+          return true
+        Err(actual) ->
+          assert thread.panicking
+          test_println "-> InitGuard::release; retry, actual={:#x}" actual
+          curr_lifecycle = actual
+    ()
+
+
+pub def exponential_backoff inout exp:i64 -> ()
+  MAX_EXPONENT: i64 = 8
+  for _ in 0..(1 << exp)
+    hint.spin_loop
+  if exp >= MAX_EXPONENT
+    app_sync.yield_now
+  else
+    exp += 1

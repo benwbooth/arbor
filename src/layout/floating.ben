@@ -1,0 +1,972 @@
+## Auto-ported from floating.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import pty
+import layout
+pub from arbor_config.utils import MergeWith
+pub from arbor_config import PresetSize
+pub from arbor_config import RelativeTo
+pub from arbor_ipc import PositionChange
+pub from arbor_ipc import SizeChange
+pub from arbor_ipc import WindowLayout
+pub from smithay.backend.renderer.gles import GlesRenderer
+pub from smithay.utils import Logical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Scale
+pub from smithay.utils import Serial
+pub from smithay.utils import Size
+pub from layout.closing_window import ClosingWindow
+pub from layout.closing_window import ClosingWindowRenderElement
+pub from layout.sizing import ColumnWidth
+pub from layout.tile import Tile
+pub from layout.tile import TileRenderElement
+pub from layout.tile import TileRenderSnapshot
+pub from layout.workspace import InteractiveResize
+pub from layout.workspace import ResolvedSize
+pub from layout import ConfigureIntent
+pub from layout import InteractiveResizeData
+pub from layout import LayoutElement
+pub from layout import Options
+pub from layout import RemovedTile
+pub from layout import SizeFrac
+pub from arbor.animation import Animation
+pub from arbor.animation import Clock
+pub from lib import arbor_render_elements
+pub from arbor.render_helpers.renderer import ArborRenderer
+pub from arbor.render_helpers.xray import XrayPos
+pub from arbor.render_helpers import RenderCtx
+pub from arbor.utils.transaction import TransactionBlocker
+pub from arbor.utils import center_preferring_top_left_in_area
+pub from arbor.utils import clamp_preferring_top_left_in_area
+pub from arbor.utils import ensure_min_max_size
+pub from arbor.utils import ensure_min_max_size_maybe_zero
+pub from arbor.utils import ResizeEdge
+pub from arbor.window import ResolvedWindowRules
+
+## By how many logical pixels the directional move commands move floating windows.
+pub const DIRECTIONAL_MOVE_PX: f64 = 50.0
+## Space for floating windows.
+@derive(Debug)
+pub struct FloatingSpace[W: LayoutElement]
+  ## Tiles in top-to-bottom order.
+  pub tiles: Array[Tile[W]]
+  ## Extra per-tile data.
+  pub data: Array[Data]
+  ## Id of the active window.
+  ##
+  ## The active window is not necessarily the topmost window. Focus-follows-mouse should
+  ## activate a window, but not bring it to the top, because that's very annoying.
+  ##
+  ## This is always set to `Some()` when `tiles` isn't empty.
+  pub active_window_id: Option[W.Id]
+  ## Ongoing interactive resize.
+  pub interactive_resize: Option[InteractiveResize[W]]
+  ## Windows in the closing animation.
+  pub closing_windows: Array[ClosingWindow]
+  ## View size for this space.
+  pub view_size: Size[f64, Logical]
+  ## Working area for this space.
+  pub working_area: Rectangle[f64, Logical]
+  ## Scale of the output the space is on (and rounds its sizes to).
+  pub scale: f64
+  ## Clock for driving animations.
+  pub clock: Clock
+  ## Configurable properties of the layout.
+  pub options: Options
+
+## Extra per-tile data.
+@derive(Debug, Eq)
+pub struct Data
+  ## Position relative to the working area.
+  pub pos: Point[f64, SizeFrac]
+  ## Cached position in logical coordinates.
+  ##
+  ## Not rounded to physical pixels.
+  pub logical_pos: Point[f64, Logical]
+  ## Cached actual size of the tile.
+  pub size: Size[f64, Logical]
+  ## Working area used for conversions.
+  pub working_area: Rectangle[f64, Logical]
+  ## arbor: set while the window is minimized (hidden); orders minimizations.
+  pub minimized: Option[u64]
+
+impl Data
+  pub def new[W: LayoutElement] working_area:Rectangle[f64, Logical] tile:Tile[W] logical_pos:Point[f64, Logical] -> Data
+    mut rv = Data { pos: Point.default_val, logical_pos: Point.default_val, size: Size.default_val, working_area: working_area, minimized: None }
+    rv.update tile
+    rv.set_logical_pos logical_pos
+    rv
+
+  pub def scale_by_working_area area:Rectangle[f64, Logical] pos:Point[f64, SizeFrac] -> Point[f64, Logical]
+    mut logical_pos = Point.r_from (pos.x, pos.y)
+    logical_pos.x *= area.size.w
+    logical_pos.y *= area.size.h
+    logical_pos += area.loc
+    logical_pos
+
+  pub def logical_to_size_frac_in_working_area area:Rectangle[f64, Logical] logical_pos:Point[f64, Logical] -> Point[f64, SizeFrac]
+    mut pos = logical_pos - area.loc
+    mut pos_2 = Point.r_from (pos.x, pos.y)
+    pos_2.x /= f64.max area.size.w 1.0
+    pos_2.y /= f64.max area.size.h 1.0
+    pos_2
+
+  pub def recompute_logical_pos inout self -> ()
+    mut logical_pos = Data.scale_by_working_area self.working_area self.pos
+    min_on_screen_hor = f64.clamp (self.size.w / 4.0) 10.0 75.0
+    min_on_screen_ver = f64.clamp (self.size.h / 4.0) 10.0 75.0
+    max_off_screen_hor = f64.max 0.0 (self.size.w - min_on_screen_hor)
+    max_off_screen_ver = f64.max 0.0 (self.size.h - min_on_screen_ver)
+    logical_pos -= self.working_area.loc
+    logical_pos.x = f64.max logical_pos.x (-max_off_screen_hor)
+    logical_pos.x = f64.min logical_pos.x ((self.working_area.size.w - self.size.w) + max_off_screen_hor)
+    logical_pos.y = f64.min logical_pos.y ((self.working_area.size.h - self.size.h) + max_off_screen_ver)
+    logical_pos.y = f64.max logical_pos.y 0.0
+    logical_pos += self.working_area.loc
+    self.logical_pos = logical_pos
+
+  pub def update_config inout self working_area:Rectangle[f64, Logical] -> ()
+    if self.working_area == working_area
+      return ()
+    self.working_area = working_area
+    self.recompute_logical_pos
+
+  pub def update[W: LayoutElement] inout self tile:Tile[W] -> ()
+    size = tile.tile_size
+    if self.size == size
+      return ()
+    self.size = size
+    self.recompute_logical_pos
+
+  pub def set_logical_pos inout self logical_pos:Point[f64, Logical] -> ()
+    self.pos = Data.logical_to_size_frac_in_working_area self.working_area logical_pos
+    self.recompute_logical_pos
+
+  pub def center self -> Point[f64, Logical]
+    self.logical_pos + (self.size.downscale 2.0)
+
+
+impl[W: LayoutElement] FloatingSpace[W]
+  pub def new view_size:Size[f64, Logical] working_area:Rectangle[f64, Logical] scale:f64 clock:Clock options:Options -> FloatingSpace[W]
+    FloatingSpace { tiles: [], data: [], active_window_id: None, interactive_resize: None, closing_windows: [], view_size: view_size, working_area: working_area, scale: scale, clock: clock, options: options }
+
+  pub def update_config inout self view_size:Size[f64, Logical] working_area:Rectangle[f64, Logical] scale:f64 options:Options -> ()
+    for (mut tile, mut data) in zip self.tiles self.data
+      tile.update_config view_size scale options
+      data.update tile
+      data.update_config working_area
+    self.view_size = view_size
+    self.working_area = working_area
+    self.scale = scale
+    self.options = options
+
+  pub def update_shaders inout self -> ()
+    for tile_item in self.tiles
+      mut tile = tile_item
+      tile.update_shaders
+
+  pub def advance_animations inout self -> ()
+    for tile_item in self.tiles
+      mut tile = tile_item
+      tile.advance_animations
+    value = fn (mut closing)
+      closing.advance_animations
+      closing.are_animations_ongoing
+    self.closing_windows.retain_mut fn (mut closing)
+      closing.advance_animations
+      closing.are_animations_ongoing
+
+  pub def are_animations_ongoing self -> bool
+    (self.tiles.any Tile.are_animations_ongoing) or (not self.closing_windows.is_empty)
+
+  pub def are_transitions_ongoing self -> bool
+    (self.tiles.any Tile.are_transitions_ongoing) or (not self.closing_windows.is_empty)
+
+  pub def update_render_elements inout self is_active:bool view_rect:Rectangle[f64, Logical] -> ()
+    active = self.active_window_id
+    for (mut tile, offset) in self.tiles_with_offsets_mut
+      id = tile.window.id
+      mut is_active_2 = is_active and ((Some id) == active)
+      mut tile_view_rect = view_rect
+      tile_view_rect.loc -= offset + tile.render_offset
+      tile.update_render_elements is_active_2 tile_view_rect
+
+  pub def tiles self -> Iterator
+    self.tiles
+
+  pub def tiles_mut inout self -> Iterator
+    self.tiles
+
+  pub def tiles_with_offsets self -> Iterator
+    mut offsets = self.data.map (fn (d: Data) = d.logical_pos)
+    zip self.tiles offsets
+
+  pub def tiles_with_offsets_mut inout self -> Iterator
+    mut offsets = self.data.map (fn (d: Data) = d.logical_pos)
+    zip self.tiles offsets
+
+  pub def tiles_with_render_positions self -> Iterator
+    mut scale = self.scale
+    self.tiles_with_offsets.map fn ((mut tile, offset))
+      mut pos = offset + tile.render_offset
+      mut pos_2 = (pos.to_physical_precise_round scale).to_logical scale
+      (tile, pos_2)
+
+  pub def tiles_with_render_positions_mut inout self round:bool -> Iterator
+    mut scale = self.scale
+    self.tiles_with_offsets_mut.map fn ((mut tile, offset))
+      mut pos = offset + tile.render_offset
+      if (round and true)
+        pos = (pos.to_physical_precise_round scale).to_logical scale
+      (tile, pos)
+
+  pub def tiles_with_ipc_layouts self -> Iterator
+    mut scale = self.scale
+    self.tiles_with_offsets.map fn ((mut tile, offset))
+      mut pos = offset
+      mut pos_2 = (pos.to_physical_precise_round scale).to_logical scale
+      _base0 = tile.ipc_layout_template
+      mut _su1 = _base0
+      _su1.tile_pos_in_workspace_view = Some pos_2
+      layout = _su1
+      (tile, layout)
+
+  pub def new_window_toplevel_bounds self rules:ResolvedWindowRules -> Size[i32, Logical]
+    mut border_config = self.options.layout.border.merged_with rules.border
+    compute_toplevel_bounds border_config self.working_area.size
+
+  ## Returns the geometry of the active tile relative to and clamped to the working area.
+  ##
+  ## During animations, assumes the final tile position.
+  pub def active_tile_visual_rectangle self -> Option[Rectangle[f64, Logical]]
+    let (mut tile, mut offset) = self.tiles_with_offsets.next?
+    mut tile_size = tile.tile_size
+    mut tile_rect = Rectangle.new offset tile_size
+    self.working_area.intersection tile_rect
+
+  pub def popup_target_rect self id:W.Id -> Option[Rectangle[f64, Logical]]
+    for (mut tile, pos) in self.tiles_with_offsets
+      if tile.window.id == id
+        mut target = self.working_area
+        target.loc -= pos
+        target.loc -= tile.window_loc
+        return Some target
+    None
+
+  pub def idx_of self id:W.Id -> Option[i64]
+    self.tiles.position (fn (mut tile) = tile.window.id == id)
+
+  pub def contains self id:W.Id -> bool
+    (self.idx_of id).is_some
+
+  pub def active_window self -> Option[W]
+    id = self.active_window_id?
+    ((zip self.tiles self.data).find (fn ((mut tile, data)) = (tile.window.id == id) and data.minimized.is_none)).map (fn ((mut tile, _)) = tile.window)
+
+  pub def active_window_mut inout self -> Option[W]
+    id = self.active_window_id?
+    ((zip self.tiles self.data).find (fn ((mut tile, data)) = (tile.window.id == id) and data.minimized.is_none)).map (fn ((mut tile, _)) = tile.window_mut)
+
+  pub def is_minimized self id:W.Id -> bool
+    (self.idx_of id).is_some_and (fn (idx) = self.data[idx].minimized.is_some)
+
+  ## Hides the window, keeping its position and size for when it comes back.
+  pub def minimize_window inout self id:W.Id seq:u64 -> bool
+    let Some(idx) = self.idx_of id else
+      return false
+    if self.data[idx].minimized.is_some
+      return false
+    self.data[idx].minimized = Some seq
+    if self.interactive_resize.is_some_and (fn (resize: InteractiveResize[W]) = resize.window == id)
+      self.interactive_resize_end None
+    if self.active_window_id == (Some id)
+      if let Some(idx) = self.data.position (fn (data) = data.minimized.is_none)
+        self.active_window_id = Some self.tiles[idx].window.id
+    true
+
+  ## The most recently minimized window and its minimize order.
+  pub def last_minimized_window self -> Option[(u64, W.Id)]
+    result = (zip self.tiles self.data).filter_map fn ((mut tile, data))
+      data.minimized.map (fn (seq) = (seq, tile.window.id))
+    result.max_by_key (fn ((seq, _)) = seq)
+
+  pub def visible_tiles_with_offsets self -> Iterator
+    ((zip self.tiles self.data).filter (fn ((_, data)) = data.minimized.is_none)).map (fn ((tile, data)) = (tile, data.logical_pos))
+
+  ## Returns visible (non-minimized) floating tiles in top-to-bottom stacking order along with
+  ## their static logical rectangles in workspace view coordinates.
+  pub def visible_tile_rects self -> Iterator
+    self.visible_tiles_with_offsets.map fn ((mut tile, mut pos))
+      mut size = tile.tile_expected_or_current_size
+      (tile.window.id, Rectangle.new pos size)
+
+  pub def has_window self id:W.Id -> bool
+    self.tiles.any (fn (mut tile: Tile[W]) = tile.window.id == id)
+
+  ## Whether no floating window is shown (arbor: minimized windows don't count).
+  pub def is_empty self -> bool
+    self.data.all (fn (data: Data) = data.minimized.is_some)
+
+  pub def add_tile inout self tile:Tile[W] activate:bool -> ()
+    mut idx = if (activate and true)
+      0
+    else
+      (self.active_window_id.and_then (fn (mut id: W.Id) = self.idx_of id)).map_or 0 (fn (i) = i + 1)
+    self.add_tile_at idx tile activate
+
+  pub def add_tile_at inout self idx_in:i64 tile_in:Tile[W] activate:bool -> ()
+    mut idx = idx_in
+    mut tile = tile_in
+    tile.update_config self.view_size self.scale self.options
+    floating_size = tile.floating_window_size
+    mut win = tile.window_mut
+    mut size = if not win.pending_sizing_mode.is_normal
+      floating_size ?? ""
+    else
+      floating_size ?? (win.expected_size ?? "")
+    mut min_size = win.min_size
+    mut max_size = win.max_size
+    size.w = ensure_min_max_size_maybe_zero size.w min_size.w max_size.w
+    size.h = ensure_min_max_size_maybe_zero size.h min_size.h max_size.h
+    win.request_size_once size true
+    if activate or self.tiles.is_empty
+      self.active_window_id = Some win.id
+    for (i, mut tile_above) in self.tiles.enumerate.take idx
+      if win.is_child_of tile_above.window
+        idx = i
+        break
+    value = fn ()
+      center_preferring_top_left_in_area self.working_area tile.tile_size
+    mut pos = (self.stored_or_default_tile_pos tile) ?? (center_preferring_top_left_in_area self.working_area tile.tile_size)
+    mut data = Data.new self.working_area tile pos
+    self.data.insert idx data
+    self.tiles.insert idx tile
+    self.bring_up_descendants_of idx
+
+  pub def add_tile_above inout self above:W.Id tile_in:Tile[W] activate:bool -> ()
+    mut tile = tile_in
+    mut idx = (self.idx_of above).unwrap
+    above_pos = self.data[idx].logical_pos
+    mut above_size = self.data[idx].size
+    mut tile_size = tile.tile_size
+    mut pos = above_pos + ((above_size.to_point - tile_size.to_point).downscale 2.0)
+    mut pos_2 = self.clamp_within_working_area pos tile_size
+    tile.floating_pos = Some (self.logical_to_size_frac pos_2)
+    self.add_tile_at idx tile activate
+
+  pub def bring_up_descendants_of inout self idx:i64 -> ()
+    mut tile = self.tiles[idx]
+    mut win = tile.window
+    mut descendants: Array[i64] = []
+    for (mut i, mut tile_below) in (self.tiles.enumerate.skip (idx + 1)).rev
+      mut win_below = tile_below.window
+      if (win_below.is_child_of win) or (descendants.any (fn (idx) = win_below.is_child_of self.tiles[idx].window))
+        descendants.push i
+    mut idx_2 = idx
+    for descendant_idx_item in descendants.rev
+      mut descendant_idx = descendant_idx_item
+      self.raise_window descendant_idx idx_2
+      idx_2 += 1
+
+  pub def remove_active_tile inout self -> Option[RemovedTile[W]]
+    mut id = self.active_window_id?
+    Some (self.remove_tile id)
+
+  pub def remove_tile inout self id:W.Id -> RemovedTile[W]
+    mut idx = (self.idx_of id).unwrap
+    self.remove_tile_by_idx idx
+
+  pub def remove_tile_by_idx inout self idx:i64 -> RemovedTile[W]
+    mut tile = self.tiles.remove idx
+    data = self.data.remove idx
+    if self.tiles.is_empty
+      self.active_window_id = None
+    elif (Some tile.window.id) == self.active_window_id
+      top = (self.data.position (fn (data) = data.minimized.is_none)) ?? 0
+      self.active_window_id = Some self.tiles[top].window.id
+    tile.window_mut.set_minimized false
+    if let Some(resize) = self.interactive_resize
+      if tile.window.id == resize.window
+        self.interactive_resize = None
+    if let Some(size) = tile.window.expected_size
+      tile.floating_window_size = Some size
+    tile.floating_pos = Some data.pos
+    width = ColumnWidth.Fixed tile.tile_expected_or_current_size.w
+    RemovedTile { tile: tile, width: width, is_full_width: false, is_floating: true }
+
+  pub def start_close_animation_for_window inout self inout renderer:GlesRenderer id:W.Id blocker:TransactionBlocker -> ()
+    let (mut tile, mut tile_pos) = ((self.tiles_with_render_positions_mut false).find (fn ((mut tile, _)) = tile.window.id == id)).unwrap
+    let Some(mut snapshot) = tile.take_unmap_snapshot else
+      return ()
+    mut tile_size = tile.tile_size
+    self.start_close_animation_for_tile renderer snapshot tile_size tile_pos blocker
+
+  pub def activate_window_without_raising inout self id:W.Id -> bool
+    if not (self.contains id)
+      return false
+    idx = (self.idx_of id).unwrap
+    self.data[idx].minimized = None
+    self.active_window_id = Some id
+    true
+
+  pub def activate_window inout self id:W.Id -> bool
+    let Some(mut idx) = self.idx_of id else
+      return false
+    self.data[idx].minimized = None
+    self.raise_window idx 0
+    self.active_window_id = Some id
+    self.bring_up_descendants_of 0
+    true
+
+  pub def raise_window inout self from_idx:i64 to_idx:i64 -> ()
+    assert (to_idx <= from_idx)
+    mut tile = self.tiles.remove from_idx
+    mut data = self.data.remove from_idx
+    self.tiles.insert to_idx tile
+    self.data.insert to_idx data
+
+  pub def start_close_animation_for_tile inout self inout renderer:GlesRenderer snapshot:TileRenderSnapshot tile_size:Size[f64, Logical] tile_pos:Point[f64, Logical] blocker:TransactionBlocker -> ()
+    mut anim = Animation.new self.clock 0.0 1.0 0.0 self.options.animations.window_close.anim
+    mut blocker_2 = if (self.options.disable_transactions) == true then TransactionBlocker.completed else blocker
+    mut scale = Scale.r_from self.scale
+    res = ClosingWindow.new renderer snapshot scale tile_size tile_pos blocker_2 anim
+    match res
+      Ok(mut closing) ->
+        self.closing_windows.push closing
+      Err(err) ->
+        log.warn "error creating a closing window animation: $err"
+
+  pub def toggle_window_width inout self id:Option[W.Id] forwards:bool -> ()
+    let Some(mut id) = id.or_else (fn () = self.active_window_id) else
+      return ()
+    idx = (self.idx_of id).unwrap
+    mut available_size = self.working_area.size.w
+    len = self.options.layout.preset_column_widths.length
+    mut tile = self.tiles[idx]
+    preset_idx = if let Some(idx) = tile.floating_preset_width_idx
+      (idx + (if (forwards) == true then 1 else (len - 1))) % len
+    else
+      current_window = tile.window_expected_or_current_size.w
+      current_tile = tile.tile_expected_or_current_size.w
+      mut it = self.options.layout.preset_column_widths.map (fn (mut preset) = resolve_preset_size preset available_size)
+      if (forwards and true)
+        value = fn (resolved)
+          match resolved
+            ResolvedSize.Tile(resolved) -> (current_tile + 1.0) < resolved
+            ResolvedSize.Window(resolved) -> (current_window + 1.0) < resolved
+        result = it.position fn (resolved)
+          match resolved
+            ResolvedSize.Tile(resolved) -> (current_tile + 1.0) < resolved
+            ResolvedSize.Window(resolved) -> (current_window + 1.0) < resolved
+        result ?? 0
+      else
+        value_2 = fn (resolved)
+          match resolved
+            ResolvedSize.Tile(resolved) -> (resolved + 1.0) < current_tile
+            ResolvedSize.Window(resolved) -> (resolved + 1.0) < current_window
+        result_2 = it.rposition fn (resolved)
+          match resolved
+            ResolvedSize.Tile(resolved) -> (resolved + 1.0) < current_tile
+            ResolvedSize.Window(resolved) -> (resolved + 1.0) < current_window
+        result_2 ?? (len - 1)
+    preset = self.options.layout.preset_column_widths[preset_idx]
+    self.set_window_width (Some id) (SizeChange.r_from preset) true
+    self.tiles[idx].floating_preset_width_idx = Some preset_idx
+    self.interactive_resize_end (Some id)
+
+  pub def start_open_animation inout self id:W.Id -> bool
+    let Some(idx) = self.idx_of id else
+      return false
+    self.tiles[idx].start_open_animation
+    true
+
+  pub def toggle_window_height inout self id:Option[W.Id] forwards:bool -> ()
+    let Some(mut id) = id.or_else (fn () = self.active_window_id) else
+      return ()
+    idx = (self.idx_of id).unwrap
+    mut available_size = self.working_area.size.h
+    len = self.options.layout.preset_window_heights.length
+    mut tile = self.tiles[idx]
+    preset_idx = if let Some(idx) = tile.floating_preset_height_idx
+      (idx + (if (forwards) == true then 1 else (len - 1))) % len
+    else
+      current_window = tile.window_expected_or_current_size.h
+      current_tile = tile.tile_expected_or_current_size.h
+      mut it = self.options.layout.preset_window_heights.map (fn (mut preset) = resolve_preset_size preset available_size)
+      if (forwards and true)
+        value = fn (resolved)
+          match resolved
+            ResolvedSize.Tile(resolved) -> (current_tile + 1.0) < resolved
+            ResolvedSize.Window(resolved) -> (current_window + 1.0) < resolved
+        result = it.position fn (resolved)
+          match resolved
+            ResolvedSize.Tile(resolved) -> (current_tile + 1.0) < resolved
+            ResolvedSize.Window(resolved) -> (current_window + 1.0) < resolved
+        result ?? 0
+      else
+        value_2 = fn (resolved)
+          match resolved
+            ResolvedSize.Tile(resolved) -> (resolved + 1.0) < current_tile
+            ResolvedSize.Window(resolved) -> (resolved + 1.0) < current_window
+        result_2 = it.rposition fn (resolved)
+          match resolved
+            ResolvedSize.Tile(resolved) -> (resolved + 1.0) < current_tile
+            ResolvedSize.Window(resolved) -> (resolved + 1.0) < current_window
+        result_2 ?? (len - 1)
+    preset = self.options.layout.preset_window_heights[preset_idx]
+    self.set_window_height (Some id) (SizeChange.r_from preset) true
+    mut tile_2 = self.tiles[idx]
+    tile_2.floating_preset_height_idx = Some preset_idx
+    self.interactive_resize_end (Some id)
+
+  pub def set_window_width inout self id:Option[W.Id] change:SizeChange animate:bool -> ()
+    let Some(mut id) = id.or_else (fn () = self.active_window_id) else
+      return ()
+    idx = (self.idx_of id).unwrap
+    mut tile = self.tiles[idx]
+    tile.floating_preset_width_idx = None
+    available_size = self.working_area.size.w
+    mut win = tile.window
+    current_window = (win.expected_size ?? win.size).w
+    current_tile = tile.tile_expected_or_current_size.w
+    MAX_PX: f64 = 100000.0
+    MAX_F: f64 = 10000.0
+    mut win_width = match change
+      SizeChange.SetFixed(win_width) -> f64.r_from win_width
+      SizeChange.SetProportion(prop) ->
+        _cl2 = prop / 100.0
+        prop_2 = if (_cl2 < 0.0) == true then 0.0 else (if (_cl2 > MAX_F) == true then MAX_F else _cl2)
+        mut tile_width = available_size * prop_2
+        tile.window_width_for_tile_width tile_width
+      SizeChange.AdjustFixed(delta) -> f64.r_from (current_window + delta)
+      SizeChange.AdjustProportion(delta) ->
+        current_prop = current_tile / available_size
+        _cl3 = current_prop + (delta / 100.0)
+        prop = if (_cl3 < 0.0) == true then 0.0 else (if (_cl3 > MAX_F) == true then MAX_F else _cl3)
+        mut tile_width = available_size * prop
+        tile.window_width_for_tile_width tile_width
+    _cl4 = math_round win_width
+    mut win_width_2 = trunc_i32 (if (_cl4 < 1.0) == true then 1.0 else (if (_cl4 > MAX_PX) == true then MAX_PX else _cl4))
+    mut win_2 = tile.window_mut
+    mut min_size = win_2.min_size
+    mut max_size = win_2.max_size
+    mut win_width_3 = ensure_min_max_size win_width_2 min_size.w max_size.w
+    mut win_height = (win_2.expected_size ?? "").h
+    mut win_height_2 = ensure_min_max_size win_height min_size.h max_size.h
+    mut win_size = Size.r_from (win_width_3, win_height_2)
+    win_2.request_size_once win_size animate
+
+  ## One size request for a window that keeps its proportions: within its
+  ## min/max sizes, shrunk or grown together so the shape stays.
+  pub def set_window_size_keeping_aspect inout self id:W.Id w:f64 h:f64 aspect:f64 -> ()
+    let Some(idx) = self.idx_of id else
+      return ()
+    mut tile = self.tiles[idx]
+    tile.floating_preset_width_idx = None
+    tile.floating_preset_height_idx = None
+    mut win = tile.window_mut
+    min_size = win.min_size
+    max_size = win.max_size
+    let (mut w, mut h) = (w, h)
+    if (min_size.w > 0) and (w < (f64.r_from min_size.w))
+      w = f64.r_from min_size.w
+      h = w / aspect
+    if (min_size.h > 0) and (h < (f64.r_from min_size.h))
+      h = f64.r_from min_size.h
+      w = h * aspect
+    if (max_size.w > 0) and (w > (f64.r_from max_size.w))
+      w = f64.r_from max_size.w
+      h = w / aspect
+    if (max_size.h > 0) and (h > (f64.r_from max_size.h))
+      h = f64.r_from max_size.h
+      w = h * aspect
+    _mx5 = math_round w
+    _mx6 = 1.0
+    _mx7 = math_round h
+    _mx8 = 1.0
+    mut size = Size.r_from (trunc_i32 (if (_mx5 > _mx6) == true then _mx5 else _mx6), trunc_i32 (if (_mx7 > _mx8) == true then _mx7 else _mx8))
+    win.request_size_once size false
+
+  pub def set_window_height inout self id:Option[W.Id] change:SizeChange animate:bool -> ()
+    let Some(mut id) = id.or_else (fn () = self.active_window_id) else
+      return ()
+    idx = (self.idx_of id).unwrap
+    mut tile = self.tiles[idx]
+    tile.floating_preset_height_idx = None
+    available_size = self.working_area.size.h
+    mut win = tile.window
+    current_window = (win.expected_size ?? win.size).h
+    current_tile = tile.tile_expected_or_current_size.h
+    MAX_PX: f64 = 100000.0
+    MAX_F: f64 = 10000.0
+    mut win_height = match change
+      SizeChange.SetFixed(win_height) -> f64.r_from win_height
+      SizeChange.SetProportion(prop) ->
+        _cl9 = prop / 100.0
+        prop_2 = if (_cl9 < 0.0) == true then 0.0 else (if (_cl9 > MAX_F) == true then MAX_F else _cl9)
+        mut tile_height = available_size * prop_2
+        tile.window_height_for_tile_height tile_height
+      SizeChange.AdjustFixed(delta) -> f64.r_from (current_window + delta)
+      SizeChange.AdjustProportion(delta) ->
+        current_prop = current_tile / available_size
+        _cl10 = current_prop + (delta / 100.0)
+        prop = if (_cl10 < 0.0) == true then 0.0 else (if (_cl10 > MAX_F) == true then MAX_F else _cl10)
+        mut tile_height = available_size * prop
+        tile.window_height_for_tile_height tile_height
+    _cl11 = math_round win_height
+    mut win_height_2 = trunc_i32 (if (_cl11 < 1.0) == true then 1.0 else (if (_cl11 > MAX_PX) == true then MAX_PX else _cl11))
+    mut win_2 = tile.window_mut
+    mut min_size = win_2.min_size
+    mut max_size = win_2.max_size
+    mut win_height_3 = ensure_min_max_size win_height_2 min_size.h max_size.h
+    mut win_width = (win_2.expected_size ?? "").w
+    mut win_width_2 = ensure_min_max_size win_width min_size.w max_size.w
+    mut win_size = Size.r_from (win_width_2, win_height_3)
+    win_2.request_size_once win_size animate
+
+  pub def focus_directional inout self distance:fn (Point[f64, Logical], Point[f64, Logical]) -> f64 -> bool
+    let Some(mut active_id) = self.active_window_id else
+      return false
+    active_idx = (self.idx_of active_id).unwrap
+    mut center = self.data[active_idx].center
+    result = (((((zip self.tiles self.data).filter (fn ((_, data)) = data.minimized.is_none)).filter (fn ((mut tile, _)) = tile.window.id != active_id)).map (fn ((tile, mut data)) = (tile, distance center data.center))).filter (fn ((_, dist)) = dist > 0.0)).min_by (fn ((_, mut dist_a), (_, mut dist_b)) = f64.total_cmp dist_a dist_b)
+    if let Some((mut tile, _)) = result
+      mut id = tile.window.id
+      self.activate_window id
+      true
+    else
+      false
+
+  pub def focus_left inout self -> bool
+    self.focus_directional (fn (focus, other) = focus.x - other.x)
+
+  pub def focus_right inout self -> bool
+    self.focus_directional (fn (focus, other) = other.x - focus.x)
+
+  pub def focus_up inout self -> bool
+    self.focus_directional (fn (focus, other) = focus.y - other.y)
+
+  pub def focus_down inout self -> bool
+    self.focus_directional (fn (focus, other) = other.y - focus.y)
+
+  pub def focus_leftmost inout self -> ()
+    result = self.visible_tiles_with_offsets.min_by (fn ((_, mut pos_a), (_, mut pos_b)) = f64.total_cmp pos_a.x pos_b.x)
+    if let Some((mut tile, _)) = result
+      mut id = tile.window.id
+      self.activate_window id
+
+  pub def focus_rightmost inout self -> ()
+    result = self.visible_tiles_with_offsets.max_by (fn ((_, mut pos_a), (_, mut pos_b)) = f64.total_cmp pos_a.x pos_b.x)
+    if let Some((mut tile, _)) = result
+      mut id = tile.window.id
+      self.activate_window id
+
+  pub def focus_topmost inout self -> ()
+    result = self.visible_tiles_with_offsets.min_by (fn ((_, mut pos_a), (_, mut pos_b)) = f64.total_cmp pos_a.y pos_b.y)
+    if let Some((mut tile, _)) = result
+      mut id = tile.window.id
+      self.activate_window id
+
+  pub def focus_bottommost inout self -> ()
+    result = self.visible_tiles_with_offsets.max_by (fn ((_, mut pos_a), (_, mut pos_b)) = f64.total_cmp pos_a.y pos_b.y)
+    if let Some((mut tile, _)) = result
+      mut id = tile.window.id
+      self.activate_window id
+
+  pub def move_to inout self idx:i64 new_pos:Point[f64, Logical] animate:bool -> ()
+    if (animate and true)
+      self.move_and_animate idx new_pos
+    else
+      self.data[idx].set_logical_pos new_pos
+    self.interactive_resize_end None
+
+  pub def move_by inout self amount:Point[f64, Logical] -> ()
+    let Some(mut active_id) = self.active_window_id else
+      return ()
+    mut idx = (self.idx_of active_id).unwrap
+    mut new_pos = self.data[idx].logical_pos + amount
+    self.move_to idx new_pos true
+
+  pub def move_left inout self -> ()
+    self.move_by (Point.r_from (-DIRECTIONAL_MOVE_PX, 0.0))
+
+  pub def move_right inout self -> ()
+    self.move_by (Point.r_from (DIRECTIONAL_MOVE_PX, 0.0))
+
+  pub def move_up inout self -> ()
+    self.move_by (Point.r_from (0.0, -DIRECTIONAL_MOVE_PX))
+
+  pub def move_down inout self -> ()
+    self.move_by (Point.r_from (0.0, DIRECTIONAL_MOVE_PX))
+
+  pub def move_window inout self id:Option[W.Id] x:PositionChange y:PositionChange animate:bool -> ()
+    let Some(mut id) = id.or_else (fn () = self.active_window_id) else
+      return ()
+    mut idx = (self.idx_of id).unwrap
+    mut pos = self.data[idx].logical_pos
+    available_width = self.working_area.size.w
+    available_height = self.working_area.size.h
+    working_area_loc = self.working_area.loc
+    MAX_F: f64 = 10000.0
+    match x
+      PositionChange.SetFixed(x) -> pos.x = x + working_area_loc.x
+      PositionChange.SetProportion(prop) ->
+        _cl12 = prop / 100.0
+        prop_2 = if (_cl12 < 0.0) == true then 0.0 else (if (_cl12 > MAX_F) == true then MAX_F else _cl12)
+        pos.x = (available_width * prop_2) + working_area_loc.x
+      PositionChange.AdjustFixed(x) -> pos.x += x
+      PositionChange.AdjustProportion(prop) ->
+        _mx13 = 1.0
+        current_prop = (pos.x - working_area_loc.x) / (if (available_width > _mx13) == true then available_width else _mx13)
+        _cl14 = current_prop + (prop / 100.0)
+        prop_3 = if (_cl14 < 0.0) == true then 0.0 else (if (_cl14 > MAX_F) == true then MAX_F else _cl14)
+        pos.x = (available_width * prop_3) + working_area_loc.x
+    match y
+      PositionChange.SetFixed(y) -> pos.y = y + working_area_loc.y
+      PositionChange.SetProportion(prop) ->
+        _cl15 = prop / 100.0
+        prop_4 = if (_cl15 < 0.0) == true then 0.0 else (if (_cl15 > MAX_F) == true then MAX_F else _cl15)
+        pos.y = (available_height * prop_4) + working_area_loc.y
+      PositionChange.AdjustFixed(y) -> pos.y += y
+      PositionChange.AdjustProportion(prop) ->
+        _mx16 = 1.0
+        current_prop = (pos.y - working_area_loc.y) / (if (available_height > _mx16) == true then available_height else _mx16)
+        _cl17 = current_prop + (prop / 100.0)
+        prop_5 = if (_cl17 < 0.0) == true then 0.0 else (if (_cl17 > MAX_F) == true then MAX_F else _cl17)
+        pos.y = (available_height * prop_5) + working_area_loc.y
+    self.move_to idx pos animate
+
+  ## arbor: moves `id` to `rect.loc` and asks it for the size that makes its tile `rect.size`
+  ## (window zones).
+  pub def place_window inout self id:W.Id rect:Rectangle[f64, Logical] -> ()
+    let Some(mut idx) = self.idx_of id else
+      return ()
+    mut tile = self.tiles[idx]
+    tile.floating_preset_width_idx = None
+    tile.floating_preset_height_idx = None
+    mut size = layout.zone_ops.zone_window_size tile rect.size
+    mut loc = layout.zone_ops.zone_tile_loc tile rect self.working_area
+    tile.floating_window_size = Some size
+    tile.window_mut.request_size_once size true
+    self.move_to idx loc true
+
+  pub def center_window inout self id:Option[W.Id] -> ()
+    let Some(mut id) = id.or_else (fn () = self.active_window_id) else
+      return ()
+    mut idx = (self.idx_of id).unwrap
+    mut new_pos = center_preferring_top_left_in_area self.working_area self.data[idx].size
+    self.move_to idx new_pos true
+
+  pub def descendants_added inout self id:W.Id -> bool
+    let Some(mut idx) = self.idx_of id else
+      return false
+    self.bring_up_descendants_of idx
+    true
+
+  pub def update_window inout self id:W.Id serial:Option[Serial] -> bool
+    let Some(tile_idx) = self.idx_of id else
+      return false
+    mut tile = self.tiles[tile_idx]
+    mut data = self.data[tile_idx]
+    resize = tile.window_mut.interactive_resize_data
+    if let Some(mut serial) = serial
+      tile.window_mut.on_commit serial
+    prev_size = data.size
+    tile.update_window
+    data.update tile
+    if let Some(resize) = resize
+      mut offset = Point.r_from (0.0, 0.0)
+      if resize.edges.contains 4
+        offset.x += prev_size.w - data.size.w
+      if resize.edges.contains 1
+        offset.y += prev_size.h - data.size.h
+      data.set_logical_pos (data.logical_pos + offset)
+    true
+
+  pub def render[R: ArborRenderer] self ctx_in:RenderCtx[R] xray_pos:XrayPos view_rect:Rectangle[f64, Logical] focus_ring:bool inout push:fn (FloatingSpaceRenderElement[R]) -> () -> ()
+    mut ctx = ctx_in
+    mut scale = Scale.r_from self.scale
+    for closing_item in self.closing_windows.rev
+      mut closing = closing_item
+      elem = closing.render ctx.as_gles view_rect scale
+      push elem
+    active = self.active_window_id
+    for (mut tile, mut tile_pos) in self.tiles_with_render_positions
+      if self.is_minimized tile.window.id
+        continue
+      mut focus_ring_2 = focus_ring and ((Some tile.window.id) == active)
+      mut xray_pos_2 = xray_pos.offset tile_pos
+      tile.render ctx.r tile_pos xray_pos_2 focus_ring_2 fn (elem)
+        push elem
+
+  pub def interactive_resize_begin inout self window:W.Id edges:ResizeEdge -> bool
+    if self.interactive_resize.is_some
+      return false
+    mut tile_2 = (self.tiles.find (fn (mut tile: Tile[W]) = tile.window.id == window)).unwrap
+    original_window_size = tile_2.window_size
+    resize = InteractiveResize { window: window, original_window_size: original_window_size, data: InteractiveResizeData { edges: edges } }
+    self.interactive_resize = Some resize
+    true
+
+  pub def interactive_resize_update inout self window:W.Id delta:Point[f64, Logical] -> bool
+    let Some(resize) = self.interactive_resize else
+      return false
+    if window != resize.window
+      return false
+    original_window_size = resize.original_window_size
+    edges = resize.data.edges
+    keep_aspect = (self.tiles.find (fn (mut tile: Tile[W]) = tile.window.id == window)).is_some_and (fn (mut tile: Tile[W]) = tile.window.rules.keep_aspect_ratio == (Some true))
+    if (keep_aspect and (original_window_size.w > 0.0)) and (original_window_size.h > 0.0)
+      let (w0, h0) = (original_window_size.w, original_window_size.h)
+      mut dx = delta.x
+      if edges.contains 4
+        dx = -dx
+      mut dy = delta.y
+      if edges.contains 1
+        dy = -dy
+      horizontal = edges.intersects 12
+      vertical = edges.intersects 3
+      scale = if horizontal and vertical
+        let (sx, sy) = ((w0 + dx) / w0, (h0 + dy) / h0)
+        if (math_fabs (sx - 1.0)) >= (math_fabs (sy - 1.0))
+          sx
+        else
+          sy
+      elif (horizontal and true)
+        (w0 + dx) / w0
+      else
+        (h0 + dy) / h0
+      _mx18 = 0.01
+      scale_2 = if (scale > _mx18) == true then scale else _mx18
+      self.set_window_size_keeping_aspect window (w0 * scale_2) (h0 * scale_2) (w0 / h0)
+      return true
+    if edges.intersects 12
+      mut dx = delta.x
+      if edges.contains 4
+        dx = -dx
+      window_width = trunc_i32 (math_round (original_window_size.w + dx))
+      self.set_window_width (Some window) (SizeChange.SetFixed window_width) false
+    if edges.intersects 3
+      mut dy = delta.y
+      if edges.contains 1
+        dy = -dy
+      window_height = trunc_i32 (math_round (original_window_size.h + dy))
+      self.set_window_height (Some window) (SizeChange.SetFixed window_height) false
+    true
+
+  pub def interactive_resize_end inout self window:Option[W.Id] -> ()
+    let Some(resize) = self.interactive_resize else
+      return ()
+    if let Some(window) = window
+      if window != resize.window
+        return ()
+    self.interactive_resize = None
+
+  pub def refresh inout self is_active:bool is_focused:bool -> ()
+    active = self.active_window_id
+    for (mut tile, data) in zip self.tiles self.data
+      mut win = tile.window_mut
+      win.set_active_in_column true
+      win.set_floating true
+      win.set_minimized data.minimized.is_some
+      mut is_active_2 = (is_active and ((Some win.id) == active)) and data.minimized.is_none
+      if self.options.deactivate_unfocused_windows
+        is_active_2 = (is_active_2 & is_focused)
+      win.set_activated is_active_2
+      mut resize_data = (self.interactive_resize.filter (fn (resize: InteractiveResize[W]) = resize.window == win.id)).map (fn (resize: InteractiveResize[W]) = resize.data)
+      win.set_interactive_resize resize_data
+      mut border_config = self.options.layout.border.merged_with win.rules.border
+      mut bounds = compute_toplevel_bounds border_config self.working_area.size
+      win.set_bounds bounds
+      intent = if (self.options.disable_resize_throttling) == true then ConfigureIntent.CanSend else win.configure_intent
+      if intent is ConfigureIntent.CanSend | ConfigureIntent.ShouldSend
+        win.send_pending_configure
+      win.refresh
+
+  pub def clamp_within_working_area self pos:Point[f64, Logical] size:Size[f64, Logical] -> Point[f64, Logical]
+    mut rect = Rectangle.new pos size
+    clamp_preferring_top_left_in_area self.working_area rect
+    rect.loc
+
+  pub def scale_by_working_area self pos:Point[f64, SizeFrac] -> Point[f64, Logical]
+    Data.scale_by_working_area self.working_area pos
+
+  pub def logical_to_size_frac self logical_pos:Point[f64, Logical] -> Point[f64, SizeFrac]
+    Data.logical_to_size_frac_in_working_area self.working_area logical_pos
+
+  pub def move_and_animate inout self idx:i64 new_pos:Point[f64, Logical] -> ()
+    ANIMATION_THRESHOLD_SQ: f64 = 10.0 * 10.0
+    mut tile = self.tiles[idx]
+    mut data = self.data[idx]
+    prev_pos = data.logical_pos
+    data.set_logical_pos new_pos
+    mut new_pos_2 = data.logical_pos
+    diff = prev_pos - new_pos_2
+    if ((diff.x * diff.x) + (diff.y * diff.y)) > ANIMATION_THRESHOLD_SQ
+      tile.animate_move_from (prev_pos - new_pos_2)
+
+  pub def new_window_size self width:Option[PresetSize] height:Option[PresetSize] rules:ResolvedWindowRules -> Size[i32, Logical]
+    border = self.options.layout.border.merged_with rules.border
+    call_res = do
+      mut size: Option[PresetSize] = width
+      mut working_area_size: f64 = self.working_area.size.w
+      if let Some(mut size) = size
+        size_2 = match resolve_preset_size size working_area_size
+          ResolvedSize.Tile(mut size) ->
+            if not border.off
+              size -= border.width * 2.0
+            size
+          ResolvedSize.Window(size) -> size
+        max 1 (trunc_i32 (math_floor size_2))
+      else
+        0
+    mut width_2 = call_res
+    call_res_2 = do
+      mut size: Option[PresetSize] = height
+      mut working_area_size: f64 = self.working_area.size.h
+      if let Some(mut size) = size
+        size_3 = match resolve_preset_size size working_area_size
+          ResolvedSize.Tile(mut size) ->
+            if not border.off
+              size -= border.width * 2.0
+            size
+          ResolvedSize.Window(size) -> size
+        max 1 (trunc_i32 (math_floor size_3))
+      else
+        0
+    mut height_2 = call_res_2
+    Size.r_from (width_2, height_2)
+
+  pub def stored_or_default_tile_pos self tile:Tile[W] -> Option[Point[f64, Logical]]
+    pos = tile.floating_pos.map (fn (mut pos) = self.scale_by_working_area pos)
+    pos.or_else fn ()
+      tile.window.rules.default_floating_position.map fn (mut pos)
+        relative_to = pos.relative_to
+        size = tile.tile_size
+        area = self.working_area
+        mut pos_2 = Point.r_from (pos.x.0, pos.y.0)
+        if ((relative_to == RelativeTo.TopRight) or (relative_to == RelativeTo.BottomRight)) or (relative_to == RelativeTo.Right)
+          pos_2.x = (area.size.w - size.w) - pos_2.x
+        if ((relative_to == RelativeTo.BottomLeft) or (relative_to == RelativeTo.BottomRight)) or (relative_to == RelativeTo.Bottom)
+          pos_2.y = (area.size.h - size.h) - pos_2.y
+        if (relative_to == RelativeTo.Top) or (relative_to == RelativeTo.Bottom)
+          pos_2.x += (area.size.w / 2.0) - (size.w / 2.0)
+        if (relative_to == RelativeTo.Left) or (relative_to == RelativeTo.Right)
+          pos_2.y += (area.size.h / 2.0) - (size.h / 2.0)
+        pos_2 + self.working_area.loc
+
+  pub def working_area self -> Rectangle[f64, Logical]
+    self.working_area
+
+
+pub def compute_toplevel_bounds border_config:arbor_config.Border working_area_size:Size[f64, Logical] -> Size[i32, Logical]
+  mut border = 0.0
+  if not border_config.off
+    border = border_config.width * 2.0
+  (Size { w: f64.max (working_area_size.w - border) 1.0, h: f64.max (working_area_size.h - border) 1.0 }).to_i32_floor
+
+pub def resolve_preset_size preset:PresetSize view_size:f64 -> ResolvedSize
+  match preset
+    PresetSize.Proportion(proportion) -> ResolvedSize.Tile (view_size * proportion)
+    PresetSize.Fixed(width) -> ResolvedSize.Window (f64.r_from width)

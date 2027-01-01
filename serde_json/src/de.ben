@@ -1,0 +1,1698 @@
+## Auto-ported from de.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import path
+import net
+import serde_json.read as read
+pub from serde_json.app_error import Error
+pub from serde_json.app_error import ErrorCode
+pub from serde_json.app_error import Result
+pub from serde_json.number import Number
+pub from serde_json.read import Fused
+pub from serde_json.read import Reference
+pub from serde_json.read import Read
+pub from serde_json.read import SliceRead
+pub from serde_json.read import StrRead
+pub from serde_json.read import IoRead
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub def has_next_element[R] inout seq:SeqAccess[R] -> Result[bool, String]
+  peek = match tri seq.de.parse_whitespace
+    Some(b) -> b
+    None ->
+      return Err (seq.de.peek_error ErrorCode.EofWhileParsingList)
+      ()
+  if peek == 93
+    Ok false
+  elif seq.first
+    seq.first = false
+    Ok true
+  elif peek == 44
+    seq.de.eat_char
+    match tri seq.de.parse_whitespace
+      Some(93) -> Err (seq.de.peek_error ErrorCode.TrailingComma)
+      Some(_) -> Ok true
+      None -> Err (seq.de.peek_error ErrorCode.EofWhileParsingValue)
+  else
+    Err (seq.de.peek_error ErrorCode.ExpectedListCommaOrEnd)
+
+
+pub def has_next_key[R] inout map:MapAccess[R] -> Result[bool, String]
+  peek = match tri map.de.parse_whitespace
+    Some(b) -> b
+    None ->
+      return Err (map.de.peek_error ErrorCode.EofWhileParsingObject)
+      ()
+  if peek == 125
+    Ok false
+  elif map.first
+    map.first = false
+    if peek == 34
+      Ok true
+    else
+      Err (map.de.peek_error ErrorCode.KeyMustBeAString)
+  elif peek == 44
+    map.de.eat_char
+    match tri map.de.parse_whitespace
+      Some(34) -> Ok true
+      Some(125) -> Err (map.de.peek_error ErrorCode.TrailingComma)
+      Some(_) -> Err (map.de.peek_error ErrorCode.KeyMustBeAString)
+      None -> Err (map.de.peek_error ErrorCode.EofWhileParsingValue)
+  else
+    Err (map.de.peek_error ErrorCode.ExpectedObjectCommaOrEnd)
+
+
+## A structure that deserializes JSON into Rust values.
+pub struct Deserializer[R]
+  pub read: R
+  pub scratch: Array[u8]
+  pub remaining_depth: u8
+
+impl[R] Deserializer[R]
+  ## Create a JSON deserializer from one of the possible serde_json input
+  ## sources.
+  ##
+  ## When reading from a source against which short reads are not efficient, such
+  ## as a [`File`], you will want to apply your own buffering because serde_json
+  ## will not buffer the input. See [`std::io::BufReader`].
+  ##
+  ## Typically it is more convenient to use one of these methods instead:
+  ##
+  ## - Deserializer::from_str
+  ## - Deserializer::from_slice
+  ## - Deserializer::from_reader
+  ##
+  ## [`File`]: std::fs::File
+  pub def new read:R -> Deserializer[R]
+    Deserializer { read: read, scratch: [], remaining_depth: 128 }
+
+
+impl[R] Deserializer[IoRead[R]]
+  ## Creates a JSON deserializer from an `io::Read`.
+  ##
+  ## Reader-based deserializers do not support deserializing borrowed types
+  ## like `&str`, since the `std::io::Read` trait has no non-copying methods
+  ## -- everything it does involves copying bytes out of the data source.
+  pub def from_reader reader:R -> Deserializer[IoRead[R]]
+    Deserializer.new (read.IoRead.new reader)
+
+
+impl Deserializer[read.SliceRead]
+  ## Creates a JSON deserializer from a `&[u8]`.
+  pub def from_slice bytes:Array[u8] -> Deserializer[read.SliceRead]
+    Deserializer.new (read.SliceRead.new bytes)
+
+
+impl Deserializer[read.StrRead]
+  ## Creates a JSON deserializer from a `&str`.
+  pub def from_str s:String -> Deserializer[read.StrRead]
+    Deserializer.new (read.StrRead.new s)
+
+
+pub enum ParserNumber
+  F64(f64)
+  U64(u64)
+  I64(i64)
+
+impl ParserNumber
+  pub def visit[V] self visitor:V -> Result[json.Json, String]
+    match self
+      ParserNumber.F64(mut x) ->
+        visitor.visit_f64 x
+      ParserNumber.U64(mut x) ->
+        visitor.visit_u64 x
+      ParserNumber.I64(mut x) ->
+        visitor.visit_i64 x
+
+  pub def invalid_type self exp:dyn Expected -> Error
+    match self
+      ParserNumber.F64(mut x) ->
+        de.Error.invalid_type (Unexpected.Float x) exp
+      ParserNumber.U64(mut x) ->
+        de.Error.invalid_type (Unexpected.Unsigned x) exp
+      ParserNumber.I64(mut x) ->
+        de.Error.invalid_type (Unexpected.Signed x) exp
+
+
+impl[R] Deserializer[R]
+  ## The `Deserializer::end` method should be called after a value has been fully deserialized.
+  ## This allows the `Deserializer` to validate that the input stream is at the end or that it
+  ## only has trailing whitespace.
+  pub def r_end inout self -> Result[(), String]
+    match tri self.parse_whitespace
+      Some(_) ->
+        Err (self.peek_error ErrorCode.TrailingCharacters)
+      None ->
+        Ok ()
+
+  ## Turn a JSON deserializer into an iterator over values of type T.
+  pub def into_iter[T] self -> StreamDeserializer[R, T]
+    offset = self.read.byte_offset
+    StreamDeserializer { de: self, offset: offset, failed: false, output: (), lifetime: () }
+
+  pub def peek inout self -> Result[Option[u8], String]
+    self.read.peek
+
+  pub def peek_or_null inout self -> Result[u8, String]
+    Ok ((tri self.peek) ?? 0)
+
+  pub def eat_char inout self -> ()
+    self.read.r_discard
+
+  pub def next_char inout self -> Result[Option[u8], String]
+    self.read.next
+
+  pub def next_char_or_null inout self -> Result[u8, String]
+    Ok ((tri self.next_char) ?? 0)
+
+  ## Error caused by a byte from next_char().
+  pub def error self reason:ErrorCode -> Error
+    mut position = self.read.position
+    Error.syntax reason position.line position.column
+
+  ## Error caused by a byte from peek().
+  pub def peek_error self reason:ErrorCode -> Error
+    mut position = self.read.peek_position
+    Error.syntax reason position.line position.column
+
+  ## Returns the first non-whitespace byte without consuming it, or `None` if
+  ## EOF is encountered.
+  pub def parse_whitespace inout self -> Result[Option[u8], String]
+    while true
+      match tri self.peek
+        Some(32 | 10 | 9 | 13) -> self.eat_char
+        mut other -> return Ok other
+    ()
+
+  pub def peek_invalid_type inout self exp:dyn Expected -> Error
+    mut err = match self.peek_or_null ?? 0
+      110 ->
+        self.eat_char
+        if let Err(err) = self.parse_ident [117, 108, 108]
+          return err
+        de.Error.invalid_type Unexpected.Unit exp
+      116 ->
+        self.eat_char
+        if let Err(err) = self.parse_ident [114, 117, 101]
+          return err
+        de.Error.invalid_type (Unexpected.Bool true) exp
+      102 ->
+        self.eat_char
+        if let Err(err) = self.parse_ident [97, 108, 115, 101]
+          return err
+        de.Error.invalid_type (Unexpected.Bool false) exp
+      45 ->
+        self.eat_char
+        match self.parse_any_number false
+          Ok(n) -> n.invalid_type exp
+          Err(err) -> return err
+      48..=57 ->
+        match self.parse_any_number true
+          Ok(n) -> n.invalid_type exp
+          Err(err) -> return err
+      34 ->
+        self.eat_char
+        self.scratch.clear
+        match self.read.parse_str self.scratch
+          Ok(mut s) ->
+            de.Error.invalid_type (Unexpected.Str s) exp
+          Err(err) -> return err
+      91 -> de.Error.invalid_type Unexpected.Seq exp
+      123 -> de.Error.invalid_type Unexpected.Map exp
+      _ -> self.peek_error ErrorCode.ExpectedSomeValue
+    self.fix_position err
+
+  pub def deserialize_number[V] inout self visitor:V -> Result[json.Json, String]
+    peek = match tri self.parse_whitespace
+      Some(b) -> b
+      None ->
+        return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      45 ->
+        self.eat_char
+        (tri (self.parse_integer false)).visit visitor
+      48..=57 -> (tri (self.parse_integer true)).visit visitor
+      _ -> Err (self.peek_invalid_type visitor)
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+
+  pub def do_deserialize_i128[V] inout self visitor:V -> Result[json.Json, String]
+    mut buf = ""
+    match tri self.parse_whitespace
+      Some(45) ->
+        self.eat_char
+        buf += "-"
+      Some(_) -> ()
+      None -> return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+    tri (self.scan_integer128 buf)
+    mut value = do
+      parsed = buf.parse[i64]
+      match if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error"
+        Ok(mut int) ->
+          visitor.visit_i128 int
+        Err(_) ->
+          return Err (self.error ErrorCode.NumberOutOfRange)
+          ()
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+
+  pub def do_deserialize_u128[V] inout self visitor:V -> Result[json.Json, String]
+    match tri self.parse_whitespace
+      Some(45) -> return Err (self.peek_error ErrorCode.NumberOutOfRange)
+      Some(_) -> ()
+      None -> return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+    mut buf = ""
+    tri (self.scan_integer128 buf)
+    mut value = do
+      parsed = buf.parse[i64]
+      match if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error"
+        Ok(mut int) ->
+          visitor.visit_u128 int
+        Err(_) ->
+          return Err (self.error ErrorCode.NumberOutOfRange)
+          ()
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+
+  pub def scan_integer128 inout self inout buf:String -> Result[(), String]
+    match tri self.next_char_or_null
+      48 ->
+        buf += "0"
+        match tri self.peek_or_null
+          48..=57 -> Err (self.peek_error ErrorCode.InvalidNumber)
+          _ -> Ok ()
+      mut c @ 49..=57 ->
+        buf += c as String
+        while let mut c @ 48..=57 = tri self.peek_or_null
+          self.eat_char
+          buf += c as String
+        Ok ()
+      _ -> Err (self.error ErrorCode.InvalidNumber)
+
+  pub def fix_position self err:Error -> Error
+    helper = fn (code_in)
+      mut code = code_in
+      self.error code
+    err.fix_position fn (code_in)
+      mut code = code_in
+      self.error code
+
+  pub def parse_ident inout self ident:Array[u8] -> Result[(), String]
+    for expected in ident
+      match tri self.next_char
+        None ->
+          return Err (self.error ErrorCode.EofWhileParsingValue)
+        Some(next) ->
+          if next != expected
+            return Err (self.error ErrorCode.ExpectedSomeIdent)
+    Ok ()
+
+  pub def parse_integer inout self positive:bool -> Result[ParserNumber, String]
+    next = match tri self.next_char
+      Some(b) -> b
+      None ->
+        return Err (self.error ErrorCode.EofWhileParsingValue)
+        ()
+    match next
+      48 ->
+        match tri self.peek_or_null
+          48..=57 -> Err (self.peek_error ErrorCode.InvalidNumber)
+          _ -> self.parse_number positive 0
+      mut c @ 49..=57 ->
+        mut significand = trunc_u64 (c - 48)
+        while true
+          match tri self.peek_or_null
+            mut c @ 48..=57 ->
+              digit = trunc_u64 (c - 48)
+              match_val = do
+                scrutinee = 0xffffffffffffffff
+                match scrutinee
+                  _ ->
+                    c = scrutinee
+                    (significand >= (c / 10)) and ((significand > (c / 10)) or (digit > (c % 10)))
+              if (match_val and true)
+                return Ok (ParserNumber.F64 (tri (self.parse_long_integer positive significand)))
+              self.eat_char
+              significand = (significand * 10) + digit
+            _ -> return self.parse_number positive significand
+        ()
+      _ -> Err (self.error ErrorCode.InvalidNumber)
+
+  pub def parse_number inout self positive:bool significand:u64 -> Result[ParserNumber, String]
+    match_val = match tri self.peek_or_null
+      46 -> ParserNumber.F64 (tri (self.parse_decimal positive significand 0))
+      101 -> ParserNumber.F64 (tri (self.parse_exponent positive significand 0))
+      69 -> ParserNumber.F64 (tri (self.parse_exponent positive significand 0))
+      _ ->
+        if (positive and true)
+          ParserNumber.U64 significand
+        else
+          mut neg = (trunc_i64 significand).wrapping_neg
+          if neg >= 0
+            ParserNumber.F64 (-((trunc_i64 significand) as f64))
+          else
+            ParserNumber.I64 neg
+    Ok match_val
+
+  pub def parse_decimal inout self positive:bool significand_in:u64 exponent_before_decimal_point:i32 -> Result[f64, String]
+    mut significand = significand_in
+    self.eat_char
+    mut exponent_after_decimal_point = 0
+    while let mut c @ 48..=57 = tri self.peek_or_null
+      digit = trunc_u64 (c - 48)
+      match_val = do
+        scrutinee = 0xffffffffffffffff
+        match scrutinee
+          _ ->
+            c = scrutinee
+            (significand >= (c / 10)) and ((significand > (c / 10)) or (digit > (c % 10)))
+      if (match_val and true)
+        mut exponent = exponent_before_decimal_point + exponent_after_decimal_point
+        return self.parse_decimal_overflow positive significand exponent
+      self.eat_char
+      significand = (significand * 10) + digit
+      exponent_after_decimal_point -= 1
+    if exponent_after_decimal_point == 0
+      match tri self.peek
+        Some(_) ->
+          return Err (self.peek_error ErrorCode.InvalidNumber)
+        None ->
+          return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+    mut exponent = exponent_before_decimal_point + exponent_after_decimal_point
+    match tri self.peek_or_null
+      101 ->
+        self.parse_exponent positive significand exponent
+      69 ->
+        self.parse_exponent positive significand exponent
+      _ ->
+        self.f64_from_parts positive significand exponent
+
+  pub def parse_exponent inout self positive:bool significand:u64 starting_exp:i32 -> Result[f64, String]
+    self.eat_char
+    mut positive_exp = match tri self.peek_or_null
+      43 ->
+        self.eat_char
+        true
+      45 ->
+        self.eat_char
+        false
+      _ -> true
+    next = match tri self.next_char
+      Some(b) -> b
+      None ->
+        return Err (self.error ErrorCode.EofWhileParsingValue)
+        ()
+    mut exp = match next
+      mut c @ 48..=57 -> trunc_i32 (c - 48)
+      _ ->
+        return Err (self.error ErrorCode.InvalidNumber)
+        ()
+    while let mut c @ 48..=57 = tri self.peek_or_null
+      self.eat_char
+      digit = trunc_i32 (c - 48)
+      match_val = do
+        scrutinee = 2147483647
+        match scrutinee
+          _ ->
+            c = scrutinee
+            (exp >= (c / 10)) and ((exp > (c / 10)) or (digit > (c % 10)))
+      if (match_val and true)
+        mut zero_significand = significand == 0
+        return self.parse_exponent_overflow positive zero_significand positive_exp
+      exp = (exp * 10) + digit
+    mut final_exp = if (positive_exp) == true then (starting_exp + exp) else (if (starting_exp > exp) == true then (starting_exp - exp) else 0)
+    self.f64_from_parts positive significand final_exp
+
+  pub def f64_from_parts inout self positive:bool significand:u64 exponent_in:i32 -> Result[f64, String]
+    mut exponent = exponent_in
+    mut f = (trunc_i64 significand) as f64
+    while true
+      match POW10.get (trunc_i64 exponent.wrapping_abs)
+        Some(pow) ->
+          if exponent >= 0
+            f *= pow
+            if (f == f) and ((f >= 1.7976931348623157e308) or (f <= -1.7976931348623157e308))
+              return Err (self.error ErrorCode.NumberOutOfRange)
+          else
+            f /= pow
+          break
+        None ->
+          if f == 0.0
+            break
+          if exponent >= 0
+            return Err (self.error ErrorCode.NumberOutOfRange)
+          f /= 1.0e308
+          exponent += 308
+    Ok (if (positive) == true then f else (-f))
+
+  pub def parse_long_integer inout self positive:bool significand:u64 -> Result[f64, String]
+    mut exponent = 0
+    while true
+      match tri self.peek_or_null
+        48..=57 ->
+          self.eat_char
+          exponent += 1
+        46 -> return self.parse_decimal positive significand exponent
+        101 | 69 -> return self.parse_exponent positive significand exponent
+        _ -> return self.f64_from_parts positive significand exponent
+    ()
+
+  pub def parse_decimal_overflow inout self positive:bool significand:u64 exponent:i32 -> Result[f64, String]
+    while let 48..=57 = tri self.peek_or_null
+      self.eat_char
+    match tri self.peek_or_null
+      101 ->
+        self.parse_exponent positive significand exponent
+      69 ->
+        self.parse_exponent positive significand exponent
+      _ ->
+        self.f64_from_parts positive significand exponent
+
+  pub def parse_exponent_overflow inout self positive:bool zero_significand:bool positive_exp:bool -> Result[f64, String]
+    if (not zero_significand) and positive_exp
+      return Err (self.error ErrorCode.NumberOutOfRange)
+    while let 48..=57 = tri self.peek_or_null
+      self.eat_char
+    Ok (if (positive) == true then 0.0 else -0.0)
+
+  pub def parse_any_signed_number inout self -> Result[ParserNumber, String]
+    peek = match tri self.peek
+      Some(b) -> b
+      None ->
+        return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      45 ->
+        self.eat_char
+        self.parse_any_number false
+      48..=57 -> self.parse_any_number true
+      _ -> Err (self.peek_error ErrorCode.InvalidNumber)
+    mut value = match tri self.peek
+      Some(_) -> Err (self.peek_error ErrorCode.InvalidNumber)
+      None -> value
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+
+  pub def parse_any_number inout self positive:bool -> Result[ParserNumber, String]
+    self.parse_integer positive
+
+  pub def parse_object_colon inout self -> Result[(), String]
+    match tri self.parse_whitespace
+      Some(58) ->
+        self.eat_char
+        Ok ()
+      Some(_) -> Err (self.peek_error ErrorCode.ExpectedColon)
+      None -> Err (self.peek_error ErrorCode.EofWhileParsingObject)
+
+  pub def end_seq inout self -> Result[(), String]
+    match tri self.parse_whitespace
+      Some(93) ->
+        self.eat_char
+        Ok ()
+      Some(44) ->
+        self.eat_char
+        scrutinee = self.parse_whitespace
+        mut matched = false
+        mut match_result = None
+        if not matched
+          if ((scrutinee.is_ok) and (((scrutinee.unwrap).is_some) and (((scrutinee.unwrap).unwrap) == 93)))
+            matched = true
+            match_result = Some (Err (self.peek_error ErrorCode.TrailingComma))
+        if not matched
+          matched = true
+          match_result = Some (Err (self.peek_error ErrorCode.TrailingCharacters))
+        match_result.unwrap
+      Some(_) -> Err (self.peek_error ErrorCode.TrailingCharacters)
+      None -> Err (self.peek_error ErrorCode.EofWhileParsingList)
+
+  pub def end_map inout self -> Result[(), String]
+    match tri self.parse_whitespace
+      Some(125) ->
+        self.eat_char
+        Ok ()
+      Some(44) -> Err (self.peek_error ErrorCode.TrailingComma)
+      Some(_) -> Err (self.peek_error ErrorCode.TrailingCharacters)
+      None -> Err (self.peek_error ErrorCode.EofWhileParsingObject)
+
+  pub def ignore_value inout self -> Result[(), String]
+    self.scratch.clear
+    mut enclosing = None
+    while true
+      peek = match tri self.parse_whitespace
+        Some(b) -> b
+        None ->
+          return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+          ()
+      mut frame = match peek
+        110 ->
+          self.eat_char
+          tri (self.parse_ident [117, 108, 108])
+          None
+        116 ->
+          self.eat_char
+          tri (self.parse_ident [114, 117, 101])
+          None
+        102 ->
+          self.eat_char
+          tri (self.parse_ident [97, 108, 115, 101])
+          None
+        45 ->
+          self.eat_char
+          tri self.ignore_integer
+          None
+        48..=57 ->
+          tri self.ignore_integer
+          None
+        34 ->
+          self.eat_char
+          tri self.read.ignore_str
+          None
+        mut frame if (frame == 91) or (frame == 123) ->
+          self.scratch.extend enclosing.take
+          self.eat_char
+          Some frame
+        _ -> return Err (self.peek_error ErrorCode.ExpectedSomeValue)
+      match_val = match frame
+        Some(frame) -> (false, frame)
+        None ->
+          match enclosing.take
+            Some(frame) -> (true, frame)
+            None ->
+              match self.scratch.pop_opt
+                Some(frame) -> (true, frame)
+                None -> return Ok ()
+      mut (accept_comma, frame) = match_val
+      while true
+        match tri self.parse_whitespace
+          Some(44) if accept_comma ->
+            self.eat_char
+            break
+          Some(93) if frame == 91 -> ()
+          Some(125) if frame == 123 -> ()
+          Some(_) ->
+            if (accept_comma and true)
+              match_val_2 = match frame
+                91 -> ErrorCode.ExpectedListCommaOrEnd
+                123 -> ErrorCode.ExpectedObjectCommaOrEnd
+                _ -> panic "unreachable"
+              return Err (self.peek_error match_val_2)
+            else
+              break
+          None ->
+            match_val_3 = match frame
+              91 -> ErrorCode.EofWhileParsingList
+              123 -> ErrorCode.EofWhileParsingObject
+              _ -> panic "unreachable"
+            return Err (self.peek_error match_val_3)
+        self.eat_char
+        frame = match self.scratch.pop_opt
+          Some(frame) -> frame
+          None -> return Ok ()
+        accept_comma = true
+      if frame == 123
+        match tri self.parse_whitespace
+          Some(34) -> self.eat_char
+          Some(_) -> return Err (self.peek_error ErrorCode.KeyMustBeAString)
+          None -> return Err (self.peek_error ErrorCode.EofWhileParsingObject)
+        tri self.read.ignore_str
+        match tri self.parse_whitespace
+          Some(58) -> self.eat_char
+          Some(_) -> return Err (self.peek_error ErrorCode.ExpectedColon)
+          None -> return Err (self.peek_error ErrorCode.EofWhileParsingObject)
+      enclosing = Some frame
+    ()
+
+  pub def ignore_integer inout self -> Result[(), String]
+    match tri self.next_char_or_null
+      48 ->
+        if let 48..=57 = tri self.peek_or_null
+          return Err (self.peek_error ErrorCode.InvalidNumber)
+      49..=57 ->
+        while let 48..=57 = tri self.peek_or_null
+          self.eat_char
+      _ -> return Err (self.error ErrorCode.InvalidNumber)
+    match tri self.peek_or_null
+      46 ->
+        self.ignore_decimal
+      101 ->
+        self.ignore_exponent
+      69 ->
+        self.ignore_exponent
+      _ ->
+        Ok ()
+
+  pub def ignore_decimal inout self -> Result[(), String]
+    self.eat_char
+    mut at_least_one_digit = false
+    while let 48..=57 = tri self.peek_or_null
+      self.eat_char
+      at_least_one_digit = true
+    if not at_least_one_digit
+      return Err (self.peek_error ErrorCode.InvalidNumber)
+    match tri self.peek_or_null
+      101 ->
+        self.ignore_exponent
+      69 ->
+        self.ignore_exponent
+      _ ->
+        Ok ()
+
+  pub def ignore_exponent inout self -> Result[(), String]
+    self.eat_char
+    match tri self.peek_or_null
+      43 ->
+        self.eat_char
+      45 ->
+        self.eat_char
+      _ ->
+        ()
+    match tri self.next_char_or_null
+      48..=57 -> ()
+      _ -> return Err (self.error ErrorCode.InvalidNumber)
+    while let 48..=57 = tri self.peek_or_null
+      self.eat_char
+    Ok ()
+
+
+impl FromStr for Number
+  type Err = Error
+  def from_str s:String -> Result[Number, Self.Err]
+    (Deserializer.from_str s).parse_any_signed_number.map (fn (_x) = Path _x)
+
+pub static mut POW10: Array[f64] = [1.0e000, 1.0e001, 1.0e002, 1.0e003, 1.0e004, 1.0e005, 1.0e006, 1.0e007, 1.0e008, 1.0e009, 1.0e010, 1.0e011, 1.0e012, 1.0e013, 1.0e014, 1.0e015, 1.0e016, 1.0e017, 1.0e018, 1.0e019, 1.0e020, 1.0e021, 1.0e022, 1.0e023, 1.0e024, 1.0e025, 1.0e026, 1.0e027, 1.0e028, 1.0e029, 1.0e030, 1.0e031, 1.0e032, 1.0e033, 1.0e034, 1.0e035, 1.0e036, 1.0e037, 1.0e038, 1.0e039, 1.0e040, 1.0e041, 1.0e042, 1.0e043, 1.0e044, 1.0e045, 1.0e046, 1.0e047, 1.0e048, 1.0e049, 1.0e050, 1.0e051, 1.0e052, 1.0e053, 1.0e054, 1.0e055, 1.0e056, 1.0e057, 1.0e058, 1.0e059, 1.0e060, 1.0e061, 1.0e062, 1.0e063, 1.0e064, 1.0e065, 1.0e066, 1.0e067, 1.0e068, 1.0e069, 1.0e070, 1.0e071, 1.0e072, 1.0e073, 1.0e074, 1.0e075, 1.0e076, 1.0e077, 1.0e078, 1.0e079, 1.0e080, 1.0e081, 1.0e082, 1.0e083, 1.0e084, 1.0e085, 1.0e086, 1.0e087, 1.0e088, 1.0e089, 1.0e090, 1.0e091, 1.0e092, 1.0e093, 1.0e094, 1.0e095, 1.0e096, 1.0e097, 1.0e098, 1.0e099, 1.0e100, 1.0e101, 1.0e102, 1.0e103, 1.0e104, 1.0e105, 1.0e106, 1.0e107, 1.0e108, 1.0e109, 1.0e110, 1.0e111, 1.0e112, 1.0e113, 1.0e114, 1.0e115, 1.0e116, 1.0e117, 1.0e118, 1.0e119, 1.0e120, 1.0e121, 1.0e122, 1.0e123, 1.0e124, 1.0e125, 1.0e126, 1.0e127, 1.0e128, 1.0e129, 1.0e130, 1.0e131, 1.0e132, 1.0e133, 1.0e134, 1.0e135, 1.0e136, 1.0e137, 1.0e138, 1.0e139, 1.0e140, 1.0e141, 1.0e142, 1.0e143, 1.0e144, 1.0e145, 1.0e146, 1.0e147, 1.0e148, 1.0e149, 1.0e150, 1.0e151, 1.0e152, 1.0e153, 1.0e154, 1.0e155, 1.0e156, 1.0e157, 1.0e158, 1.0e159, 1.0e160, 1.0e161, 1.0e162, 1.0e163, 1.0e164, 1.0e165, 1.0e166, 1.0e167, 1.0e168, 1.0e169, 1.0e170, 1.0e171, 1.0e172, 1.0e173, 1.0e174, 1.0e175, 1.0e176, 1.0e177, 1.0e178, 1.0e179, 1.0e180, 1.0e181, 1.0e182, 1.0e183, 1.0e184, 1.0e185, 1.0e186, 1.0e187, 1.0e188, 1.0e189, 1.0e190, 1.0e191, 1.0e192, 1.0e193, 1.0e194, 1.0e195, 1.0e196, 1.0e197, 1.0e198, 1.0e199, 1.0e200, 1.0e201, 1.0e202, 1.0e203, 1.0e204, 1.0e205, 1.0e206, 1.0e207, 1.0e208, 1.0e209, 1.0e210, 1.0e211, 1.0e212, 1.0e213, 1.0e214, 1.0e215, 1.0e216, 1.0e217, 1.0e218, 1.0e219, 1.0e220, 1.0e221, 1.0e222, 1.0e223, 1.0e224, 1.0e225, 1.0e226, 1.0e227, 1.0e228, 1.0e229, 1.0e230, 1.0e231, 1.0e232, 1.0e233, 1.0e234, 1.0e235, 1.0e236, 1.0e237, 1.0e238, 1.0e239, 1.0e240, 1.0e241, 1.0e242, 1.0e243, 1.0e244, 1.0e245, 1.0e246, 1.0e247, 1.0e248, 1.0e249, 1.0e250, 1.0e251, 1.0e252, 1.0e253, 1.0e254, 1.0e255, 1.0e256, 1.0e257, 1.0e258, 1.0e259, 1.0e260, 1.0e261, 1.0e262, 1.0e263, 1.0e264, 1.0e265, 1.0e266, 1.0e267, 1.0e268, 1.0e269, 1.0e270, 1.0e271, 1.0e272, 1.0e273, 1.0e274, 1.0e275, 1.0e276, 1.0e277, 1.0e278, 1.0e279, 1.0e280, 1.0e281, 1.0e282, 1.0e283, 1.0e284, 1.0e285, 1.0e286, 1.0e287, 1.0e288, 1.0e289, 1.0e290, 1.0e291, 1.0e292, 1.0e293, 1.0e294, 1.0e295, 1.0e296, 1.0e297, 1.0e298, 1.0e299, 1.0e300, 1.0e301, 1.0e302, 1.0e303, 1.0e304, 1.0e305, 1.0e306, 1.0e307, 1.0e308]
+impl[R] de.Deserializer for Deserializer[R]
+  type Error = Error
+  def deserialize_any[V] self visitor:V -> Result[json.Json, String]
+    peek = match tri self.parse_whitespace
+      Some(b) -> b
+      None ->
+        return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      110 ->
+        self.eat_char
+        tri (self.parse_ident [117, 108, 108])
+        visitor.visit_unit
+      116 ->
+        self.eat_char
+        tri (self.parse_ident [114, 117, 101])
+        visitor.visit_bool true
+      102 ->
+        self.eat_char
+        tri (self.parse_ident [97, 108, 115, 101])
+        visitor.visit_bool false
+      45 ->
+        self.eat_char
+        (tri (self.parse_any_number false)).visit visitor
+      48..=57 -> (tri (self.parse_any_number true)).visit visitor
+      34 ->
+        self.eat_char
+        self.scratch.clear
+        match tri (self.read.parse_str self.scratch)
+          Reference.Borrowed(mut s) ->
+            visitor.visit_borrowed_str s
+          Reference.Copied(mut s) ->
+            visitor.visit_str s
+      91 ->
+        self.remaining_depth -= 1
+        if self.remaining_depth == 0
+          return Err (self.peek_error ErrorCode.RecursionLimitExceeded)
+        self.eat_char
+        mut ret = visitor.visit_seq (SeqAccess.new self)
+        self.remaining_depth += 1
+        scrutinee = (ret, self.end_seq)
+        mut matched = false
+        mut match_result: Option[Result[(), String]] = None
+        if not matched
+          if ((scrutinee.0.is_ok) and ((scrutinee.1.is_ok) and ((scrutinee.1.unwrap) == ())))
+            mut ret = (scrutinee.0.unwrap)
+            matched = true
+            match_result = Some (Ok ret)
+        if not matched
+          match scrutinee.0
+            Err(inner) ->
+              mut err = inner
+              matched = true
+              match_result = Some (Err err)
+            _ -> ()
+        if not matched
+          match scrutinee.1
+            Err(inner_2) ->
+              mut err = inner_2
+              matched = true
+              match_result = Some (Err err)
+            _ -> ()
+        match_result.unwrap
+      123 ->
+        self.remaining_depth -= 1
+        if self.remaining_depth == 0
+          return Err (self.peek_error ErrorCode.RecursionLimitExceeded)
+        self.eat_char
+        mut ret = visitor.visit_map (MapAccess.new self)
+        self.remaining_depth += 1
+        scrutinee_2 = (ret, self.end_map)
+        mut matched_2 = false
+        mut match_result_2: Option[Result[(), String]] = None
+        if not matched_2
+          if ((scrutinee_2.0.is_ok) and ((scrutinee_2.1.is_ok) and ((scrutinee_2.1.unwrap) == ())))
+            mut ret = (scrutinee_2.0.unwrap)
+            matched_2 = true
+            match_result_2 = Some (Ok ret)
+        if not matched_2
+          match scrutinee_2.0
+            Err(inner_3) ->
+              mut err = inner_3
+              matched_2 = true
+              match_result_2 = Some (Err err)
+            _ -> ()
+        if not matched_2
+          match scrutinee_2.1
+            Err(inner_4) ->
+              mut err = inner_4
+              matched_2 = true
+              match_result_2 = Some (Err err)
+            _ -> ()
+        match_result_2.unwrap
+      _ -> Err (self.peek_error ErrorCode.ExpectedSomeValue)
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+  def deserialize_bool[V] self visitor:V -> Result[json.Json, String]
+    peek = match tri self.parse_whitespace
+      Some(b) -> b
+      None ->
+        return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      116 ->
+        self.eat_char
+        tri (self.parse_ident [114, 117, 101])
+        visitor.visit_bool true
+      102 ->
+        self.eat_char
+        tri (self.parse_ident [97, 108, 115, 101])
+        visitor.visit_bool false
+      _ -> Err (self.peek_invalid_type visitor)
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+  def deserialize_i8[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_i16[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_i32[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_i64[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_u8[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_u16[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_u32[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_u64[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_f32[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_f64[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_i128[V] self visitor:V -> Result[json.Json, String]
+    self.do_deserialize_i128 visitor
+  def deserialize_u128[V] self visitor:V -> Result[json.Json, String]
+    self.do_deserialize_u128 visitor
+  def deserialize_char[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_str visitor
+  def deserialize_str[V] self visitor:V -> Result[json.Json, String]
+    peek = match tri self.parse_whitespace
+      Some(b) -> b
+      None ->
+        return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      34 ->
+        self.eat_char
+        self.scratch.clear
+        match tri (self.read.parse_str self.scratch)
+          Reference.Borrowed(mut s) ->
+            visitor.visit_borrowed_str s
+          Reference.Copied(mut s) ->
+            visitor.visit_str s
+      _ -> Err (self.peek_invalid_type visitor)
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+  def deserialize_string[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_str visitor
+  ## Parses a JSON string as bytes. Note that this function does not check
+  ## whether the bytes represent a valid UTF-8 string.
+  ##
+  ## The relevant part of the JSON specification is Section 8.2 of [RFC
+  ## 7159]:
+  ##
+  ## > When all the strings represented in a JSON text are composed entirely
+  ## > of Unicode characters (however escaped), then that JSON text is
+  ## > interoperable in the sense that all software implementations that
+  ## > parse it will agree on the contents of names and of string values in
+  ## > objects and arrays.
+  ## >
+  ## > However, the ABNF in this specification allows member names and string
+  ## > values to contain bit sequences that cannot encode Unicode characters;
+  ## > for example, "\uDEAD" (a single unpaired UTF-16 surrogate). Instances
+  ## > of this have been observed, for example, when a library truncates a
+  ## > UTF-16 string without checking whether the truncation split a
+  ## > surrogate pair.  The behavior of software that receives JSON texts
+  ## > containing such values is unpredictable; for example, implementations
+  ## > might return different values for the length of a string value or even
+  ## > suffer fatal runtime exceptions.
+  ##
+  ## [RFC 7159]: https://tools.ietf.org/html/rfc7159
+  ##
+  ## The behavior of serde_json is specified to fail on non-UTF-8 strings
+  ## when deserializing into Rust UTF-8 string types such as String, and
+  ## succeed with the bytes representing the [WTF-8] encoding of code points
+  ## when deserializing using this method.
+  ##
+  ## [WTF-8]: https://simonsapin.github.io/wtf-8
+  ##
+  ## Escape sequences are processed as usual, and for `\uXXXX` escapes it is
+  ## still checked if the hex number represents a valid Unicode code point.
+  ##
+  ## # Examples
+  ##
+  ## You can use this to parse JSON strings containing invalid UTF-8 bytes,
+  ## or unpaired surrogates.
+  ##
+  ## ```
+  ## use serde_bytes::ByteBuf;
+  ##
+  ## fn look_at_bytes() -> Result<(), serde_json::Error> {
+  ## let json_data = b"\"some bytes: \xe5\x00\xe5\"";
+  ## let bytes: ByteBuf = serde_json::from_slice(json_data)?;
+  ##
+  ## assert_eq!(b'\xe5', bytes[12]);
+  ## assert_eq!(b'\0', bytes[13]);
+  ## assert_eq!(b'\xe5', bytes[14]);
+  ##
+  ## Ok(())
+  ## }
+  ## #
+  ## # look_at_bytes().unwrap();
+  ## ```
+  ##
+  ## Backslash escape sequences like `\n` are still interpreted and required
+  ## to be valid. `\u` escape sequences are required to represent a valid
+  ## Unicode code point or lone surrogate.
+  ##
+  ## ```
+  ## use serde_bytes::ByteBuf;
+  ##
+  ## fn look_at_bytes() -> Result<(), serde_json::Error> {
+  ## let json_data = b"\"lone surrogate: \\uD801\"";
+  ## let bytes: ByteBuf = serde_json::from_slice(json_data)?;
+  ## let expected = b"lone surrogate: \xED\xA0\x81";
+  ## assert_eq!(expected, bytes.as_slice());
+  ## Ok(())
+  ## }
+  ## #
+  ## # look_at_bytes();
+  ## ```
+  def deserialize_bytes[V] self visitor:V -> Result[json.Json, String]
+    peek = match tri self.parse_whitespace
+      Some(b) -> b
+      None ->
+        return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      34 ->
+        self.eat_char
+        self.scratch.clear
+        match tri (self.read.parse_str_raw self.scratch)
+          Reference.Borrowed(mut b) ->
+            visitor.visit_borrowed_bytes b
+          Reference.Copied(mut b) ->
+            visitor.visit_bytes b
+      91 -> self.deserialize_seq visitor
+      _ -> Err (self.peek_invalid_type visitor)
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+  def deserialize_byte_buf[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_bytes visitor
+  ## Parses a `null` as a None, and any other values as a `Some(...)`.
+  def deserialize_option[V] self visitor:V -> Result[json.Json, String]
+    match tri self.parse_whitespace
+      Some(110) ->
+        self.eat_char
+        tri (self.parse_ident [117, 108, 108])
+        visitor.visit_none
+      _ -> visitor.visit_some self
+  def deserialize_unit[V] self visitor:V -> Result[json.Json, String]
+    peek = match tri self.parse_whitespace
+      Some(b) -> b
+      None ->
+        return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      110 ->
+        self.eat_char
+        tri (self.parse_ident [117, 108, 108])
+        visitor.visit_unit
+      _ -> Err (self.peek_invalid_type visitor)
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+  def deserialize_unit_struct[V] self _name:String visitor:V -> Result[json.Json, String]
+    self.deserialize_unit visitor
+  ## Parses a newtype struct as the underlying value.
+  def deserialize_newtype_struct[V] self name:String visitor:V -> Result[json.Json, String]
+    name
+    visitor.visit_newtype_struct self
+  def deserialize_seq[V] self visitor:V -> Result[json.Json, String]
+    peek = match tri self.parse_whitespace
+      Some(b) -> b
+      None ->
+        return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      91 ->
+        self.remaining_depth -= 1
+        if self.remaining_depth == 0
+          return Err (self.peek_error ErrorCode.RecursionLimitExceeded)
+        self.eat_char
+        mut ret = visitor.visit_seq (SeqAccess.new self)
+        self.remaining_depth += 1
+        scrutinee = (ret, self.end_seq)
+        mut matched = false
+        mut match_result: Option[Result[json.Json, String]] = None
+        if not matched
+          if ((scrutinee.0.is_ok) and ((scrutinee.1.is_ok) and ((scrutinee.1.unwrap) == ())))
+            mut ret = (scrutinee.0.unwrap)
+            matched = true
+            match_result = Some (Ok ret)
+        if not matched
+          match scrutinee.0
+            Err(inner) ->
+              mut err = inner
+              matched = true
+              match_result = Some (Err err)
+            _ -> ()
+        if not matched
+          match scrutinee.1
+            Err(inner_2) ->
+              mut err = inner_2
+              matched = true
+              match_result = Some (Err err)
+            _ -> ()
+        match_result.unwrap
+      _ -> Err (self.peek_invalid_type visitor)
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+  def deserialize_tuple[V] self _len:i64 visitor:V -> Result[json.Json, String]
+    self.deserialize_seq visitor
+  def deserialize_tuple_struct[V] self _name:String _len:i64 visitor:V -> Result[json.Json, String]
+    self.deserialize_seq visitor
+  def deserialize_map[V] self visitor:V -> Result[json.Json, String]
+    peek = match tri self.parse_whitespace
+      Some(b) -> b
+      None ->
+        return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      123 ->
+        self.remaining_depth -= 1
+        if self.remaining_depth == 0
+          return Err (self.peek_error ErrorCode.RecursionLimitExceeded)
+        self.eat_char
+        mut ret = visitor.visit_map (MapAccess.new self)
+        self.remaining_depth += 1
+        scrutinee = (ret, self.end_map)
+        mut matched = false
+        mut match_result: Option[Result[json.Json, String]] = None
+        if not matched
+          if ((scrutinee.0.is_ok) and ((scrutinee.1.is_ok) and ((scrutinee.1.unwrap) == ())))
+            mut ret = (scrutinee.0.unwrap)
+            matched = true
+            match_result = Some (Ok ret)
+        if not matched
+          match scrutinee.0
+            Err(inner) ->
+              mut err = inner
+              matched = true
+              match_result = Some (Err err)
+            _ -> ()
+        if not matched
+          match scrutinee.1
+            Err(inner_2) ->
+              mut err = inner_2
+              matched = true
+              match_result = Some (Err err)
+            _ -> ()
+        match_result.unwrap
+      _ -> Err (self.peek_invalid_type visitor)
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+  def deserialize_struct[V] self _name:String _fields:Array[String] visitor:V -> Result[json.Json, String]
+    peek = match tri self.parse_whitespace
+      Some(b) -> b
+      None ->
+        return Err (self.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      91 ->
+        self.remaining_depth -= 1
+        if self.remaining_depth == 0
+          return Err (self.peek_error ErrorCode.RecursionLimitExceeded)
+        self.eat_char
+        mut ret = visitor.visit_seq (SeqAccess.new self)
+        self.remaining_depth += 1
+        scrutinee = (ret, self.end_seq)
+        mut matched = false
+        mut match_result: Option[Result[json.Json, String]] = None
+        if not matched
+          if ((scrutinee.0.is_ok) and ((scrutinee.1.is_ok) and ((scrutinee.1.unwrap) == ())))
+            mut ret = (scrutinee.0.unwrap)
+            matched = true
+            match_result = Some (Ok ret)
+        if not matched
+          match scrutinee.0
+            Err(inner) ->
+              mut err = inner
+              matched = true
+              match_result = Some (Err err)
+            _ -> ()
+        if not matched
+          match scrutinee.1
+            Err(inner_2) ->
+              mut err = inner_2
+              matched = true
+              match_result = Some (Err err)
+            _ -> ()
+        match_result.unwrap
+      123 ->
+        self.remaining_depth -= 1
+        if self.remaining_depth == 0
+          return Err (self.peek_error ErrorCode.RecursionLimitExceeded)
+        self.eat_char
+        mut ret = visitor.visit_map (MapAccess.new self)
+        self.remaining_depth += 1
+        scrutinee_2 = (ret, self.end_map)
+        mut matched_2 = false
+        mut match_result_2: Option[Result[json.Json, String]] = None
+        if not matched_2
+          if ((scrutinee_2.0.is_ok) and ((scrutinee_2.1.is_ok) and ((scrutinee_2.1.unwrap) == ())))
+            mut ret = (scrutinee_2.0.unwrap)
+            matched_2 = true
+            match_result_2 = Some (Ok ret)
+        if not matched_2
+          match scrutinee_2.0
+            Err(inner_3) ->
+              mut err = inner_3
+              matched_2 = true
+              match_result_2 = Some (Err err)
+            _ -> ()
+        if not matched_2
+          match scrutinee_2.1
+            Err(inner_4) ->
+              mut err = inner_4
+              matched_2 = true
+              match_result_2 = Some (Err err)
+            _ -> ()
+        match_result_2.unwrap
+      _ -> Err (self.peek_invalid_type visitor)
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.fix_position err)
+  ## Parses an enum as an object like `{"$KEY":$VALUE}`, where $VALUE is either a straight
+  ## value, a `[..]`, or a `{..}`.
+  def deserialize_enum[V] self _name:String _variants:Array[String] visitor:V -> Result[json.Json, String]
+    match tri self.parse_whitespace
+      Some(123) ->
+        self.remaining_depth -= 1
+        if self.remaining_depth == 0
+          return Err (self.peek_error ErrorCode.RecursionLimitExceeded)
+        self.eat_char
+        ret = visitor.visit_enum (VariantAccess.new self)
+        self.remaining_depth += 1
+        mut value = tri ret
+        match tri self.parse_whitespace
+          Some(125) ->
+            self.eat_char
+            Ok value
+          Some(_) -> Err (self.error ErrorCode.ExpectedSomeValue)
+          None -> Err (self.error ErrorCode.EofWhileParsingObject)
+      Some(34) -> visitor.visit_enum (UnitVariantAccess.new self)
+      Some(_) -> Err (self.peek_error ErrorCode.ExpectedSomeValue)
+      None -> Err (self.peek_error ErrorCode.EofWhileParsingValue)
+  def deserialize_identifier[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_str visitor
+  def deserialize_ignored_any[V] self visitor:V -> Result[json.Json, String]
+    tri self.ignore_value
+    visitor.visit_unit
+
+pub struct SeqAccess[R]
+  pub de: Deserializer[R]
+  pub first: bool
+
+impl[R] SeqAccess[R]
+  pub def new inout de:Deserializer[R] -> SeqAccess[R]
+    SeqAccess { de: de, first: true }
+
+
+impl[R] de.SeqAccess for SeqAccess[R]
+  type Error = Error
+  def next_element_seed[T] inout self seed:T -> Result[Option[json.Json], String] where T: DeserializeSeed
+    if tri (has_next_element self)
+      Ok (Some (tri (seed.deserialize self.de)))
+    else
+      Ok None
+
+pub struct MapAccess[R]
+  pub de: Deserializer[R]
+  pub first: bool
+
+impl[R] MapAccess[R]
+  pub def new inout de:Deserializer[R] -> MapAccess[R]
+    MapAccess { de: de, first: true }
+
+
+impl[R] de.MapAccess for MapAccess[R]
+  type Error = Error
+  def next_key_seed[K] inout self seed:K -> Result[Option[json.Json], String] where K: DeserializeSeed
+    if tri (has_next_key self)
+      Ok (Some (tri (seed.deserialize (MapKey { de: self.de }))))
+    else
+      Ok None
+  def next_value_seed[V] inout self seed:V -> Result[json.Json, String] where V: DeserializeSeed
+    tri self.de.parse_object_colon
+    seed.deserialize self.de
+
+pub struct VariantAccess[R]
+  pub de: Deserializer[R]
+
+impl[R] VariantAccess[R]
+  pub def new inout de:Deserializer[R] -> VariantAccess[R]
+    VariantAccess { de: de }
+
+
+impl[R] de.EnumAccess for VariantAccess[R]
+  type Error = Error
+  type Variant = VariantAccess[R]
+  def variant_seed[V] self seed:V -> Result[(json.Json, VariantAccess[R]), String] where V: DeserializeSeed
+    val = tri (seed.deserialize self.de)
+    tri self.de.parse_object_colon
+    Ok (val, self)
+
+impl[R] de.VariantAccess for VariantAccess[R]
+  type Error = Error
+  def unit_variant self -> Result[(), String]
+    de.Deserialize.deserialize self.de
+  def newtype_variant_seed[T] self seed:T -> Result[json.Json, String] where T: DeserializeSeed
+    seed.deserialize self.de
+  def tuple_variant[V] self _len:i64 visitor:V -> Result[json.Json, String]
+    de.Deserializer.deserialize_seq self.de visitor
+  def struct_variant[V] self fields:Array[String] visitor:V -> Result[json.Json, String]
+    de.Deserializer.deserialize_struct self.de "" fields visitor
+
+pub struct UnitVariantAccess[R]
+  pub de: Deserializer[R]
+
+impl[R] UnitVariantAccess[R]
+  pub def new inout de:Deserializer[R] -> UnitVariantAccess[R]
+    UnitVariantAccess { de: de }
+
+
+impl[R] de.EnumAccess for UnitVariantAccess[R]
+  type Error = Error
+  type Variant = UnitVariantAccess[R]
+  def variant_seed[V] self seed:V -> Result[(json.Json, UnitVariantAccess[R]), String] where V: DeserializeSeed
+    variant = tri (seed.deserialize self.de)
+    Ok (variant, self)
+
+impl[R] de.VariantAccess for UnitVariantAccess[R]
+  type Error = Error
+  def unit_variant self -> Result[(), String]
+    Ok ()
+  def newtype_variant_seed[T] self _seed:T -> Result[json.Json, String] where T: DeserializeSeed
+    Err (de.Error.invalid_type Unexpected.UnitVariant "newtype variant")
+  def tuple_variant[V] self _len:i64 _visitor:V -> Result[json.Json, String]
+    Err (de.Error.invalid_type Unexpected.UnitVariant "tuple variant")
+  def struct_variant[V] self _fields:Array[String] _visitor:V -> Result[json.Json, String]
+    Err (de.Error.invalid_type Unexpected.UnitVariant "struct variant")
+
+## Only deserialize from this after peeking a '"' byte! Otherwise it may
+## deserialize invalid JSON successfully.
+pub struct MapKey[R]
+  pub de: Deserializer[R]
+
+impl[R] MapKey[R]
+  pub def deserialize_number[V] self visitor:V -> Result[json.Json, String]
+    self.de.eat_char
+    scrutinee = tri self.de.peek
+    mut matched = false
+    if not matched
+      if ((scrutinee.is_some) and ((((scrutinee.unwrap) >= 48) and ((scrutinee.unwrap) <= 57)) or ((scrutinee.unwrap) == 45)))
+        matched = true
+        ()
+    if not matched
+      matched = true
+      return Err (self.de.error ErrorCode.ExpectedNumericKey)
+    mut value = tri (self.de.deserialize_number visitor)
+    match tri self.de.peek
+      Some(34) -> self.de.eat_char
+      _ -> return Err (self.de.peek_error ErrorCode.ExpectedDoubleQuote)
+    Ok value
+
+
+impl[R] de.Deserializer for MapKey[R]
+  type Error = Error
+  def deserialize_any[V] self visitor:V -> Result[json.Json, String]
+    self.de.eat_char
+    self.de.scratch.clear
+    match tri (self.de.read.parse_str self.de.scratch)
+      Reference.Borrowed(mut s) ->
+        visitor.visit_borrowed_str s
+      Reference.Copied(mut s) ->
+        visitor.visit_str s
+  def deserialize_i8[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_i16[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_i32[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_i64[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_i128[V] self visitor:V -> Result[json.Json, String]
+    self.de.eat_char
+    scrutinee = tri self.de.peek
+    mut matched = false
+    if not matched
+      if ((scrutinee.is_some) and ((((scrutinee.unwrap) >= 48) and ((scrutinee.unwrap) <= 57)) or ((scrutinee.unwrap) == 45)))
+        matched = true
+        ()
+    if not matched
+      matched = true
+      return Err (self.de.error ErrorCode.ExpectedNumericKey)
+    mut value = tri (self.de.deserialize_i128 visitor)
+    match tri self.de.peek
+      Some(34) -> self.de.eat_char
+      _ -> return Err (self.de.peek_error ErrorCode.ExpectedDoubleQuote)
+    Ok value
+  def deserialize_u8[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_u16[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_u32[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_u64[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_u128[V] self visitor:V -> Result[json.Json, String]
+    self.de.eat_char
+    scrutinee = tri self.de.peek
+    mut matched = false
+    if not matched
+      if ((scrutinee.is_some) and ((((scrutinee.unwrap) >= 48) and ((scrutinee.unwrap) <= 57)) or ((scrutinee.unwrap) == 45)))
+        matched = true
+        ()
+    if not matched
+      matched = true
+      return Err (self.de.error ErrorCode.ExpectedNumericKey)
+    mut value = tri (self.de.deserialize_u128 visitor)
+    match tri self.de.peek
+      Some(34) -> self.de.eat_char
+      _ -> return Err (self.de.peek_error ErrorCode.ExpectedDoubleQuote)
+    Ok value
+  def deserialize_f32[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_f64[V] self visitor:V -> Result[json.Json, String]
+    self.deserialize_number visitor
+  def deserialize_bool[V] self visitor:V -> Result[json.Json, String]
+    self.de.eat_char
+    peek = match tri self.de.next_char
+      Some(b) -> b
+      None ->
+        return Err (self.de.peek_error ErrorCode.EofWhileParsingValue)
+        ()
+    mut value = match peek
+      116 ->
+        tri (self.de.parse_ident [114, 117, 101, 34])
+        visitor.visit_bool true
+      102 ->
+        tri (self.de.parse_ident [97, 108, 115, 101, 34])
+        visitor.visit_bool false
+      _ ->
+        self.de.scratch.clear
+        mut s = tri (self.de.read.parse_str self.de.scratch)
+        Err (de.Error.invalid_type (Unexpected.Str s) visitor)
+    match value
+      Ok(mut value) ->
+        Ok value
+      Err(mut err) ->
+        Err (self.de.fix_position err)
+  def deserialize_option[V] self visitor:V -> Result[json.Json, String]
+    visitor.visit_some self
+  def deserialize_newtype_struct[V] self name:String visitor:V -> Result[json.Json, String]
+    name
+    visitor.visit_newtype_struct self
+  def deserialize_enum[V] self name:String variants:Array[String] visitor:V -> Result[json.Json, String]
+    self.de.deserialize_enum name variants visitor
+  def deserialize_bytes[V] self visitor:V -> Result[json.Json, String]
+    self.de.deserialize_bytes visitor
+  def deserialize_byte_buf[V] self visitor:V -> Result[json.Json, String]
+    self.de.deserialize_bytes visitor
+
+## Iterator that deserializes a stream into multiple JSON values.
+##
+## A stream deserializer can be created from any JSON deserializer using the
+## `Deserializer::into_iter` method.
+##
+## The data can consist of any JSON value. Values need to be a self-delineating value e.g.
+## arrays, objects, or strings, or be followed by whitespace or a self-delineating value.
+##
+## ```
+## use serde_json::{Deserializer, Value};
+##
+## fn main() {
+## let data = "{\"k\": 3}1\"cool\"\"stuff\" 3{}  [0, 1, 2]";
+##
+## let stream = Deserializer::from_str(data).into_iter::<Value>();
+##
+## for value in stream {
+## println!("{}", value.unwrap());
+## }
+## }
+## ```
+pub struct StreamDeserializer[R, T]
+  pub de: Deserializer[R]
+  pub offset: i64
+  pub failed: bool
+  pub output: ()
+  pub lifetime: ()
+
+impl[R, T] StreamDeserializer[R, T]
+  ## Create a JSON stream deserializer from one of the possible serde_json
+  ## input sources.
+  ##
+  ## Typically it is more convenient to use one of these methods instead:
+  ##
+  ## - Deserializer::from_str(...).into_iter()
+  ## - Deserializer::from_slice(...).into_iter()
+  ## - Deserializer::from_reader(...).into_iter()
+  pub def new read:R -> StreamDeserializer[R, T]
+    offset = read.byte_offset
+    StreamDeserializer { de: Deserializer.new read, offset: offset, failed: false, output: (), lifetime: () }
+
+  ## Returns the number of bytes so far deserialized into a successful `T`.
+  ##
+  ## If a stream deserializer returns an EOF error, new data can be joined to
+  ## `old_data[stream.byte_offset()..]` to try again.
+  ##
+  ## ```
+  ## let data = b"[0] [1] [";
+  ##
+  ## let de = serde_json::Deserializer::from_slice(data);
+  ## let mut stream = de.into_iter::<Vec<i32>>();
+  ## assert_eq!(0, stream.byte_offset());
+  ##
+  ## println!("{:?}", stream.next()); // [0]
+  ## assert_eq!(3, stream.byte_offset());
+  ##
+  ## println!("{:?}", stream.next()); // [1]
+  ## assert_eq!(7, stream.byte_offset());
+  ##
+  ## println!("{:?}", stream.next()); // error
+  ## assert_eq!(8, stream.byte_offset());
+  ##
+  ## // If err.is_eof(), can join the remaining data to new data and continue.
+  ## let remaining = &data[stream.byte_offset()..];
+  ## ```
+  ##
+  ## *Note:* In the future this method may be changed to return the number of
+  ## bytes so far deserialized into a successful T *or* syntactically valid
+  ## JSON skipped over due to a type error. See [serde-rs/json#70] for an
+  ## example illustrating this.
+  ##
+  ## [serde-rs/json#70]: https://github.com/serde-rs/json/issues/70
+  pub def byte_offset self -> i64
+    self.offset
+
+  pub def peek_end_of_value inout self -> Result[(), String]
+    match tri self.de.peek
+      Some(32 | 10 | 9 | 13 | 34 | 91 | 93 | 123 | 125 | 44 | 58) | None -> Ok ()
+      Some(_) ->
+        mut position = self.de.read.peek_position
+        Err (Error.syntax ErrorCode.TrailingCharacters position.line position.column)
+      _ -> panic "non-exhaustive match"
+
+
+impl[R, T] Iterator for StreamDeserializer[R, T]
+  type Item = Result[T, String]
+  def next inout self -> Option[Result[T, String]]
+    if R.should_early_return_if_failed and self.failed
+      return None
+    match self.de.parse_whitespace
+      Ok(None) ->
+        self.offset = self.de.read.byte_offset
+        None
+      Ok(Some(mut b)) ->
+        _self_delineated_value252 = match b
+          91 -> true
+          34 -> true
+          123 -> true
+          _ -> false
+        self.offset = self.de.read.byte_offset
+        result = de.Deserialize.deserialize self.de
+        match_val = match result
+          Ok(mut value) ->
+            self.offset = self.de.read.byte_offset
+            if (_self_delineated_value252 and true)
+              Ok value
+            else
+              self.peek_end_of_value.map (fn (pair) = value)
+          Err(mut e) ->
+            self.de.read.set_failed self.failed
+            Err e
+        Some match_val
+      Err(mut e) ->
+        self.de.read.set_failed self.failed
+        Some (Err e)
+      _ -> panic "non-exhaustive match"
+
+impl[R, T] FusedIterator for StreamDeserializer[R, T] where R: Fused
+
+pub def from_trait[R, T] read:R -> Result[T, String]
+  mut de = Deserializer.new read
+  mut value = tri (de.Deserialize.deserialize de)
+  tri de.r_end
+  Ok value
+
+## Deserialize an instance of type `T` from an I/O stream of JSON.
+##
+## The content of the I/O stream is deserialized directly from the stream
+## without being buffered in memory by serde_json.
+##
+## When reading from a source against which short reads are not efficient, such
+## as a [`File`], you will want to apply your own buffering because serde_json
+## will not buffer the input. See [`std::io::BufReader`].
+##
+## It is expected that the input stream ends after the deserialized object.
+## If the stream does not end, such as in the case of a persistent socket connection,
+## this function will not return. It is possible instead to deserialize from a prefix of an input
+## stream without looking for EOF by managing your own [`Deserializer`].
+##
+## Note that counter to intuition, this function is usually slower than
+## reading a file completely into memory and then applying [`from_str`]
+## or [`from_slice`] on it. See [issue #160].
+##
+## [`File`]: std::fs::File
+## [issue #160]: https://github.com/serde-rs/json/issues/160
+##
+## # Example
+##
+## Reading the contents of a file.
+##
+## ```
+## use serde::Deserialize;
+##
+## use std::error::Error;
+## use std::fs::File;
+## use std::io::BufReader;
+## use std::path::Path;
+##
+## #[derive(Deserialize, Debug)]
+## struct User {
+## fingerprint: String,
+## location: String,
+## }
+##
+## fn read_user_from_file<P: AsRef<Path>>(path: P) -> Result<User, Box<dyn Error>> {
+## // Open the file in read-only mode with buffer.
+## let file = File::open(path)?;
+## let reader = BufReader::new(file);
+##
+## // Read the JSON contents of the file as an instance of `User`.
+## let u = serde_json::from_reader(reader)?;
+##
+## // Return the `User`.
+## Ok(u)
+## }
+##
+## fn main() {
+## # }
+## # fn fake_main() {
+## let u = read_user_from_file("test.json").unwrap();
+## println!("{:#?}", u);
+## }
+## ```
+##
+## Reading from a persistent socket connection.
+##
+## ```
+## use serde::Deserialize;
+##
+## use std::error::Error;
+## use std::io::BufReader;
+## use std::net::{TcpListener, TcpStream};
+##
+## #[derive(Deserialize, Debug)]
+## struct User {
+## fingerprint: String,
+## location: String,
+## }
+##
+## fn read_user_from_stream(stream: &mut BufReader<TcpStream>) -> Result<User, Box<dyn Error>> {
+## let mut de = serde_json::Deserializer::from_reader(stream);
+## let u = User::deserialize(&mut de)?;
+##
+## Ok(u)
+## }
+##
+## fn main() {
+## # }
+## # fn fake_main() {
+## let listener = TcpListener::bind("127.0.0.1:4000").unwrap();
+##
+## for tcp_stream in listener.incoming() {
+## let mut buffered = BufReader::new(tcp_stream.unwrap());
+## println!("{:#?}", read_user_from_stream(&mut buffered));
+## }
+## }
+## ```
+##
+## # Errors
+##
+## This conversion can fail if the structure of the input does not match the
+## structure expected by `T`, for example if `T` is a struct type but the input
+## contains something other than a JSON map. It can also fail if the structure
+## is correct but `T`'s implementation of `Deserialize` decides that something
+## is wrong with the data, for example required struct fields are missing from
+## the JSON map or some number is too big to fit in the expected primitive
+## type.
+pub def from_reader[R, T] rdr:R -> Result[T, String]
+  from_trait (read.IoRead.new rdr)
+
+## Deserialize an instance of type `T` from bytes of JSON text.
+##
+## # Example
+##
+## ```
+## use serde::Deserialize;
+##
+## #[derive(Deserialize, Debug)]
+## struct User {
+## fingerprint: String,
+## location: String,
+## }
+##
+## fn main() {
+## // The type of `j` is `&[u8]`
+## let j = b"
+## {
+## \"fingerprint\": \"0xF9BA143B95FF6D82\",
+## \"location\": \"Menlo Park, CA\"
+## }";
+##
+## let u: User = serde_json::from_slice(j).unwrap();
+## println!("{:#?}", u);
+## }
+## ```
+##
+## # Errors
+##
+## This conversion can fail if the structure of the input does not match the
+## structure expected by `T`, for example if `T` is a struct type but the input
+## contains something other than a JSON map. It can also fail if the structure
+## is correct but `T`'s implementation of `Deserialize` decides that something
+## is wrong with the data, for example required struct fields are missing from
+## the JSON map or some number is too big to fit in the expected primitive
+## type.
+pub def from_slice[T] v:Array[u8] -> Result[T, String]
+  from_trait (read.SliceRead.new v)
+
+## Deserialize an instance of type `T` from a string of JSON text.
+##
+## # Example
+##
+## ```
+## use serde::Deserialize;
+##
+## #[derive(Deserialize, Debug)]
+## struct User {
+## fingerprint: String,
+## location: String,
+## }
+##
+## fn main() {
+## // The type of `j` is `&str`
+## let j = "
+## {
+## \"fingerprint\": \"0xF9BA143B95FF6D82\",
+## \"location\": \"Menlo Park, CA\"
+## }";
+##
+## let u: User = serde_json::from_str(j).unwrap();
+## println!("{:#?}", u);
+## }
+## ```
+##
+## # Errors
+##
+## This conversion can fail if the structure of the input does not match the
+## structure expected by `T`, for example if `T` is a struct type but the input
+## contains something other than a JSON map. It can also fail if the structure
+## is correct but `T`'s implementation of `Deserialize` decides that something
+## is wrong with the data, for example required struct fields are missing from
+## the JSON map or some number is too big to fit in the expected primitive
+## type.
+pub def from_str[T] s:String -> Result[T, String]
+  from_trait (read.StrRead.new s)

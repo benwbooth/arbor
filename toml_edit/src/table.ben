@@ -1,0 +1,634 @@
+## Auto-ported from table.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import pty
+pub from indexmap.map import IndexMap
+pub from toml_edit.key import Key
+pub from toml_edit.repr import Decor
+pub from toml_edit.value import DEFAULT_VALUE_DECOR
+pub from lib import InlineTable
+pub from lib import Item
+pub from lib import KeyMut
+pub from lib import Value
+pub from indexmap.map import MutableKeys
+pub from indexmap.map import MutableEntryKey
+
+## A TOML table, a top-level collection of key/[`Value`] pairs under a header and logical
+## sub-tables
+@derive(Debug, Default)
+pub struct Table
+  pub decor: Decor
+  pub implicit: bool
+  pub dotted: bool
+  pub doc_position: Option[i64]
+  pub span: Option[Range[i64]]
+  pub items: KeyValuePairs
+
+impl Table
+  pub def default -> Table
+    Table
+      decor: Decor.default_val
+      implicit: false
+      dotted: false
+      doc_position: None
+      span: None
+      items: Dict {}
+  pub def default_val -> Table = Table.default
+
+## Constructors
+##
+## See also `FromIterator`
+impl Table
+  ## Creates an empty table.
+  pub def new -> Table
+    Table.default_val
+
+  pub def with_pos doc_position:Option[i64] -> Table
+    Table { decor: Decor.default_val, implicit: false, dotted: false, doc_position: doc_position, span: None, items: Dict {} }
+
+  pub def with_pairs items:KeyValuePairs -> Table
+    Table { decor: Decor.default_val, implicit: false, dotted: false, doc_position: None, span: None, items: items }
+
+  ## Convert to an inline table
+  pub def into_inline_table self_in:Table -> InlineTable
+    mut self = self_in
+    for entry in self.items
+      mut value = entry.1
+      value.make_value
+    mut t = InlineTable.with_pairs self.items
+    t.fmt
+    t
+
+
+## Formatting
+impl Table
+  ## Get key/values for values that are visually children of this table
+  ##
+  ## For example, this will return dotted keys
+  pub def get_values self -> Array[(Array[Key], json.Json)]
+    mut values = []
+    mut root = []
+    self.append_values root values
+    values
+
+  ## Helper for `get_values()`.
+  ##
+  ## `path` is the parent for this table. path is mutable to reuse allocations but no mutations
+  ## should be observable.
+  pub def append_values self inout path:Array[Key] inout values:Array[(Array[Key], json.Json)] -> ()
+    for (mut key, mut value) in self.items
+      path.push key
+      match value
+        Item.Table(table) if table.is_dotted -> table.append_values path values
+        Item.Value(value) ->
+          if let Some(table) = value.as_inline_table
+            if table.is_dotted
+              table.append_values path values
+            else
+              values.push (path, value)
+          else
+            values.push (path, value)
+        _ -> ()
+      path.pop_opt
+
+  ## Helper for `get_values()`.
+  ##
+  ## `path` is the parent for this table. path is mutable to reuse allocations but no mutations
+  ## should be observable.
+  pub def append_all_values self inout path:Array[Key] inout values:Array[(Array[Key], json.Json)] -> ()
+    for (mut key, mut value) in self.items
+      path.push key
+      match value
+        Item.Table(table) ->
+          table.append_all_values path values
+        Item.Value(value) ->
+          if let Some(table) = value.as_inline_table
+            if table.is_dotted
+              table.append_values path values
+            else
+              values.push (path, value)
+          else
+            values.push (path, value)
+        _ ->
+          ()
+      path.pop_opt
+
+  ## Auto formats the table.
+  pub def fmt inout self -> ()
+    decorate_table self
+
+  ## Sorts [Key]/[Value]-pairs of the table
+  ##
+  ## <div class="warning">
+  ##
+  ## This sorts the syntactic table (everything under the `[header]`) and not the logical map of
+  ## key-value pairs.
+  ## This does not affect the order of [sub-tables][Table] or [sub-arrays][crate::ArrayOfTables].
+  ## This is not recursive.
+  ##
+  ## </div>
+  pub def sort_values inout self -> ()
+    self.items.sort_keys
+    for value in self.items.values_mut
+      match value
+        Item.Table(table) if table.is_dotted -> table.sort_values
+        _ -> ()
+  ## Sort [Key]/[Value]-pairs of the table using the using the comparison function `compare`
+  ##
+  ## The comparison function receives two key and value pairs to compare (you can sort by keys or
+  ## values or their combination as needed).
+  ##
+  ## <div class="warning">
+  ##
+  ## This sorts the syntactic table (everything under the `[header]`) and not the logical map of
+  ## key-value pairs.
+  ## This does not affect the order of [sub-tables][Table] or [sub-arrays][crate::ArrayOfTables].
+  ## This is not recursive.
+  ##
+  ## </div>
+  pub def sort_values_by[F] inout self compare_in:F -> ()
+    mut compare = compare_in
+    self.sort_values_by_internal compare
+
+  pub def sort_values_by_internal[F] inout self inout compare:F -> ()
+    helper = fn (key1_in:Key, val1_in:Item, key2_in:Key, val2_in:Item) -> Ordering
+      mut key1 = key1_in
+      mut val1 = val1_in
+      mut key2 = key2_in
+      mut val2 = val2_in
+      compare key1 val1 key2 val2
+    mut modified_cmp = helper
+    self.items.sort_by modified_cmp
+    for value in self.items.values_mut
+      match value
+        Item.Table(table) if table.is_dotted -> table.sort_values_by_internal compare
+        _ -> ()
+  ## If a table has no key/value pairs and implicit, it will not be displayed.
+  ##
+  ## # Examples
+  ##
+  ## ```notrust
+  ## [target."x86_64/windows.json".dependencies]
+  ## ```
+  ##
+  ## In the document above, tables `target` and `target."x86_64/windows.json"` are implicit.
+  ##
+  ## ```
+  ## # #[cfg(feature = "parse")] {
+  ## # #[cfg(feature = "display")] {
+  ## use toml_edit::DocumentMut;
+  ## let mut doc = "[a]\n[a.b]\n".parse::<DocumentMut>().expect("invalid toml");
+  ##
+  ## doc["a"].as_table_mut().unwrap().set_implicit(true);
+  ## assert_eq!(doc.to_string(), "[a.b]\n");
+  ## # }
+  ## # }
+  ## ```
+  pub def set_implicit inout self implicit:bool -> ()
+    self.implicit = implicit
+
+  ## If a table has no key/value pairs and implicit, it will not be displayed.
+  pub def is_implicit self -> bool
+    self.implicit
+
+  ## Change this table's dotted status
+  pub def set_dotted inout self yes:bool -> ()
+    self.dotted = yes
+
+  ## Check if this is a wrapper for dotted keys, rather than a standard table
+  pub def is_dotted self -> bool
+    self.dotted
+
+  ## Sets the position of the `Table` within the [`DocumentMut`][crate::DocumentMut].
+  ##
+  ## Use `None` for having an unspecified location
+  pub def set_position inout self doc_position:Option[i64] -> ()
+    self.doc_position = doc_position
+
+  ## The position of the `Table` within the [`DocumentMut`][crate::DocumentMut].
+  ##
+  ## Returns `None` if the `Table` was created manually (i.e. not via parsing)
+  ## in which case its position is set automatically.  This can be overridden with
+  ## [`Table::set_position`].
+  pub def position self -> Option[i64]
+    self.doc_position
+
+  ## Returns the surrounding whitespace
+  pub def decor_mut inout self -> Decor
+    self.decor
+
+  ## Returns the decor associated with a given key of the table.
+  pub def decor self -> Decor
+    self.decor
+
+  ## Returns an accessor to a key's formatting
+  pub def key self key:String -> Option[Key]
+    (self.items.get_full key).map (fn (pair) = pair.1)
+
+  ## Returns an accessor to a key's formatting
+  pub def key_mut inout self key:String -> Option[KeyMut]
+    (self.items.get_full_mut2 key).map (fn (pair) = pair.1)
+
+  ## The location within the original document
+  ##
+  ## This generally requires a [`Document`][crate::Document].
+  pub def span self -> Option[Range[i64]]
+    self.span
+
+  pub def despan inout self input:String -> ()
+    self.span = None
+    self.decor.despan input
+    for (mut key, mut value) in self.items.iter_mut2
+      key.despan input
+      value.despan input
+
+
+impl Table
+  ## Returns an iterator over all key/value pairs, including empty.
+  pub def iter self -> Iter
+    (self.items.filter (fn (pair) = not pair.1.is_none)).map (fn (pair) = (pair.0.get, pair.1))
+
+  ## Returns an mutable iterator over all key/value pairs, including empty.
+  pub def iter_mut inout self -> IterMut
+    (self.items.iter_mut2.filter (fn (pair) = not pair.1.is_none)).map (fn (pair) = (pair.0, pair.1))
+
+  ## Returns the number of non-empty items in the table.
+  pub def len self -> i64
+    self.length
+
+  ## Returns true if the table is empty.
+  pub def is_empty self -> bool
+    self.length == 0
+
+  ## Clears the table, removing all key-value pairs. Keeps the allocated memory for reuse.
+  pub def clear inout self -> ()
+    self.items.clear
+
+  ## Gets the given key's corresponding entry in the Table for in-place manipulation.
+  pub def entry inout self key:String -> Entry
+    match self.items.entry key
+      indexmap.map.Entry.Occupied(entry) ->
+        Entry.Occupied (OccupiedEntry { entry: entry })
+      indexmap.map.Entry.Vacant(entry) ->
+        Entry.Vacant (VacantEntry { entry: entry })
+
+  ## Gets the given key's corresponding entry in the Table for in-place manipulation.
+  pub def entry_format inout self key:Key -> Entry
+    match self.items.entry key
+      indexmap.map.Entry.Occupied(entry) ->
+        Entry.Occupied (OccupiedEntry { entry: entry })
+      indexmap.map.Entry.Vacant(entry) ->
+        Entry.Vacant (VacantEntry { entry: entry })
+
+  ## Returns an optional reference to an item given the key.
+  pub def get self key:String -> Option[Item]
+    (self.items.get key).and_then fn (value_in)
+      mut value = value_in
+      if (not value.is_none) == true then (Some value) else None
+
+  ## Returns an optional mutable reference to an item given the key.
+  pub def get_mut inout self key:String -> Option[Item]
+    (self.items.get_mut key).and_then fn (value_in)
+      mut value = value_in
+      if (not value.is_none) == true then (Some value) else None
+
+  ## Return references to the key-value pair stored for key, if it is present, else None.
+  pub def get_key_value self key:String -> Option[(Key, Item)]
+    (self.items.get_full key).and_then fn (pair)
+      mut key = pair.1
+      mut value = pair.2
+      if (not value.is_none) == true then (Some (key, value)) else None
+
+  ## Return mutable references to the key-value pair stored for key, if it is present, else None.
+  pub def get_key_value_mut inout self key:String -> Option[(KeyMut, Item)]
+    (self.items.get_full_mut2 key).and_then fn (pair)
+      mut key = pair.1
+      mut value = pair.2
+      if (not value.is_none) == true then (Some (key, value)) else None
+
+  ## Returns true if the table contains an item with the given key.
+  pub def contains_key self key:String -> bool
+    if let Some(value) = self.items.get key
+      not value.is_none
+    else
+      false
+
+  ## Returns true if the table contains a table with the given key.
+  pub def contains_table self key:String -> bool
+    if let Some(value) = self.items.get key
+      value.is_table
+    else
+      false
+
+  ## Returns true if the table contains a value with the given key.
+  pub def contains_value self key:String -> bool
+    if let Some(value) = self.items.get key
+      value.is_value
+    else
+      false
+
+  ## Returns true if the table contains an array of tables with the given key.
+  pub def contains_array_of_tables self key:String -> bool
+    if let Some(value) = self.items.get key
+      value.is_array_of_tables
+    else
+      false
+
+  ## Inserts a key-value pair into the map.
+  pub def insert inout self key:String item:Item -> Option[Item]
+    mut key = Key.new key
+    match self.items.entry key
+      indexmap.map.Entry.Occupied(mut entry) ->
+        entry.key_mut.fmt
+        mrp_val = entry.get_mut
+        entry.get_mut = item
+        mut old = mrp_val
+        Some old
+      indexmap.map.Entry.Vacant(mut entry) ->
+        entry.insert item
+        None
+
+  ## Inserts a key-value pair into the map.
+  pub def insert_formatted inout self key:Key item:Item -> Option[Item]
+    match self.items.entry key
+      indexmap.map.Entry.Occupied(mut entry) ->
+        entry.key_mut = key
+        mrp_val = entry.get_mut
+        entry.get_mut = item
+        mut old = mrp_val
+        Some old
+      indexmap.map.Entry.Vacant(mut entry) ->
+        entry.insert item
+        None
+
+  ## Removes an item given the key.
+  pub def remove inout self key:String -> Option[Item]
+    self.items.shift_remove key
+
+  ## Removes a key from the map, returning the stored key and value if the key was previously in the map.
+  pub def remove_entry inout self key:String -> Option[(Key, Item)]
+    self.items.shift_remove_entry key
+
+  ## Retains only the elements specified by the `keep` predicate.
+  ##
+  ## In other words, remove all pairs `(key, item)` for which
+  ## `keep(&key, &mut item)` returns `false`.
+  ##
+  ## The elements are visited in iteration order.
+  pub def retain[F] inout self keep_in:F -> ()
+    mut keep = keep_in
+    self.items.retain fn (key_in, value_in)
+      mut key = key_in
+      mut value = value_in
+      keep key value
+
+
+impl[K, V] Extend[(K, V)] for Table
+  def extend[T] inout self iter:T -> ()
+    for (mut key, mut value) in iter
+      mut key = key
+      mut value = value
+      self.items.insert key value
+
+impl[K, V] FromIterator[(K, V)] for Table
+  def from_iter[I] iter:I -> Table
+    mut table = Table.new
+    table.extend iter
+    table
+
+impl IntoIterator for Table
+  type Item = (String, Item)
+  type IntoIter = IntoIter
+  def into_iter self -> Self.IntoIter
+    self.items.map (fn ((a, b)) = (a, b))
+
+pub type KeyValuePairs = Dict[Key, Item]
+pub def decorate_table inout table:Table -> ()
+  for (mut key, mut value) in (table.items.iter_mut2.filter (fn (pair) = pair.1.is_value)).map (fn (pair) = (pair.0, pair.1.as_value_mut.unwrap))
+    key.leaf_decor_mut.clear
+    key.dotted_decor_mut.clear
+    value.decor_mut.clear
+
+pub const DEFAULT_ROOT_DECOR: (String, String) = ("", "")
+pub const DEFAULT_KEY_DECOR: (String, String) = ("", " ")
+pub const DEFAULT_TABLE_DECOR: (String, String) = ("\n", "")
+pub const DEFAULT_KEY_PATH_DECOR: (String, String) = ("", "")
+## An owned iterator type over [`Table`]'s [`Key`]/[`Item`] pairs
+pub type IntoIter = dyn Iterator
+## An iterator type over [`Table`]'s [`Key`]/[`Item`] pairs
+pub type Iter = dyn Iterator
+## A mutable iterator type over [`Table`]'s [`Key`]/[`Item`] pairs
+pub type IterMut = dyn Iterator
+## This trait represents either a `Table`, or an `InlineTable`.
+## Supertraits: Sealed
+pub protocol TableLike
+  ## Returns an iterator over key/value pairs.
+  def iter self -> Iter
+  ## Returns an mutable iterator over all key/value pairs, including empty.
+  def iter_mut inout self -> IterMut
+  ## Returns the number of nonempty items.
+  def len self -> i64
+    (self.filter (fn (pair) = not pair.1.is_none)).length
+  ## Returns true if the table is empty.
+  def is_empty self -> bool
+    self.length == 0
+  ## Clears the table, removing all key-value pairs. Keeps the allocated memory for reuse.
+  def clear inout self -> ()
+  ## Gets the given key's corresponding entry in the Table for in-place manipulation.
+  def entry inout self key:String -> Entry
+  ## Gets the given key's corresponding entry in the Table for in-place manipulation.
+  def entry_format inout self key:Key -> Entry
+  ## Returns an optional reference to an item given the key.
+  def get self key:String -> Option[Item]
+  ## Returns an optional mutable reference to an item given the key.
+  def get_mut inout self key:String -> Option[Item]
+  ## Return references to the key-value pair stored for key, if it is present, else None.
+  def get_key_value self key:String -> Option[(Key, Item)]
+  ## Return mutable references to the key-value pair stored for key, if it is present, else None.
+  def get_key_value_mut inout self key:String -> Option[(KeyMut, Item)]
+  ## Returns true if the table contains an item with the given key.
+  def contains_key self key:String -> bool
+  ## Inserts a key-value pair into the map.
+  def insert inout self key:String value:Item -> Option[Item]
+  ## Removes an item given the key.
+  def remove inout self key:String -> Option[Item]
+  ## Get key/values for values that are visually children of this table
+  ##
+  ## For example, this will return dotted keys
+  def get_values self -> Array[(Array[Key], json.Json)]
+  ## Auto formats the table.
+  def fmt inout self -> ()
+  ## Sorts [Key]/[Value]-pairs of the table
+  ##
+  ## <div class="warning">
+  ##
+  ## This sorts the syntactic table (everything under the `[header]`) and not the logical map of
+  ## key-value pairs.
+  ## This does not affect the order of [sub-tables][Table] or [sub-arrays][crate::ArrayOfTables].
+  ## This is not recursive.
+  ##
+  ## </div>
+  def sort_values inout self -> ()
+  ## Change this table's dotted status
+  def set_dotted inout self yes:bool -> ()
+  ## Check if this is a wrapper for dotted keys, rather than a standard table
+  def is_dotted self -> bool
+  ## Returns an accessor to a key's formatting
+  def key self key:String -> Option[Key]
+  ## Returns an accessor to a key's formatting
+  def key_mut inout self key:String -> Option[KeyMut]
+
+impl TableLike for Table
+  def iter self -> Iter
+    self
+  def iter_mut inout self -> IterMut
+    self
+  def clear inout self -> ()
+    self.clear
+  def entry inout self key:String -> Entry
+    self.entry key
+  def entry_format inout self key:Key -> Entry
+    self.entry_format key
+  def get self key:String -> Option[Item]
+    self.get key
+  def get_mut inout self key:String -> Option[Item]
+    self.get_mut key
+  def get_key_value self key:String -> Option[(Key, Item)]
+    self.get_key_value key
+  def get_key_value_mut inout self key:String -> Option[(KeyMut, Item)]
+    self.get_key_value_mut key
+  def contains_key self key:String -> bool
+    self.contains_key key
+  def insert inout self key:String value:Item -> Option[Item]
+    self.insert key value
+  def remove inout self key:String -> Option[Item]
+    self.remove key
+  def get_values self -> Array[(Array[Key], json.Json)]
+    self.get_values
+  def fmt inout self -> ()
+    self.fmt
+  def sort_values inout self -> ()
+    self.sort_values
+  def is_dotted self -> bool
+    self.is_dotted
+  def set_dotted inout self yes:bool -> ()
+    self.set_dotted yes
+  def key self key:String -> Option[Key]
+    self.key key
+  def key_mut inout self key:String -> Option[KeyMut]
+    self.key_mut key
+
+## A view into a single location in a [`Table`], which may be vacant or occupied.
+pub enum Entry
+  ## An occupied Entry.
+  Occupied(OccupiedEntry)
+  ## A vacant Entry.
+  Vacant(VacantEntry)
+
+impl Entry
+  ## Returns the entry key
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use toml_edit::Table;
+  ##
+  ## let mut map = Table::new();
+  ##
+  ## assert_eq!("hello", map.entry("hello").key());
+  ## ```
+  pub def key self -> String
+    match self
+      Entry.Occupied(e) ->
+        e.key
+      Entry.Vacant(e) ->
+        e.key
+
+  ## Ensures a value is in the entry by inserting the default if empty, and returns
+  ## a mutable reference to the value in the entry.
+  pub def or_insert self default:Item -> Item
+    match self
+      Entry.Occupied(entry) ->
+        entry.into_mut
+      Entry.Vacant(mut entry) ->
+        entry.insert default
+
+  ## Ensures a value is in the entry by inserting the result of the default function if empty,
+  ## and returns a mutable reference to the value in the entry.
+  pub def or_insert_with[F] self default:F -> Item
+    match self
+      Entry.Occupied(entry) ->
+        entry.into_mut
+      Entry.Vacant(mut entry) ->
+        entry.insert (default ())
+
+
+## A view into a single occupied location in a [`Table`].
+pub struct OccupiedEntry
+  pub entry: OccupiedEntry[Key, Item]
+
+impl OccupiedEntry
+  ## Gets a reference to the entry key
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use toml_edit::Table;
+  ##
+  ## let mut map = Table::new();
+  ##
+  ## assert_eq!("foo", map.entry("foo").key());
+  ## ```
+  pub def key self -> String
+    self.entry.key.get
+
+  ## Gets a mutable reference to the entry key
+  pub def key_mut inout self -> KeyMut
+    self.entry.key_mut
+
+  ## Gets a reference to the value in the entry.
+  pub def get self -> Item
+    self.entry.get
+
+  ## Gets a mutable reference to the value in the entry.
+  pub def get_mut inout self -> Item
+    self.entry.get_mut
+
+  ## Converts the `OccupiedEntry` into a mutable reference to the value in the entry
+  ## with a lifetime bound to the map itself
+  pub def into_mut self -> Item
+    self.entry.into_mut
+
+  ## Sets the value of the entry, and returns the entry's old value
+  pub def insert inout self value:Item -> Item
+    self.entry.insert value
+
+  ## Takes the value out of the entry, and returns it
+  pub def remove self -> Item
+    self.entry.shift_remove
+
+
+## A view into a single empty location in a [`Table`].
+pub struct VacantEntry
+  pub entry: VacantEntry[Key, Item]
+
+impl VacantEntry
+  ## Gets a reference to the entry key
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use toml_edit::Table;
+  ##
+  ## let mut map = Table::new();
+  ##
+  ## assert_eq!("foo", map.entry("foo").key());
+  ## ```
+  pub def key self -> String
+    self.entry.key.get
+
+  ## Sets the value of the entry with the `VacantEntry`'s key,
+  ## and returns a mutable reference to it
+  pub def insert self value:Item -> Item
+    mut entry = self.entry
+    entry.insert value

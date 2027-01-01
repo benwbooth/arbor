@@ -1,0 +1,790 @@
+## Auto-ported from range_trie.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import pty
+pub from regex_syntax.utf8 import Utf8Range
+pub from regex_automata.util.primitives import StateID
+
+pub def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+pub def binary_search[T, F] xs:Array[T] pred_in:F -> i64
+  mut pred = pred_in
+  mut (left, right) = (0, xs.length)
+  while left < right
+    mid = (left + right) / 2
+    if pred xs[mid]
+      right = mid
+    else
+      left = mid + 1
+  left
+
+
+## There is only one final state in this trie. Every sequence of byte ranges
+## added shares the same final state.
+pub const FINAL: StateID = StateID.ZERO
+## The root state of the trie.
+pub const ROOT: StateID = StateID.new_unchecked 1
+## A range trie represents an ordered set of sequences of bytes.
+##
+## A range trie accepts as input a sequence of byte ranges and merges
+## them into the existing set such that the trie can produce a sorted
+## non-overlapping sequence of byte ranges. The sequence emitted corresponds
+## precisely to the sequence of bytes matched by the given keys, although the
+## byte ranges themselves may be split at different boundaries.
+##
+## The order complexity of this data structure seems difficult to analyze.
+## If the size of a byte is held as a constant, then insertion is clearly
+## O(n) where n is the number of byte ranges in the input key. However, if
+## k=256 is our alphabet size, then insertion could be O(k^2 * n). In
+## particular it seems possible for pathological inputs to cause insertion
+## to do a lot of work. However, for what we use this data structure for,
+## there should be no pathological inputs since the ultimate source is always
+## a sorted set of Unicode scalar value ranges.
+##
+## Internally, this trie is setup like a finite state machine. Note though
+## that it is acyclic.
+pub struct RangeTrie
+  ## The states in this trie. The first is always the shared final state.
+  ## The second is always the root state. Otherwise, there is no
+  ## particular order.
+  pub states: Array[State]
+  ## A free-list of states. When a range trie is cleared, all of its states
+  ## are added to this list. Creating a new state reuses states from this
+  ## list before allocating a new one.
+  pub free: Array[State]
+  ## A stack for traversing this trie to yield sequences of byte ranges in
+  ## lexicographic order.
+  pub iter_stack: Array[NextIter]
+  ## A buffer that stores the current sequence during iteration.
+  pub iter_ranges: Array[Utf8Range]
+  ## A stack used for traversing the trie in order to (deeply) duplicate
+  ## a state. States are recursively duplicated when ranges are split.
+  pub dupe_stack: Array[NextDupe]
+  ## A stack used for traversing the trie during insertion of a new
+  ## sequence of byte ranges.
+  pub insert_stack: Array[NextInsert]
+
+## A single state in this trie.
+pub struct State
+  ## A sorted sequence of non-overlapping transitions to other states. Each
+  ## transition corresponds to a single range of bytes.
+  pub transitions: Array[Transition]
+
+## A transition is a single range of bytes. If a particular byte is in this
+## range, then the corresponding machine may transition to the state pointed
+## to by `next_id`.
+pub struct Transition
+  ## The byte range.
+  pub range: Utf8Range
+  ## The next state to transition to.
+  pub next_id: StateID
+
+impl RangeTrie
+  ## Create a new empty range trie.
+  pub def new -> RangeTrie
+    mut trie = RangeTrie { states: [], free: [], iter_stack: [], iter_ranges: [], dupe_stack: [], insert_stack: [] }
+    trie.clear
+    trie
+
+  ## Clear this range trie such that it is empty. Clearing a range trie
+  ## and reusing it can beneficial because this may reuse allocations.
+  pub def clear inout self -> ()
+    self.free.append self.states
+    self.add_empty
+    self.add_empty
+
+  ## Iterate over all of the sequences of byte ranges in this trie, and
+  ## call the provided function for each sequence. Iteration occurs in
+  ## lexicographic order.
+  pub def iter[E, F] self f_in:F -> Result[(), E]
+    mut f = f_in
+    mut stack = self.iter_stack
+    stack.clear
+    mut ranges = self.iter_ranges
+    ranges.clear
+    stack.push (NextIter { state_id: ROOT, tidx: 0 })
+    while true
+      next_item = stack.pop_opt
+      if not ((next_item.is_some))
+        break
+      mut state_id = (next_item.unwrap).state_id
+      mut tidx = (next_item.unwrap).tidx
+      while true
+        state = self.state state_id
+        if tidx >= state.transitions.length
+          ranges.pop_opt
+          break
+        mut t = state.transitions[tidx]
+        ranges.push t.range
+        if t.next_id == FINAL
+          (f ranges)?
+          ranges.pop_opt
+          tidx += 1
+        else
+          stack.push (NextIter { state_id: state_id, tidx: tidx + 1 })
+          state_id = t.next_id
+          tidx = 0
+    Ok ()
+
+  ## Inserts a new sequence of ranges into this trie.
+  ##
+  ## The sequence given must be non-empty and must not have a length
+  ## exceeding 4.
+  pub def insert inout self ranges:Array[Utf8Range] -> ()
+    assert (not ranges.is_empty)
+    assert (ranges.length <= 4)
+    mrp_val = self.insert_stack
+    self.insert_stack = []
+    mut stack = mrp_val
+    stack.clear
+    stack.push (NextInsert.new ROOT ranges)
+    while let Some(next) = stack.pop_opt
+      mut (state_id, ranges) = (next.state_id, next.ranges)
+      assert (not ranges.is_empty)
+      mut (new, rest) = (ranges[0], ranges[1:])
+      mut i = (self.state state_id).find new
+      if i == (self.state state_id).transitions.length
+        mut next_id = NextInsert.push self stack rest
+        self.add_transition state_id new next_id
+        continue
+      mut _brk_OUTER = false
+      mut _cnt_OUTER = false
+      while true
+        mut old = (self.state state_id).transitions[i]
+        split = match Split.new old.range new
+          Some(split) -> split
+          None ->
+            mut next_id = NextInsert.push self stack rest
+            self.add_transition_at i state_id new next_id
+            continue
+            ()
+        splits = split.as_slice
+        if splits.length == 1
+          if not rest.is_empty
+            stack.push (NextInsert.new old.next_id rest)
+          break
+        mut first = true
+        helper = fn (trie:RangeTrie, pos_in, r_from_in, range_in, to_in)
+          mut pos = pos_in
+          mut r_from = r_from_in
+          mut range = range_in
+          mut to = to_in
+          if (first and true)
+            trie.set_transition_at pos r_from range to
+            first = false
+            ()
+          else
+            trie.add_transition_at pos r_from range to
+            ()
+        for (mut j, mut srange) in splits.enumerate
+          match srange
+            SplitRange.Old(mut r) ->
+              mut dup_id = self.duplicate old.next_id
+              do
+                mut trie: RangeTrie = self
+                mut pos = i
+                mut r_from = state_id
+                mut range = r
+                mut to = dup_id
+                if (first and true)
+                  trie.set_transition_at pos r_from range to
+                  first = false
+                  ()
+                else
+                  trie.add_transition_at pos r_from range to
+                  ()
+            SplitRange.New(mut r) ->
+              mut trans = (self.state state_id).transitions
+              if (((j + 1) == splits.length) and (i < trans.length)) and (intersects r trans[i].range)
+                new = r
+                _cnt_OUTER = true
+                break
+              mut next_id = NextInsert.push self stack rest
+              do
+                mut trie: RangeTrie = self
+                mut pos = i
+                mut r_from = state_id
+                mut range = r
+                mut to = next_id
+                if (first and true)
+                  trie.set_transition_at pos r_from range to
+                  first = false
+                  ()
+                else
+                  trie.add_transition_at pos r_from range to
+                  ()
+            SplitRange.Both(mut r) ->
+              if not rest.is_empty
+                stack.push (NextInsert.new old.next_id rest)
+              do
+                mut trie: RangeTrie = self
+                mut pos = i
+                mut r_from = state_id
+                mut range = r
+                mut to = old.next_id
+                if (first and true)
+                  trie.set_transition_at pos r_from range to
+                  first = false
+                  ()
+                else
+                  trie.add_transition_at pos r_from range to
+                  ()
+          i += 1
+        if _brk_OUTER
+          break
+        if _cnt_OUTER
+          _cnt_OUTER = false
+          continue
+        break
+    self.insert_stack = stack
+
+  pub def add_empty inout self -> StateID
+    id = match StateID.try_from self.states.length
+      Ok(id) -> id
+      Err(_) ->
+        panic "too many sequences added to range trie"
+        ()
+    if let Some(mut state) = self.free.pop_opt
+      state.clear
+      self.states.push state
+    else
+      self.states.push (State { transitions: [] })
+    id
+
+  ## Performs a deep clone of the given state and returns the duplicate's
+  ## state ID.
+  ##
+  ## A "deep clone" in this context means that the state given along with
+  ## recursively all states that it points to are copied. Once complete,
+  ## the given state ID and the returned state ID share nothing.
+  ##
+  ## This is useful during range trie insertion when a new range overlaps
+  ## with an existing range that is bigger than the new one. The part
+  ## of the existing range that does *not* overlap with the new one is
+  ## duplicated so that adding the new range to the overlap doesn't disturb
+  ## the non-overlapping portion.
+  ##
+  ## There's one exception: if old_id is the final state, then it is not
+  ## duplicated and the same final state is returned. This is because all
+  ## final states in this trie are equivalent.
+  pub def duplicate inout self old_id:StateID -> StateID
+    if old_id == FINAL
+      return FINAL
+    mrp_val = self.dupe_stack
+    self.dupe_stack = []
+    mut stack = mrp_val
+    stack.clear
+    mut new_id = self.add_empty
+    stack.push (NextDupe { old_id: old_id, new_id: new_id })
+    while true
+      next_item = stack.pop_opt
+      if not ((next_item.is_some))
+        break
+      mut old_id = (next_item.unwrap).old_id
+      mut new_id = (next_item.unwrap).new_id
+      for i in 0..(self.state old_id).transitions.length
+        mut t = (self.state old_id).transitions[i]
+        if t.next_id == FINAL
+          self.add_transition new_id t.range FINAL
+          continue
+        mut new_child_id = self.add_empty
+        self.add_transition new_id t.range new_child_id
+        stack.push (NextDupe { old_id: t.next_id, new_id: new_child_id })
+    self.dupe_stack = stack
+    new_id
+
+  ## Adds the given transition to the given state.
+  ##
+  ## Callers must ensure that all previous transitions in this state
+  ## are lexicographically smaller than the given range.
+  pub def add_transition inout self from_id:StateID range:Utf8Range next_id:StateID -> ()
+    (self.state_mut from_id).transitions.push (Transition { range: range, next_id: next_id })
+
+  ## Like `add_transition`, except this inserts the transition just before
+  ## the ith transition.
+  pub def add_transition_at inout self i:i64 from_id:StateID range:Utf8Range next_id:StateID -> ()
+    (self.state_mut from_id).transitions.insert i (Transition { range: range, next_id: next_id })
+
+  ## Overwrites the transition at position i with the given transition.
+  pub def set_transition_at inout self i:i64 from_id:StateID range:Utf8Range next_id:StateID -> ()
+    (self.state_mut from_id).transitions[i] = Transition { range: range, next_id: next_id }
+
+  ## Return an immutable borrow for the state with the given ID.
+  pub def state self id:StateID -> State
+    self.states[id]
+
+  ## Return a mutable borrow for the state with the given ID.
+  pub def state_mut inout self id:StateID -> State
+    self.states[id]
+
+
+impl State
+  ## Find the position at which the given range should be inserted in this
+  ## state.
+  ##
+  ## The position returned is always in the inclusive range
+  ## [0, transitions.len()]. If 'transitions.len()' is returned, then the
+  ## given range overlaps with no other range in this state *and* is greater
+  ## than all of them.
+  ##
+  ## For all other possible positions, the given range either overlaps
+  ## with the transition at that position or is otherwise less than it
+  ## with no overlap (and is greater than the previous transition). In the
+  ## former case, careful attention must be paid to inserting this range
+  ## as a new transition. In the latter case, the range can be inserted as
+  ## a new transition at the given position without disrupting any other
+  ## transitions.
+  pub def find self range:Utf8Range -> i64
+    binary_search self.transitions (fn (t) = range.start <= t.range.r_end)
+
+  ## Clear this state such that it has zero transitions.
+  pub def clear inout self -> ()
+    self.transitions.clear
+
+
+## The next state to process during duplication.
+@derive(Debug)
+pub struct NextDupe
+  ## The state we want to duplicate.
+  pub old_id: StateID
+  ## The ID of the new state that is a duplicate of old_id.
+  pub new_id: StateID
+
+## The next state (and its corresponding transition) that we want to visit
+## during iteration in lexicographic order.
+@derive(Debug)
+pub struct NextIter
+  pub state_id: StateID
+  pub tidx: i64
+
+## The next state to process during insertion and any remaining ranges that we
+## want to add for a particular sequence of ranges. The first such instance
+## is always the root state along with all ranges given.
+@derive(Debug)
+pub struct NextInsert
+  ## The next state to begin inserting ranges. This state should be the
+  ## state at which `ranges[0]` should be inserted.
+  pub state_id: StateID
+  ## The ranges to insert. We used a fixed-size array here to avoid an
+  ## allocation.
+  pub ranges: Array[Utf8Range]
+  ## The number of valid ranges in the above array.
+  pub len: u8
+
+impl NextInsert
+  ## Create the next item to visit. The given state ID should correspond
+  ## to the state at which the first range in the given slice should be
+  ## inserted. The slice given must not be empty and it must be no longer
+  ## than 4.
+  pub def new state_id:StateID ranges:Array[Utf8Range] -> NextInsert
+    mut len = ranges.length
+    assert (len > 0)
+    assert (len <= 4)
+    mut tmp = [Utf8Range { start: 0, r_end: 0 }; 4]
+    tmp[:len].copy_from_slice ranges
+    NextInsert { state_id: state_id, ranges: tmp, len: (u8.try_from len).unwrap }
+
+  ## Push a new empty state to visit along with any remaining ranges that
+  ## still need to be inserted. The ID of the new empty state is returned.
+  ##
+  ## If ranges is empty, then no new state is created and FINAL is returned.
+  pub def push inout trie:RangeTrie inout stack:Array[NextInsert] ranges:Array[Utf8Range] -> StateID
+    if ranges.is_empty
+      FINAL
+    else
+      mut next_id = trie.add_empty
+      stack.push (NextInsert.new next_id ranges)
+      next_id
+
+  ## Return the ID of the state to visit.
+  pub def state_id self -> StateID
+    self.state_id
+
+  ## Return the remaining ranges to insert.
+  pub def ranges self -> Array[Utf8Range]
+    self.ranges[:(usize.try_from self.len).unwrap]
+
+
+## Split represents a partitioning of two ranges into one or more ranges. This
+## is the secret sauce that makes a range trie work, as it's what tells us
+## how to deal with two overlapping but unequal ranges during insertion.
+##
+## Essentially, either two ranges overlap or they don't. If they don't, then
+## handling insertion is easy: just insert the new range into its
+## lexicographically correct position. Since it does not overlap with anything
+## else, no other transitions are impacted by the new range.
+##
+## If they do overlap though, there are generally three possible cases to
+## handle:
+##
+## 1. The part where the two ranges actually overlap. i.e., The intersection.
+## 2. The part of the existing range that is not in the new range.
+## 3. The part of the new range that is not in the old range.
+##
+## (1) is guaranteed to always occur since all overlapping ranges have a
+## non-empty intersection. If the two ranges are not equivalent, then at
+## least one of (2) or (3) is guaranteed to occur as well. In some cases,
+## e.g., `[0-4]` and `[4-9]`, all three cases will occur.
+##
+## This `Split` type is responsible for providing (1), (2) and (3) for any
+## possible pair of byte ranges.
+##
+## As for insertion, for the overlap in (1), the remaining ranges to insert
+## should be added by following the corresponding transition. However, this
+## should only be done for the overlapping parts of the range. If there was
+## a part of the existing range that was not in the new range, then that
+## existing part must be split off from the transition and duplicated. The
+## remaining parts of the overlap can then be added to using the new ranges
+## without disturbing the existing range.
+##
+## Handling the case for the part of a new range that is not in an existing
+## range is seemingly easy. Just treat it as if it were a non-overlapping
+## range. The problem here is that if this new non-overlapping range occurs
+## after both (1) and (2), then it's possible that it can overlap with the
+## next transition in the current state. If it does, then the whole process
+## must be repeated!
+##
+## # Details of the 3 cases
+##
+## The following details the various cases that are implemented in code
+## below. It's plausible that the number of cases is not actually minimal,
+## but it's important for this code to remain at least somewhat readable.
+##
+## Given [a,b] and [x,y], where a <= b, x <= y, b < 256 and y < 256, we define
+## the follow distinct relationships where at least one must apply. The order
+## of these matters, since multiple can match. The first to match applies.
+##
+## 1. b < x <=> [a,b] < [x,y]
+## 2. y < a <=> [x,y] < [a,b]
+##
+## In the case of (1) and (2), these are the only cases where there is no
+## overlap. Or otherwise, the intersection of [a,b] and [x,y] is empty. In
+## order to compute the intersection, one can do [max(a,x), min(b,y)]. The
+## intersection in all of the following cases is non-empty.
+##
+## 3. a = x && b = y <=> [a,b] == [x,y]
+## 4. a = x && b < y <=> [x,y] right-extends [a,b]
+## 5. b = y && a > x <=> [x,y] left-extends [a,b]
+## 6. x = a && y < b <=> [a,b] right-extends [x,y]
+## 7. y = b && x > a <=> [a,b] left-extends [x,y]
+## 8. a > x && b < y <=> [x,y] covers [a,b]
+## 9. x > a && y < b <=> [a,b] covers [x,y]
+## 10. b = x && a < y <=> [a,b] is left-adjacent to [x,y]
+## 11. y = a && x < b <=> [x,y] is left-adjacent to [a,b]
+## 12. b > x && b < y <=> [a,b] left-overlaps [x,y]
+## 13. y > a && y < b <=> [x,y] left-overlaps [a,b]
+##
+## In cases 3-13, we can form rules that partition the ranges into a
+## non-overlapping ordered sequence of ranges:
+##
+## 3. [a,b]
+## 4. [a,b], [b+1,y]
+## 5. [x,a-1], [a,b]
+## 6. [x,y], [y+1,b]
+## 7. [a,x-1], [x,y]
+## 8. [x,a-1], [a,b], [b+1,y]
+## 9. [a,x-1], [x,y], [y+1,b]
+## 10. [a,b-1], [b,b], [b+1,y]
+## 11. [x,y-1], [y,y], [y+1,b]
+## 12. [a,x-1], [x,b], [b+1,y]
+## 13. [x,a-1], [a,y], [y+1,b]
+##
+## In the code below, we go a step further and identify each of the above
+## outputs as belonging either to the overlap of the two ranges or to one
+## of [a,b] or [x,y] exclusively.
+@derive(Debug, Eq)
+pub struct Split
+  pub partitions: Array[SplitRange]
+  pub len: i64
+
+## A tagged range indicating how it was derived from a pair of ranges.
+@derive(Debug, Eq)
+pub enum SplitRange
+  Old(Utf8Range)
+  New(Utf8Range)
+  Both(Utf8Range)
+
+impl Split
+  ## Create a partitioning of the given ranges.
+  ##
+  ## If the given ranges have an empty intersection, then None is returned.
+  pub def new o:Utf8Range n:Utf8Range -> Option[Split]
+    helper = fn (r_in)
+      mut r = r_in
+      arg_val = do
+        mut r: RangeInclusive[u8] = r
+        Utf8Range { start: r.start, r_end: r.r_end }
+      SplitRange.Old arg_val
+    helper_2 = fn (r_in)
+      mut r = r_in
+      arg_val_2 = do
+        mut r: RangeInclusive[u8] = r
+        Utf8Range { start: r.start, r_end: r.r_end }
+      SplitRange.New arg_val_2
+    helper_3 = fn (r_in)
+      mut r = r_in
+      arg_val_3 = do
+        mut r: RangeInclusive[u8] = r
+        Utf8Range { start: r.start, r_end: r.r_end }
+      SplitRange.Both arg_val_3
+    (a, b, x, y) = (o.start, o.r_end, n.start, n.r_end)
+    if (b < x) or (y < a)
+      None
+    elif (a == x) and (b == y)
+      arg_val_4 = do
+        mut r = a..=b
+        arg_val_5 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_5
+      Some (Split.parts1 arg_val_4)
+    elif (a == x) and (b < y)
+      arg_val_6 = do
+        mut r = a..=b
+        arg_val_7 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_7
+      arg_val_8 = do
+        mut r = (b + 1)..=y
+        arg_val_9 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.New arg_val_9
+      Some (Split.parts2 arg_val_6 arg_val_8)
+    elif (b == y) and (a > x)
+      arg_val_10 = do
+        mut r = x..=(a - 1)
+        arg_val_11 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.New arg_val_11
+      arg_val_12 = do
+        mut r = a..=b
+        arg_val_13 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_13
+      Some (Split.parts2 arg_val_10 arg_val_12)
+    elif (x == a) and (y < b)
+      arg_val_14 = do
+        mut r = x..=y
+        arg_val_15 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_15
+      arg_val_16 = do
+        mut r = (y + 1)..=b
+        arg_val_17 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Old arg_val_17
+      Some (Split.parts2 arg_val_14 arg_val_16)
+    elif (y == b) and (x > a)
+      arg_val_18 = do
+        mut r = a..=(x - 1)
+        arg_val_19 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Old arg_val_19
+      arg_val_20 = do
+        mut r = x..=y
+        arg_val_21 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_21
+      Some (Split.parts2 arg_val_18 arg_val_20)
+    elif (a > x) and (b < y)
+      arg_val_22 = do
+        mut r = x..=(a - 1)
+        arg_val_23 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.New arg_val_23
+      arg_val_24 = do
+        mut r = a..=b
+        arg_val_25 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_25
+      arg_val_26 = do
+        mut r = (b + 1)..=y
+        arg_val_27 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.New arg_val_27
+      Some (Split.parts3 arg_val_22 arg_val_24 arg_val_26)
+    elif (x > a) and (y < b)
+      arg_val_28 = do
+        mut r = a..=(x - 1)
+        arg_val_29 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Old arg_val_29
+      arg_val_30 = do
+        mut r = x..=y
+        arg_val_31 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_31
+      arg_val_32 = do
+        mut r = (y + 1)..=b
+        arg_val_33 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Old arg_val_33
+      Some (Split.parts3 arg_val_28 arg_val_30 arg_val_32)
+    elif (b == x) and (a < y)
+      arg_val_34 = do
+        mut r = a..=(b - 1)
+        arg_val_35 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Old arg_val_35
+      arg_val_36 = do
+        mut r = b..=b
+        arg_val_37 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_37
+      arg_val_38 = do
+        mut r = (b + 1)..=y
+        arg_val_39 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.New arg_val_39
+      Some (Split.parts3 arg_val_34 arg_val_36 arg_val_38)
+    elif (y == a) and (x < b)
+      arg_val_40 = do
+        mut r = x..=(y - 1)
+        arg_val_41 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.New arg_val_41
+      arg_val_42 = do
+        mut r = y..=y
+        arg_val_43 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_43
+      arg_val_44 = do
+        mut r = (y + 1)..=b
+        arg_val_45 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Old arg_val_45
+      Some (Split.parts3 arg_val_40 arg_val_42 arg_val_44)
+    elif (b > x) and (b < y)
+      arg_val_46 = do
+        mut r = a..=(x - 1)
+        arg_val_47 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Old arg_val_47
+      arg_val_48 = do
+        mut r = x..=b
+        arg_val_49 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_49
+      arg_val_50 = do
+        mut r = (b + 1)..=y
+        arg_val_51 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.New arg_val_51
+      Some (Split.parts3 arg_val_46 arg_val_48 arg_val_50)
+    elif (y > a) and (y < b)
+      arg_val_52 = do
+        mut r = x..=(a - 1)
+        arg_val_53 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.New arg_val_53
+      arg_val_54 = do
+        mut r = a..=y
+        arg_val_55 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Both arg_val_55
+      arg_val_56 = do
+        mut r = (y + 1)..=b
+        arg_val_57 = do
+          mut r: RangeInclusive[u8] = r
+          Utf8Range { start: r.start, r_end: r.r_end }
+        SplitRange.Old arg_val_57
+      Some (Split.parts3 arg_val_52 arg_val_54 arg_val_56)
+    else
+      panic "unreachable"
+
+  ## Create a new split with a single partition. This only occurs when two
+  ## ranges are equivalent.
+  pub def parts1 r1:SplitRange -> Split
+    nada = SplitRange.Old (Utf8Range { start: 0, r_end: 0 })
+    Split { partitions: [r1, nada, nada], len: 1 }
+
+  ## Create a new split with two partitions.
+  pub def parts2 r1:SplitRange r2:SplitRange -> Split
+    nada = SplitRange.Old (Utf8Range { start: 0, r_end: 0 })
+    Split { partitions: [r1, r2, nada], len: 2 }
+
+  ## Create a new split with three partitions.
+  pub def parts3 r1:SplitRange r2:SplitRange r3:SplitRange -> Split
+    Split { partitions: [r1, r2, r3], len: 3 }
+
+  ## Return the partitions in this split as a slice.
+  pub def as_slice self -> Array[SplitRange]
+    self.partitions[:self.len]
+
+
+impl fmt.Debug for RangeTrie
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    for (mut i, mut state) in self.states.enumerate
+      status = if (i == FINAL.as_usize) == true then "*" else " "
+      f += "$status${_ben_fmt_dec (i as i64) 6}: $state" + "\n"
+    Ok ()
+
+impl fmt.Debug for State
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    rs = (self.transitions.map (fn (t:Transition) = "$t")).join ", "
+    f += "$rs"
+
+impl fmt.Debug for Transition
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    if self.range.start == self.range.r_end
+      f += "${_ben_fmt_hex (self.range.start as i64) 2 true} => ${_ben_fmt_hex (self.next_id.as_usize as i64) 2 true}"
+    else
+      f += "${_ben_fmt_hex (self.range.start as i64) 2 true}-${_ben_fmt_hex (self.range.r_end as i64) 2 true} => ${_ben_fmt_hex (self.next_id.as_usize as i64) 2 true}"
+
+## Returns true if and only if the given ranges intersect.
+pub def intersects r1:Utf8Range r2:Utf8Range -> bool
+  not ((r1.r_end < r2.start) or (r2.r_end < r1.start))

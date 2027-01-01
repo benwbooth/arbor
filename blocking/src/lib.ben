@@ -1,0 +1,807 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import sync
+pub from fs import SeekFrom
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from async_channel import bounded
+pub from async_channel import Receiver
+pub from async_task import Runnable
+pub from futures_io import AsyncRead
+pub from futures_io import AsyncSeek
+pub from futures_io import AsyncWrite
+pub from piper import pipe
+pub from piper import Reader
+pub from piper import Writer
+pub from async_task import Task
+
+pub struct Closed
+
+
+impl fmt.Debug for Closed
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f.write_str "<closed>"
+
+
+pub struct Blocked
+
+
+impl fmt.Debug for Blocked
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f.write_str "<blocked>"
+
+
+## Default value for max threads that Executor can grow to
+default_max_threads_init = do
+  if let Some(size) = if (500) != 0 then Some (500) else None
+    size
+  else
+    panic "DEFAULT_MAX_THREADS is non-zero"
+    ()
+pub const DEFAULT_MAX_THREADS: i64 = default_max_threads_init
+## Minimum value for max threads config
+pub const MIN_MAX_THREADS: i64 = 1
+## Maximum value for max threads config
+pub const MAX_MAX_THREADS: i64 = 10000
+## Env variable that allows to override default value for max threads.
+pub const MAX_THREADS_ENV: String = "BLOCKING_MAX_THREADS"
+## The blocking executor.
+pub struct Executor
+  ## Inner state of the executor.
+  pub inner: Mutex[Inner]
+  ## Used to put idle threads to sleep and wake them up when new work comes in.
+  pub cvar: Condvar
+
+## Inner state of the blocking executor.
+pub struct Inner
+  ## Number of idle threads in the pool.
+  ##
+  ## Idle threads are sleeping, waiting to get a task to run.
+  pub idle_count: i64
+  ## Total number of threads in the pool.
+  ##
+  ## This is the number of idle threads + the number of active threads.
+  pub thread_count: i64
+  ## The queue of blocking tasks.
+  pub queue: Option[Array[Runnable]]
+  ## Maximum number of threads in the pool
+  pub thread_limit: Option[i64]
+
+impl Inner
+  pub def queue inout self -> Array[Runnable]
+    self.queue.get_or_insert_with Vec__new
+
+
+impl Executor
+  pub def max_threads -> i64
+    match env.var MAX_THREADS_ENV
+      Ok(v) ->
+        parsed = v.parse[i64]
+        ((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").ok.and_then (fn (v) = if ((if (v < MIN_MAX_THREADS) == true then MIN_MAX_THREADS else (if (v > MAX_MAX_THREADS) == true then MAX_MAX_THREADS else v))) != 0 then Some ((if (v < MIN_MAX_THREADS) == true then MIN_MAX_THREADS else (if (v > MAX_MAX_THREADS) == true then MAX_MAX_THREADS else v))) else None)) ?? DEFAULT_MAX_THREADS
+      Err(_) ->
+        DEFAULT_MAX_THREADS
+
+  ## Get a reference to the global executor.
+  pub def get -> Executor
+    EXECUTOR: Executor = Executor { inner: Mutex.new (Inner { idle_count: 0, thread_count: 0, queue: None, thread_limit: None }), cvar: Condvar.new }
+    EXECUTOR
+
+  ## Spawns a future onto this executor.
+  ##
+  ## Returns a [`Task`] handle for the spawned task.
+  pub def spawn[T] future:T -> Task[T]
+    call_res = (sync.ThreadBuilder.new.propagate_panic true).spawn (fn (pair) = future) fn (r_in)
+      mut r = r_in
+      executor = Executor.get
+      executor.schedule r
+    (runnable, task) = call_res
+    runnable.schedule
+    task
+
+  ## Runs the main loop on the current thread.
+  ##
+  ## This function runs blocking tasks until it becomes idle and times out.
+  pub def main_loop self -> ()
+    lock_2 = self.inner
+    mut inner = lock_2.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_2.raw_store inner
+        lock_2.unlock
+    while true
+      inner.idle_count -= 1
+      while let Some(runnable) = inner.queue.pop_front
+        self.grow_pool inner
+        (panic.catch_unwind (fn () = runnable.run)).ok
+        if lock_held
+          lock_2.raw_store inner
+          lock_2.unlock
+        inner = lock_2.raw_lock
+        lock_held = true
+      inner.idle_count += 1
+      mut timeout = 500
+      lock_2|lock_held.raw_store inner
+      _ = self.cvar.wait_timeout lock_2|lock_held timeout
+      (lock, res) = (Ok (lock_2|lock_held.raw_lock, false)).unwrap
+      inner = lock
+      if res.timed_out and inner.queue.is_empty
+        inner.idle_count -= 1
+        inner.thread_count -= 1
+        break
+
+  ## Schedules a runnable task for execution.
+  pub def schedule self runnable:Runnable -> ()
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    inner.queue.push_back runnable
+    self.cvar.notify_one
+    self.grow_pool inner
+
+  ## Spawns more blocking threads if the pool is overloaded with work.
+  pub def grow_pool self inner_in:MutexGuard[Inner] -> ()
+    mut inner = inner_in
+    thread_limit = (inner.thread_limit.get_or_insert_with Executor.max_threads).get
+    while (inner.queue.length > (inner.idle_count * 5)) and (inner.thread_count < thread_limit)
+      inner.idle_count += 1
+      inner.thread_count += 1
+      self.cvar.notify_all
+      ID: sync.AtomicUsize = sync.AtomicUsize.new 1
+      id = ID.fetch_add 1 0
+      if let Err(_e) = (sync.ThreadBuilder.new.name "blocking-$id").spawn (fn () = self.main_loop)
+        inner.idle_count -= 1
+        inner.thread_count -= 1
+        block_val = do
+          mut new_limit = inner.thread_count
+          helper = fn ()
+            (if (1) != 0 then Some (1) else None).unwrap
+          Some ((if (new_limit) != 0 then Some (new_limit) else None) ?? (if (1) != 0 then Some (1) else None).unwrap)
+        inner.thread_limit = block_val
+
+
+## Runs blocking code on a thread pool.
+##
+## # Examples
+##
+## Read the contents of a file:
+##
+## ```no_run
+## use blocking::unblock;
+## use std::fs;
+##
+## # futures_lite::future::block_on(async {
+## let contents = unblock(|| fs::read_to_string("file.txt")).await?;
+## # std::io::Result::Ok(()) });
+## ```
+##
+## Spawn a process:
+##
+## ```no_run
+## use blocking::unblock;
+## use std::process::Command;
+##
+## # futures_lite::future::block_on(async {
+## let out = unblock(|| Command::new("dir").output()).await?;
+## # std::io::Result::Ok(()) });
+## ```
+pub def unblock[T, F] f:F -> Task[T]
+  Executor.spawn (f ())
+
+## Runs blocking I/O on a thread pool.
+##
+## Blocking I/O must be isolated from async code. This type moves blocking I/O operations onto a
+## special thread pool while exposing a familiar async interface.
+##
+## This type implements traits [`Stream`], [`AsyncRead`], [`AsyncWrite`], or [`AsyncSeek`] if the
+## inner type implements [`Iterator`], [`Read`], [`Write`], or [`Seek`], respectively.
+##
+## # Caveats
+##
+## [`Unblock`] is a low-level primitive, and as such it comes with some caveats.
+##
+## For higher-level primitives built on top of [`Unblock`], look into [`async-fs`] or
+## [`async-process`] (on Windows).
+##
+## [`async-fs`]: https://github.com/smol-rs/async-fs
+## [`async-process`]: https://github.com/smol-rs/async-process
+##
+## [`Unblock`] communicates with I/O operations on the thread pool through a pipe. That means an
+## async read/write operation simply receives/sends some bytes from/into the pipe. When in reading
+## mode, the thread pool reads bytes from the I/O handle and forwards them into the pipe until it
+## becomes full. When in writing mode, the thread pool reads bytes from the pipe and forwards them
+## into the I/O handle.
+##
+## Use [`Unblock::with_capacity()`] to configure the capacity of the pipe.
+##
+## ### Reading
+##
+## If you create an [`Unblock`]`<`[`Stdin`][`std::io::Stdin`]`>`, read some bytes from it,
+## and then drop it, a blocked read operation may keep hanging on the thread pool. The next
+## attempt to read from stdin will lose bytes read by the hanging operation. This is a difficult
+## problem to solve, so make sure you only use a single stdin handle for the duration of the
+## entire program.
+##
+## ### Writing
+##
+## If writing data through the [`AsyncWrite`] trait, make sure to flush before dropping the
+## [`Unblock`] handle or some buffered data might get lost.
+##
+## ### Seeking
+##
+## Because of buffering in the pipe, if [`Unblock`] wraps a [`File`][`std::fs::File`], a single
+## read operation may move the file cursor farther than is the span of the operation. In fact,
+## reading just keeps going in the background until the pipe gets full. Keep this mind when
+## using [`AsyncSeek`] with [relative][`SeekFrom::Current`] offsets.
+##
+## # Examples
+##
+## ```
+## use blocking::Unblock;
+## use futures_lite::prelude::*;
+##
+## # futures_lite::future::block_on(async {
+## let mut stdout = Unblock::new(std::io::stdout());
+## stdout.write_all(b"Hello world!").await?;
+## stdout.flush().await?;
+## # std::io::Result::Ok(()) });
+## ```
+pub struct Unblock[T]
+  pub state: State[T]
+  pub cap: Option[i64]
+
+impl[T] Unblock[T]
+  ## Wraps a blocking I/O handle into the async [`Unblock`] interface.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## use blocking::Unblock;
+  ##
+  ## let stdin = Unblock::new(std::io::stdin());
+  ## ```
+  pub def new io:T -> Unblock[T]
+    Unblock { state: State.Idle (Some io), cap: None }
+
+  ## Wraps a blocking I/O handle into the async [`Unblock`] interface with a custom buffer
+  ## capacity.
+  ##
+  ## When communicating with the inner [`Stream`]/[`Read`]/[`Write`] type from async code, data
+  ## transferred between blocking and async code goes through a buffer of limited capacity. This
+  ## constructor configures that capacity.
+  ##
+  ## The default capacity is:
+  ##
+  ## * For [`Iterator`] types: 8192 items.
+  ## * For [`Read`]/[`Write`] types: 8 MB.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## use blocking::Unblock;
+  ##
+  ## let stdout = Unblock::with_capacity(64 * 1024, std::io::stdout());
+  ## ```
+  pub def with_capacity cap:i64 io:T -> Unblock[T]
+    Unblock { state: State.Idle (Some io), cap: Some cap }
+
+  ## Gets a mutable reference to the blocking I/O handle.
+  ##
+  ## This is an async method because the I/O handle might be on the thread pool and needs to
+  ## be moved onto the current thread before we can get a reference to it.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## use blocking::{unblock, Unblock};
+  ## use std::fs::File;
+  ##
+  ## # futures_lite::future::block_on(async {
+  ## let file = unblock(|| File::create("file.txt")).await?;
+  ## let mut file = Unblock::new(file);
+  ##
+  ## let metadata = file.get_mut().await.metadata()?;
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def get_mut inout self -> T
+    call_res = future.poll_fn fn (cx_in)
+      mut cx = cx_in
+      self.poll_stop cx
+    call_res.ok
+    match self.state
+      State.Idle(t) ->
+        t.expect "inner value was taken out"
+      State.WithMut ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Streaming ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Reading ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Writing ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Seeking ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+
+  ## Performs a blocking operation on the I/O handle.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## use blocking::{unblock, Unblock};
+  ## use std::fs::File;
+  ##
+  ## # futures_lite::future::block_on(async {
+  ## let file = unblock(|| File::create("file.txt")).await?;
+  ## let mut file = Unblock::new(file);
+  ##
+  ## let metadata = file.with_mut(|f| f.metadata()).await?;
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def with_mut[R, F] inout self op:F -> R
+    call_res = future.poll_fn fn (cx_in)
+      mut cx = cx_in
+      self.poll_stop cx
+    call_res.ok
+    mut t = match self.state
+      State.Idle(t) -> t.take.expect "inner value was taken out"
+      State.WithMut ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Streaming ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Reading ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Writing ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Seeking ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+    (sender, receiver) = bounded 1
+    block_val = do
+      (sender.try_send (op t)).ok
+      t
+    mut task = Executor.spawn block_val
+    self.state = State.WithMut task
+    received = receiver.recv
+    (if (received.is_some) == true then Ok (received.unwrap) else Err "closed").expect "`Unblock::with_mut()` operation has panicked"
+
+  ## Extracts the inner blocking I/O handle.
+  ##
+  ## This is an async method because the I/O handle might be on the thread pool and needs to
+  ## be moved onto the current thread before we can extract it.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## use blocking::{unblock, Unblock};
+  ## use futures_lite::prelude::*;
+  ## use std::fs::File;
+  ##
+  ## # futures_lite::future::block_on(async {
+  ## let file = unblock(|| File::create("file.txt")).await?;
+  ## let file = Unblock::new(file);
+  ##
+  ## let file = file.into_inner().await;
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def into_inner self -> T
+    mut this = self
+    call_res = future.poll_fn fn (cx_in)
+      mut cx = cx_in
+      this.poll_stop cx
+    call_res.ok
+    match this.state
+      State.Idle(t) ->
+        t.take.expect "inner value was taken out"
+      State.WithMut ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Streaming ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Reading ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Writing ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+      State.Seeking ->
+        panic "when stopped, the state machine must be in idle state"
+        ()
+
+  ## Waits for the running task to stop.
+  ##
+  ## On success, the state machine is moved into the idle state.
+  pub def poll_stop inout self inout cx:Context -> Poll[Result[(), String]]
+    while true
+      match self.state
+        State.Idle(_) ->
+          return Poll.Ready (Ok ())
+        State.WithMut(mut task) ->
+          rpoll_val = task.poll cx
+          rval_val = match rpoll_val
+            Poll.Ready(rvp_val) -> rvp_val
+            Poll.Pending -> return Poll.Pending
+          mut io = rval_val
+          self.state = State.Idle (Some io)
+        State.Streaming(any, mut task) ->
+          any.take
+          rpoll_val_2 = task.poll cx
+          rval_val_2 = match rpoll_val_2
+            Poll.Ready(rvp_val_2) -> rvp_val_2
+            Poll.Pending -> return Poll.Pending
+          mut iter = rval_val_2
+          self.state = State.Idle (Some iter)
+        State.Reading(reader, mut task) ->
+          reader.take
+          rpoll_val_3 = task.poll cx
+          rval_val_3 = match rpoll_val_3
+            Poll.Ready(rvp_val_3) -> rvp_val_3
+            Poll.Pending -> return Poll.Pending
+          mut (res, io) = rval_val_3
+          self.state = State.Idle (Some io)
+          res?
+        State.Writing(writer, mut task) ->
+          writer.take
+          rpoll_val_4 = task.poll cx
+          rval_val_4 = match rpoll_val_4
+            Poll.Ready(rvp_val_4) -> rvp_val_4
+            Poll.Pending -> return Poll.Pending
+          mut (res, io) = rval_val_4
+          self.state = State.Idle (Some io)
+          res?
+        State.Seeking(mut task) ->
+          rpoll_val_5 = task.poll cx
+          rval_val_5 = match rpoll_val_5
+            Poll.Ready(rvp_val_5) -> rvp_val_5
+            Poll.Pending -> return Poll.Pending
+          mut (_, res, io) = rval_val_5
+          self.state = State.Idle (Some io)
+          res?
+    ()
+
+
+impl[T] fmt.Debug for Unblock[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self.state
+      State.Idle(None) -> ((f.debug_struct "Unblock").field "io" Closed).finish
+      State.Idle(Some(mut io)) ->
+        mut io: T = io
+        ((f.debug_struct "Unblock").field "io" io).finish
+      State.WithMut | State.Streaming | State.Reading | State.Writing | State.Seeking -> ((f.debug_struct "Unblock").field "io" Blocked).finish
+      _ -> panic "non-exhaustive match"
+
+## Current state of a blocking task.
+pub enum State[T]
+  ## There is no blocking task.
+  ##
+  ## The inner value is readily available, unless it has already been extracted. The value is
+  ## extracted out by [`Unblock::into_inner()`], [`AsyncWrite::poll_close()`], or by awaiting
+  ## [`Unblock`].
+  Idle(Option[T])
+  ## A [`Unblock::with_mut()`] closure was spawned and is still running.
+  WithMut(Task[T])
+  ## The inner value is an [`Iterator`] currently iterating in a task.
+  ##
+  ## The `dyn Any` value here is a `Pin<Box<Receiver<<T as Iterator>::Item>>>`.
+  Streaming(Option[dyn Any], Task[T])
+  ## The inner value is a [`Read`] currently reading in a task.
+  Reading(Option[Reader], Task[(Result[(), String], T)])
+  ## The inner value is a [`Write`] currently writing in a task.
+  Writing(Option[Writer], Task[(Result[(), String], T)])
+  ## The inner value is a [`Seek`] currently seeking in a task.
+  Seeking(Task[(SeekFrom, Result[u64, String], T)])
+
+impl[T] Stream for Unblock[T]
+  type Item = Item
+  def poll_next inout self inout cx:Context -> Poll[Option[Item]]
+    while true
+      match self.state
+        State.WithMut ->
+          rpoll_val = self.poll_stop cx
+          rval_val = match rpoll_val
+            Poll.Ready(rvp_val) -> rvp_val
+            Poll.Pending -> return Poll.Pending
+          (rval_val).ok
+        State.Streaming(None, _) ->
+          rpoll_val_2 = self.poll_stop cx
+          rval_val_2 = match rpoll_val_2
+            Poll.Ready(rvp_val_2) -> rvp_val_2
+            Poll.Pending -> return Poll.Pending
+          (rval_val_2).ok
+        State.Reading ->
+          rpoll_val_3 = self.poll_stop cx
+          rval_val_3 = match rpoll_val_3
+            Poll.Ready(rvp_val_3) -> rvp_val_3
+            Poll.Pending -> return Poll.Pending
+          (rval_val_3).ok
+        State.Writing ->
+          rpoll_val_4 = self.poll_stop cx
+          rval_val_4 = match rpoll_val_4
+            Poll.Ready(rvp_val_4) -> rvp_val_4
+            Poll.Pending -> return Poll.Pending
+          (rval_val_4).ok
+        State.Seeking ->
+          rpoll_val_5 = self.poll_stop cx
+          rval_val_5 = match rpoll_val_5
+            Poll.Ready(rvp_val_5) -> rvp_val_5
+            Poll.Pending -> return Poll.Pending
+          (rval_val_5).ok
+        State.Idle(iter) ->
+          mut iter = iter.take.expect "inner iterator was taken out"
+          mut (sender, receiver) = bounded (self.cap ?? (8 * 1024))
+          block_val = do
+            for _item in iter
+              mut item = _item
+              if (sender.send item).is_err
+                break
+            iter
+          mut task = Executor.spawn block_val
+          self.state = State.Streaming (Some receiver) task
+        State.Streaming(Some(mut any), mut task) ->
+          mut receiver = any.downcast_mut.unwrap
+          rpoll_val_6 = receiver.poll_next cx
+          rval_val_6 = match rpoll_val_6
+            Poll.Ready(rvp_val_6) -> rvp_val_6
+            Poll.Pending -> return Poll.Pending
+          mut opt = rval_val_6
+          if opt.is_none
+            rpoll_val_7 = task.poll cx
+            rval_val_7 = match rpoll_val_7
+              Poll.Ready(rvp_val_7) -> rvp_val_7
+              Poll.Pending -> return Poll.Pending
+            mut iter = rval_val_7
+            self.state = State.Idle (Some iter)
+          return Poll.Ready opt
+        _ -> ()
+    ()
+
+impl[T] AsyncRead for Unblock[T]
+  def poll_read inout self inout cx:Context inout buf:Array[u8] -> Poll[Result[i64, String]]
+    while true
+      match self.state
+        State.WithMut ->
+          rpoll_val = self.poll_stop cx
+          rval_val = match rpoll_val
+            Poll.Ready(rvp_val) -> rvp_val
+            Poll.Pending -> return Poll.Pending
+          (rval_val)?
+        State.Reading(None, _) ->
+          rpoll_val_2 = self.poll_stop cx
+          rval_val_2 = match rpoll_val_2
+            Poll.Ready(rvp_val_2) -> rvp_val_2
+            Poll.Pending -> return Poll.Pending
+          (rval_val_2)?
+        State.Streaming ->
+          rpoll_val_3 = self.poll_stop cx
+          rval_val_3 = match rpoll_val_3
+            Poll.Ready(rvp_val_3) -> rvp_val_3
+            Poll.Pending -> return Poll.Pending
+          (rval_val_3)?
+        State.Writing ->
+          rpoll_val_4 = self.poll_stop cx
+          rval_val_4 = match rpoll_val_4
+            Poll.Ready(rvp_val_4) -> rvp_val_4
+            Poll.Pending -> return Poll.Pending
+          (rval_val_4)?
+        State.Seeking ->
+          rpoll_val_5 = self.poll_stop cx
+          rval_val_5 = match rpoll_val_5
+            Poll.Ready(rvp_val_5) -> rvp_val_5
+            Poll.Pending -> return Poll.Pending
+          (rval_val_5)?
+        State.Idle(io) ->
+          mut io = io.take.expect "inner value was taken out"
+          mut (reader, writer) = pipe (self.cap ?? ((8 * 1024) * 1024))
+          block_val = do
+            while true
+              call_res = future.poll_fn fn (cx_in)
+                mut cx = cx_in
+                writer.poll_fill cx io
+              mut matched = false
+              if not matched
+                if ((call_res.is_ok) and ((call_res.unwrap) == 0))
+                  matched = true
+                  return (Ok (), io)
+              if not matched
+                if (call_res.is_ok)
+                  matched = true
+                  ()
+              if not matched
+                match call_res
+                  Err(inner) ->
+                    mut err = inner
+                    matched = true
+                    return (Err err, io)
+                  _ -> ()
+            ()
+          mut task = Executor.spawn block_val
+          self.state = State.Reading (Some reader) task
+        State.Reading(Some(mut reader), mut task) ->
+          rpoll_val_6 = reader.poll_drain cx buf
+          rval_val_6 = match rpoll_val_6
+            Poll.Ready(rvp_val_6) -> rvp_val_6
+            Poll.Pending -> return Poll.Pending
+          mut n = (rval_val_6)?
+          if n == 0
+            rpoll_val_7 = task.poll cx
+            rval_val_7 = match rpoll_val_7
+              Poll.Ready(rvp_val_7) -> rvp_val_7
+              Poll.Pending -> return Poll.Pending
+            mut (res, io) = rval_val_7
+            self.state = State.Idle (Some io)
+            res?
+          return Poll.Ready (Ok n)
+        _ -> ()
+    ()
+
+impl[T] AsyncWrite for Unblock[T]
+  def poll_write inout self inout cx:Context buf:Array[u8] -> Poll[Result[i64, String]]
+    while true
+      match self.state
+        State.WithMut ->
+          rpoll_val = self.poll_stop cx
+          rval_val = match rpoll_val
+            Poll.Ready(rvp_val) -> rvp_val
+            Poll.Pending -> return Poll.Pending
+          (rval_val)?
+        State.Writing(None, _) ->
+          rpoll_val_2 = self.poll_stop cx
+          rval_val_2 = match rpoll_val_2
+            Poll.Ready(rvp_val_2) -> rvp_val_2
+            Poll.Pending -> return Poll.Pending
+          (rval_val_2)?
+        State.Streaming ->
+          rpoll_val_3 = self.poll_stop cx
+          rval_val_3 = match rpoll_val_3
+            Poll.Ready(rvp_val_3) -> rvp_val_3
+            Poll.Pending -> return Poll.Pending
+          (rval_val_3)?
+        State.Reading ->
+          rpoll_val_4 = self.poll_stop cx
+          rval_val_4 = match rpoll_val_4
+            Poll.Ready(rvp_val_4) -> rvp_val_4
+            Poll.Pending -> return Poll.Pending
+          (rval_val_4)?
+        State.Seeking ->
+          rpoll_val_5 = self.poll_stop cx
+          rval_val_5 = match rpoll_val_5
+            Poll.Ready(rvp_val_5) -> rvp_val_5
+            Poll.Pending -> return Poll.Pending
+          (rval_val_5)?
+        State.Idle(mut io) ->
+          mut io = io.take.expect "inner value was taken out"
+          mut (reader, writer) = pipe (self.cap ?? ((8 * 1024) * 1024))
+          block_val = do
+            while true
+              call_res = future.poll_fn fn (cx_in)
+                mut cx = cx_in
+                reader.poll_drain cx io
+              mut matched = false
+              if not matched
+                if ((call_res.is_ok) and ((call_res.unwrap) == 0))
+                  matched = true
+                  return (io.flush, io)
+              if not matched
+                if (call_res.is_ok)
+                  matched = true
+                  ()
+              if not matched
+                match call_res
+                  Err(inner) ->
+                    mut err = inner
+                    matched = true
+                    io.flush.ok
+                    return (Err err, io)
+                  _ -> ()
+            ()
+          mut task = Executor.spawn block_val
+          self.state = State.Writing (Some writer) task
+        State.Writing(Some(mut writer), _) -> return writer.poll_fill cx buf
+        _ -> ()
+    ()
+  def poll_flush inout self inout cx:Context -> Poll[Result[(), String]]
+    while true
+      match self.state
+        State.WithMut ->
+          rpoll_val = self.poll_stop cx
+          rval_val = match rpoll_val
+            Poll.Ready(rvp_val) -> rvp_val
+            Poll.Pending -> return Poll.Pending
+          (rval_val)?
+        State.Streaming ->
+          rpoll_val_2 = self.poll_stop cx
+          rval_val_2 = match rpoll_val_2
+            Poll.Ready(rvp_val_2) -> rvp_val_2
+            Poll.Pending -> return Poll.Pending
+          (rval_val_2)?
+        State.Writing ->
+          rpoll_val_3 = self.poll_stop cx
+          rval_val_3 = match rpoll_val_3
+            Poll.Ready(rvp_val_3) -> rvp_val_3
+            Poll.Pending -> return Poll.Pending
+          (rval_val_3)?
+        State.Reading ->
+          rpoll_val_4 = self.poll_stop cx
+          rval_val_4 = match rpoll_val_4
+            Poll.Ready(rvp_val_4) -> rvp_val_4
+            Poll.Pending -> return Poll.Pending
+          (rval_val_4)?
+        State.Seeking ->
+          rpoll_val_5 = self.poll_stop cx
+          rval_val_5 = match rpoll_val_5
+            Poll.Ready(rvp_val_5) -> rvp_val_5
+            Poll.Pending -> return Poll.Pending
+          (rval_val_5)?
+        State.Idle(_) ->
+          return Poll.Ready (Ok ())
+    ()
+  def poll_close inout self inout cx:Context -> Poll[Result[(), String]]
+    rpoll_val = self.poll_flush cx
+    rval_val = match rpoll_val
+      Poll.Ready(rvp_val) -> rvp_val
+      Poll.Pending -> return Poll.Pending
+    (rval_val)?
+    self.state = State.Idle None
+    Poll.Ready (Ok ())
+
+impl[T] AsyncSeek for Unblock[T]
+  def poll_seek inout self inout cx:Context pos:SeekFrom -> Poll[Result[u64, String]]
+    while true
+      match self.state
+        State.WithMut ->
+          rpoll_val = self.poll_stop cx
+          rval_val = match rpoll_val
+            Poll.Ready(rvp_val) -> rvp_val
+            Poll.Pending -> return Poll.Pending
+          (rval_val)?
+        State.Streaming ->
+          rpoll_val_2 = self.poll_stop cx
+          rval_val_2 = match rpoll_val_2
+            Poll.Ready(rvp_val_2) -> rvp_val_2
+            Poll.Pending -> return Poll.Pending
+          (rval_val_2)?
+        State.Reading ->
+          rpoll_val_3 = self.poll_stop cx
+          rval_val_3 = match rpoll_val_3
+            Poll.Ready(rvp_val_3) -> rvp_val_3
+            Poll.Pending -> return Poll.Pending
+          (rval_val_3)?
+        State.Writing ->
+          rpoll_val_4 = self.poll_stop cx
+          rval_val_4 = match rpoll_val_4
+            Poll.Ready(rvp_val_4) -> rvp_val_4
+            Poll.Pending -> return Poll.Pending
+          (rval_val_4)?
+        State.Idle(io) ->
+          mut io = io.take.expect "inner value was taken out"
+          block_val = do
+            res = io.seek pos
+            (pos, res, io)
+          mut task = Executor.spawn block_val
+          self.state = State.Seeking task
+        State.Seeking(mut task) ->
+          rpoll_val_5 = task.poll cx
+          rval_val_5 = match rpoll_val_5
+            Poll.Ready(rvp_val_5) -> rvp_val_5
+            Poll.Pending -> return Poll.Pending
+          mut (original_pos, res, io) = rval_val_5
+          self.state = State.Idle (Some io)
+          mut current = res?
+          if original_pos == pos
+            return Poll.Ready (Ok current)
+    ()

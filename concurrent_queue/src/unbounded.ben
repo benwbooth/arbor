@@ -1,0 +1,472 @@
+## Auto-ported from unbounded.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import pty
+import concurrent_queue.app_sync.prelude
+import lib
+pub from crossbeam_utils import CachePadded
+pub from lib import const_fn
+pub from concurrent_queue.app_sync.atomic import AtomicPtr
+pub from concurrent_queue.app_sync.atomic import AtomicUsize
+pub from concurrent_queue.app_sync.atomic import Ordering
+pub from concurrent_queue.app_sync.cell import UnsafeCell
+pub from lib import busy_wait
+pub from lib import PopError
+pub from lib import PushError
+
+pub const WRITE: i64 = 1
+pub const READ: i64 = 2
+pub const DESTROY: i64 = 4
+pub const LAP: i64 = 32
+pub const BLOCK_CAP: i64 = LAP - 1
+pub const SHIFT: i64 = 1
+pub const MARK_BIT: i64 = 1
+## A slot in a block.
+pub struct Slot[T]
+  ## The value.
+  pub value: T
+  ## The state of the slot.
+  pub state: sync.AtomicUsize
+
+impl[T] Slot[T]
+  pub def UNINIT -> Slot[T]
+    return Slot { value: UnsafeCell.new (panic "MaybeUninit without type"), state: sync.AtomicUsize.new 0 }
+  pub def uninit_block -> Array[Slot[T]]
+    [Slot.UNINIT; BLOCK_CAP]
+
+
+## Waits until a value is written into the slot.
+pub def wait_write self -> ()
+  while ((self.state.load 0) & WRITE) == 0
+    busy_wait
+
+## A block in a linked list.
+##
+## Each block in the list can hold up to `BLOCK_CAP` values.
+pub struct Block[T]
+  ## The next block in the linked list.
+  pub next: AtomicPtr[Block[T]]
+  ## Slots for values.
+  pub slots: Array[Slot[T]]
+
+impl[T] Block[T]
+  ## Creates an empty block.
+  pub def new -> Block[T]
+    Block { next: AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) }, slots: Slot.uninit_block }
+
+  ## Waits until the next pointer is set.
+  pub def wait_next self -> Ptr[Block[T]]
+    while true
+      next = self.next.load 0
+      if not (next == 0)
+        return next
+      busy_wait
+    ()
+
+  ## Sets the `DESTROY` bit in slots starting from `start` and destroys the block.
+  pub def destroy this:Ptr[Block[T]] start:i64 -> ()
+    for _i in start..(BLOCK_CAP - 1)
+      mut i = _i
+      slot = this.slots.get_unchecked i
+      if (((slot.state.load 0) & READ) == 0) and (((slot.state.fetch_or DESTROY 0) & READ) == 0)
+        return ()
+
+
+## A position in a queue.
+pub struct Position[T]
+  ## The index in the queue.
+  pub index: sync.AtomicUsize
+  ## The block in the linked list.
+  pub block: AtomicPtr[Block[T]]
+
+## An unbounded queue.
+pub struct Unbounded[T]
+  ## The head of the queue.
+  pub head: CachePadded[Position[T]]
+  ## The tail of the queue.
+  pub tail: CachePadded[Position[T]]
+
+impl[T] Unbounded[T]
+  ## Pushes an item into the queue.
+  pub def push self value:T -> Result[(), PushError[T]]
+    mut tail = self.tail.index.load 0
+    mut block = self.tail.block.load 0
+    mut next_block = None
+    while true
+      if (tail & MARK_BIT) != 0
+        return Err (PushError.Closed value)
+      mut offset = (tail >> SHIFT) % LAP
+      if offset == BLOCK_CAP
+        busy_wait
+        tail = self.tail.index.load 0
+        block = self.tail.block.load 0
+        continue
+      if ((offset + 1) == BLOCK_CAP) and next_block.is_none
+        next_block = Some Block__new[T]
+      if block == 0
+        mut new = 0
+        if (self.tail.block.compare_exchange block new 0 0).is_ok
+          self.head.block.store new 0
+          block = new
+        else
+          next_block = Some (Box.from_raw new)
+          tail = self.tail.index.load 0
+          block = self.tail.block.load 0
+          continue
+      mut new_tail = tail + (1 << SHIFT)
+      match self.tail.index.compare_exchange_weak tail new_tail 0 0
+        Ok(_) ->
+          if (offset + 1) == BLOCK_CAP
+            mut next_block = 0
+            self.tail.block.store next_block 0
+            self.tail.index.fetch_add (1 << SHIFT) 0
+            block.next.store next_block 0
+          slot = block.slots.get_unchecked offset
+          helper = fn (slot_in)
+            mut slot = slot_in
+            slot.write value
+            ()
+          slot.value.with_mut fn (slot_in)
+            mut slot = slot_in
+            slot.write value
+            ()
+          slot.state.fetch_or WRITE 0
+          return Ok ()
+        Err(t) ->
+          tail = t
+          block = self.tail.block.load 0
+    ()
+
+  ## Pops an item from the queue.
+  pub def pop self -> Result[T, PopError]
+    mut head = self.head.index.load 0
+    mut block = self.head.block.load 0
+    while true
+      mut offset = (head >> SHIFT) % LAP
+      if offset == BLOCK_CAP
+        busy_wait
+        head = self.head.index.load 0
+        block = self.head.block.load 0
+        continue
+      mut new_head = head + (1 << SHIFT)
+      if (new_head & MARK_BIT) == 0
+        lib.full_fence
+        tail = self.tail.index.load 0
+        if (head >> SHIFT) == (tail >> SHIFT)
+          if (tail & MARK_BIT) != 0
+            return Err PopError.Closed
+          else
+            return Err PopError.Empty
+        if ((head >> SHIFT) / LAP) != ((tail >> SHIFT) / LAP)
+          new_head = (new_head | MARK_BIT)
+      if block == 0
+        busy_wait
+        head = self.head.index.load 0
+        block = self.head.block.load 0
+        continue
+      match self.head.index.compare_exchange_weak head new_head 0 0
+        Ok(_) ->
+          if (offset + 1) == BLOCK_CAP
+            mut next = block.wait_next
+            mut next_index = (new_head & (not MARK_BIT)) + (1 << SHIFT)
+            if not ((next.next.load 0) == 0)
+              next_index = (next_index | MARK_BIT)
+            self.head.block.store next 0
+            self.head.index.store next_index 0
+          slot = block.slots.get_unchecked offset
+          slot.wait_write
+          mut value = slot.value.with_mut (fn (slot) = slot.get)
+          if (offset + 1) == BLOCK_CAP
+            Block.destroy block 0
+          elif ((slot.state.fetch_or READ 0) & DESTROY) != 0
+            Block.destroy block (offset + 1)
+          return Ok value
+        Err(h) ->
+          head = h
+          block = self.head.block.load 0
+    ()
+
+  ## Returns the number of items in the queue.
+  pub def len self -> i64
+    while true
+      mut tail = self.tail.index.load 0
+      mut head = self.head.index.load 0
+      if (self.tail.index.load 0) == tail
+        tail = (tail & (~((1 << SHIFT) - 1)))
+        head = (head & (~((1 << SHIFT) - 1)))
+        if ((tail >> SHIFT) & (LAP - 1)) == (LAP - 1)
+          tail = tail + (1 << SHIFT)
+        if ((head >> SHIFT) & (LAP - 1)) == (LAP - 1)
+          head = head + (1 << SHIFT)
+        lap = (head >> SHIFT) / LAP
+        tail = tail - ((lap * LAP) << SHIFT)
+        head = head - ((lap * LAP) << SHIFT)
+        tail = (tail >> SHIFT)
+        head = (head >> SHIFT)
+        return (tail - head) - (tail / LAP)
+    ()
+
+  ## Returns `true` if the queue is empty.
+  pub def is_empty self -> bool
+    head = self.head.index.load 0
+    tail = self.tail.index.load 0
+    (head >> SHIFT) == (tail >> SHIFT)
+
+  ## Returns `true` if the queue is full.
+  pub def is_full self -> bool
+    false
+
+  ## Closes the queue.
+  ##
+  ## Returns `true` if this call closed the queue.
+  pub def close self -> bool
+    tail = self.tail.index.fetch_or MARK_BIT 0
+    (tail & MARK_BIT) == 0
+
+  ## Returns `true` if the queue is closed.
+  pub def is_closed self -> bool
+    ((self.tail.index.load 0) & MARK_BIT) != 0
+
+
+impl[T] Unbounded[T]
+  pub def drop inout self -> ()
+    unpacked = self
+    mut head = unpacked.head
+    mut tail = unpacked.tail
+    unpacked_2 = head
+    mut head = unpacked_2.index
+    mut block = unpacked_2.block
+    helper = fn (r_mut_in)
+      mut r_mut = r_mut_in
+      block_val = do
+        helper_2 = fn (r_mut_in)
+          mut r_mut = r_mut_in
+          block_val_2 = do
+            head = (head & (~((1 << SHIFT) - 1)))
+            tail = (tail & (~((1 << SHIFT) - 1)))
+            while head != tail
+              offset = (head >> SHIFT) % LAP
+              if offset < BLOCK_CAP
+                helper_3 = fn (block)
+                  slot = block.slots.get_unchecked offset
+                  helper_4 = fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  slot.value.with_mut fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  ()
+                block.with_mut fn (block)
+                  slot = block.slots.get_unchecked offset
+                  helper_4 = fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  slot.value.with_mut fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  ()
+              else
+                helper_5 = fn (block_in)
+                  mut block = block_in
+                  next_block = block.next.with_mut (fn (next) = next)
+                  block = next_block
+                  ()
+                block.with_mut fn (block_in)
+                  mut block = block_in
+                  next_block = block.next.with_mut (fn (next) = next)
+                  block = next_block
+                  ()
+              head = head + (1 << SHIFT)
+            helper_6 = fn (block_in)
+              mut block = block_in
+              if not (block == 0)
+                ()
+              else
+                ()
+            block.with_mut fn (block_in)
+              mut block = block_in
+              if not (block == 0)
+                ()
+              else
+                ()
+            ()
+          tail | block_val_2
+        tail.index.with_mut fn (r_mut_in)
+          mut r_mut = r_mut_in
+          block_val_2 = do
+            head = (head & (~((1 << SHIFT) - 1)))
+            tail = (tail & (~((1 << SHIFT) - 1)))
+            while head != tail
+              offset = (head >> SHIFT) % LAP
+              if offset < BLOCK_CAP
+                helper_3 = fn (block)
+                  slot = block.slots.get_unchecked offset
+                  helper_4 = fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  slot.value.with_mut fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  ()
+                block.with_mut fn (block)
+                  slot = block.slots.get_unchecked offset
+                  helper_4 = fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  slot.value.with_mut fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  ()
+              else
+                helper_5 = fn (block_in)
+                  mut block = block_in
+                  next_block = block.next.with_mut (fn (next) = next)
+                  block = next_block
+                  ()
+                block.with_mut fn (block_in)
+                  mut block = block_in
+                  next_block = block.next.with_mut (fn (next) = next)
+                  block = next_block
+                  ()
+              head = head + (1 << SHIFT)
+            helper_6 = fn (block_in)
+              mut block = block_in
+              if not (block == 0)
+                ()
+              else
+                ()
+            block.with_mut fn (block_in)
+              mut block = block_in
+              if not (block == 0)
+                ()
+              else
+                ()
+            ()
+          tail | block_val_2
+        ()
+      head | block_val
+    head.with_mut fn (r_mut_in)
+      mut r_mut = r_mut_in
+      block_val = do
+        helper_2 = fn (r_mut_in)
+          mut r_mut = r_mut_in
+          block_val_2 = do
+            head = (head & (~((1 << SHIFT) - 1)))
+            tail = (tail & (~((1 << SHIFT) - 1)))
+            while head != tail
+              offset = (head >> SHIFT) % LAP
+              if offset < BLOCK_CAP
+                helper_3 = fn (block)
+                  slot = block.slots.get_unchecked offset
+                  helper_4 = fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  slot.value.with_mut fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  ()
+                block.with_mut fn (block)
+                  slot = block.slots.get_unchecked offset
+                  helper_4 = fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  slot.value.with_mut fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  ()
+              else
+                helper_5 = fn (block_in)
+                  mut block = block_in
+                  next_block = block.next.with_mut (fn (next) = next)
+                  block = next_block
+                  ()
+                block.with_mut fn (block_in)
+                  mut block = block_in
+                  next_block = block.next.with_mut (fn (next) = next)
+                  block = next_block
+                  ()
+              head = head + (1 << SHIFT)
+            helper_6 = fn (block_in)
+              mut block = block_in
+              if not (block == 0)
+                ()
+              else
+                ()
+            block.with_mut fn (block_in)
+              mut block = block_in
+              if not (block == 0)
+                ()
+              else
+                ()
+            ()
+          tail | block_val_2
+        tail.index.with_mut fn (r_mut_in)
+          mut r_mut = r_mut_in
+          block_val_2 = do
+            head = (head & (~((1 << SHIFT) - 1)))
+            tail = (tail & (~((1 << SHIFT) - 1)))
+            while head != tail
+              offset = (head >> SHIFT) % LAP
+              if offset < BLOCK_CAP
+                helper_3 = fn (block)
+                  slot = block.slots.get_unchecked offset
+                  helper_4 = fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  slot.value.with_mut fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  ()
+                block.with_mut fn (block)
+                  slot = block.slots.get_unchecked offset
+                  helper_4 = fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  slot.value.with_mut fn (slot)
+                    value = slot
+                    0.drop_in_place
+                    ()
+                  ()
+              else
+                helper_5 = fn (block_in)
+                  mut block = block_in
+                  next_block = block.next.with_mut (fn (next) = next)
+                  block = next_block
+                  ()
+                block.with_mut fn (block_in)
+                  mut block = block_in
+                  next_block = block.next.with_mut (fn (next) = next)
+                  block = next_block
+                  ()
+              head = head + (1 << SHIFT)
+            helper_6 = fn (block_in)
+              mut block = block_in
+              if not (block == 0)
+                ()
+              else
+                ()
+            block.with_mut fn (block_in)
+              mut block = block_in
+              if not (block == 0)
+                ()
+              else
+                ()
+            ()
+          tail | block_val_2
+        ()
+      head | block_val

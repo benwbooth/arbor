@@ -1,0 +1,195 @@
+## Auto-ported from record_layer.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+pub from rustls.app_crypto.cipher import InboundOpaqueMessage
+pub from rustls.app_crypto.cipher import MessageDecrypter
+pub from rustls.app_crypto.cipher import MessageEncrypter
+pub from rustls.app_error import Error
+pub from rustls.app_log import trace
+pub from rustls.msgs.message import InboundPlainMessage
+pub from rustls.msgs.message import OutboundOpaqueMessage
+pub from rustls.msgs.message import OutboundPlainMessage
+
+@derive(Eq)
+pub enum DirectionState
+  ## No keying material.
+  Invalid
+  ## Keying material present, but not yet in use.
+  Prepared
+  ## Keying material in use.
+  Active
+
+## Record layer that tracks decryption and encryption keys.
+pub struct RecordLayer
+  pub message_encrypter: dyn MessageEncrypter
+  pub message_decrypter: dyn MessageDecrypter
+  pub write_seq_max: u64
+  pub write_seq: u64
+  pub read_seq: u64
+  pub has_decrypted: bool
+  pub encrypt_state: DirectionState
+  pub decrypt_state: DirectionState
+  pub trial_decryption_len: Option[i64]
+
+impl RecordLayer
+  ## Create new record layer with no keys.
+  pub def new -> RecordLayer
+    RecordLayer { message_encrypter: invalid, message_decrypter: invalid, write_seq_max: 0, write_seq: 0, read_seq: 0, has_decrypted: false, encrypt_state: DirectionState.Invalid, decrypt_state: DirectionState.Invalid, trial_decryption_len: None }
+
+  ## Decrypt a TLS message.
+  ##
+  ## `encr` is a decoded message allegedly received from the peer.
+  ## If it can be decrypted, its decryption is returned.  Otherwise,
+  ## an error is returned.
+  pub def decrypt_incoming inout self encr:InboundOpaqueMessage -> Result[Option[Decrypted], Error]
+    if self.decrypt_state != DirectionState.Active
+      return Ok (Some (Decrypted { want_close_before_decrypt: false, plaintext: encr.into_plain_message }))
+    want_close_before_decrypt = self.read_seq == SEQ_SOFT_LIMIT
+    mut encrypted_len = encr.payload.length
+    match self.message_decrypter.decrypt encr self.read_seq
+      Ok(mut plaintext) ->
+        self.read_seq += 1
+        if not self.has_decrypted
+          self.has_decrypted = true
+        Ok (Some (Decrypted { want_close_before_decrypt: want_close_before_decrypt, plaintext: plaintext }))
+      Err(Error.DecryptError) if self.doing_trial_decryption encrypted_len ->
+        log.trace "Dropping undecryptable message after aborted early_data"
+        Ok None
+      Err(mut err) -> Err err
+
+  ## Encrypt a TLS message.
+  ##
+  ## `plain` is a TLS message we'd like to send.  This function
+  ## panics if the requisite keying material hasn't been established yet.
+  pub def encrypt_outgoing inout self plain:OutboundPlainMessage -> OutboundOpaqueMessage
+    assert (self.encrypt_state == DirectionState.Active)
+    assert (self.next_pre_encrypt_action != PreEncryptAction.Refuse)
+    mut seq = self.write_seq
+    self.write_seq += 1
+    (self.message_encrypter.encrypt plain seq).unwrap
+
+  ## Prepare to use the given `MessageEncrypter` for future message encryption.
+  ## It is not used until you call `start_encrypting`.
+  pub def prepare_message_encrypter inout self cipher:dyn MessageEncrypter max_messages:u64 -> ()
+    self.message_encrypter = cipher
+    self.write_seq = 0
+    self.write_seq_max = min SEQ_SOFT_LIMIT max_messages
+    self.encrypt_state = DirectionState.Prepared
+
+  ## Prepare to use the given `MessageDecrypter` for future message decryption.
+  ## It is not used until you call `start_decrypting`.
+  pub def prepare_message_decrypter inout self cipher:dyn MessageDecrypter -> ()
+    self.message_decrypter = cipher
+    self.read_seq = 0
+    self.decrypt_state = DirectionState.Prepared
+
+  ## Start using the `MessageEncrypter` previously provided to the previous
+  ## call to `prepare_message_encrypter`.
+  pub def start_encrypting inout self -> ()
+    assert (self.encrypt_state == DirectionState.Prepared)
+    self.encrypt_state = DirectionState.Active
+
+  ## Start using the `MessageDecrypter` previously provided to the previous
+  ## call to `prepare_message_decrypter`.
+  pub def start_decrypting inout self -> ()
+    assert (self.decrypt_state == DirectionState.Prepared)
+    self.decrypt_state = DirectionState.Active
+
+  ## Set and start using the given `MessageEncrypter` for future outgoing
+  ## message encryption.
+  pub def set_message_encrypter inout self cipher:dyn MessageEncrypter max_messages:u64 -> ()
+    self.prepare_message_encrypter cipher max_messages
+    self.start_encrypting
+
+  ## Set and start using the given `MessageDecrypter` for future incoming
+  ## message decryption.
+  pub def set_message_decrypter inout self cipher:dyn MessageDecrypter -> ()
+    self.prepare_message_decrypter cipher
+    self.start_decrypting
+    self.trial_decryption_len = None
+
+  ## Set and start using the given `MessageDecrypter` for future incoming
+  ## message decryption, and enable "trial decryption" mode for when TLS1.3
+  ## 0-RTT is attempted but rejected by the server.
+  pub def set_message_decrypter_with_trial_decryption inout self cipher:dyn MessageDecrypter max_length:i64 -> ()
+    self.prepare_message_decrypter cipher
+    self.start_decrypting
+    self.trial_decryption_len = Some max_length
+
+  pub def finish_trial_decryption inout self -> ()
+    self.trial_decryption_len = None
+
+  pub def next_pre_encrypt_action self -> PreEncryptAction
+    self.pre_encrypt_action 0
+
+  ## Return a remedial action when we are near to encrypting too many messages.
+  ##
+  ## `add` is added to the current sequence number.  `add` as `0` means
+  ## "the next message processed by `encrypt_outgoing`"
+  pub def pre_encrypt_action self add:u64 -> PreEncryptAction
+    scrutinee = self.write_seq + add
+    mut matched = false
+    mut match_result: Option[PreEncryptAction] = None
+    if not matched
+      if ((scrutinee >= SEQ_HARD_LIMIT) and (scrutinee < _))
+        matched = true
+        match_result = Some (PreEncryptAction.Refuse)
+    if not matched
+      mut v = scrutinee
+      if (v >= self.write_seq_max)
+        matched = true
+        match_result = Some (PreEncryptAction.RefreshOrClose)
+    if not matched
+      matched = true
+      match_result = Some (PreEncryptAction.Nothing)
+    match_result.unwrap
+
+  pub def is_encrypting self -> bool
+    self.encrypt_state == DirectionState.Active
+
+  ## Return true if we have ever decrypted a message. This is used in place
+  ## of checking the read_seq since that will be reset on key updates.
+  pub def has_decrypted self -> bool
+    self.has_decrypted
+
+  pub def write_seq self -> u64
+    self.write_seq
+
+  pub def read_seq self -> u64
+    self.read_seq
+
+  pub def encrypted_len self payload_len:i64 -> i64
+    self.message_encrypter.encrypted_payload_len payload_len
+
+  pub def doing_trial_decryption inout self requested:i64 -> bool
+    match self.trial_decryption_len.and_then (fn (value) = value.checked_sub requested)
+      Some(mut remaining) ->
+        self.trial_decryption_len = Some remaining
+        true
+      _ ->
+        false
+
+
+## Result of decryption.
+@derive(Debug)
+pub struct Decrypted
+  ## Whether the peer appears to be getting close to encrypting too many messages with this key.
+  pub want_close_before_decrypt: bool
+  ## The decrypted message.
+  pub plaintext: InboundPlainMessage
+
+@derive(Debug, Eq)
+pub enum PreEncryptAction
+  ## No action is needed before calling `encrypt_outgoing`
+  Nothing
+  ## A `key_update` request should be sent ASAP.
+  ##
+  ## If that is not possible (for example, the connection is TLS1.2), a `close_notify`
+  ## alert should be sent instead.
+  RefreshOrClose
+  ## Do not call `encrypt_outgoing` further, it will panic rather than
+  ## over-use the key.
+  Refuse
+
+pub const SEQ_SOFT_LIMIT: u64 = 0xffffffffffff0000
+pub const SEQ_HARD_LIMIT: u64 = 0xfffffffffffffffe

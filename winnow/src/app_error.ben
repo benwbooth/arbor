@@ -1,0 +1,999 @@
+## Auto-ported from error.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from winnow.stream import AsBStr
+pub from winnow.stream import Stream
+pub from lib import Parser
+
+pub def _ben_fmt_pad s:String width:i64 fill:String align:i64 -> String
+  if s.length >= width
+    return s
+  ch = if fill.is_empty == true then " " else fill[0:1]
+  need = width - s.length
+  if align < 0
+    mut out = s
+    mut i: i64 = 0
+    while i < need
+      out += ch
+      i += 1
+    return out
+  if align > 0
+    mut pad = ""
+    mut i: i64 = 0
+    while i < need
+      pad += ch
+      i += 1
+    return pad + s
+  left_n = need / 2
+  right_n = need - left_n
+  mut lp = ""
+  mut li: i64 = 0
+  while li < left_n
+    lp += ch
+    li += 1
+  mut rp = ""
+  mut ri: i64 = 0
+  while ri < right_n
+    rp += ch
+    ri += 1
+  lp + s + rp
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## By default, the error type (`E`) is [`ContextError`].
+##
+## When integrating into the result of the application, see
+## - [`Parser::parse`]
+## - [`ParserError::into_inner`]
+pub type Result[O, E] = Result[O, E]
+## [Modal error reporting][ErrMode] for [`Parser::parse_next`]
+##
+## - `Ok(O)` is the parsed value
+## - [`Err(ErrMode<E>)`][ErrMode] is the error along with how to respond to it
+##
+## By default, the error type (`E`) is [`ContextError`].
+##
+## When integrating into the result of the application, see
+## - [`Parser::parse`]
+## - [`ParserError::into_inner`]
+pub type ModalResult[O, E] = Result[O, ErrMode[E]]
+## Contains information on needed data if a parser returned `Incomplete`
+##
+## <div class="warning">
+##
+## **Note:** This is only possible for `Stream` that are [partial][`crate::stream::StreamIsPartial`],
+## like [`Partial`][crate::Partial].
+##
+## </div>
+@derive(Debug, Eq)
+pub enum Needed
+  ## Needs more data, but we do not know how much
+  Unknown
+  ## Contains a lower bound on the buffer offset needed to finish parsing
+  ##
+  ## For byte/`&str` streams, this translates to bytes
+  Size(i64)
+
+impl Needed
+  ## Creates `Needed` instance, returns `Needed::Unknown` if the argument is zero
+  pub def new s:i64 -> Needed
+    match if (s) != 0 then Some (s) else None
+      Some(mut sz) ->
+        Needed.Size sz
+      None ->
+        Needed.Unknown
+
+  ## Indicates if we know how many bytes we need
+  pub def is_known self -> bool
+    self != Needed.Unknown
+
+  ## Maps a `Needed` to `Needed` by applying a function to a contained `Size` value.
+  pub def map[F] self f:F -> Needed
+    match self
+      Needed.Unknown ->
+        Needed.Unknown
+      Needed.Size(mut n) ->
+        Needed.new (f n)
+
+
+## Add parse error state to [`ParserError`]s
+##
+## Needed for
+## - [`Partial`][crate::stream::Partial] to track whether the [`Stream`] is [`ErrMode::Incomplete`].
+## See also [`crate::_topic::partial`]
+## - Marking errors as unrecoverable ([`ErrMode::Cut`]) and not retrying alternative parsers.
+## See also [`crate::_tutorial::chapter_7#error-cuts`]
+@derive(Debug, Eq)
+pub enum ErrMode[E]
+  ## There was not enough data to determine the appropriate action
+  ##
+  ## More data needs to be buffered before retrying the parse.
+  ##
+  ## This must only be set when the [`Stream`] is [partial][`crate::stream::StreamIsPartial`], like with
+  ## [`Partial`][crate::Partial]
+  ##
+  ## Convert this into an `Backtrack` with [`Parser::complete_err`]
+  Incomplete(Needed)
+  ## The parser failed with a recoverable error (the default).
+  ##
+  ## For example, a parser for json values might include a
+  ## [`dec_uint`][crate::ascii::dec_uint] as one case in an [`alt`][crate::combinator::alt]
+  ## combinator. If it fails, the next case should be tried.
+  Backtrack(E)
+  ## The parser had an unrecoverable error.
+  ##
+  ## The parser was on the right branch, so directly report it to the user rather than trying
+  ## other branches. You can use [`cut_err()`][crate::combinator::cut_err] combinator to switch
+  ## from `ErrMode::Backtrack` to `ErrMode::Cut`.
+  ##
+  ## For example, one case in an [`alt`][crate::combinator::alt] combinator found a unique prefix
+  ## and you want any further errors parsing the case to be reported to the user.
+  Cut(E)
+
+impl[E] ErrMode[E]
+  ## Tests if the result is Incomplete
+  pub def is_incomplete self -> bool
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match self
+        ErrMode.Incomplete(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    match_result ?? false
+
+  ## Prevent backtracking, bubbling the error up to the top
+  pub def cut self -> ErrMode[E]
+    match self
+      ErrMode.Backtrack(mut e) ->
+        ErrMode.Cut e
+      _ ->
+        rest = self
+        rest
+
+  ## Enable backtracking support
+  pub def backtrack self -> ErrMode[E]
+    match self
+      ErrMode.Cut(mut e) ->
+        ErrMode.Backtrack e
+      _ ->
+        rest = self
+        rest
+
+  ## Applies the given function to the inner error
+  pub def map[E2, F] self f:F -> ErrMode[E2]
+    match self
+      ErrMode.Incomplete(mut n) ->
+        ErrMode.Incomplete n
+      ErrMode.Cut(mut t) ->
+        ErrMode.Cut (f t)
+      ErrMode.Backtrack(mut t) ->
+        ErrMode.Backtrack (f t)
+
+  ## Automatically converts between errors if the underlying type supports it
+  pub def convert[F] self -> ErrMode[F] where E: ErrorConvert
+    ErrorConvert.convert self
+
+  ## Unwrap the mode, returning the underlying error
+  ##
+  ## Returns `Err(self)` for [`ErrMode::Incomplete`]
+  pub def into_inner self -> Result[E, ErrMode[E]]
+    scrutinee = self
+    mut matched = false
+    mut match_result: Option[Result[E, ErrMode[E]]] = None
+    if not matched
+      match scrutinee
+        ErrMode.Backtrack(inner) ->
+          mut e = inner
+          matched = true
+          match_result = Some (Ok e)
+        _ -> ()
+    if not matched
+      match scrutinee
+        ErrMode.Cut(inner_2) ->
+          mut e = inner_2
+          matched = true
+          match_result = Some (Ok e)
+        _ -> ()
+    if not matched
+      mut err = scrutinee
+      match scrutinee
+        ErrMode.Incomplete(_) ->
+          matched = true
+          match_result = Some (Err err)
+        _ -> ()
+    match_result.unwrap
+
+
+impl[I, E: ParserError] ParserError[I] for ErrMode[E]
+  type Inner = E
+  def from_input input:I -> ErrMode[E]
+    ErrMode.Backtrack (E.from_input input)
+  def assert input:I message:String -> ErrMode[E]
+    ErrMode.Cut (E.assert input message)
+  def incomplete _input:I needed:Needed -> ErrMode[E]
+    ErrMode.Incomplete needed
+  def append self input:I token_start:Checkpoint -> ErrMode[E]
+    match self
+      ErrMode.Backtrack(mut e) ->
+        ErrMode.Backtrack (e.append input token_start)
+      _ ->
+        e = self
+        e
+  def r_or self other:ErrMode[E] -> ErrMode[E]
+    match (self, other)
+      (ErrMode.Backtrack(e), ErrMode.Backtrack(mut o)) -> ErrMode.Backtrack (e.or_else (fn () = o))
+      (ErrMode.Incomplete(mut e), _) -> ErrMode.Incomplete e
+      (_, ErrMode.Incomplete(mut e)) -> ErrMode.Incomplete e
+      (ErrMode.Cut(mut e), _) -> ErrMode.Cut e
+      (_, ErrMode.Cut(mut e)) -> ErrMode.Cut e
+      _ -> panic "non-exhaustive match"
+  def is_backtrack self -> bool
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match self
+        ErrMode.Backtrack(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    match_result ?? false
+  def into_inner self -> Result[Self.Inner, ErrMode[E]]
+    scrutinee = self
+    mut matched = false
+    mut match_result: Option[Result[Self.Inner, ErrMode[E]]] = None
+    if not matched
+      match scrutinee
+        ErrMode.Backtrack(inner) ->
+          mut e = inner
+          matched = true
+          match_result = Some (Ok e)
+        _ -> ()
+    if not matched
+      match scrutinee
+        ErrMode.Cut(inner_2) ->
+          mut e = inner_2
+          matched = true
+          match_result = Some (Ok e)
+        _ -> ()
+    if not matched
+      mut err = scrutinee
+      match scrutinee
+        ErrMode.Incomplete(_) ->
+          matched = true
+          match_result = Some (Err err)
+        _ -> ()
+    match_result.unwrap
+  def is_incomplete self -> bool
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match self
+        ErrMode.Incomplete(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    match_result ?? false
+  def needed self -> Option[Needed]
+    match self
+      ErrMode.Incomplete(mut needed) ->
+        Some needed
+      _ ->
+        None
+
+impl[E] ModalError for ErrMode[E]
+  def cut self -> ErrMode[E]
+    self.cut
+  def backtrack self -> ErrMode[E]
+    self.backtrack
+
+impl[E1, E2] ErrorConvert[ErrMode[E2]] for ErrMode[E1] where E1: ErrorConvert
+  def convert self -> ErrMode[E2]
+    self.map (fn (e) = e.convert)
+
+impl[I, EXT, E] FromExternalError[I, EXT] for ErrMode[E] where E: FromExternalError
+  def from_external_error input:I e:EXT -> ErrMode[E]
+    ErrMode.Backtrack (E.from_external_error input e)
+
+impl[I, C, E: AddContext] AddContext[I, C] for ErrMode[E]
+  def add_context self input:I token_start:Checkpoint context:C -> ErrMode[E]
+    self.map (fn (err) = err.add_context input token_start context)
+
+impl[T] ErrMode[InputError[T]]
+  ## Maps `ErrMode<InputError<T>>` to `ErrMode<InputError<U>>` with the given `F: T -> U`
+  pub def map_input[U, F] self f:F -> ErrMode[InputError[U]]
+    scrutinee = self
+    mut matched = false
+    mut match_result: Option[ErrMode[InputError[U]]] = None
+    if not matched
+      match scrutinee
+        ErrMode.Incomplete(inner) ->
+          mut n = inner
+          matched = true
+          match_result = Some (ErrMode.Incomplete n)
+        _ -> ()
+    if not matched
+      match scrutinee
+        ErrMode.Cut(inner_2) ->
+          mut input = inner_2.input
+          matched = true
+          match_result = Some (ErrMode.Cut (InputError { input: f input }))
+        _ -> ()
+    if not matched
+      match scrutinee
+        ErrMode.Backtrack(inner_3) ->
+          mut input = inner_3.input
+          matched = true
+          match_result = Some (ErrMode.Backtrack (InputError { input: f input }))
+        _ -> ()
+    match_result.unwrap
+
+
+impl[E] Eq for ErrMode[E]
+
+impl[E] fmt.Display for ErrMode[E]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      ErrMode.Incomplete(Needed.Size(u)) ->
+        f += "Parsing requires $u more data"
+        Ok ()
+      ErrMode.Incomplete(Needed.Unknown) ->
+        f += "Parsing requires more data"
+        Ok ()
+      ErrMode.Cut(c) ->
+        f += "Parsing Failure: $c"
+        Ok ()
+      ErrMode.Backtrack(c) ->
+        f += "Parsing Error: $c"
+        Ok ()
+      _ -> panic "non-exhaustive match"
+
+## The basic [`Parser`] trait for errors
+##
+## It provides methods to create an error from some combinators,
+## and combine existing errors in combinators like `alt`.
+pub protocol ParserError[I]
+  type Inner
+  ## Creates an error from the input position
+  def from_input input:I -> ParserError
+  ## Process a parser assertion
+  def assert input:I _message:String -> ParserError
+    Self.from_input input
+  ## There was not enough data to determine the appropriate action
+  ##
+  ## More data needs to be buffered before retrying the parse.
+  ##
+  ## This must only be set when the [`Stream`] is [partial][`crate::stream::StreamIsPartial`], like with
+  ## [`Partial`][crate::Partial]
+  ##
+  ## Convert this into an `Backtrack` with [`Parser::complete_err`]
+  def incomplete input:I _needed:Needed -> ParserError
+    Self.from_input input
+  ## Like [`ParserError::from_input`] but merges it with the existing error.
+  ##
+  ## This is useful when backtracking through a parse tree, accumulating error context on the
+  ## way.
+  def append self _input:I _token_start:Checkpoint -> ParserError
+    self
+  ## Combines errors from two different parse branches.
+  ##
+  ## For example, this would be used by [`alt`][crate::combinator::alt] to report the error from
+  ## each case.
+  def r_or self other:ParserError -> ParserError
+    other
+  ## Is backtracking and trying new parse branches allowed?
+  def is_backtrack self -> bool
+    true
+  ## Unwrap the mode, returning the underlying error, if present
+  def into_inner self -> Result[Self.Inner, ParserError]
+  ## Is more data [`Needed`]
+  ##
+  ## This must be the same as [`err.needed().is_some()`][ParserError::needed]
+  def is_incomplete self -> bool
+    false
+  ## Extract the [`Needed`] data, if present
+  ##
+  ## `Self::needed().is_some()` must be the same as
+  ## [`err.is_incomplete()`][ParserError::is_incomplete]
+  def needed self -> Option[Needed]
+    None
+
+## Manipulate the how parsers respond to this error
+pub protocol ModalError
+  ## Prevent backtracking, bubbling the error up to the top
+  def cut self -> ModalError
+  ## Enable backtracking support
+  def backtrack self -> ModalError
+
+## Used by [`Parser::context`] to add custom data to error while backtracking
+##
+## May be implemented multiple times for different kinds of context.
+pub protocol AddContext[I, C]
+  ## Append to an existing error custom data
+  ##
+  ## This is used mainly by [`Parser::context`], to add user friendly information
+  ## to errors when backtracking through a parse tree
+  def add_context self _input:I _token_start:Checkpoint _context:C -> AddContext
+    self
+
+## Create a new error with an external error, from [`std::str::FromStr`]
+##
+## This trait is required by the [`Parser::try_map`] combinator.
+pub protocol FromExternalError[I, E]
+  ## Like [`ParserError::from_input`] but also include an external error.
+  def from_external_error input:I e:E -> FromExternalError
+
+## Equivalent of `From` implementation to avoid orphan rules in bits parsers
+pub protocol ErrorConvert[E]
+  ## Transform to another error type
+  def convert self -> E
+
+## Capture input on error
+##
+## This is useful for testing of generic parsers to ensure the error happens at the right
+## location.
+##
+## <div class="warning">
+##
+## **Note:** [context][Parser::context] and inner errors (like from [`Parser::try_map`]) will be
+## dropped.
+##
+## </div>
+@derive(Debug, Eq)
+pub struct InputError[I]
+  ## The input stream, pointing to the location where the error occurred
+  pub input: I
+
+impl[I] InputError[I]
+  ## Creates a new basic error
+  pub def at input:I -> InputError[I]
+    InputError { input: input }
+
+  ## Translate the input type
+  pub def map_input[I2, O] self op:O -> InputError[I2]
+    InputError { input: op self.input }
+
+
+impl[I] InputError[I]
+  ## Obtaining ownership
+  pub def into_owned self -> InputError[Owned]
+    self.map_input (fn (_x) = _x)
+
+
+impl[I] ParserError[I] for InputError[I]
+  type Inner = InputError[I]
+  def from_input input:I -> InputError[I]
+    InputError { input: input }
+  def into_inner self -> Result[Self.Inner, InputError[I]]
+    Ok self
+
+impl[I, C] AddContext[I, C] for InputError[I]
+
+impl[I, E] FromExternalError[I, E] for InputError[I]
+  ## Create a new error from an input position and an external error
+  def from_external_error input:I _e:E -> InputError[I]
+    InputError { input: input }
+
+impl[I] ErrorConvert[InputError[(I, i64)]] for InputError[I]
+  def convert self -> InputError[(I, i64)]
+    self.map_input (fn (i) = (i, 0))
+
+impl[I] ErrorConvert[InputError[I]] for InputError[(I, i64)]
+  def convert self -> InputError[I]
+    self.map_input (fn (pair) = pair.0)
+
+## The Display implementation allows the `std::error::Error` implementation
+impl[I] fmt.Display for InputError[I]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "failed to parse starting at: ${self.input}"
+
+impl[I] InputError[I]
+
+## Track an error occurred without any other [`StrContext`]
+@derive(Debug, Eq)
+pub struct EmptyError
+
+impl[I] ParserError[I] for EmptyError
+  type Inner = EmptyError
+  def from_input unused:I -> EmptyError
+    EmptyError
+  def into_inner self -> Result[Self.Inner, EmptyError]
+    Ok self
+
+impl[I, C] AddContext[I, C] for EmptyError
+
+impl[I, E] FromExternalError[I, E] for EmptyError
+  def from_external_error _input:I _e:E -> EmptyError
+    EmptyError
+
+impl ErrorConvert[EmptyError] for EmptyError
+  def convert self -> EmptyError
+    self
+
+impl Display for EmptyError
+  def fmt self inout f:Formatter -> Result
+    "failed to parse".fmt f
+
+impl[I] ParserError[I] for ()
+  type Inner = ()
+  def from_input unused:I -> ()
+    ()
+  def into_inner self -> Result[Self.Inner, ()]
+    Ok self
+
+impl[I, C] AddContext[I, C] for ()
+
+impl[I, E] FromExternalError[I, E] for ()
+  def from_external_error _input:I _e:E -> ()
+    ()
+
+impl ErrorConvert[()] for ()
+  def convert self -> ()
+    ()
+
+## Accumulate context while backtracking errors
+##
+## See the [tutorial][crate::_tutorial::chapter_7#error-adaptation-and-rendering]
+## for an example of how to adapt this to an application error with custom rendering.
+@derive(Debug)
+pub struct ContextError[C]
+  pub context: Array[C]
+  pub cause: Option[String]
+
+impl[C] ContextError[C]
+  ## Create an empty error
+  pub def new -> ContextError[C]
+    ContextError { context: [], cause: None }
+
+  ## Add more context
+  pub def push inout self context:C -> ()
+    self.context.push context
+
+  ## Add more context
+  pub def extend[I] inout self context:I -> ()
+    self.context.extend context
+
+  ## Access context from [`Parser::context`]
+  pub def context self -> Iterator
+    self.context
+
+  ## Originating [`std::error::Error`]
+  pub def cause self -> Option[String]
+    self.cause
+
+
+impl[C] ContextError[C]
+  pub def clone self -> ContextError[C]
+    ContextError { context: self.context, cause: self.cause.map (fn (e:String) = e) }
+
+impl[C] ContextError
+  pub def default -> ContextError[C]
+    ContextError.new
+
+
+impl[I, C] ParserError[I] for ContextError[C]
+  type Inner = ContextError[C]
+  def from_input _input:I -> ContextError[C]
+    ContextError.new
+  def into_inner self -> Result[Self.Inner, ContextError[C]]
+    Ok self
+
+impl[C, I] AddContext[I, C] for ContextError[C]
+  def add_context self _input:I _token_start:Checkpoint context:C -> ContextError[C]
+    self.push context
+    self
+
+impl[C, I, E] FromExternalError[I, E] for ContextError[C]
+  def from_external_error _input:I e:E -> ContextError[C]
+    mut err = ContextError.new
+    err.cause = Some e
+    err
+
+impl[C] PartialEq for ContextError[C]
+  def eq self other:ContextError[C] -> bool
+    if self.context != other.context
+      return false
+    if (self.cause.map (fn (v) = "$v")) != (other.cause.map ToString.to_string)
+      return false
+    true
+
+impl Display for ContextError[StrContext]
+  def fmt self inout f:Formatter -> Result
+    expression = self.context.find_map fn (c_in)
+      mut c = c_in
+      match c
+        StrContext.Label(mut c) ->
+          Some c
+        _ -> None
+    expected = self.context.filter_map fn (c_in)
+      mut c = c_in
+      match c
+        StrContext.Expected(mut c) ->
+          Some c
+        _ -> None
+    mut newline = false
+    if let Some(mut expression) = expression
+      newline = true
+      f += "invalid $expression"
+    if not expected.is_empty
+      if (newline and true)
+        ()
+      newline = true
+      f += "expected "
+      for (mut i, mut expected) in expected.enumerate
+        if i != 0
+          f += ", "
+        f += "$expected"
+    if let Some(cause) = self.cause
+      if (newline and true)
+        ()
+      f += "$cause"
+    Ok ()
+
+impl[C] ErrorConvert[ContextError[C]] for ContextError[C]
+  def convert self -> ContextError[C]
+    self
+
+## Additional parse context for [`ContextError`] added via [`Parser::context`]
+@derive(Debug, Eq)
+pub enum StrContext
+  ## Description of what is currently being parsed
+  Label(String)
+  ## Grammar item that was expected
+  Expected(StrContextValue)
+
+impl Display for StrContext
+  def fmt self inout f:Formatter -> Result
+    match self
+      StrContext.Label(name) ->
+        f += "invalid $name"
+      StrContext.Expected(value) ->
+        f += "expected $value"
+
+## See [`StrContext`]
+@derive(Debug, Eq)
+pub enum StrContextValue
+  ## A [`char`] token
+  CharLiteral(String)
+  ## A [`&str`] token
+  StringLiteral(String)
+  ## A description of what was being parsed
+  Description(String)
+
+impl From[String] for StrContextValue
+  def r_from inner:String -> StrContextValue
+    StrContextValue.CharLiteral inner
+
+impl Display for StrContextValue
+  def fmt self inout f:Formatter -> Result
+    match self
+      StrContextValue.CharLiteral("\n") -> "newline".fmt f
+      StrContextValue.CharLiteral("`") -> "'`'".fmt f
+      StrContextValue.CharLiteral(c) if c.is_ascii_control ->
+        f += "`${c.escape_debug}`"
+        Ok ()
+      StrContextValue.CharLiteral(c) ->
+        f += "`$c`"
+        Ok ()
+      StrContextValue.StringLiteral(c) ->
+        f += "`$c`"
+        Ok ()
+      StrContextValue.Description(c) ->
+        f += "$c"
+        Ok ()
+      _ -> panic "non-exhaustive match"
+
+## Trace all error paths, particularly for tests
+@derive(Debug)
+pub enum TreeError[I, C]
+  ## Initial error that kicked things off
+  Base(TreeErrorBase[I])
+  ## Traces added to the error while walking back up the stack
+  Stack(base: Self, stack: Array[TreeErrorFrame[I, C]])
+  ## All failed branches of an `alt`
+  Alt(Array[Self])
+
+## See [`TreeError::Stack`]
+@derive(Debug)
+pub enum TreeErrorFrame[I, C]
+  ## See [`ParserError::append`]
+  Kind(TreeErrorBase[I])
+  ## See [`AddContext::add_context`]
+  Context(TreeErrorContext[I, C])
+
+## See [`TreeErrorFrame::Kind`], [`ParserError::append`]
+@derive(Debug)
+pub struct TreeErrorBase[I]
+  ## Parsed input, at the location where the error occurred
+  pub input: I
+  ## See [`FromExternalError::from_external_error`]
+  pub cause: Option[String]
+
+## See [`TreeErrorFrame::Context`], [`AddContext::add_context`]
+@derive(Debug)
+pub struct TreeErrorContext[I, C]
+  ## Parsed input, at the location where the error occurred
+  pub input: I
+  ## See [`AddContext::add_context`]
+  pub context: C
+
+impl[I, C] TreeError[I, C]
+  ## Obtaining ownership
+  pub def into_owned self -> TreeError[Owned, C]
+    self.map_input (fn (_x) = _x)
+
+
+impl[I, C] TreeError[I, C]
+  ## Translate the input type
+  pub def map_input[I2, O] self op:O -> TreeError[I2, C]
+    match self
+      TreeError.Base(mut base) ->
+        TreeError.Base (TreeErrorBase { input: op base.input, cause: base.cause })
+      TreeError.Stack(base, stack) ->
+        mut base = base.map_input op
+        stack = stack.map fn (frame)
+          match frame
+            TreeErrorFrame.Kind(mut kind) ->
+              TreeErrorFrame.Kind (TreeErrorBase { input: op kind.input, cause: kind.cause })
+            TreeErrorFrame.Context(mut context) ->
+              TreeErrorFrame.Context (TreeErrorContext { input: op context.input, context: context.context })
+        TreeError.Stack base stack
+      TreeError.Alt(alt) ->
+        TreeError.Alt (alt.map (fn (e) = e.map_input op))
+
+  pub def append_frame self frame:TreeErrorFrame[I, C] -> TreeError[I, C]
+    match self
+      TreeError.Stack(base, mut stack) ->
+        stack.push frame
+        TreeError.Stack base stack
+      _ ->
+        mut base = self
+        TreeError.Stack base [frame]
+
+
+impl[I, C] ParserError[I] for TreeError[I, C]
+  type Inner = TreeError[I, C]
+  def from_input input:I -> TreeError[I, C]
+    TreeError.Base (TreeErrorBase { input: input, cause: None })
+  def append self input:I token_start:Checkpoint -> TreeError[I, C]
+    mut input = input
+    input.reset token_start
+    mut frame = TreeErrorFrame.Kind (TreeErrorBase { input: input, cause: None })
+    self.append_frame frame
+  def r_or self other:TreeError[I, C] -> TreeError[I, C]
+    match (self, other)
+      (TreeError.Alt(mut first), TreeError.Alt(mut second)) ->
+        first.extend second
+        TreeError.Alt first
+      (TreeError.Alt(mut alt), mut new) ->
+        alt.push new
+        TreeError.Alt alt
+      (mut new, TreeError.Alt(mut alt)) ->
+        alt.push new
+        TreeError.Alt alt
+      (mut first, mut second) -> TreeError.Alt [first, second]
+      _ -> panic "non-exhaustive match"
+  def into_inner self -> Result[Self.Inner, TreeError[I, C]]
+    Ok self
+
+impl[I, C] AddContext[I, C] for TreeError[I, C]
+  def add_context self input:I token_start:Checkpoint context:C -> TreeError[I, C]
+    mut input = input
+    input.reset token_start
+    mut frame = TreeErrorFrame.Context (TreeErrorContext { input: input, context: context })
+    self.append_frame frame
+
+impl[I, C, E] FromExternalError[I, E] for TreeError[I, C]
+  def from_external_error input:I e:E -> TreeError[I, C]
+    TreeError.Base (TreeErrorBase { input: input, cause: Some e })
+
+impl[I, C] ErrorConvert[TreeError[(I, i64), C]] for TreeError[I, C]
+  def convert self -> TreeError[(I, i64), C]
+    self.map_input (fn (i) = (i, 0))
+
+impl[I, C] ErrorConvert[TreeError[I, C]] for TreeError[(I, i64), C]
+  def convert self -> TreeError[I, C]
+    self.map_input (fn (pair) = pair.0)
+
+impl[I, C] TreeError[I, C]
+  pub def write self inout f:fmt.Formatter indent:i64 -> fmt.Result
+    mut child_indent = indent + 2
+    match self
+      TreeError.Base(base) ->
+        formatted = _ben_fmt_pad "${""}" (indent as i64) " " 1
+        f += "$formatted$base" + "\n"
+      TreeError.Stack(mut base, stack) ->
+        (base.write f indent)?
+        for (mut level, mut frame) in stack.enumerate
+          match frame
+            TreeErrorFrame.Kind(frame) ->
+              formatted_2 = _ben_fmt_pad "${""}" (child_indent as i64) " " 1
+              f += "$formatted_2$level: $frame" + "\n"
+            TreeErrorFrame.Context(frame) ->
+              formatted_3 = _ben_fmt_pad "${""}" (child_indent as i64) " " 1
+              f += "$formatted_3$level: $frame" + "\n"
+      TreeError.Alt(alt) ->
+        formatted_4 = _ben_fmt_pad "${""}" (indent as i64) " " 1
+        f += "${formatted_4}during one of:" + "\n"
+        for _child in alt
+          mut child = _child
+          (child.write f child_indent)?
+    Ok ()
+
+
+impl[I] fmt.Display for TreeErrorBase[I]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    if let Some(cause) = self.cause
+      f += "caused by $cause"
+    input = abbreviate "${self.input}"
+    f += " at '$input'"
+    Ok ()
+
+impl[I, C] fmt.Display for TreeErrorContext[I, C]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    context = self.context
+    input = abbreviate "${self.input}"
+    f += "$context at '$input'"
+    Ok ()
+
+impl[I, C] TreeError[I, C]
+
+pub def abbreviate input:String -> String
+  mut abbrev = None
+  split_src = input
+  delim = "\n"
+  split_idx = str_index_of split_src delim
+  if let Some(entry) = if split_idx >= 0 then Some (split_src[0:split_idx], split_src[(split_idx + delim.length):]) else None
+    mut line = entry.0
+    abbrev = Some line
+  mut max_len = 20
+  current = abbrev ?? input
+  if max_len < current.length
+    if let Some(entry) = current.char_indices.nth max_len
+      mut index = entry.0
+      abbrev = Some current[:index]
+  if let Some(mut abbrev) = abbrev
+    "$abbrev..."
+  else
+    input
+
+impl[I, C] fmt.Display for TreeError[I, C]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    self.write f 0
+
+## See [`Parser::parse`]
+@derive(Debug, Eq)
+pub struct ParseError[I, E]
+  pub input: I
+  pub offset: i64
+  pub inner: E
+
+impl[I, E: ParserError] ParseError[I, E]
+  pub def new input_in:I start:Checkpoint inner:E -> ParseError[I, E]
+    mut input = input_in
+    offset = input.offset_from start
+    input.reset start
+    ParseError { input: input, offset: offset, inner: inner }
+
+
+impl[I, E] ParseError[I, E]
+  ## The [`Stream`] at the initial location when parsing started
+  pub def input self -> I
+    self.input
+
+  ## The location in [`ParseError::input`] where parsing failed
+  ##
+  ## To get the span for the `char` this points to, see [`ParseError::char_span`].
+  ##
+  ## <div class="warning">
+  ##
+  ## **Note:** This is an offset, not an index, and may point to the end of input
+  ## (`input.len()`) on eof errors.
+  ##
+  ## </div>
+  pub def offset self -> i64
+    self.offset
+
+  ## The original [`ParserError`]
+  pub def inner self -> E
+    self.inner
+
+  ## The original [`ParserError`]
+  pub def into_inner self -> E
+    self.inner
+
+
+impl[I: AsBStr, E] ParseError[I, E]
+  ## The byte indices for the `char` at [`ParseError::offset`]
+  pub def char_span self -> Range[i64]
+    char_boundary self.input.as_bstr self.offset
+
+
+pub def char_boundary input:Array[u8] offset:i64 -> Range[i64]
+  mut len = input.length
+  if offset == len
+    return offset..offset
+  min_val = offset + 1
+  call_res = (((0..(if (min_val < len) == true then min_val else len)).rev).find) fn (i_in)
+    mut i = i_in
+    ((input.get i).map is_utf8_char_boundary) ?? false
+  start = call_res ?? 0
+  call_res_2 = (((offset + 1)..len).find) fn (i_in)
+    mut i = i_in
+    ((input.get i).map is_utf8_char_boundary) ?? false
+  r_end = call_res_2 ?? len
+  start..r_end
+
+## Taken from `core::num`
+pub const def is_utf8_char_boundary b:u8 -> bool
+  (trunc_i8 b) >= -0x40
+
+impl[I, E] Display for ParseError[I, E] where I: AsBStr
+  def fmt self inout f:Formatter -> Result
+    mut input = self.input.as_bstr
+    mut span_start = self.offset
+    span_end = span_start
+    if input.contains 10
+      mut (line_idx, col_idx) = translate_position input span_start
+      line_num = line_idx + 1
+      col_num = col_idx + 1
+      gutter = "$line_num".length
+      mut content = ((input.split (fn (c) = c == 10)).nth line_idx).expect "valid line number"
+      f += "parse error at line $line_num, column $col_num" + "\n"
+      for _ in 0..gutter
+        f += " "
+      f += " |" + "\n"
+      f += "$line_num | "
+      f += "$content" + "\n"
+      for _ in 0..gutter
+        f += " "
+      f += " | "
+      for _ in 0..col_idx
+        f += " "
+      f += "^"
+      min_val = span_start + content.length
+      for _ in (span_start + 1)..(if (span_end < min_val) == true then span_end else min_val)
+        f += "^"
+    else
+      mut content = input
+      f += "$content" + "\n"
+      for _ in 0..span_start
+        f += " "
+      f += "^"
+      min_val_2 = span_start + content.length
+      for _ in (span_start + 1)..(if (span_end < min_val_2) == true then span_end else min_val_2)
+        f += "^"
+    f += "${self.inner}"
+    Ok ()
+
+pub def translate_position input:Array[u8] index:i64 -> (i64, i64)
+  if input.is_empty
+    return (0, index)
+  min_val = input.length - 1
+  safe_index = if (index < min_val) == true then index else min_val
+  column_offset = index - safe_index
+  index_val = safe_index
+  nl = (input[0:index_val].rev.enumerate.find (fn (pair) = pair.1 == 10)).map (fn (pair) = (index_val - pair.0) - 1)
+  line_start = match nl
+    Some(nl) -> nl + 1
+    None -> 0
+  line = (input[0:line_start].filter (fn (b) = b == 10)).length
+  column = ((Ok input[line_start:(index_val + 1)]).map (fn (s) = (_ben_utf8_chars s).length - 1)) ?? (index_val - line_start)
+  column_val = column + column_offset
+  (line, column_val)

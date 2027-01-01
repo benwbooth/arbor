@@ -1,0 +1,777 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import datetime
+import alg_id
+import base64
+import server_name
+import pem
+pub from pem import PemObject
+pub from pem import PemObjectFilter
+pub from pem import SectionKind
+pub from alg_id import AlgorithmIdentifier
+pub from server_name import AddrParseError
+pub from server_name import DnsName
+pub from server_name import InvalidDnsNameError
+pub from server_name import IpAddr
+pub from server_name import Ipv4Addr
+pub from server_name import Ipv6Addr
+pub from server_name import ServerName
+pub from pem import Error
+
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+## Low-level PEM decoding APIs.
+##
+## These APIs allow decoding PEM format in an iterator, which means you
+## can load multiple different types of PEM section from a file in a single
+## pass.
+## A DER-encoded X.509 private key, in one of several formats
+##
+## See variant inner types for more detailed information.
+##
+## This can load several types of PEM-encoded private key, and then reveal
+## which types were found:
+##
+## ```rust
+## # #[cfg(all(feature = "alloc", feature = "std"))] {
+## use rustls_pki_types::{PrivateKeyDer, pem::PemObject};
+##
+## // load from a PEM file
+## let pkcs8 = PrivateKeyDer::from_pem_file("tests/data/nistp256key.pkcs8.pem").unwrap();
+## let pkcs1 = PrivateKeyDer::from_pem_file("tests/data/rsa1024.pkcs1.pem").unwrap();
+## let sec1 = PrivateKeyDer::from_pem_file("tests/data/nistp256key.pem").unwrap();
+## assert!(matches!(pkcs8, PrivateKeyDer::Pkcs8(_)));
+## assert!(matches!(pkcs1, PrivateKeyDer::Pkcs1(_)));
+## assert!(matches!(sec1, PrivateKeyDer::Sec1(_)));
+## # }
+## ```
+@derive(Debug, Eq)
+pub enum PrivateKeyDer
+  ## An RSA private key
+  Pkcs1(PrivatePkcs1KeyDer)
+  ## A Sec1 private key
+  Sec1(PrivateSec1KeyDer)
+  ## A PKCS#8 private key
+  Pkcs8(PrivatePkcs8KeyDer)
+
+impl zeroize.Zeroize for PrivateKeyDer
+  def zeroize inout self -> ()
+    match self
+      PrivateKeyDer.Pkcs1(key) ->
+        key.zeroize
+      PrivateKeyDer.Sec1(key) ->
+        key.zeroize
+      PrivateKeyDer.Pkcs8(key) ->
+        key.zeroize
+
+impl PrivateKeyDer
+  ## Clone the private key to a `'static` value
+  pub def clone_key self -> PrivateKeyDer
+    match self
+      PrivateKeyDer.Pkcs1(key) ->
+        PrivateKeyDer.Pkcs1 key.clone_key
+      PrivateKeyDer.Sec1(key) ->
+        PrivateKeyDer.Sec1 key.clone_key
+      PrivateKeyDer.Pkcs8(key) ->
+        PrivateKeyDer.Pkcs8 key.clone_key
+
+  ## Yield the DER-encoded bytes of the private key
+  pub def secret_der self -> Array[u8]
+    match self
+      PrivateKeyDer.Pkcs1(key) ->
+        key.secret_pkcs1_der
+      PrivateKeyDer.Sec1(key) ->
+        key.secret_sec1_der
+      PrivateKeyDer.Pkcs8(key) ->
+        key.secret_pkcs8_der
+
+
+impl PemObject for PrivateKeyDer
+  def from_pem kind:SectionKind value:Array[u8] -> Option[PrivateKeyDer]
+    match kind
+      SectionKind.RsaPrivateKey ->
+        Some (PrivateKeyDer.Pkcs1 value)
+      SectionKind.EcPrivateKey ->
+        Some (PrivateKeyDer.Sec1 value)
+      SectionKind.PrivateKey ->
+        Some (PrivateKeyDer.Pkcs8 value)
+      _ ->
+        None
+
+impl From[PrivatePkcs1KeyDer] for PrivateKeyDer
+  def r_from key:PrivatePkcs1KeyDer -> PrivateKeyDer
+    PrivateKeyDer.Pkcs1 key
+
+impl From[PrivateSec1KeyDer] for PrivateKeyDer
+  def r_from key:PrivateSec1KeyDer -> PrivateKeyDer
+    PrivateKeyDer.Sec1 key
+
+impl From[PrivatePkcs8KeyDer] for PrivateKeyDer
+  def r_from key:PrivatePkcs8KeyDer -> PrivateKeyDer
+    PrivateKeyDer.Pkcs8 key
+
+impl TryFrom[Array[u8]] for PrivateKeyDer
+  type Error = String
+  def try_from key:Array[u8] -> Result[PrivateKeyDer, Self.Error]
+    SHORT_FORM_LEN_MAX: u8 = 128
+    TAG_SEQUENCE: u8 = 0x30
+    TAG_INTEGER: u8 = 0x02
+    if (key.first != (Some TAG_SEQUENCE)) or (key.length < 2)
+      return Err INVALID_KEY_DER_ERR
+    skip_len = match key[1] >= SHORT_FORM_LEN_MAX
+      false -> 2
+      true -> 2 + (trunc_i64 (key[1] - SHORT_FORM_LEN_MAX))
+    let Some(key_bytes) = key.get (skip_len..9223372036854775807) else
+      return Err INVALID_KEY_DER_ERR
+    if (key_bytes.length >= 4) and (key_bytes[0] == TAG_INTEGER) and (key_bytes[1] == 0x01) and (key_bytes[3] == TAG_SEQUENCE)
+      return Ok (PrivateKeyDer.Pkcs8 key)
+    if key_bytes.starts_with [TAG_INTEGER, 0x01, 0x00]
+      return Ok (PrivateKeyDer.Pkcs1 key)
+    if key_bytes.starts_with [TAG_INTEGER, 0x01, 0x01]
+      return Ok (PrivateKeyDer.Sec1 key)
+    Err INVALID_KEY_DER_ERR
+
+pub static mut INVALID_KEY_DER_ERR: String = "unknown or invalid key format"
+## A DER-encoded plaintext RSA private key; as specified in PKCS#1/RFC 3447
+##
+## RSA private keys are identified in PEM context as `RSA PRIVATE KEY` and when stored in a
+## file usually use a `.pem` or `.key` extension.
+##
+## ```rust
+## # #[cfg(all(feature = "alloc", feature = "std"))] {
+## use rustls_pki_types::{PrivatePkcs1KeyDer, pem::PemObject};
+##
+## // load from a PEM file
+## PrivatePkcs1KeyDer::from_pem_file("tests/data/rsa1024.pkcs1.pem").unwrap();
+##
+## // or from a PEM byte slice...
+## # let byte_slice = include_bytes!("../tests/data/rsa1024.pkcs1.pem");
+## PrivatePkcs1KeyDer::from_pem_slice(byte_slice).unwrap();
+## # }
+## ```
+@derive(Eq)
+pub struct PrivatePkcs1KeyDer
+  pub _0: Der
+
+pub def PrivatePkcs1KeyDer _0:Der -> PrivatePkcs1KeyDer
+  PrivatePkcs1KeyDer { _0 }
+
+impl PrivatePkcs1KeyDer
+  ## Clone the private key to a `'static` value
+  pub def clone_key self -> PrivatePkcs1KeyDer
+    PrivatePkcs1KeyDer.r_from self._0.to_vec
+
+  ## Yield the DER-encoded bytes of the private key
+  pub def secret_pkcs1_der self -> Array[u8]
+    self._0
+
+
+impl zeroize.Zeroize for PrivatePkcs1KeyDer
+  def zeroize inout self -> ()
+    self._0._0.zeroize
+
+impl PemObjectFilter for PrivatePkcs1KeyDer
+  pub def KIND -> SectionKind
+    return SectionKind.RsaPrivateKey
+
+impl From[Array[u8]] for PrivatePkcs1KeyDer
+  def r_from slice:Array[u8] -> PrivatePkcs1KeyDer
+    PrivatePkcs1KeyDer (Der (BytesInner.Borrowed slice))
+
+impl fmt.Debug for PrivatePkcs1KeyDer
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_tuple "PrivatePkcs1KeyDer").field "[secret key elided]").finish
+
+## A Sec1-encoded plaintext private key; as specified in RFC 5915
+##
+## Sec1 private keys are identified in PEM context as `EC PRIVATE KEY` and when stored in a
+## file usually use a `.pem` or `.key` extension. For more on PEM files, refer to the crate
+## documentation.
+##
+## ```rust
+## # #[cfg(all(feature = "alloc", feature = "std"))] {
+## use rustls_pki_types::{PrivateSec1KeyDer, pem::PemObject};
+##
+## // load from a PEM file
+## PrivateSec1KeyDer::from_pem_file("tests/data/nistp256key.pem").unwrap();
+##
+## // or from a PEM byte slice...
+## # let byte_slice = include_bytes!("../tests/data/nistp256key.pem");
+## PrivateSec1KeyDer::from_pem_slice(byte_slice).unwrap();
+## # }
+## ```
+@derive(Eq)
+pub struct PrivateSec1KeyDer
+  pub _0: Der
+
+pub def PrivateSec1KeyDer _0:Der -> PrivateSec1KeyDer
+  PrivateSec1KeyDer { _0 }
+
+impl PrivateSec1KeyDer
+  ## Clone the private key to a `'static` value
+  pub def clone_key self -> PrivateSec1KeyDer
+    PrivateSec1KeyDer.r_from self._0.to_vec
+
+  ## Yield the DER-encoded bytes of the private key
+  pub def secret_sec1_der self -> Array[u8]
+    self._0
+
+
+impl zeroize.Zeroize for PrivateSec1KeyDer
+  def zeroize inout self -> ()
+    self._0._0.zeroize
+
+impl PemObjectFilter for PrivateSec1KeyDer
+  pub def KIND -> SectionKind
+    return SectionKind.EcPrivateKey
+
+impl From[Array[u8]] for PrivateSec1KeyDer
+  def r_from slice:Array[u8] -> PrivateSec1KeyDer
+    PrivateSec1KeyDer (Der (BytesInner.Borrowed slice))
+
+impl fmt.Debug for PrivateSec1KeyDer
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_tuple "PrivateSec1KeyDer").field "[secret key elided]").finish
+
+## A DER-encoded plaintext private key; as specified in PKCS#8/RFC 5958
+##
+## PKCS#8 private keys are identified in PEM context as `PRIVATE KEY` and when stored in a
+## file usually use a `.pem` or `.key` extension. For more on PEM files, refer to the crate
+## documentation.
+##
+## ```rust
+## # #[cfg(all(feature = "alloc", feature = "std"))] {
+## use rustls_pki_types::{PrivatePkcs8KeyDer, pem::PemObject};
+##
+## // load from a PEM file
+## PrivatePkcs8KeyDer::from_pem_file("tests/data/nistp256key.pkcs8.pem").unwrap();
+## PrivatePkcs8KeyDer::from_pem_file("tests/data/rsa1024.pkcs8.pem").unwrap();
+##
+## // or from a PEM byte slice...
+## # let byte_slice = include_bytes!("../tests/data/nistp256key.pkcs8.pem");
+## PrivatePkcs8KeyDer::from_pem_slice(byte_slice).unwrap();
+## # }
+## ```
+@derive(Eq)
+pub struct PrivatePkcs8KeyDer
+  pub _0: Der
+
+pub def PrivatePkcs8KeyDer _0:Der -> PrivatePkcs8KeyDer
+  PrivatePkcs8KeyDer { _0 }
+
+impl PrivatePkcs8KeyDer
+  ## Clone the private key to a `'static` value
+  pub def clone_key self -> PrivatePkcs8KeyDer
+    PrivatePkcs8KeyDer.r_from self._0.to_vec
+
+  ## Yield the DER-encoded bytes of the private key
+  pub def secret_pkcs8_der self -> Array[u8]
+    self._0
+
+
+impl zeroize.Zeroize for PrivatePkcs8KeyDer
+  def zeroize inout self -> ()
+    self._0._0.zeroize
+
+impl PemObjectFilter for PrivatePkcs8KeyDer
+  pub def KIND -> SectionKind
+    return SectionKind.PrivateKey
+
+impl From[Array[u8]] for PrivatePkcs8KeyDer
+  def r_from slice:Array[u8] -> PrivatePkcs8KeyDer
+    PrivatePkcs8KeyDer (Der (BytesInner.Borrowed slice))
+
+impl fmt.Debug for PrivatePkcs8KeyDer
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_tuple "PrivatePkcs8KeyDer").field "[secret key elided]").finish
+
+## A trust anchor (a.k.a. root CA)
+##
+## Traditionally, certificate verification libraries have represented trust anchors as full X.509
+## root certificates. However, those certificates contain a lot more data than is needed for
+## verifying certificates. The [`TrustAnchor`] representation allows an application to store
+## just the essential elements of trust anchors.
+##
+## The most common way to get one of these is to call [`rustls_webpki::anchor_from_trusted_cert()`].
+##
+## [`rustls_webpki::anchor_from_trusted_cert()`]: https://docs.rs/rustls-webpki/latest/webpki/fn.anchor_from_trusted_cert.html
+@derive(Debug, Hash, Eq)
+pub struct TrustAnchor
+  ## Value of the `subject` field of the trust anchor
+  pub subject: Der
+  ## Value of the `subjectPublicKeyInfo` field of the trust anchor
+  pub subject_public_key_info: Der
+  ## Value of DER-encoded `NameConstraints`, containing name constraints to the trust anchor, if any
+  pub name_constraints: Option[Der]
+
+impl TrustAnchor
+  ## Yield a `'static` lifetime of the `TrustAnchor` by allocating owned `Der` variants
+  pub def to_owned self -> TrustAnchor
+    TrustAnchor { subject: self.subject, subject_public_key_info: self.subject_public_key_info, name_constraints: self.name_constraints.map (fn (nc:Der) = nc) }
+
+
+## A Certificate Revocation List; as specified in RFC 5280
+##
+## Certificate revocation lists are identified in PEM context as `X509 CRL` and when stored in a
+## file usually use a `.crl` extension. For more on PEM files, refer to the crate documentation.
+##
+## ```rust
+## # #[cfg(all(feature = "alloc", feature = "std"))] {
+## use rustls_pki_types::{CertificateRevocationListDer, pem::PemObject};
+##
+## // load several from a PEM file
+## let crls: Vec<_> = CertificateRevocationListDer::pem_file_iter("tests/data/crl.pem")
+## .unwrap()
+## .collect();
+## assert!(crls.len() >= 1);
+##
+## // or one from a PEM byte slice...
+## # let byte_slice = include_bytes!("../tests/data/crl.pem");
+## CertificateRevocationListDer::from_pem_slice(byte_slice).unwrap();
+##
+## // or several from a PEM byte slice
+## let crls: Vec<_> = CertificateRevocationListDer::pem_slice_iter(byte_slice)
+## .collect();
+## assert!(crls.len() >= 1);
+## # }
+## ```
+@derive(Debug, Hash, Eq)
+pub struct CertificateRevocationListDer
+  pub _0: Der
+
+pub def CertificateRevocationListDer _0:Der -> CertificateRevocationListDer
+  CertificateRevocationListDer { _0 }
+
+impl PemObjectFilter for CertificateRevocationListDer
+  pub def KIND -> SectionKind
+    return SectionKind.Crl
+
+impl AsRef[Array[u8]] for CertificateRevocationListDer
+  def as_ref self -> Array[u8]
+    self._0
+
+impl Deref for CertificateRevocationListDer
+  type Target = Array[u8]
+  def deref self -> Self.Target
+    self
+
+impl From[Array[u8]] for CertificateRevocationListDer
+  def r_from slice:Array[u8] -> CertificateRevocationListDer
+    CertificateRevocationListDer (Der.r_from slice)
+
+## A Certificate Signing Request; as specified in RFC 2986
+##
+## Certificate signing requests are identified in PEM context as `CERTIFICATE REQUEST` and when stored in a
+## file usually use a `.csr` extension. For more on PEM files, refer to the crate documentation.
+##
+## ```rust
+## # #[cfg(all(feature = "alloc", feature = "std"))] {
+## use rustls_pki_types::{CertificateSigningRequestDer, pem::PemObject};
+##
+## // load from a PEM file
+## CertificateSigningRequestDer::from_pem_file("tests/data/csr.pem").unwrap();
+##
+## // or from a PEM byte slice...
+## # let byte_slice = include_bytes!("../tests/data/csr.pem");
+## CertificateSigningRequestDer::from_pem_slice(byte_slice).unwrap();
+## # }
+## ```
+@derive(Debug, Hash, Eq)
+pub struct CertificateSigningRequestDer
+  pub _0: Der
+
+pub def CertificateSigningRequestDer _0:Der -> CertificateSigningRequestDer
+  CertificateSigningRequestDer { _0 }
+
+impl PemObjectFilter for CertificateSigningRequestDer
+  pub def KIND -> SectionKind
+    return SectionKind.Csr
+
+impl AsRef[Array[u8]] for CertificateSigningRequestDer
+  def as_ref self -> Array[u8]
+    self._0
+
+impl Deref for CertificateSigningRequestDer
+  type Target = Array[u8]
+  def deref self -> Self.Target
+    self
+
+impl From[Array[u8]] for CertificateSigningRequestDer
+  def r_from slice:Array[u8] -> CertificateSigningRequestDer
+    CertificateSigningRequestDer (Der.r_from slice)
+
+## A DER-encoded X.509 certificate; as specified in RFC 5280
+##
+## Certificates are identified in PEM context as `CERTIFICATE` and when stored in a
+## file usually use a `.pem`, `.cer` or `.crt` extension. For more on PEM files, refer to the
+## crate documentation.
+##
+## ```rust
+## # #[cfg(all(feature = "alloc", feature = "std"))] {
+## use rustls_pki_types::{CertificateDer, pem::PemObject};
+##
+## // load several from a PEM file
+## let certs: Vec<_> = CertificateDer::pem_file_iter("tests/data/certificate.chain.pem")
+## .unwrap()
+## .collect();
+## assert_eq!(certs.len(), 3);
+##
+## // or one from a PEM byte slice...
+## # let byte_slice = include_bytes!("../tests/data/certificate.chain.pem");
+## CertificateDer::from_pem_slice(byte_slice).unwrap();
+##
+## // or several from a PEM byte slice
+## let certs: Vec<_> = CertificateDer::pem_slice_iter(byte_slice)
+## .collect();
+## assert_eq!(certs.len(), 3);
+## # }
+## ```
+@derive(Debug, Hash, Eq)
+pub struct CertificateDer
+  pub _0: Der
+
+pub def CertificateDer _0:Der -> CertificateDer
+  CertificateDer { _0 }
+
+impl CertificateDer
+  ## A const constructor to create a `CertificateDer` from a slice of DER.
+  pub def from_slice bytes:Array[u8] -> CertificateDer
+    CertificateDer (Der.from_slice bytes)
+
+
+impl PemObjectFilter for CertificateDer
+  pub def KIND -> SectionKind
+    return SectionKind.Certificate
+
+impl AsRef[Array[u8]] for CertificateDer
+  def as_ref self -> Array[u8]
+    self._0
+
+impl Deref for CertificateDer
+  type Target = Array[u8]
+  def deref self -> Self.Target
+    self
+
+impl From[Array[u8]] for CertificateDer
+  def r_from slice:Array[u8] -> CertificateDer
+    CertificateDer (Der.r_from slice)
+
+impl CertificateDer
+  ## Converts this certificate into its owned variant, unfreezing borrowed content (if any)
+  pub def into_owned self -> CertificateDer
+    CertificateDer (Der self._0._0)
+
+
+## A DER-encoded SubjectPublicKeyInfo (SPKI), as specified in RFC 5280.
+pub type SubjectPublicKeyInfo = SubjectPublicKeyInfoDer
+## A DER-encoded SubjectPublicKeyInfo (SPKI), as specified in RFC 5280.
+##
+## Public keys are identified in PEM context as a `PUBLIC KEY`.
+##
+## ```rust
+## # #[cfg(all(feature = "alloc", feature = "std"))] {
+## use rustls_pki_types::{SubjectPublicKeyInfoDer, pem::PemObject};
+##
+## // load from a PEM file
+## SubjectPublicKeyInfoDer::from_pem_file("tests/data/spki.pem").unwrap();
+##
+## // or from a PEM byte slice...
+## # let byte_slice = include_bytes!("../tests/data/spki.pem");
+## SubjectPublicKeyInfoDer::from_pem_slice(byte_slice).unwrap();
+## # }
+## ```
+@derive(Debug, Hash, Eq)
+pub struct SubjectPublicKeyInfoDer
+  pub _0: Der
+
+pub def SubjectPublicKeyInfoDer _0:Der -> SubjectPublicKeyInfoDer
+  SubjectPublicKeyInfoDer { _0 }
+
+impl PemObjectFilter for SubjectPublicKeyInfoDer
+  pub def KIND -> SectionKind
+    return SectionKind.PublicKey
+
+impl AsRef[Array[u8]] for SubjectPublicKeyInfoDer
+  def as_ref self -> Array[u8]
+    self._0
+
+impl Deref for SubjectPublicKeyInfoDer
+  type Target = Array[u8]
+  def deref self -> Self.Target
+    self
+
+impl From[Array[u8]] for SubjectPublicKeyInfoDer
+  def r_from slice:Array[u8] -> SubjectPublicKeyInfoDer
+    SubjectPublicKeyInfoDer (Der.r_from slice)
+
+impl SubjectPublicKeyInfoDer
+  ## Converts this SubjectPublicKeyInfo into its owned variant, unfreezing borrowed content (if any)
+  pub def into_owned self -> SubjectPublicKeyInfoDer
+    SubjectPublicKeyInfoDer (Der self._0._0)
+
+
+## A TLS-encoded Encrypted Client Hello (ECH) configuration list (`ECHConfigList`); as specified in
+## [RFC 9849 §4](https://www.rfc-editor.org/info/rfc9849#section-4)
+@derive(Eq, Hash)
+pub struct EchConfigListBytes
+  pub _0: BytesInner
+
+pub def EchConfigListBytes _0:BytesInner -> EchConfigListBytes
+  EchConfigListBytes { _0 }
+
+impl EchConfigListBytes
+  ## Converts this config into its owned variant, unfreezing borrowed content (if any)
+  pub def into_owned self -> EchConfigListBytes
+    EchConfigListBytes self._0
+
+
+impl EchConfigListBytes
+  ## Convert an iterator over PEM items into an `EchConfigListBytes` and private key.
+  ##
+  ## This handles the "ECHConfig file" format specified in
+  ## <https://www.ietf.org/archive/id/draft-farrell-tls-pemesni-05.html#name-echconfig-file>
+  ##
+  ## Use it like:
+  ##
+  ## ```rust
+  ## # #[cfg(all(feature = "alloc", feature = "std"))] {
+  ## # use rustls_pki_types::{EchConfigListBytes, pem::PemObject};
+  ## let (config, key) = EchConfigListBytes::config_and_key_from_iter(
+  ## PemObject::pem_file_iter("tests/data/ech.pem").unwrap()
+  ## ).unwrap();
+  ## # }
+  ## ```
+  pub def config_and_key_from_iter iter:Iterator -> Result[(EchConfigListBytes, PrivatePkcs8KeyDer), pem.Error]
+    mut key = None
+    mut config = None
+    for item in iter
+      mut (kind, data) = item?
+      match kind
+        SectionKind.PrivateKey ->
+          key = PrivatePkcs8KeyDer.from_pem kind data
+        SectionKind.EchConfigList ->
+          config = EchConfigListBytes.from_pem kind data
+        _ ->
+          continue
+      if let (Some(mut _key), Some(mut _config)) = (key, config)
+        return Ok (config.take.unwrap, key.take.unwrap)
+    Err Error.NoItemsFound
+
+
+impl PemObjectFilter for EchConfigListBytes
+  pub def KIND -> SectionKind
+    return SectionKind.EchConfigList
+
+impl fmt.Debug for EchConfigListBytes
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    hex f self
+
+impl AsRef[Array[u8]] for EchConfigListBytes
+  def as_ref self -> Array[u8]
+    self._0
+
+impl Deref for EchConfigListBytes
+  type Target = Array[u8]
+  def deref self -> Self.Target
+    self
+
+impl From[Array[u8]] for EchConfigListBytes
+  def r_from slice:Array[u8] -> EchConfigListBytes
+    EchConfigListBytes (BytesInner.Borrowed slice)
+
+## An abstract signature verification algorithm.
+##
+## One of these is needed per supported pair of public key type (identified
+## with `public_key_alg_id()`) and `signatureAlgorithm` (identified with
+## `signature_alg_id()`).  Note that both of these `AlgorithmIdentifier`s include
+## the parameters encoding, so separate `SignatureVerificationAlgorithm`s are needed
+## for each possible public key or signature parameters.
+##
+## Debug implementations should list the public key algorithm identifier and
+## signature algorithm identifier in human friendly form (i.e. not encoded bytes),
+## along with the name of the implementing library (to distinguish different
+## implementations of the same algorithms).
+pub protocol SignatureVerificationAlgorithm
+  ## Verify a signature.
+  ##
+  ## `public_key` is the `subjectPublicKey` value from a `SubjectPublicKeyInfo` encoding
+  ## and is untrusted.  The key's `subjectPublicKeyInfo` matches the [`AlgorithmIdentifier`]
+  ## returned by `public_key_alg_id()`.
+  ##
+  ## `message` is the data over which the signature was allegedly computed.
+  ## It is not hashed; implementations of this trait function must do hashing
+  ## if that is required by the algorithm they implement.
+  ##
+  ## `signature` is the signature allegedly over `message`.
+  ##
+  ## Return `Ok(())` only if `signature` is a valid signature on `message`.
+  ##
+  ## Return `Err(InvalidSignature)` if the signature is invalid, including if the `public_key`
+  ## encoding is invalid.  There is no need or opportunity to produce errors
+  ## that are more specific than this.
+  def verify_signature self public_key:Array[u8] message:Array[u8] signature:Array[u8] -> Result[(), InvalidSignature]
+  ## Return the `AlgorithmIdentifier` that must equal a public key's
+  ## `subjectPublicKeyInfo` value for this `SignatureVerificationAlgorithm`
+  ## to be used for signature verification.
+  def public_key_alg_id self -> AlgorithmIdentifier
+  ## Return the `AlgorithmIdentifier` that must equal the `signatureAlgorithm` value
+  ## on the data to be verified for this `SignatureVerificationAlgorithm` to be used
+  ## for signature verification.
+  def signature_alg_id self -> AlgorithmIdentifier
+  ## Return the FIPS status of this algorithm or implementation.
+  def fips_status self -> FipsStatus
+    match self.fips
+      true ->
+        FipsStatus.Pending
+      false ->
+        FipsStatus.Unvalidated
+  ## Return `true` if this is backed by a FIPS-approved implementation.
+  def fips self -> bool
+    false
+
+## A detail-less error when a signature is not valid.
+@derive(Debug)
+pub struct InvalidSignature
+
+## A timestamp, tracking the number of non-leap seconds since the Unix epoch.
+##
+## The Unix epoch is defined January 1, 1970 00:00:00 UTC.
+@derive(Debug, Hash, Eq, Ord)
+pub struct UnixTime
+  pub _0: u64
+
+pub def UnixTime _0:u64 -> UnixTime
+  UnixTime { _0 }
+
+impl UnixTime
+  ## The current time, as a `UnixTime`
+  pub def now -> UnixTime
+    UnixTime.since_unix_epoch (Ok (datetime.now_utc.timestamp_millis - 0)).unwrap
+
+  ## Convert a `Duration` since the start of 1970 to a `UnixTime`
+  ##
+  ## The `duration` must be relative to the Unix epoch.
+  pub def since_unix_epoch duration:i64 -> UnixTime
+    UnixTime (duration / 1000)
+
+  ## Number of seconds since the Unix epoch
+  pub def as_secs self -> u64
+    self._0
+
+
+## DER-encoded data, either owned or borrowed
+##
+## This wrapper type is used to represent DER-encoded data in a way that is agnostic to whether
+## the data is owned (by a `Vec<u8>`) or borrowed (by a `&[u8]`). Support for the owned
+## variant is only available when the `alloc` feature is enabled.
+@derive(Eq, Hash)
+pub struct Der
+  pub _0: BytesInner
+
+pub def Der _0:BytesInner -> Der
+  Der { _0 }
+
+impl Der
+  ## A const constructor to create a `Der` from a borrowed slice
+  pub def from_slice der:Array[u8] -> Der
+    Der (BytesInner.Borrowed der)
+
+
+impl AsRef[Array[u8]] for Der
+  def as_ref self -> Array[u8]
+    self._0
+
+impl Deref for Der
+  type Target = Array[u8]
+  def deref self -> Self.Target
+    self
+
+impl From[Array[u8]] for Der
+  def r_from slice:Array[u8] -> Der
+    Der (BytesInner.Borrowed slice)
+
+impl fmt.Debug for Der
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    hex f self
+
+@derive(Debug)
+pub enum BytesInner
+  Owned(Array[u8])
+  Borrowed(Array[u8])
+
+impl BytesInner
+  pub def into_owned self -> BytesInner
+    match_val = match self
+      BytesInner.Owned(vec) -> vec
+      BytesInner.Borrowed(slice) -> slice.to_vec
+    BytesInner.Owned match_val
+
+
+impl zeroize.Zeroize for BytesInner
+  def zeroize inout self -> ()
+    match self
+      BytesInner.Owned(vec) ->
+        vec.zeroize
+      BytesInner.Borrowed(_) ->
+        ()
+
+impl AsRef[Array[u8]] for BytesInner
+  def as_ref self -> Array[u8]
+    match self
+      BytesInner.Owned(vec) ->
+        vec
+      BytesInner.Borrowed(slice) ->
+        slice
+
+impl Hash for BytesInner
+  def hash[H] self inout state:H -> ()
+    state.write self
+
+impl PartialEq for BytesInner
+  def eq self other:BytesInner -> bool
+    self == other
+
+impl Eq for BytesInner
+
+## FIPS validation status of an algorithm or implementation.
+@derive(Debug, Eq, Ord)
+pub enum FipsStatus
+  ## Not FIPS tested, or unapproved algorithm.
+  Unvalidated
+  ## In queue for FIPS validation.
+  Pending
+  ## FIPS certified, with named certificate.
+  Certified(certificate: String)
+
+impl FipsStatus
+  ## Construct a [`FipsStatus::Certified`].
+  ##
+  ## The argument should be a name, number or URL referencing the FIPS certificate.
+  ## This is for human presentation purposes, it is not for automated use.
+  pub def certified certificate:String -> FipsStatus
+    FipsStatus.Certified certificate
+
+
+pub def hex inout f:fmt.Formatter payload:IntoIterator -> fmt.Result
+  for (mut i, mut b) in payload.enumerate
+    if i == 0
+      f += "0x"
+    f += "${_ben_fmt_hex (b as i64) 2 false}"
+  Ok ()

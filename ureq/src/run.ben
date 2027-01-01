@@ -1,0 +1,433 @@
+## Auto-ported from run.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import encoding
+import ureq
+import axum
+pub from axum import HeaderValue
+pub from axum import Method
+pub from axum import Request
+pub from axum import Response
+pub from ureq_proto import BodyMode
+pub from ureq_proto.client.state import Await100
+pub from ureq_proto.client.state import RecvBody
+pub from ureq_proto.client.state import RecvResponse
+pub from ureq_proto.client.state import Redirect
+pub from ureq_proto.client.state import SendRequest
+pub from ureq_proto.client.state import Prepare
+pub from ureq_proto.client.state import SendBody as SendBodyState
+pub from ureq_proto.client import Await100Result
+pub from ureq_proto.client import RecvBodyResult
+pub from ureq_proto.client import RecvResponseResult
+pub from ureq_proto.client import SendRequestResult
+pub from ureq.body import ResponseInfo
+pub from ureq.config import Config
+pub from ureq.config import DEFAULT_USER_AGENT
+pub from ureq.config import RequestLevelConfig
+pub from lib import app_http
+pub from ureq.pool import Connection
+pub from ureq.request import ForceSendBody
+pub from ureq.response import RedirectHistory
+pub from ureq.response import ResponseUri
+pub from ureq.timings import CallTimings
+pub from ureq.timings import CurrentTime
+pub from ureq.transport import ConnectionDetails
+pub from ureq.transport.app_time import Duration
+pub from ureq.transport.app_time import Instant
+pub from ureq.util import DebugRequest
+pub from ureq.util import DebugResponse
+pub from ureq.util import DebugUri
+pub from ureq.util import HeaderMapExt
+pub from ureq.util import UriExt
+pub from lib import Agent
+pub from lib import Body
+pub from lib import Error
+pub from lib import SendBody
+pub from lib import Timeout
+pub from log import Level
+
+pub type Call[T] = Call[T]
+## Run a request.
+##
+## This is the "main loop" of entire ureq.
+pub def run agent:Agent request_in:Request[()] body_in:SendBody -> Result[Response[Body], Error]
+  mut request = request_in
+  mut body = body_in
+  mut redirect_count = 0
+  call_res = request.extensions_mut.remove.map fn (rl_in)
+    mut rl = rl_in
+    (rl.0, true)
+  mut (config, request_level) = call_res ?? (agent.config, false)
+  force_send_body = request.extensions_mut.remove.is_some
+  mut redirect_history: Option[Array[Uri]] = if (config.save_redirect_history) == true then Some [] else None
+  mut timeouts = config.timeouts
+  mut current_time = CurrentTime.default_val
+  mut timings = (CallTimings.new timeouts current_time).with_io_timeouts config
+  mut call = (Call.new request)?
+  if (force_send_body and true)
+    call.force_send_body
+  call.allow_non_standard_methods config.allow_non_standard_methods
+  mut match_result = None
+  while true
+    timeout = timings.next_timeout Timeout.Global
+    timed_out = match timeout.after
+      Duration.Exact(v) -> v.is_zero
+      Duration.NotHappening -> false
+    if (timed_out and true)
+      return Err (Error.Timeout Timeout.Global)
+    match (call_run agent config request_level call body redirect_count redirect_history timings)?
+      CallResult.Redirect(mut rcall, rtimings) ->
+        redirect_count += 1
+        call = (handle_redirect rcall config)?
+        method = call.method
+        if not ((method == Method.POST) or (method == Method.PUT) or (method == Method.PATCH))
+          body.remove
+        timings = rtimings.new_call
+      CallResult.Response(response, handler) ->
+        match_result = Some ((response, handler))
+        break
+  mut (response, handler) = match_result.unwrap
+  mut (parts, _) = response.into_parts
+  mut recv_body_mode = (handler.call.map (fn (f) = f.body_mode)) ?? BodyMode.NoBody
+  mut info = ResponseInfo.new parts.headers recv_body_mode
+  if info.is_decompressing
+    parts.headers.remove app_http.r_header.CONTENT_ENCODING
+    parts.headers.remove app_http.r_header.CONTENT_LENGTH
+  mut body = Body.new handler info
+  mut response = Response.from_parts parts body
+  status = response.status
+  is_err = status.is_client_error or status.is_server_error
+  if config.http_status_as_error and is_err
+    return Err (Error.StatusCode status.as_u16)
+  Ok response
+
+pub def call_run agent:Agent config:Config request_level:bool call_in:Call[Prepare] inout body:SendBody redirect_count:u32 inout redirect_history:Option[Array[Uri]] inout timings:CallTimings -> Result[CallResult, Error]
+  mut call = call_in
+  mut uri = call.uri
+  log.debug "${call.method} ${DebugUri call.uri}"
+  if config.https_only and (uri.scheme != (Some Scheme.HTTPS))
+    return Err (Error.RequireHttpsOnly "$uri")
+  (add_headers call agent config body uri)?
+  mut connection = (connect agent config request_level uri timings)?
+  mut call = call.proceed
+  if log_enabled Level.Debug
+    headers = call.headers_map?
+    r = DebugRequest { method: call.method, uri: call.uri, version: call.version, headers: headers }
+    log.debug "$r"
+  mut call = match (send_request call connection timings)?
+    SendRequestResult.Await100(mut call) ->
+      match (await_100 call connection timings)?
+        Await100Result.SendBody(mut call) ->
+          (send_body call body connection timings)?
+        Await100Result.RecvResponse(call) -> call
+    SendRequestResult.SendBody(mut call) ->
+      (send_body call body connection timings)?
+    SendRequestResult.RecvResponse(call) -> call
+  mut is_following_redirects = redirect_count < config.max_redirects
+  mut (response, response_result) = (recv_response call connection config timings is_following_redirects)?
+  log.debug "${DebugResponse response}"
+  if let Some(mut history) = redirect_history
+    history.push uri
+    response.extensions_mut.insert (RedirectHistory history)
+  response.extensions_mut.insert (ResponseUri uri)
+  mut ret = match response_result
+    RecvResponseResult.RecvBody(mut call) ->
+      mut handler = BodyHandler { call: Some call, connection: Some connection, timings: timings, remote_closed: false, redirect: None }
+      if response.status.is_redirection
+        if (is_following_redirects and true)
+          mut call = handler.consume_redirect_body?
+          CallResult.Redirect call handler.timings
+        elif config.max_redirects_do_error
+          return Err Error.TooManyRedirects
+          ()
+        else
+          CallResult.Response response handler
+      else
+        CallResult.Response response handler
+    RecvResponseResult.Redirect(mut call) ->
+      cleanup connection call.must_close_connection timings.now
+      if (is_following_redirects and true)
+        CallResult.Redirect call timings
+      elif config.max_redirects_do_error
+        return Err Error.TooManyRedirects
+        ()
+      else
+        CallResult.Response response BodyHandler.default_val
+    RecvResponseResult.Cleanup(call) ->
+      cleanup connection call.must_close_connection timings.now
+      CallResult.Response response BodyHandler.default_val
+  Ok ret
+
+## Return type of [`call_run`].
+pub enum CallResult
+  ## Call resulted in a redirect.
+  Redirect(Call[Redirect], CallTimings)
+  ## Call resulted in a response.
+  Response(Response[()], BodyHandler)
+
+pub def add_headers inout call:Call[Prepare] agent:Agent config:Config inout body:SendBody uri:Uri -> Result[(), Error]
+  headers = call.headers
+  send_body_mode = if (headers.has_send_body_mode) == true then None else (Some (body.body_mode?))
+  has_header_accept_enc = headers.has_accept_encoding
+  has_header_ua = headers.has_user_agent
+  has_header_accept = headers.has_accept
+  agent
+  uri
+  ACCEPTS: String = do
+    mut value = String.with_capacity 10
+    value += "gzip"
+    value
+  mut accepts = ACCEPTS
+  if not has_header_accept_enc
+    if let Some(mut v) = config.accept_encoding.as_str accepts
+      mut value = (HeaderValue.from_str v).unwrap
+      (call.r_header "accept-encoding" value)?
+  if let Some(mut send_body_mode) = send_body_mode
+    match send_body_mode
+      BodyMode.LengthDelimited(mut v) ->
+        mut value = HeaderValue.r_from v
+        (call.r_header "content-length" value)?
+      BodyMode.Chunked ->
+        mut value = HeaderValue.from_static "chunked"
+        (call.r_header "transfer-encoding" value)?
+      _ ->
+        ()
+  if not has_header_ua
+    if let Some(mut v) = config.user_agent.as_str DEFAULT_USER_AGENT
+      mut value = (HeaderValue.from_str v).unwrap
+      (call.r_header "user-agent" value)?
+  if not has_header_accept
+    if let Some(mut v) = config.accept.as_str "*/*"
+      mut value = (HeaderValue.from_str v).unwrap
+      (call.r_header "accept" value)?
+  Ok ()
+
+pub def connect agent:Agent config:Config request_level:bool uri:Uri inout timings:CallTimings -> Result[Connection, Error]
+  uri.ensure_valid_url?
+  is_proxy = config.proxy.is_some
+  is_proxy_local_resolve = (config.proxy.map (fn (p) = p.resolve_target)) ?? false
+  is_no_proxy = (config.proxy.map (fn (p) = p.is_no_proxy uri)) ?? false
+  addrs = if ((is_no_proxy or (not is_proxy)) or is_proxy_local_resolve) == true then ((agent.resolver.resolve uri config (timings.next_timeout Timeout.Resolve))?) else agent.resolver.empty
+  timings.record_time Timeout.Resolve
+  mut details = ConnectionDetails { uri: uri, addrs: addrs, resolver: agent.resolver, config: config, request_level: request_level, now: timings.now, timeout: timings.next_timeout Timeout.Connect, current_time: timings.current_time, run_connector: agent.run_connector, register_shutdown: agent.pool.make_register_shutdown }
+  mut use_pool = config.can_share_pool_with agent.config
+  mut max_idle_age = config.max_idle_age
+  mut connection = (agent.pool.connect details max_idle_age use_pool)?
+  if details.needs_tls and (not connection.is_tls)
+    return Err Error.TlsRequired
+  timings.record_time Timeout.Connect
+  Ok connection
+
+pub def send_request call_in:Call[SendRequest] inout connection:Connection inout timings:CallTimings -> Result[SendRequestResult, Error]
+  mut call = call_in
+  while true
+    if call.can_proceed
+      break
+    buffers = connection.buffers
+    mut amount = (call.write buffers.output)?
+    mut timeout = timings.next_timeout Timeout.SendRequest
+    (connection.transmit_output amount timeout)?
+  timings.record_time Timeout.SendRequest
+  mut call = call.proceed?
+  Ok call.unwrap
+
+pub def await_100 call_in:Call[Await100] inout connection:Connection inout timings:CallTimings -> Result[Await100Result, Error]
+  mut call = call_in
+  while call.can_keep_await_100
+    mut timeout = timings.next_timeout Timeout.Await100
+    if timeout.after.is_zero
+      if timeout.reason == Timeout.Await100
+        break
+      return Err (Error.Timeout timeout.reason)
+    match connection.maybe_await_input timeout
+      Ok(_) ->
+        mut input = connection.buffers.input
+        if input.is_empty
+          return Err (Error.disconnected "await_100 empty input")
+        mut amount = (call.try_read_100 input)?
+        if amount > 0
+          connection.consume_input amount
+          break
+      Err(Error.Timeout(Timeout.Await100)) -> break
+      Err(mut e) -> return Err e
+  timings.record_time Timeout.Await100
+  mut call = call.proceed?
+  Ok call
+
+pub def send_body call_in:Call[SendBodyState] inout body:SendBody inout connection:Connection inout timings:CallTimings -> Result[Call[RecvResponse], Error]
+  mut call = call_in
+  while true
+    if call.can_proceed
+      break
+    buffers = connection.buffers
+    mut (tmp, output) = buffers.tmp_and_output
+    input_len = tmp.length
+    mut input_fitting_in_output = call.calculate_max_input output.length
+    max_input = if (input_len < input_fitting_in_output) == true then input_len else input_fitting_in_output
+    mut output_used = do
+      if not call.is_chunked
+        mut output_used = (body.read output)?
+        (call.consume_direct_write output_used)?
+        output_used
+      else
+        mut tmp = tmp[:max_input]
+        n = (body.read tmp)?
+        mut (input_used, output_used) = (call.write tmp[:n] output)?
+        assert (input_used == n)
+        output_used
+    mut timeout = timings.next_timeout Timeout.SendBody
+    (connection.transmit_output output_used timeout)?
+  timings.record_time Timeout.SendBody
+  Ok call.proceed.unwrap
+
+pub def recv_response call_in:Call[RecvResponse] inout connection:Connection config:Config inout timings:CallTimings is_following_redirects:bool -> Result[(Response[()], RecvResponseResult), Error]
+  mut call = call_in
+  mut match_result = None
+  while true
+    mut timeout = timings.next_timeout Timeout.RecvResponse
+    made_progress = (connection.maybe_await_input timeout)?
+    mut input = connection.buffers.input
+    cookies_enabled = false
+    mut allow_partial_redirect = (not cookies_enabled) and is_following_redirects
+    mut (amount, maybe_response) = (call.try_response input allow_partial_redirect)?
+    check_size = if (maybe_response.is_some) == true then amount else input.length
+    if check_size > config.max_response_header_size
+      return Err (Error.LargeResponseHeader input.length config.max_response_header_size)
+    connection.consume_input amount
+    if let Some(response) = maybe_response
+      assert call.can_proceed
+      match_result = Some (response)
+      break
+    elif not made_progress
+      return Err (Error.disconnected "recv_respone made no progress")
+  response = match_result.unwrap
+  timings.record_time Timeout.RecvResponse
+  Ok (response, call.proceed.unwrap)
+
+pub def handle_redirect call_in:Call[Redirect] config:Config -> Result[Call[Prepare], Error]
+  mut call = call_in
+  maybe_new_call = (call.as_new_call config.redirect_auth_headers)?
+  status = call.status
+  if let Some(mut call) = maybe_new_call
+    log.debug "Redirect ($status): ${call.method} ${DebugUri call.uri}"
+    Ok call
+  else
+    Err Error.RedirectFailed
+
+pub def cleanup connection:Connection must_close:bool now:i64 -> ()
+  if (must_close and true)
+    connection.close
+  else
+    connection.reuse now
+
+@derive(Default)
+pub struct BodyHandler
+  pub call: Option[Call[RecvBody]]
+  pub connection: Option[Connection]
+  pub timings: CallTimings
+  pub remote_closed: bool
+  pub redirect: Option[Call[Redirect]]
+
+impl BodyHandler
+  pub def default -> BodyHandler
+    BodyHandler
+      call: None
+      connection: None
+      timings: CallTimings.default_val
+      remote_closed: false
+      redirect: None
+  pub def default_val -> BodyHandler = BodyHandler.default
+
+impl BodyHandler
+  pub def do_read inout self inout buf:Array[u8] -> Result[i64, Error]
+    let (Some(mut call), Some(mut connection), mut timings) = (self.call, self.connection, self.timings) else
+      return Ok 0
+    while true
+      body_fulfilled = match call.body_mode
+        BodyMode.NoBody -> panic "must be a BodyMode for BodyHandler"
+        BodyMode.LengthDelimited(_) -> call.can_proceed
+        BodyMode.Chunked -> call.can_proceed
+        BodyMode.CloseDelimited -> false
+      if (body_fulfilled and true)
+        self.ended?
+        return Ok 0
+      has_buffered_input = connection.buffers.can_use_input
+      if (has_buffered_input and true)
+        mut input = connection.buffers.input
+        mut (input_used, output_used) = (call.read input buf)?
+        connection.consume_input input_used
+        if output_used > 0
+          return Ok output_used
+        if input_used > 0
+          continue
+      if self.remote_closed
+        self.ended?
+        return Ok 0
+      mut timeout = timings.next_timeout Timeout.RecvBody
+      made_progress = match connection.maybe_await_input timeout
+        Ok(mut v) -> v
+        Err(Error.Io(mut e)) ->
+          match e.kind
+            io.ErrorKind.UnexpectedEof ->
+              self.remote_closed = true
+              true
+            io.ErrorKind.ConnectionAborted ->
+              self.remote_closed = true
+              true
+            io.ErrorKind.ConnectionReset ->
+              self.remote_closed = true
+              true
+            _ -> return Err (Error.Io e)
+        Err(mut e) -> return Err e
+      mut input = connection.buffers.input
+      input_ended = input.is_empty
+      mut (input_used, output_used) = (call.read input buf)?
+      connection.consume_input input_used
+      if output_used > 0
+        return Ok output_used
+      elif (input_ended and true)
+        self.ended?
+        return Ok 0
+      elif (made_progress and true)
+        continue
+      else
+        return Err Error.BodyStalled
+    ()
+
+  pub def ended inout self -> Result[(), Error]
+    self.timings.record_time Timeout.RecvBody
+    mut call = self.call.take.expect "ended() called with body"
+    is_ended_chunked = call.is_ended_chunked
+    mut force_close = false
+    if not call.can_proceed
+      if (is_ended_chunked and true)
+        log.debug "Server ended connection after sending chunked 0\\r\\n"
+        force_close = true
+      else
+        return Err (Error.disconnected "ended call cannot proceed")
+    mut cond = force_close
+    if not cond
+      cond = match call.proceed.unwrap
+        RecvBodyResult.Redirect(mut call) ->
+          c = call.must_close_connection
+          self.redirect = Some call
+          c
+        RecvBodyResult.Cleanup(v) -> v.must_close_connection
+    mut must_close_connection = cond
+    mut connection = self.connection.take.expect "ended() called with body"
+    cleanup connection must_close_connection self.timings.now
+    Ok ()
+
+  pub def consume_redirect_body inout self -> Result[Call[Redirect], Error]
+    mut buf = [0; 1024]
+    while true
+      amount = (self.do_read buf)?
+      if amount == 0
+        break
+    redirect = self.redirect.take.map (fn (b:Call[Redirect]) = b)
+    Ok (redirect.expect "remote to have signaled redirect")
+
+
+impl BodyHandler
+  pub def read inout self inout buf:Array[u8] -> Result[i64, String]
+    (self.do_read buf).map_err (fn (e) = e.into_io)

@@ -1,0 +1,268 @@
+## Auto-ported from shard.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import sync
+import sharded_slab.cfg as cfg
+import sharded_slab.page as page
+import sharded_slab.app_sync.atomic.Ordering
+import app_sync
+pub from sharded_slab.cfg import CfgPrivate
+pub from sharded_slab.clear import Clear
+import sharded_slab.app_sync.alloc as alloc
+pub from sharded_slab.app_sync.atomic import AtomicPtr
+pub from sharded_slab.app_sync.atomic import AtomicUsize
+pub from sharded_slab.app_sync.atomic import Ordering
+pub from sharded_slab.tid import Tid
+pub from lib import Pack
+
+pub struct Shard[T, C: Config]
+  ## The shard's parent thread ID.
+  pub tid: i64
+  ## The local free list for each page.
+  ##
+  ## These are only ever accessed from this shard's thread, so they are
+  ## stored separately from the shared state for the page that can be
+  ## accessed concurrently, to minimize false sharing.
+  pub local: Array[page.Local]
+  ## The shared state for each page in this shard.
+  ##
+  ## This consists of the page's metadata (size, previous size), remote free
+  ## list, and a pointer to the actual array backing that page.
+  pub shared: Array[Shared[T, C]]
+
+pub struct Array[T, C: Config]
+  pub shards: Array[Ptr[T, C]]
+  pub max: sync.AtomicUsize
+
+@derive(Debug)
+pub struct Ptr[T, C: Config]
+  pub _0: AtomicPtr[Track[Shard[T, C]]]
+
+pub def Ptr[T, C: Config] _0:AtomicPtr[Track[Shard[T, C]]] -> Ptr[T, C]
+  Ptr { _0 }
+
+@derive(Debug)
+pub struct IterMut[T, C: Config]
+  pub _0: IterMut[Ptr[T, C]]
+
+pub def IterMut[T, C: Config] _0:IterMut[Ptr[T, C]] -> IterMut[T, C]
+  IterMut { _0 }
+
+impl[T, C] Shard[T, C] where C: Config
+  pub def with_slot[U] self idx:i64 f:fn (Slot[T, C]) -> Option[U] -> Option[U]
+    debug_assert_eq_in_drop (Tid__from_packed[C] idx).as_usize self.tid
+    mut (addr, page_index) = page.indices[C] idx
+    test_println "-> {:?}" addr
+    if page_index >= self.shared.length
+      return None
+    self.shared[page_index].with_slot addr f
+
+  pub def new tid:i64 -> Shard[T, C]
+    mut total_sz = 0
+    shared = ((0..C.MAX_PAGES).map) fn (page_num_in)
+      mut page_num = page_num_in
+      sz = C.page_size page_num
+      prev_sz = total_sz
+      total_sz += sz
+      page.Shared.new sz prev_sz
+    local = ((0..C.MAX_PAGES).map) (fn (_) = page.Local.new)
+    Shard { tid: tid, local: local, shared: shared }
+
+
+impl[T, C] Shard[Option[T], C] where C: Config
+  ## Remove an item on the shard's local thread.
+  pub def take_local self idx:i64 -> Option[T]
+    debug_assert_eq_in_drop (Tid__from_packed[C] idx).as_usize self.tid
+    mut (addr, page_index) = page.indices[C] idx
+    test_println "-> remove_local {:?}" addr
+    ((self.shared.get page_index)?).take addr (C.unpack_gen idx) (self.local page_index)
+
+  ## Remove an item, while on a different thread from the shard's local thread.
+  pub def take_remote self idx:i64 -> Option[T]
+    debug_assert_eq_in_drop (Tid__from_packed[C] idx).as_usize self.tid
+    assert (Tid__current[C].as_usize != self.tid)
+    mut (addr, page_index) = page.indices[C] idx
+    test_println "-> take_remote {:?}; page {:?}" addr page_index
+    shared = (self.shared.get page_index)?
+    shared.take addr (C.unpack_gen idx) shared.free_list
+
+  pub def remove_local self idx:i64 -> bool
+    debug_assert_eq_in_drop (Tid__from_packed[C] idx).as_usize self.tid
+    mut (addr, page_index) = page.indices[C] idx
+    if page_index >= self.shared.length
+      return false
+    self.shared[page_index].remove addr (C.unpack_gen idx) (self.local page_index)
+
+  pub def remove_remote self idx:i64 -> bool
+    debug_assert_eq_in_drop (Tid__from_packed[C] idx).as_usize self.tid
+    mut (addr, page_index) = page.indices[C] idx
+    if page_index >= self.shared.length
+      return false
+    mut shared = self.shared[page_index]
+    shared.remove addr (C.unpack_gen idx) shared.free_list
+
+  pub def iter self -> Iter[Shared[Option[T], C]]
+    self.shared
+
+
+impl[T, C] Shard[T, C] where T: Clear, C: Config
+  pub def init_with[U] self init_in:fn (i64, Slot[T, C]) -> Option[U] -> Option[U]
+    mut init = init_in
+    for (mut page_idx, mut page) in self.shared.enumerate
+      mut local = self.local page_idx
+      test_println "-> page {}; {:?}; {:?}" page_idx local page
+      if let Some(mut res) = page.init_with local init
+        return Some res
+    None
+
+  pub def mark_clear_local self idx:i64 -> bool
+    debug_assert_eq_in_drop (Tid__from_packed[C] idx).as_usize self.tid
+    mut (addr, page_index) = page.indices[C] idx
+    if page_index >= self.shared.length
+      return false
+    self.shared[page_index].mark_clear addr (C.unpack_gen idx) (self.local page_index)
+
+  pub def mark_clear_remote self idx:i64 -> bool
+    debug_assert_eq_in_drop (Tid__from_packed[C] idx).as_usize self.tid
+    mut (addr, page_index) = page.indices[C] idx
+    if page_index >= self.shared.length
+      return false
+    shared = self.shared[page_index]
+    shared.mark_clear addr (C.unpack_gen idx) shared.free_list
+
+  pub def clear_after_release self idx:i64 -> ()
+    app_sync.atomic.fence 0
+    tid = Tid__current[C].as_usize
+    test_println "-> clear_after_release; self.tid={:?}; current.tid={:?};" tid self.tid
+    if tid == self.tid
+      self.clear_local idx
+    else
+      self.clear_remote idx
+
+  pub def clear_local self idx:i64 -> bool
+    debug_assert_eq_in_drop (Tid__from_packed[C] idx).as_usize self.tid
+    mut (addr, page_index) = page.indices[C] idx
+    if page_index >= self.shared.length
+      return false
+    self.shared[page_index].clear addr (C.unpack_gen idx) (self.local page_index)
+
+  pub def clear_remote self idx:i64 -> bool
+    debug_assert_eq_in_drop (Tid__from_packed[C] idx).as_usize self.tid
+    mut (addr, page_index) = page.indices[C] idx
+    if page_index >= self.shared.length
+      return false
+    mut shared = self.shared[page_index]
+    shared.clear addr (C.unpack_gen idx) shared.free_list
+
+  pub def local self i:i64 -> page.Local
+    self.local[i]
+
+
+impl[T, C: Config] fmt.Debug for Shard[T, C]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut d = f.debug_struct "Shard"
+    (d.field "shared" self.shared).finish
+
+impl[T, C] Array[T, C] where C: Config
+  pub def new -> Array[T, C]
+    mut shards: Array[Ptr[T, C]] = []
+    for _ in 0..C.MAX_SHARDS
+      shards.push Ptr.null
+    Array { shards: shards, max: sync.AtomicUsize.new 0 }
+
+  pub def get self idx:i64 -> Option[Shard[T, C]]
+    test_println "-> get shard={}" idx
+    ((self.shards.get idx)?).load Acquire
+
+  pub def current self -> (Tid[C], Shard[T, C])
+    tid = Tid__current[C]
+    test_println "current: {:?}" tid
+    idx = tid.as_usize
+    assert (idx < self.shards.length)
+    helper = fn ()
+      ptr = 0
+      test_println "-> allocated new shard for index {} at {:p}" idx ptr
+      self.shards[idx].set ptr
+      mut max = self.max.load Acquire
+      while max < idx
+        match self.max.compare_exchange max idx AcqRel Acquire
+          Ok(_) ->
+            break
+          Err(actual) ->
+            max = actual
+      test_println "-> highest index={}, prev={}" (cmp.max max idx) max
+      ptr.get_ref
+    opt_val = self.shards[idx].load Relaxed
+    block_val = do
+      ptr = 0
+      test_println "-> allocated new shard for index {} at {:p}" idx ptr
+      self.shards[idx].set ptr
+      mut max = self.max.load Acquire
+      while max < idx
+        match self.max.compare_exchange max idx AcqRel Acquire
+          Ok(_) ->
+            break
+          Err(actual) ->
+            max = actual
+      test_println "-> highest index={}, prev={}" (cmp.max max idx) max
+      ptr.get_ref
+    shard = opt_val ?? block_val
+    (tid, shard)
+
+  pub def iter_mut inout self -> IterMut[T, C]
+    test_println "Array::iter_mut"
+    max = self.max.load Acquire
+    test_println "-> highest index={}" max
+    IterMut self.shards[0:(max + 1)]
+
+
+impl[T, C: Config] Array[T, C]
+  pub def drop inout self -> ()
+    max = self.max.load Acquire
+    for _shard in self.shards[0:(max + 1)]
+      mut shard = _shard
+      mut ptr = shard.0.load Acquire
+      if ptr == 0
+        continue
+      mut shard = Box.from_raw ptr
+
+impl[T, C: Config] fmt.Debug for Array[T, C]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    max = self.max.load Acquire
+    mut set = f.debug_map
+    for shard in self.shards[0:(max + 1)]
+      mut ptr = shard.0.load Acquire
+      if let Some(shard) = if (ptr) != 0 then Some (ptr) else None
+        set.entry "$ptr" shard
+      else
+        set.entry "$ptr" ()
+    set.finish
+
+impl[T, C: Config] Ptr[T, C]
+  pub def null -> Ptr[T, C]
+    Ptr (AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) })
+
+  pub def load self order:Ordering -> Option[Shard[T, C]]
+    ptr = self._0.load order
+    test_println "---> loaded={:p} (order={:?})" ptr order
+    if ptr == 0
+      test_println "---> null"
+      return None
+    track = ptr
+    Some track.get_ref
+
+  pub def set self new:Ptr[Track[Shard[T, C]]] -> ()
+    (self._0.compare_exchange 0 new AcqRel Acquire).expect "a shard can only be inserted by the thread that owns it, this is a bug!"
+
+
+impl[T, C] Iterator for IterMut[T, C] where C: Config
+  type Item = Shard[T, C]
+  def next inout self -> Option[Self.Item]
+    test_println "IterMut::next"
+    while true
+      next = self._0.next
+      test_println "-> next.is_some={}" next.is_some
+      if let Some(mut shard) = (next?).load Acquire
+        test_println "-> done"
+        return Some shard
+    ()

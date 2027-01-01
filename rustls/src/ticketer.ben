@@ -1,0 +1,173 @@
+## Auto-ported from ticketer.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from pki_types import UnixTime
+pub from rustls.lock import Mutex
+pub from rustls.lock import MutexGuard
+pub from rustls.server import ProducesTickets
+pub from lib import Error
+pub from lib import app_rand
+
+@derive(Debug)
+pub struct TicketSwitcherState
+  pub next: Option[dyn ProducesTickets]
+  pub current: dyn ProducesTickets
+  pub previous: Option[dyn ProducesTickets]
+  pub next_switch_time: u64
+
+## A ticketer that has a 'current' sub-ticketer and a single
+## 'previous' ticketer.  It creates a new ticketer every so
+## often, demoting the current ticketer.
+@derive(Debug)
+pub struct TicketSwitcher
+  pub generator: fn () -> Result[dyn ProducesTickets, rand.GetRandomFailed]
+  pub lifetime: u32
+  pub state: Mutex[TicketSwitcherState]
+
+impl TicketSwitcher
+  ## Creates a new `TicketSwitcher`, which rotates through sub-ticketers
+  ## based on the passage of time.
+  ##
+  ## `lifetime` is in seconds, and is how long the current ticketer
+  ## is used to generate new tickets.  Tickets are accepted for no
+  ## longer than twice this duration.  `generator` produces a new
+  ## `ProducesTickets` implementation.
+  pub def new lifetime:u32 generator:fn () -> Result[dyn ProducesTickets, rand.GetRandomFailed] -> Result[TicketSwitcher, Error]
+    Ok (TicketSwitcher { generator: generator, lifetime: lifetime, state: Mutex.new (TicketSwitcherState { next: Some ((generator ())?), current: (generator ())?, previous: None, next_switch_time: (UnixTime.now / 1000) + (u64.r_from lifetime) }) })
+
+  ## If it's time, demote the `current` ticketer to `previous` (so it
+  ## does no new encryptions but can do decryption) and use next for a
+  ## new `current` ticketer.
+  ##
+  ## Calling this regularly will ensure timely key erasure.  Otherwise,
+  ## key erasure will be delayed until the next encrypt/decrypt call.
+  ##
+  ## For efficiency, this is also responsible for locking the state mutex
+  ## and returning the mutexguard.
+  pub def maybe_roll self now:UnixTime -> Option[MutexGuard[TicketSwitcherState]]
+    now_val = now / 1000
+    mut are_recovering = false
+    lock_2 = self.state
+    mut state = lock_2.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_2.raw_store state
+        lock_2.unlock
+    if now_val <= state.next_switch_time
+      return Some state
+    match state.next.take
+      Some(mut next) ->
+        mrp_val = state.current
+        state.current = next
+        state.previous = Some mrp_val
+        state.next_switch_time = now_val + (u64.r_from self.lifetime)
+      _ ->
+        are_recovering = true
+    mut next = (self.generator ()).ok?
+    if not are_recovering
+      lock_3 = self.state
+      mut state = lock_3.raw_lock
+      mut lock_held_2 = true
+      defer
+        if lock_held_2
+          lock_3.raw_store state
+          lock_3.unlock
+      state.next = Some next
+      Some state
+    else
+      mut new_current = (self.generator ()).ok?
+      lock_4 = self.state
+      mut state = lock_4.raw_lock
+      mut lock_held_3 = true
+      defer
+        if lock_held_3
+          lock_4.raw_store state
+          lock_4.unlock
+      state.next = Some next
+      if now_val > state.next_switch_time
+        mrp_val_2 = state.current
+        state.current = new_current
+        state.previous = Some mrp_val_2
+        state.next_switch_time = now_val + (u64.r_from self.lifetime)
+      Some state
+
+
+impl ProducesTickets for TicketSwitcher
+  def lifetime self -> u32
+    self.lifetime * 2
+  def enabled self -> bool
+    true
+  def encrypt self message:Array[u8] -> Option[Array[u8]]
+    mut now = UnixTime.now
+    ((self.maybe_roll now)?).current.encrypt message
+  def decrypt self ciphertext:Array[u8] -> Option[Array[u8]]
+    mut now = UnixTime.now
+    state = (self.maybe_roll now)?
+    (state.current.decrypt ciphertext).or_else fn ()
+      state.previous.and_then (fn (previous) = previous.decrypt ciphertext)
+
+@derive(Debug)
+pub struct TicketRotatorState
+  pub current: dyn ProducesTickets
+  pub previous: Option[dyn ProducesTickets]
+  pub next_switch_time: u64
+
+## A ticketer that has a 'current' sub-ticketer and a single
+## 'previous' ticketer.  It creates a new ticketer every so
+## often, demoting the current ticketer.
+pub struct TicketRotator
+  pub generator: fn () -> Result[dyn ProducesTickets, rand.GetRandomFailed]
+  pub lifetime: u32
+  pub state: Mutex[TicketRotatorState]
+
+impl TicketRotator
+  ## Creates a new `TicketRotator`, which rotates through sub-ticketers
+  ## based on the passage of time.
+  ##
+  ## `lifetime` is in seconds, and is how long the current ticketer
+  ## is used to generate new tickets.  Tickets are accepted for no
+  ## longer than twice this duration.  `generator` produces a new
+  ## `ProducesTickets` implementation.
+  pub def new lifetime:u32 generator:fn () -> Result[dyn ProducesTickets, rand.GetRandomFailed] -> Result[TicketRotator, Error]
+    Ok (TicketRotator { generator: generator, lifetime: lifetime, state: Mutex.new (TicketRotatorState { current: (generator ())?, previous: None, next_switch_time: (UnixTime.now / 1000) + (u64.r_from lifetime) }) })
+
+  ## If it's time, demote the `current` ticketer to `previous` (so it
+  ## does no new encryptions but can do decryption) and replace it
+  ## with a new one.
+  ##
+  ## Calling this regularly will ensure timely key erasure.  Otherwise,
+  ## key erasure will be delayed until the next encrypt/decrypt call.
+  ##
+  ## For efficiency, this is also responsible for locking the state rwlock
+  ## and returning it for read.
+  pub def maybe_roll self now:UnixTime -> Option[RwLockReadGuard[TicketRotatorState]]
+    now_val = now / 1000
+    mut read = (self.state.with_lock (fn (guard) = guard.ok))?
+    if now_val <= read.next_switch_time
+      return Some read
+    mut next = (self.generator ()).ok?
+    mut write = (self.state.with_lock (fn (guard_2) = guard_2.ok))?
+    if now_val <= write.next_switch_time
+      return self.state.with_lock (fn (guard_3) = guard_3.ok)
+    mrp_val = write.current
+    write.current = next
+    write.previous = Some mrp_val
+    write.next_switch_time = now_val + (u64.r_from self.lifetime)
+    self.state.with_lock (fn (guard_4) = guard_4.ok)
+
+
+impl ProducesTickets for TicketRotator
+  def lifetime self -> u32
+    self.lifetime * 2
+  def enabled self -> bool
+    true
+  def encrypt self message:Array[u8] -> Option[Array[u8]]
+    ((self.maybe_roll UnixTime.now)?).current.encrypt message
+  def decrypt self ciphertext:Array[u8] -> Option[Array[u8]]
+    state = (self.maybe_roll UnixTime.now)?
+    (state.current.decrypt ciphertext).or_else fn ()
+      state.previous.and_then (fn (previous) = previous.decrypt ciphertext)
+
+impl Debug for TicketRotator
+  def fmt self inout f:Formatter -> Result
+    (f.debug_struct "TicketRotator").finish_non_exhaustive

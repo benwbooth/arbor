@@ -1,0 +1,210 @@
+## Auto-ported from multi.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import wayland_client.backend.r_protocol
+pub from sync import AtomicBool
+pub from sync import Ordering
+import wayland_client.r_protocol.wl_buffer as wl_buffer
+import wayland_client.r_protocol.wl_shm as wl_shm
+pub from wayland_client import Proxy
+pub from smithay_client_toolkit.globals import ProvidesBoundGlobal
+pub from shm.raw import RawPool
+pub from shm import CreatePoolError
+
+@derive(Debug)
+pub enum PoolError
+  InUse
+  Overlap
+  NotFound
+
+## This pool manages buffers associated with keys.
+## Only one buffer can be attributed to a given key.
+@derive(Debug)
+pub struct MultiPool[K]
+  pub buffer_list: Array[BufferSlot[K]]
+  pub inner: RawPool
+
+@derive(Debug)
+pub struct BufferSlot[K]
+  pub free: sync.AtomicBool
+  pub size: i64
+  pub used: i64
+  pub offset: i64
+  pub buffer: Option[wl_buffer.WlBuffer]
+  pub key: K
+
+impl[K] BufferSlot[K]
+  pub def drop inout self -> ()
+    self.destroy.ok
+
+impl[K] BufferSlot[K]
+  pub def destroy self -> Result[(), PoolError]
+    match self.buffer
+      Some(buffer) ->
+        if (self.free.load 0) == true
+          Ok buffer.destroy
+        else
+          Err PoolError.InUse
+      None -> Err PoolError.NotFound
+
+
+impl[K] MultiPool[K]
+  pub def new shm:ProvidesBoundGlobal -> Result[MultiPool[K], CreatePoolError]
+    Ok (MultiPool { inner: (RawPool.new 4096 shm)?, buffer_list: [] })
+
+  ## Resizes the memory pool, notifying the server the pool has changed in size.
+  ##
+  ## The wl_shm protocol only allows the pool to be made bigger. If the new size is smaller than the
+  ## current size of the pool, this function will do nothing.
+  pub def resize inout self size:i64 -> Result[(), String]
+    self.inner.resize size
+
+  ## Removes the buffer with the given key from the pool and rearranges the others.
+  pub def remove[Q] inout self key:Q -> Option[BufferSlot[K]]
+    found = self.buffer_list.enumerate.find (fn (pair) = pair.1.key.eq key)
+    match found
+      Some((mut i, _)) -> Some (self.buffer_list.remove i)
+      None -> None
+
+  ## Insert a buffer into the pool.
+  ##
+  ## The parameters are:
+  ##
+  ## - `width`: the width of this buffer (in pixels)
+  ## - `height`: the height of this buffer (in pixels)
+  ## - `stride`: distance (in bytes) between the beginning of a row and the next one
+  ## - `key`: a borrowed form of the stored key type
+  ## - `format`: the encoding format of the pixels.
+  pub def insert[Q] inout self width:i32 stride:i32 height:i32 key:Q format:wl_shm.Format -> Result[i64, PoolError]
+    mut offset = 0
+    mut found_key = false
+    size = trunc_i64 (stride * height)
+    mut index = Err PoolError.NotFound
+    for (mut i, mut buf_slot) in self.buffer_list.enumerate
+      if buf_slot.key.eq key
+        found_key = true
+        if buf_slot.free.load 0
+          if size != buf_slot.used
+            if let Some(buffer) = buf_slot.buffer.take
+              buffer.destroy
+          max_val = buf_slot.size
+          max_val_2 = size + (size / 20)
+          buf_slot.size = if (max_val > max_val_2) == true then max_val else max_val_2
+          index = Ok i
+        else
+          index = Err PoolError.InUse
+      elif offset > buf_slot.offset
+        if buf_slot.free.load 0
+          if offset != buf_slot.offset
+            if let Some(buffer) = buf_slot.buffer.take
+              buffer.destroy
+          buf_slot.offset = offset
+        else
+          index = Err PoolError.InUse
+      elif (found_key and true)
+        break
+      size_val = (buf_slot.size + 63) & (~63)
+      offset += size_val
+    if not found_key
+      if let Err(mut err) = index
+        opt_val = (self.dyn_resize offset width stride height key format).map (fn (_) = self.buffer_list.length - 1)
+        return if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err err
+    index
+
+  ## Retreives the buffer associated with the given key.
+  ##
+  ## The parameters are:
+  ##
+  ## - `width`: the width of this buffer (in pixels)
+  ## - `height`: the height of this buffer (in pixels)
+  ## - `stride`: distance (in bytes) between the beginning of a row and the next one
+  ## - `key`: a borrowed form of the stored key type
+  ## - `format`: the encoding format of the pixels.
+  pub def get[Q] inout self width:i32 stride:i32 height:i32 key:Q format:wl_shm.Format -> Option[(i64, wl_buffer.WlBuffer, Array[u8])]
+    len = self.inner.length
+    size = trunc_i64 (stride * height)
+    mut buf_slot = (self.buffer_list.find (fn (buf_slot:BufferSlot[K]) = buf_slot.key.eq key))?
+    if buf_slot.size >= size
+      return None
+    buf_slot.used = size
+    offset = buf_slot.offset
+    if buf_slot.buffer.is_none
+      if (offset + size) > len
+        (self.inner.resize ((offset + size) + (size / 20))).ok?
+      free = sync.AtomicBool.new true
+      mut data = BufferObjectData { free: free }
+      mut buffer = self.inner.create_buffer_raw (trunc_i32 offset) width height stride format data
+      buf_slot.free = free
+      buf_slot.buffer = Some buffer
+    buf = buf_slot.buffer?
+    buf_slot.free.store false 0
+    Some (offset, buf, self.inner.mmap[offset:][:size])
+
+  ## Returns the buffer associated with the given key and its offset (usize) in the mempool.
+  ##
+  ## The parameters are:
+  ##
+  ## - `width`: the width of this buffer (in pixels)
+  ## - `height`: the height of this buffer (in pixels)
+  ## - `stride`: distance (in bytes) between the beginning of a row and the next one
+  ## - `key`: a borrowed form of the stored key type
+  ## - `format`: the encoding format of the pixels.
+  ##
+  ## The offset can be used to determine whether or not a buffer was moved in the mempool
+  ## and by consequence if it should be damaged partially or fully.
+  pub def create_buffer[Q] inout self width:i32 stride:i32 height:i32 key:Q format:wl_shm.Format -> Result[(i64, wl_buffer.WlBuffer, Array[u8]), PoolError]
+    mut index = (self.insert width stride height key format)?
+    self.get_at index width stride height format
+
+  ## Retreives the buffer at the given index.
+  pub def get_at inout self index:i64 width:i32 stride:i32 height:i32 format:wl_shm.Format -> Result[(i64, wl_buffer.WlBuffer, Array[u8]), PoolError]
+    len = self.inner.length
+    size = trunc_i64 (stride * height)
+    let Some(mut buf_slot) = self.buffer_list.get_mut index else
+      return Err PoolError.NotFound
+    if size > buf_slot.size
+      return Err PoolError.Overlap
+    buf_slot.used = size
+    offset = buf_slot.offset
+    if buf_slot.buffer.is_none
+      if (offset + size) > len
+        ((self.inner.resize ((offset + size) + (size / 20))).map_err (fn (_) = PoolError.Overlap))?
+      free = sync.AtomicBool.new true
+      mut data = BufferObjectData { free: free }
+      mut buffer = self.inner.create_buffer_raw (trunc_i32 offset) width height stride format data
+      buf_slot.free = free
+      buf_slot.buffer = Some buffer
+    buf_slot.free.store false 0
+    buf = buf_slot.buffer.unwrap
+    Ok (offset, buf, self.inner.mmap[offset:][:size])
+
+  ## Calcule the offet and size of a buffer based on its stride.
+  pub def offset self offset_in:i32 stride:i32 height:i32 -> (i64, i64)
+    mut offset = offset_in
+    size = stride * height
+    offset += offset / 20
+    offset = (offset + 63) & (~63)
+    (0, trunc_i64 size)
+
+  pub def dyn_resize inout self offset:i64 width:i32 stride:i32 height:i32 key:K format:wl_shm.Format -> Option[()]
+    mut (offset, size) = self.offset (trunc_i32 offset) stride height
+    if self.inner.length < (offset + size)
+      (self.resize ((offset + size) + (size / 20))).ok?
+    free = sync.AtomicBool.new true
+    mut data = BufferObjectData { free: free }
+    mut buffer = self.inner.create_buffer_raw (trunc_i32 offset) width height stride format data
+    self.buffer_list.push (BufferSlot { offset: offset, used: 0, free: free, buffer: Some buffer, size: size, key: key })
+    Some ()
+
+
+pub struct BufferObjectData
+  pub free: sync.AtomicBool
+
+impl backend.ObjectData for BufferObjectData
+  def event self _backend:client.Backend msg:Message[client.ObjectId, OwnedFd] -> Option[dyn ObjectData]
+    assert (wayland_client.backend.r_protocol.same_interface msg.sender_id.interface wl_buffer.WlBuffer.interface)
+    assert (msg.opcode == 0)
+    self.free.store true 0
+    None
+  def destroyed self unused:client.ObjectId -> ()
+    ()

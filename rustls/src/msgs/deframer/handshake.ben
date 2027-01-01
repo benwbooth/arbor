@@ -1,0 +1,242 @@
+## Auto-ported from handshake.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from msgs.deframer.buffers import BufferProgress
+pub from msgs.deframer.buffers import Coalescer
+pub from msgs.deframer.buffers import Delocator
+pub from msgs.deframer.buffers import Locator
+pub from rustls.app_error import InvalidMessage
+pub from rustls.msgs.codec import Codec
+pub from rustls.msgs.codec import u24
+pub from rustls.msgs.message import InboundPlainMessage
+pub from lib import ContentType
+pub from lib import ProtocolVersion
+
+@derive(Debug)
+pub struct HandshakeDeframer
+  ## Spans covering individual handshake payloads, in order of receipt.
+  pub spans: Array[FragmentSpan]
+  ## Discard value, tracking the rightmost extent of the last message
+  ## in `spans`.
+  pub outer_discard: i64
+
+impl HandshakeDeframer
+  ## Accepts a message into the deframer.
+  ##
+  ## `containing_buffer` allows mapping the message payload to its position
+  ## in the input buffer, and thereby avoid retaining a borrow on the input
+  ## buffer.
+  ##
+  ## That is required because our processing of handshake messages requires
+  ## them to be contiguous (and avoiding that would mean supporting gather-based
+  ## parsing in a large number of places, including `core`, `webpki`, and the
+  ## `CryptoProvider` interface).  `coalesce()` arranges for that to happen, but
+  ## to do so it needs to move the fragments together in the original buffer.
+  ## This would not be possible if the messages were borrowing from that buffer.
+  ##
+  ## `outer_discard` is the rightmost extent of the original message.
+  pub def input_message inout self msg:InboundPlainMessage containing_buffer:Locator outer_discard:i64 -> ()
+    assert_eq msg.typ ContentType.Handshake
+    assert (containing_buffer.fully_contains msg.payload)
+    assert (self.outer_discard <= outer_discard)
+    self.outer_discard = outer_discard
+    if let Some(_last_incomplete) = self.spans.last.filter (fn (span:FragmentSpan) = not span.is_complete)
+      self.spans.push (FragmentSpan { version: msg.version, size: None, bounds: containing_buffer.locate msg.payload })
+      return ()
+    for _span in DissectHandshakeIter.new msg containing_buffer
+      mut span = _span
+      self.spans.push span
+
+  ## Returns a `BufferProgress` that skips over unprocessed handshake data.
+  pub def progress self -> BufferProgress
+    BufferProgress.new self.outer_discard
+
+  ## Do we have a message ready? ie, would `iter().next()` return `Some`?
+  pub def has_message_ready self -> bool
+    match self.spans.first
+      Some(span) ->
+        span.is_complete
+      None ->
+        false
+
+  ## Do we have any message data, partial or otherwise?
+  pub def is_active self -> bool
+    not self.spans.is_empty
+
+  ## We are "aligned" if there are no pending handshake messages, complete or partial.
+  pub def is_aligned self -> bool
+    not self.is_active
+
+  ## Iterate over the complete messages.
+  pub def iter inout self containing_buffer:Array[u8] -> HandshakeIter
+    HandshakeIter { deframer: self, containing_buffer: Delocator.new containing_buffer, index: 0 }
+
+  ## Coalesce the handshake portions of the given buffer,
+  ## if needed.
+  ##
+  ## This does nothing if there is nothing to do.
+  ##
+  ## In a normal TLS stream, handshake messages need not be contiguous.
+  ## For example, each handshake message could be delivered in its own
+  ## outer TLS message.  This would mean the handshake messages are
+  ## separated by the outer TLS message headers, and likely also
+  ## separated by encryption overhead (any explicit nonce in front,
+  ## any padding and authentication tag afterwards).
+  ##
+  ## For a toy example of one handshake message in two fragments, and:
+  ##
+  ## - the letter `h` for handshake header octets
+  ## - the letter `H` for handshake payload octets
+  ## - the letter `x` for octets in the buffer ignored by this code,
+  ##
+  ## the buffer and `spans` data structure could look like:
+  ##
+  ## ```text
+  ## 0 1 2 3 4 5 6 7 8 9 a b c d e f 0 1 2 3 4 5 6 7 8 9
+  ## x x x x x h h h h H H H x x x x x H H H H H H x x x
+  ## '------------'          '----------'
+  ## |                               |
+  ## spans = [ { bounds = (5, 12),              |
+  ## size = Some(9), .. },         |
+  ## { bounds = (17, 23), .. } ]
+  ## ```
+  ##
+  ## In this case, `requires_coalesce` returns `Some(0)`.  Then
+  ## `coalesce_one` moves the second range leftwards:
+  ##
+  ## ```text
+  ## 0 1 2 3 4 5 6 7 8 9 a b c d e f 0 1 2 3 4 5 6 7 8 9
+  ## x x x x x h h h h H H H x x x x x H H H H H H x x x
+  ## '----------'
+  ## ^        '----------'
+  ## |         v
+  ## '--<---<--'
+  ## copy_within(from = (17, 23),
+  ## to = (12, 18))
+  ## ```
+  ##
+  ## Leaving the buffer and spans:
+  ##
+  ## ```text
+  ## 0 1 2 3 4 5 6 7 8 9 a b c d e f 0 1 2 3 4 5 6 7 8 9
+  ## x x x x x h h h h H H H H H H H H H x x x x x x x x
+  ## '------------------------'
+  ## |
+  ## spans = [ { bounds = (5, 18), size = Some(9), .. } ]
+  ## ```
+  pub def coalesce inout self inout containing_buffer:Array[u8] -> Result[(), InvalidMessage]
+    while let Some(i) = self.requires_coalesce
+      self.coalesce_one i (Coalescer.new containing_buffer)
+    match self.spans.any (fn (span:FragmentSpan) = (span.size ?? 0) > MAX_HANDSHAKE_SIZE)
+      true ->
+        Err InvalidMessage.HandshakePayloadTooLarge
+      false ->
+        Ok ()
+
+  ## Within `containing_buffer`, move `span[index+1]` to be contiguous
+  ## with `span[index]`.
+  pub def coalesce_one inout self index:i64 containing_buffer_in:Coalescer -> ()
+    mut containing_buffer = containing_buffer_in
+    mut second = self.spans.remove (index + 1)
+    mut first = self.spans.remove index
+    len = second.bounds.length
+    mut target = Range { start: first.bounds.r_end, r_end: first.bounds.r_end + len }
+    containing_buffer.copy_within second.bounds target
+    delocator = containing_buffer.delocator
+    first.bounds.r_end += len
+    mut msg = InboundPlainMessage { typ: ContentType.Handshake, version: first.version, payload: delocator.slice_from_range first.bounds }
+    for (mut i, mut span) in (DissectHandshakeIter.new msg delocator.locator).enumerate
+      self.spans.insert (index + i) span
+
+  ## We require coalescing if any span except the last is not complete.
+  ##
+  ## Returns an index into `spans` for the first non-complete span:
+  ## this will never be the last item.
+  pub def requires_coalesce self -> Option[i64]
+    self.spans.split_last.and_then fn ((mut _last, mut elements))
+      elements.enumerate.find_map (fn ((idx, item)) = if ((not item.is_complete)) == true then Some idx else None)
+
+
+impl HandshakeDeframer
+  pub def default -> HandshakeDeframer
+    HandshakeDeframer { spans: [], outer_discard: 0 }
+
+  pub def default_val -> HandshakeDeframer = HandshakeDeframer.default
+
+pub struct DissectHandshakeIter
+  pub version: ProtocolVersion
+  pub payload: Array[u8]
+  pub containing_buffer: Locator
+
+impl DissectHandshakeIter
+  pub def new msg:InboundPlainMessage containing_buffer:Locator -> DissectHandshakeIter
+    DissectHandshakeIter { version: msg.version, payload: msg.payload, containing_buffer: containing_buffer }
+
+
+impl Iterator for DissectHandshakeIter
+  type Item = FragmentSpan
+  def next inout self -> Option[Self.Item]
+    if self.payload.is_empty
+      return None
+    if self.payload.length < HANDSHAKE_HEADER_LEN
+      mut buf = self.payload
+      mut bounds = self.containing_buffer.locate buf
+      return Some (FragmentSpan { version: self.version, size: None, bounds: bounds })
+    mut (r_header, rest) = self.payload.split_at HANDSHAKE_HEADER_LEN
+    mut size = (u24.read_bytes r_header[1:]).unwrap
+    available = do
+      if size < rest.length
+        self.payload = rest[size:]
+        size
+      else
+        rest.length
+    mut bounds = self.containing_buffer.locate r_header
+    bounds.r_end += available
+    Some (FragmentSpan { version: self.version, size: Some size, bounds: bounds })
+
+pub struct HandshakeIter
+  pub deframer: HandshakeDeframer
+  pub containing_buffer: Delocator
+  pub index: i64
+
+impl Iterator for HandshakeIter
+  type Item = (InboundPlainMessage, i64)
+  def next inout self -> Option[Self.Item]
+    mut next_span = (self.deframer.spans.get self.index)?
+    if not next_span.is_complete
+      return None
+    r_discard = if ((self.deframer.spans.length - 1) == self.index) == true then self.deframer.outer_discard else 0
+    self.index += 1
+    Some (InboundPlainMessage { typ: ContentType.Handshake, version: next_span.version, payload: self.containing_buffer.slice_from_range next_span.bounds }, r_discard)
+
+impl HandshakeIter
+  pub def drop inout self -> ()
+    self.deframer.spans.drain (0..self.index)
+
+@derive(Debug)
+pub struct FragmentSpan
+  ## version taken from containing message.
+  pub version: ProtocolVersion
+  ## size of the handshake message body (excluding header)
+  ##
+  ## `None` means the size is unknown, because `bounds` is not
+  ## large enough to encompass a whole header.
+  pub size: Option[i64]
+  ## bounds of the handshake message, including header
+  pub bounds: Range[i64]
+
+impl FragmentSpan
+  ## A `FragmentSpan` is "complete" if its size is known, and its
+  ## bounds exactly encompasses one handshake message.
+  pub def is_complete self -> bool
+    match self.size
+      Some(sz) ->
+        (sz + HANDSHAKE_HEADER_LEN) == self.bounds.length
+      None ->
+        false
+
+
+pub const HANDSHAKE_HEADER_LEN: i64 = 1 + 3
+## TLS allows for handshake messages of up to 16MB.  We
+## restrict that to 64KB to limit potential for denial-of-
+## service.
+pub const MAX_HANDSHAKE_SIZE: i64 = 0xffff

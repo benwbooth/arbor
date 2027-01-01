@@ -1,0 +1,1069 @@
+## Auto-ported from span.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import pty
+import tracing.dispatcher as dispatcher
+import tracing.field as field
+import app_log
+pub from tracing_core.span import Attributes
+pub from tracing_core.span import Id
+pub from tracing_core.span import Record
+pub from tracing.dispatcher import Dispatch
+pub from lib import Metadata
+pub from log import Level
+pub from log import Metadata
+pub from log import Record
+
+import tracing_core.metadata as metadata
+
+pub def level_to_log lvl:metadata.Level -> log.Level
+  mut s = lvl.as_str
+  if s == "ERROR"
+    return log.Level.Error
+  if s == "WARN"
+    return log.Level.Warn
+  if s == "INFO"
+    return log.Level.Info
+  if s == "DEBUG"
+    return log.Level.Debug
+  log.Level.Trace
+
+pub def if_log_enabled lvl:metadata.Level body:() -> ()
+  if (level_to_log lvl).to_i64 <= (trunc_i64 log.STATIC_MAX_LEVEL)
+    _ = body
+    ()
+  ()
+
+## Trait implemented by types which have a span `Id`.
+## Supertraits: Sealed
+pub protocol AsId
+  ## Returns the `Id` of the span that `self` corresponds to, or `None` if
+  ## this corresponds to a disabled span.
+  def as_id self -> Option[Id]
+
+## A handle representing a span, with the capability to enter the span if it
+## exists.
+##
+## If the span was rejected by the current `Subscriber`'s filter, entering the
+## span will silently do nothing. Thus, the handle can be used in the same
+## manner regardless of whether or not the trace is currently being collected.
+pub struct Span
+  ## A handle used to enter the span when it is not executing.
+  ##
+  ## If this is `None`, then the span has either closed or was never enabled.
+  pub inner: Option[Inner]
+  ## Metadata describing the span.
+  ##
+  ## This might be `Some` even if `inner` is `None`, in the case that the
+  ## span is disabled but the metadata is needed for `log` support.
+  pub meta: Option[Metadata]
+
+## A handle representing the capacity to enter a span which is known to exist.
+##
+## Unlike `Span`, this type is only constructed for spans which _have_ been
+## enabled by the current filter. This type is primarily used for implementing
+## span handles; users should typically not need to interact with it directly.
+@derive(Debug)
+pub struct Inner
+  ## The span's ID, as provided by `subscriber`.
+  pub id: Id
+  ## The subscriber that will receive events relating to this span.
+  ##
+  ## This should be the same subscriber that provided this span with its
+  ## `id`.
+  pub subscriber: Dispatch
+
+## A guard representing a span which has been entered and is currently
+## executing.
+##
+## When the guard is dropped, the span will be exited.
+##
+## This is returned by the [`Span::enter`] function.
+##
+## [`Span::enter`]: super::Span::enter
+@derive(Debug)
+pub struct Entered
+  pub span: Span
+
+## An owned version of [`Entered`], a guard representing a span which has been
+## entered and is currently executing.
+##
+## When the guard is dropped, the span will be exited.
+##
+## This is returned by the [`Span::entered`] function.
+##
+## [`Span::entered`]: super::Span::entered()
+@derive(Debug)
+pub struct EnteredSpan
+  pub span: Span
+  ## ```compile_fail
+  ## use tracing::span::*;
+  ## trait AssertSend: Send {}
+  ##
+  ## impl AssertSend for EnteredSpan {}
+  ## ```
+  pub _not_send: PhantomNotSend
+
+## `log` target for all span lifecycle (creation/enter/exit/close) records.
+pub const LIFECYCLE_LOG_TARGET: String = "tracing::span"
+## `log` target for span activity (enter/exit) records.
+pub const ACTIVITY_LOG_TARGET: String = "tracing::span::active"
+impl Span
+  ## Constructs a new `Span` with the given [metadata] and set of
+  ## [field values].
+  ##
+  ## The new span will be constructed by the currently-active [`Subscriber`],
+  ## with the current span as its parent (if one exists).
+  ##
+  ## After the span is constructed, [field values] and/or [`follows_from`]
+  ## annotations may be added to it.
+  ##
+  ## [metadata]: super::Metadata
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [field values]: super::field::ValueSet
+  ## [`follows_from`]: super::Span::follows_from
+  pub def new meta:Metadata values:field.ValueSet -> Span
+    dispatcher.get_default fn (dispatch_in)
+      mut dispatch = dispatch_in
+      Span.new_with meta values dispatch
+
+  pub def new_with meta:Metadata values:field.ValueSet dispatch:Dispatch -> Span
+    mut new_span = Attributes.new meta values
+    Span.make_with meta new_span dispatch
+
+  ## Constructs a new `Span` as the root of its own trace tree, with the
+  ## given [metadata] and set of [field values].
+  ##
+  ## After the span is constructed, [field values] and/or [`follows_from`]
+  ## annotations may be added to it.
+  ##
+  ## [metadata]: super::Metadata
+  ## [field values]: super::field::ValueSet
+  ## [`follows_from`]: super::Span::follows_from
+  pub def new_root meta:Metadata values:field.ValueSet -> Span
+    dispatcher.get_default fn (dispatch_in)
+      mut dispatch = dispatch_in
+      Span.new_root_with meta values dispatch
+
+  pub def new_root_with meta:Metadata values:field.ValueSet dispatch:Dispatch -> Span
+    mut new_span = Attributes.new_root meta values
+    Span.make_with meta new_span dispatch
+
+  ## Constructs a new `Span` as child of the given parent span, with the
+  ## given [metadata] and set of [field values].
+  ##
+  ## After the span is constructed, [field values] and/or [`follows_from`]
+  ## annotations may be added to it.
+  ##
+  ## [metadata]: super::Metadata
+  ## [field values]: super::field::ValueSet
+  ## [`follows_from`]: super::Span::follows_from
+  pub def child_of parent:Option[Id] meta:Metadata values:field.ValueSet -> Span
+    mut parent = parent
+    dispatcher.get_default fn (dispatch_in)
+      mut dispatch = dispatch_in
+      Span.child_of_with (Option.take parent) meta values dispatch
+
+  pub def child_of_with parent:Option[Id] meta:Metadata values:field.ValueSet dispatch:Dispatch -> Span
+    mut new_span = match parent
+      Some(mut parent) ->
+        Attributes.child_of parent meta values
+      None -> Attributes.new_root meta values
+    Span.make_with meta new_span dispatch
+
+  ## Constructs a new disabled span with the given `Metadata`.
+  ##
+  ## This should be used when a span is constructed from a known callsite,
+  ## but the subscriber indicates that it is disabled.
+  ##
+  ## Entering, exiting, and recording values on this span will not notify the
+  ## `Subscriber` but _may_ record log messages if the `log` feature flag is
+  ## enabled.
+  pub def new_disabled meta:Metadata -> Span
+    Span { inner: None, meta: Some meta }
+
+  ## Constructs a new span that is *completely disabled*.
+  ##
+  ## This can be used rather than `Option<Span>` to represent cases where a
+  ## span is not present.
+  ##
+  ## Entering, exiting, and recording values on this span will do nothing.
+  pub def none -> Span
+    Span { inner: None, meta: None }
+
+  ## Returns a handle to the span [considered by the `Subscriber`] to be the
+  ## current span.
+  ##
+  ## If the subscriber indicates that it does not track the current span, or
+  ## that the thread from which this function is called is not currently
+  ## inside a span, the returned span will be disabled.
+  ##
+  ## [considered by the `Subscriber`]:
+  ## super::subscriber::Subscriber::current_span
+  pub def current -> Span
+    dispatcher.get_default fn (dispatch_in)
+      mut dispatch = dispatch_in
+      if let Some((mut id, mut meta)) = dispatch.current_span.into_inner
+        id = dispatch.clone_span id
+        Span { inner: Some (Inner.new id dispatch), meta: Some meta }
+      else
+        Span.none
+
+  pub def make_with meta:Metadata new_span:Attributes dispatch:Dispatch -> Span
+    mut attrs = new_span
+    mut id = dispatch.new_span attrs
+    inner = Some (Inner.new id dispatch)
+    span = Span { inner: inner, meta: Some meta }
+    block_val = do
+      mut target = if (attrs.is_empty) == true then LIFECYCLE_LOG_TARGET else meta.target
+      values = attrs.values
+      span.log target (level_to_log meta.level) "++ ${meta.name};${app_log.LogValueSet { values: values, is_first: false }}"
+      ()
+    if_log_enabled meta.level block_val
+    span
+
+  ## Enters this span, returning a guard that will exit the span when dropped.
+  ##
+  ## If this span is enabled by the current subscriber, then this function will
+  ## call [`Subscriber::enter`] with the span's [`Id`], and dropping the guard
+  ## will call [`Subscriber::exit`]. If the span is disabled, this does
+  ## nothing.
+  ##
+  ## # In Asynchronous Code
+  ##
+  ## **Warning**: in asynchronous code that uses [async/await syntax][syntax],
+  ## `Span::enter` should be used very carefully or avoided entirely. Holding
+  ## the drop guard returned by `Span::enter` across `.await` points will
+  ## result in incorrect traces. For example,
+  ##
+  ## ```
+  ## # use tracing::info_span;
+  ## # async fn some_other_async_function() {}
+  ## async fn my_async_function() {
+  ## let span = info_span!("my_async_function");
+  ##
+  ## // WARNING: This span will remain entered until this
+  ## // guard is dropped...
+  ## let _enter = span.enter();
+  ## // ...but the `await` keyword may yield, causing the
+  ## // runtime to switch to another task, while remaining in
+  ## // this span!
+  ## some_other_async_function().await
+  ##
+  ## // ...
+  ## }
+  ## ```
+  ##
+  ## The drop guard returned by `Span::enter` exits the span when it is
+  ## dropped. When an async function or async block yields at an `.await`
+  ## point, the current scope is _exited_, but values in that scope are
+  ## **not** dropped (because the async block will eventually resume
+  ## execution from that await point). This means that _another_ task will
+  ## begin executing while _remaining_ in the entered span. This results in
+  ## an incorrect trace.
+  ##
+  ## Instead of using `Span::enter` in asynchronous code, prefer the
+  ## following:
+  ##
+  ## * To enter a span for a synchronous section of code within an async
+  ## block or function, prefer [`Span::in_scope`]. Since `in_scope` takes a
+  ## synchronous closure and exits the span when the closure returns, the
+  ## span will always be exited before the next await point. For example:
+  ## ```
+  ## # use tracing::info_span;
+  ## # async fn some_other_async_function(_: ()) {}
+  ## async fn my_async_function() {
+  ## let span = info_span!("my_async_function");
+  ##
+  ## let some_value = span.in_scope(|| {
+  ## // run some synchronous code inside the span...
+  ## });
+  ##
+  ## // This is okay! The span has already been exited before we reach
+  ## // the await point.
+  ## some_other_async_function(some_value).await;
+  ##
+  ## // ...
+  ## }
+  ## ```
+  ## * For instrumenting asynchronous code, `tracing` provides the
+  ## [`Future::instrument` combinator][instrument] for
+  ## attaching a span to a future (async function or block). This will
+  ## enter the span _every_ time the future is polled, and exit it whenever
+  ## the future yields.
+  ##
+  ## `Instrument` can be used with an async block inside an async function:
+  ## ```ignore
+  ## # use tracing::info_span;
+  ## use tracing::Instrument;
+  ##
+  ## # async fn some_other_async_function() {}
+  ## async fn my_async_function() {
+  ## let span = info_span!("my_async_function");
+  ## async move {
+  ## // This is correct! If we yield here, the span will be exited,
+  ## // and re-entered when we resume.
+  ## some_other_async_function().await;
+  ##
+  ## //more asynchronous code inside the span...
+  ##
+  ## }
+  ## // instrument the async block with the span...
+  ## .instrument(span)
+  ## // ...and await it.
+  ## .await
+  ## }
+  ## ```
+  ##
+  ## It can also be used to instrument calls to async functions at the
+  ## callsite:
+  ## ```ignore
+  ## # use tracing::debug_span;
+  ## use tracing::Instrument;
+  ##
+  ## # async fn some_other_async_function() {}
+  ## async fn my_async_function() {
+  ## let some_value = some_other_async_function()
+  ## .instrument(debug_span!("some_other_async_function"))
+  ## .await;
+  ##
+  ## // ...
+  ## }
+  ## ```
+  ##
+  ## * The [`#[instrument]` attribute macro][attr] can automatically generate
+  ## correct code when used on an async function:
+  ##
+  ## ```ignore
+  ## # async fn some_other_async_function() {}
+  ## #[tracing::instrument(level = "info")]
+  ## async fn my_async_function() {
+  ##
+  ## // This is correct! If we yield here, the span will be exited,
+  ## // and re-entered when we resume.
+  ## some_other_async_function().await;
+  ##
+  ## // ...
+  ##
+  ## }
+  ## ```
+  ##
+  ## [syntax]: https://rust-lang.github.io/async-book/01_getting_started/04_async_await_primer.html
+  ## [`Span::in_scope`]: Span::in_scope()
+  ## [instrument]: crate::Instrument
+  ## [attr]: macro@crate::instrument
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # use tracing::{span, Level};
+  ## let span = span!(Level::INFO, "my_span");
+  ## let guard = span.enter();
+  ##
+  ## // code here is within the span
+  ##
+  ## drop(guard);
+  ##
+  ## // code here is no longer within the span
+  ##
+  ## ```
+  ##
+  ## Guards need not be explicitly dropped:
+  ##
+  ## ```
+  ## # use tracing::trace_span;
+  ## fn my_function() -> String {
+  ## // enter a span for the duration of this function.
+  ## let span = trace_span!("my_function");
+  ## let _enter = span.enter();
+  ##
+  ## // anything happening in functions we call is still inside the span...
+  ## my_other_function();
+  ##
+  ## // returning from the function drops the guard, exiting the span.
+  ## return "Hello world".to_owned();
+  ## }
+  ##
+  ## fn my_other_function() {
+  ## // ...
+  ## }
+  ## ```
+  ##
+  ## Sub-scopes may be created to limit the duration for which the span is
+  ## entered:
+  ##
+  ## ```
+  ## # use tracing::{info, info_span};
+  ## let span = info_span!("my_great_span");
+  ##
+  ## {
+  ## let _enter = span.enter();
+  ##
+  ## // this event occurs inside the span.
+  ## info!("i'm in the span!");
+  ##
+  ## // exiting the scope drops the guard, exiting the span.
+  ## }
+  ##
+  ## // this event is not inside the span.
+  ## info!("i'm outside the span!")
+  ## ```
+  ##
+  ## [`Subscriber::enter`]: super::subscriber::Subscriber::enter()
+  ## [`Subscriber::exit`]: super::subscriber::Subscriber::exit()
+  ## [`Id`]: super::Id
+  pub def enter self -> Entered
+    self.do_enter
+    Entered { span: self }
+
+  ## Enters this span, consuming it and returning a [guard][`EnteredSpan`]
+  ## that will exit the span when dropped.
+  ##
+  ## <pre class="compile_fail" style="white-space:normal;font:inherit;">
+  ## <strong>Warning</strong>: In asynchronous code that uses async/await syntax,
+  ## <code>Span::entered</code> may produce incorrect traces if the returned drop
+  ## guard is held across an await point. See <a href="#in-asynchronous-code">the
+  ## <code>Span::enter</code> documentation</a> for details.
+  ## </pre>
+  ##
+  ##
+  ## If this span is enabled by the current subscriber, then this function will
+  ## call [`Subscriber::enter`] with the span's [`Id`], and dropping the guard
+  ## will call [`Subscriber::exit`]. If the span is disabled, this does
+  ## nothing.
+  ##
+  ## This is similar to the [`Span::enter`] method, except that it moves the
+  ## span by value into the returned guard, rather than borrowing it.
+  ## Therefore, this method can be used to create and enter a span in a
+  ## single expression, without requiring a `let`-binding. For example:
+  ##
+  ## ```
+  ## # use tracing::info_span;
+  ## let _span = info_span!("something_interesting").entered();
+  ## ```
+  ## rather than:
+  ## ```
+  ## # use tracing::info_span;
+  ## let span = info_span!("something_interesting");
+  ## let _e = span.enter();
+  ## ```
+  ##
+  ## Furthermore, `entered` may be used when the span must be stored in some
+  ## other struct or be passed to a function while remaining entered.
+  ##
+  ## <pre class="ignore" style="white-space:normal;font:inherit;">
+  ## <strong>Note</strong>: The returned <a href="../struct.EnteredSpan.html">
+  ## <code>EnteredSpan</code></a> guard does not implement <code>Send</code>.
+  ## Dropping the guard will exit <em>this</em> span, and if the guard is sent
+  ## to another thread and dropped there, that thread may never have entered
+  ## this span. Thus, <code>EnteredSpan</code>s should not be sent between threads.
+  ## </pre>
+  ##
+  ## [syntax]: https://rust-lang.github.io/async-book/01_getting_started/04_async_await_primer.html
+  ##
+  ## # Examples
+  ##
+  ## The returned guard can be [explicitly exited][EnteredSpan::exit],
+  ## returning the un-entered span:
+  ##
+  ## ```
+  ## # use tracing::{Level, span};
+  ## let span = span!(Level::INFO, "doing_something").entered();
+  ##
+  ## // code here is within the span
+  ##
+  ## // explicitly exit the span, returning it
+  ## let span = span.exit();
+  ##
+  ## // code here is no longer within the span
+  ##
+  ## // enter the span again
+  ## let span = span.entered();
+  ##
+  ## // now we are inside the span once again
+  ## ```
+  ##
+  ## Guards need not be explicitly dropped:
+  ##
+  ## ```
+  ## # use tracing::trace_span;
+  ## fn my_function() -> String {
+  ## // enter a span for the duration of this function.
+  ## let span = trace_span!("my_function").entered();
+  ##
+  ## // anything happening in functions we call is still inside the span...
+  ## my_other_function();
+  ##
+  ## // returning from the function drops the guard, exiting the span.
+  ## return "Hello world".to_owned();
+  ## }
+  ##
+  ## fn my_other_function() {
+  ## // ...
+  ## }
+  ## ```
+  ##
+  ## Since the [`EnteredSpan`] guard can dereference to the [`Span`] itself,
+  ## the span may still be accessed while entered. For example:
+  ##
+  ## ```rust
+  ## # use tracing::info_span;
+  ## use tracing::field;
+  ##
+  ## // create the span with an empty field, and enter it.
+  ## let span = info_span!("my_span", some_field = field::Empty).entered();
+  ##
+  ## // we can still record a value for the field while the span is entered.
+  ## span.record("some_field", &"hello world!");
+  ## ```
+  ##
+  ## [`Subscriber::enter`]: super::subscriber::Subscriber::enter()
+  ## [`Subscriber::exit`]: super::subscriber::Subscriber::exit()
+  ## [`Id`]: super::Id
+  pub def entered self -> EnteredSpan
+    self.do_enter
+    EnteredSpan { span: self, _not_send: PhantomNotSend }
+
+  ## Returns this span, if it was [enabled] by the current [`Subscriber`], or
+  ## the [current span] (whose lexical distance may be further than expected),
+  ## if this span [is disabled].
+  ##
+  ## This method can be useful when propagating spans to spawned threads or
+  ## [async tasks]. Consider the following:
+  ##
+  ## ```
+  ## let _parent_span = tracing::info_span!("parent").entered();
+  ##
+  ## // ...
+  ##
+  ## let child_span = tracing::debug_span!("child");
+  ##
+  ## std::thread::spawn(move || {
+  ## let _entered = child_span.entered();
+  ##
+  ## tracing::info!("spawned a thread!");
+  ##
+  ## // ...
+  ## });
+  ## ```
+  ##
+  ## If the current [`Subscriber`] enables the [`DEBUG`] level, then both
+  ## the "parent" and "child" spans will be enabled. Thus, when the "spawned
+  ## a thread!" event occurs, it will be inside of the "child" span. Because
+  ## "parent" is the parent of "child", the event will _also_ be inside of
+  ## "parent".
+  ##
+  ## However, if the [`Subscriber`] only enables the [`INFO`] level, the "child"
+  ## span will be disabled. When the thread is spawned, the
+  ## `child_span.entered()` call will do nothing, since "child" is not
+  ## enabled. In this case, the "spawned a thread!" event occurs outside of
+  ## *any* span, since the "child" span was responsible for propagating its
+  ## parent to the spawned thread.
+  ##
+  ## If this is not the desired behavior, `Span::or_current` can be used to
+  ## ensure that the "parent" span is propagated in both cases, either as a
+  ## parent of "child" _or_ directly. For example:
+  ##
+  ## ```
+  ## let _parent_span = tracing::info_span!("parent").entered();
+  ##
+  ## // ...
+  ##
+  ## // If DEBUG is enabled, then "child" will be enabled, and `or_current`
+  ## // returns "child". Otherwise, if DEBUG is not enabled, "child" will be
+  ## // disabled, and `or_current` returns "parent".
+  ## let child_span = tracing::debug_span!("child").or_current();
+  ##
+  ## std::thread::spawn(move || {
+  ## let _entered = child_span.entered();
+  ##
+  ## tracing::info!("spawned a thread!");
+  ##
+  ## // ...
+  ## });
+  ## ```
+  ##
+  ## When spawning [asynchronous tasks][async tasks], `Span::or_current` can
+  ## be used similarly, in combination with [`instrument`]:
+  ##
+  ## ```
+  ## use tracing::Instrument;
+  ## # // lol
+  ## # mod tokio {
+  ## #     pub(super) fn spawn(_: impl std::future::Future) {}
+  ## # }
+  ##
+  ## let _parent_span = tracing::info_span!("parent").entered();
+  ##
+  ## // ...
+  ##
+  ## let child_span = tracing::debug_span!("child");
+  ##
+  ## tokio::spawn(
+  ## async {
+  ## tracing::info!("spawned a task!");
+  ##
+  ## // ...
+  ##
+  ## }.instrument(child_span.or_current())
+  ## );
+  ## ```
+  ##
+  ## In general, `or_current` should be preferred over nesting an
+  ## [`instrument`]  call inside of an [`in_current_span`] call, as using
+  ## `or_current` will be more efficient.
+  ##
+  ## ```
+  ## use tracing::Instrument;
+  ## # // lol
+  ## # mod tokio {
+  ## #     pub(super) fn spawn(_: impl std::future::Future) {}
+  ## # }
+  ## async fn my_async_fn() {
+  ## // ...
+  ## }
+  ##
+  ## let _parent_span = tracing::info_span!("parent").entered();
+  ##
+  ## // Do this:
+  ## tokio::spawn(
+  ## my_async_fn().instrument(tracing::debug_span!("child").or_current())
+  ## );
+  ##
+  ## // ...rather than this:
+  ## tokio::spawn(
+  ## my_async_fn()
+  ## .instrument(tracing::debug_span!("child"))
+  ## .in_current_span()
+  ## );
+  ## ```
+  ##
+  ## [enabled]: crate::Subscriber::enabled
+  ## [`Subscriber`]: crate::Subscriber
+  ## [current span]: Span::current
+  ## [is disabled]: Span::is_disabled
+  ## [`INFO`]: crate::Level::INFO
+  ## [`DEBUG`]: crate::Level::DEBUG
+  ## [async tasks]: std::task
+  ## [`instrument`]: crate::instrument::Instrument::instrument
+  ## [`in_current_span`]: crate::instrument::Instrument::in_current_span
+  pub def or_current self -> Span
+    if self.is_disabled
+      return Span.current
+    self
+
+  pub def do_enter self -> ()
+    if let Some(mut inner) = self.inner
+      inner.subscriber.enter inner.id
+    branch_val = do
+      if let Some(_meta) = self.meta
+        self.log ACTIVITY_LOG_TARGET log.Level.Trace "-> ${_meta.name};"
+        ()
+      else
+        ()
+    if_log_enabled metadata.Level.TRACE branch_val
+
+  pub def do_exit self -> ()
+    if let Some(mut inner) = self.inner
+      inner.subscriber.exit inner.id
+    branch_val = do
+      if let Some(_meta) = self.meta
+        self.log ACTIVITY_LOG_TARGET Level.Trace "<- ${_meta.name};"
+        ()
+      else
+        ()
+    if_log_enabled metadata.Level.TRACE branch_val
+
+  ## Executes the given function in the context of this span.
+  ##
+  ## If this span is enabled, then this function enters the span, invokes `f`
+  ## and then exits the span. If the span is disabled, `f` will still be
+  ## invoked, but in the context of the currently-executing span (if there is
+  ## one).
+  ##
+  ## Returns the result of evaluating `f`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # use tracing::{trace, span, Level};
+  ## let my_span = span!(Level::TRACE, "my_span");
+  ##
+  ## my_span.in_scope(|| {
+  ## // this event occurs within the span.
+  ## trace!("i'm in the span!");
+  ## });
+  ##
+  ## // this event occurs outside the span.
+  ## trace!("i'm not in the span!");
+  ## ```
+  ##
+  ## Calling a function and returning the result:
+  ## ```
+  ## # use tracing::{info_span, Level};
+  ## fn hello_world() -> String {
+  ## "Hello world!".to_owned()
+  ## }
+  ##
+  ## let span = info_span!("hello_world");
+  ## // the span will be entered for the duration of the call to
+  ## // `hello_world`.
+  ## let a_string = span.in_scope(hello_world);
+  ##
+  pub def in_scope[F, T] self f:F -> T
+    _enter = self.enter
+    f ()
+
+  ## Returns a [`Field`][super::field::Field] for the field with the
+  ## given `name`, if one exists,
+  pub def field[Q: AsField] self field:Q -> Option[field.Field]
+    self.metadata.and_then fn (meta_in)
+      mut meta = meta_in
+      field.as_field meta
+
+  ## Returns true if this `Span` has a field for the given
+  ## [`Field`][super::field::Field] or field name.
+  pub def has_field[Q: AsField] self field:Q -> bool
+    (self.field field).is_some
+
+  ## Records that the field described by `field` has the value `value`.
+  ##
+  ## This may be used with [`field::Empty`] to declare fields whose values
+  ## are not known when the span is created, and record them later:
+  ## ```
+  ## use tracing::{trace_span, field};
+  ##
+  ## // Create a span with two fields: `greeting`, with the value "hello world", and
+  ## // `parting`, without a value.
+  ## let span = trace_span!("my_span", greeting = "hello world", parting = field::Empty);
+  ##
+  ## // ...
+  ##
+  ## // Now, record a value for parting as well.
+  ## // (note that the field name is passed as a string slice)
+  ## span.record("parting", "goodbye world!");
+  ## ```
+  ## However, it may also be used to record a _new_ value for a field whose
+  ## value was already recorded:
+  ## ```
+  ## use tracing::info_span;
+  ## # fn do_something() -> Result<(), ()> { Err(()) }
+  ##
+  ## // Initially, let's assume that our attempt to do something is going okay...
+  ## let span = info_span!("doing_something", is_okay = true);
+  ## let _e = span.enter();
+  ##
+  ## match do_something() {
+  ## Ok(something) => {
+  ## // ...
+  ## }
+  ## Err(_) => {
+  ## // Things are no longer okay!
+  ## span.record("is_okay", false);
+  ## }
+  ## }
+  ## ```
+  ##
+  ## <pre class="ignore" style="white-space:normal;font:inherit;">
+  ## <strong>Note</strong>: The fields associated with a span are part
+  ## of its <a href="../struct.Metadata.html"><code>Metadata</code></a>.
+  ## The <a href="../struct.Metadata.html"><code>Metadata</code></a>
+  ## describing a particular span is constructed statically when the span
+  ## is created and cannot be extended later to add new fields. Therefore,
+  ## you cannot record a value for a field that was not specified when the
+  ## span was created:
+  ## </pre>
+  ##
+  ## ```
+  ## use tracing::{trace_span, field};
+  ##
+  ## // Create a span with two fields: `greeting`, with the value "hello world", and
+  ## // `parting`, without a value.
+  ## let span = trace_span!("my_span", greeting = "hello world", parting = field::Empty);
+  ##
+  ## // ...
+  ##
+  ## // Now, you try to record a value for a new field, `new_field`, which was not
+  ## // declared as `Empty` or populated when you created `span`.
+  ## // You won't get any error, but the assignment will have no effect!
+  ## span.record("new_field", "interesting_value_you_really_need");
+  ##
+  ## // Instead, all fields that may be recorded after span creation should be declared up front,
+  ## // using field::Empty when a value is not known, as we did for `parting`.
+  ## // This `record` call will indeed replace field::Empty with "you will be remembered".
+  ## span.record("parting", "you will be remembered");
+  ## ```
+  ##
+  ## <div class="example-wrap" style="display:inline-block">
+  ## <pre class="ignore" style="white-space:normal;font:inherit;">
+  ## **Note**: To record several values in just one call, see the [`record_all!`](crate::record_all!) macro.
+  ## </pre></div>
+  ##
+  ## [`field::Empty`]: super::field::Empty
+  ## [`Metadata`]: super::Metadata
+  pub def record[Q: AsField, V: Value] self field:Q value:V -> Span
+    if let Some(mut meta) = self.meta
+      if let Some(mut field) = field.as_field meta
+        self.record_all (meta.fields.value_set [(field, Some value)])
+    self
+
+  ## Records all the fields in the provided `ValueSet`.
+  pub def record_all self values:field.ValueSet -> Span
+    mut record = Record.new values
+    if let Some(inner) = self.inner
+      inner.record record
+    if let Some(_meta) = self.meta
+      block_val = do
+        mut target = if (record.is_empty) == true then LIFECYCLE_LOG_TARGET else _meta.target
+        self.log target (level_to_log _meta.level) "${_meta.name};${app_log.LogValueSet { values: values, is_first: false }}"
+        ()
+      if_log_enabled _meta.level block_val
+    self
+
+  ## Returns `true` if this span was disabled by the subscriber and does not
+  ## exist.
+  ##
+  ## See also [`is_none`].
+  ##
+  ## [`is_none`]: Span::is_none()
+  pub def is_disabled self -> bool
+    self.inner.is_none
+
+  ## Returns `true` if this span was constructed by [`Span::none`] and is
+  ## empty.
+  ##
+  ## If `is_none` returns `true` for a given span, then [`is_disabled`] will
+  ## also return `true`. However, when a span is disabled by the subscriber
+  ## rather than constructed by `Span::none`, this method will return
+  ## `false`, while `is_disabled` will return `true`.
+  ##
+  ## [`Span::none`]: Span::none()
+  ## [`is_disabled`]: Span::is_disabled()
+  pub def is_none self -> bool
+    self.is_disabled and self.meta.is_none
+
+  ## Indicates that the span with the given ID has an indirect causal
+  ## relationship with this span.
+  ##
+  ## This relationship differs somewhat from the parent-child relationship: a
+  ## span may have any number of prior spans, rather than a single one; and
+  ## spans are not considered to be executing _inside_ of the spans they
+  ## follow from. This means that a span may close even if subsequent spans
+  ## that follow from it are still open, and time spent inside of a
+  ## subsequent span should not be included in the time its precedents were
+  ## executing. This is used to model causal relationships such as when a
+  ## single future spawns several related background tasks, et cetera.
+  ##
+  ## If this span is disabled, or the resulting follows-from relationship
+  ## would be invalid, this function will do nothing.
+  ##
+  ## # Examples
+  ##
+  ## Setting a `follows_from` relationship with a `Span`:
+  ## ```
+  ## # use tracing::{span, Id, Level, Span};
+  ## let span1 = span!(Level::INFO, "span_1");
+  ## let span2 = span!(Level::DEBUG, "span_2");
+  ## span2.follows_from(span1);
+  ## ```
+  ##
+  ## Setting a `follows_from` relationship with the current span:
+  ## ```
+  ## # use tracing::{span, Id, Level, Span};
+  ## let span = span!(Level::INFO, "hello!");
+  ## span.follows_from(Span::current());
+  ## ```
+  ##
+  ## Setting a `follows_from` relationship with a `Span` reference:
+  ## ```
+  ## # use tracing::{span, Id, Level, Span};
+  ## let span = span!(Level::INFO, "hello!");
+  ## let curr = Span::current();
+  ## span.follows_from(&curr);
+  ## ```
+  ##
+  ## Setting a `follows_from` relationship with an `Id`:
+  ## ```
+  ## # use tracing::{span, Id, Level, Span};
+  ## let span = span!(Level::INFO, "hello!");
+  ## let id = span.id();
+  ## span.follows_from(id);
+  ## ```
+  pub def follows_from self r_from:Option[Id] -> Span
+    if let Some(inner) = self.inner
+      if let Some(mut r_from) = r_from
+        inner.follows_from r_from
+    self
+
+  ## Returns this span's `Id`, if it is enabled.
+  pub def id self -> Option[Id]
+    self.inner.map (fn (_x) = _x.id)
+
+  ## Returns this span's `Metadata`, if it is enabled.
+  pub def metadata self -> Option[Metadata]
+    self.meta
+
+  pub def log self target:String level:log.Level message:fmt.Arguments -> ()
+    if let Some(meta) = self.meta
+      if (level_to_log meta.level) <= log.max_level
+        logger = log.logger
+        mut log_meta = ((Metadata.builder.level level).target target).build
+        if logger.enabled log_meta
+          if let Some(inner) = self.inner
+            logger.log (((((Record.builder.metadata log_meta).module_path meta.module_path).file meta.file).line meta.line).args "$message span=${inner.id.into_u64}").build
+          else
+            logger.log (((((Record.builder.metadata log_meta).module_path meta.module_path).file meta.file).line meta.line).args message).build
+
+  ## Invokes a function with a reference to this span's ID and subscriber.
+  ##
+  ## if this span is enabled, the provided function is called, and the result is returned.
+  ## If the span is disabled, the function is not called, and this method returns `None`
+  ## instead.
+  pub def with_subscriber[T] self f:fn ((Id, Dispatch)) -> T -> Option[T]
+    self.inner.map (fn (inner:Inner) = f (inner.id, inner.subscriber))
+
+
+impl PartialEq for Span
+  def eq self other:Span -> bool
+    match (self.meta, other.meta)
+      (Some(mut this), Some(mut that)) -> (this.callsite == that.callsite) and (self.inner == other.inner)
+      _ -> false
+
+impl Hash for Span
+  def hash[H] self inout hasher:H -> ()
+    self.inner.hash hasher
+
+impl fmt.Debug for Span
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut span = f.debug_struct "Span"
+    if let Some(meta) = self.meta
+      ((span.field "name" meta.name).field "level" meta.level).field "target" meta.target
+      if let Some(inner) = self.inner
+        span.field "id" inner.id
+      else
+        span.field "disabled" true
+      if let Some(mut path) = meta.module_path
+        span.field "module_path" path
+      if let Some(mut line) = meta.line
+        span.field "line" line
+      if let Some(mut file) = meta.file
+        span.field "file" file
+    else
+      span.field "none" true
+    span.finish
+
+impl From[Span] for Option[Id]
+  def r_from span:Span -> Option[Id]
+    span.inner.map (fn (inner:Inner) = inner.id)
+
+impl From[EnteredSpan] for Option[Id]
+  def r_from span:EnteredSpan -> Option[Id]
+    span.span.inner.map (fn (inner) = inner.id)
+
+impl Span
+  pub def drop inout self -> ()
+    if let Some(entry) = self.inner
+      mut id = entry.id
+      mut subscriber = entry.subscriber
+      subscriber.try_close id
+    branch_val = do
+      if let Some(meta) = self.meta
+        self.log LIFECYCLE_LOG_TARGET Level.Trace "-- ${meta.name};"
+        ()
+      else
+        ()
+    if_log_enabled metadata.Level.TRACE branch_val
+
+impl Inner
+  ## Indicates that the span with the given ID has an indirect causal
+  ## relationship with this span.
+  ##
+  ## This relationship differs somewhat from the parent-child relationship: a
+  ## span may have any number of prior spans, rather than a single one; and
+  ## spans are not considered to be executing _inside_ of the spans they
+  ## follow from. This means that a span may close even if subsequent spans
+  ## that follow from it are still open, and time spent inside of a
+  ## subsequent span should not be included in the time its precedents were
+  ## executing. This is used to model causal relationships such as when a
+  ## single future spawns several related background tasks, et cetera.
+  ##
+  ## If this span is disabled, this function will do nothing. Otherwise, it
+  ## returns `Ok(())` if the other span was added as a precedent of this
+  ## span, or an error if this was not possible.
+  pub def follows_from self r_from:Id -> ()
+    self.subscriber.record_follows_from self.id r_from
+
+  ## Returns the span's ID.
+  pub def id self -> Id
+    self.id
+
+  pub def record self values:Record -> ()
+    self.subscriber.record self.id values
+
+  pub def new id:Id subscriber:Dispatch -> Inner
+    Inner { id: id, subscriber: subscriber }
+
+
+impl PartialEq for Inner
+  def eq self other:Inner -> bool
+    self.id == other.id
+
+impl Hash for Inner
+  def hash[H] self inout state:H -> ()
+    self.id.hash state
+
+impl Inner
+  pub def clone self -> Inner
+    Inner { id: self.subscriber.clone_span self.id, subscriber: self.subscriber }
+
+impl EnteredSpan
+  ## Returns this span's `Id`, if it is enabled.
+  pub def id self -> Option[Id]
+    self.span.inner.map (fn (_x) = _x.id)
+
+  ## Exits this span, returning the underlying [`Span`].
+  pub def exit self_in:EnteredSpan -> Span
+    mut self = self_in
+    mrp_val = self.span
+    self.span = Span.none
+    span = mrp_val
+    span.do_exit
+    span
+
+
+impl Deref for EnteredSpan
+  type Target = Span
+  def deref self -> Span
+    self.span
+
+impl Entered
+  pub def drop inout self -> ()
+    self.span.do_exit
+
+impl EnteredSpan
+  pub def drop inout self -> ()
+    self.span.do_exit
+
+## Technically, `EnteredSpan` _can_ implement both `Send` *and*
+## `Sync` safely. It doesn't, because it has a `PhantomNotSend` field,
+## specifically added in order to make it `!Send`.
+##
+## Sending an `EnteredSpan` guard between threads cannot cause memory unsafety.
+## However, it *would* result in incorrect behavior, so we add a
+## `PhantomNotSend` to prevent it from being sent between threads. This is
+## because it must be *dropped* on the same thread that it was created;
+## otherwise, the span will never be exited on the thread where it was entered,
+## and it will attempt to exit the span on a thread that may never have entered
+## it. However, we still want them to be `Sync` so that a struct holding an
+## `Entered` guard can be `Sync`.
+##
+## Thus, this is totally safe.
+@derive(Debug)
+pub struct PhantomNotSend
+  pub ghost: ()
+
+pub const PhantomNotSend: PhantomNotSend = PhantomNotSend { ghost: () }
+## # Safety
+##
+## Trivially safe, as `PhantomNotSend` doesn't have any API.
+impl Sync for PhantomNotSend

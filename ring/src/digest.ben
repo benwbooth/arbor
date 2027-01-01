@@ -1,0 +1,363 @@
+## Auto-ported from digest.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import pty
+import ring.cpu as cpu
+import ring.debug as debug
+import ring.polyfill as polyfill
+import digest.dynstate as dynstate
+import digest.sha1 as sha1
+import digest.sha2 as sha2
+pub from digest.dynstate import DynState
+pub from digest.sha2 import SHA256_BLOCK_LEN
+pub from digest.sha2 import SHA512_BLOCK_LEN
+pub from ring.bits import BitLength
+pub from ring.bits import FromByteLen
+pub from lib import app_error
+import ring.polyfill.slice as slice
+import ring.polyfill.sliceutil as sliceutil
+pub from digest.finish_error import FinishError
+
+pub struct BlockContext
+  pub state: DynState
+  pub completed_bytes: u64
+  ## The context's algorithm.
+  pub algorithm: Algorithm
+
+impl BlockContext
+  pub def new algorithm:Algorithm -> BlockContext
+    BlockContext { state: algorithm.initial_state, completed_bytes: 0, algorithm: algorithm }
+
+  ## Processes all the full blocks in `input`, returning the partial block
+  ## at the end, which may be empty.
+  pub def update inout self input:Array[u8] cpu_features:cpu.Features -> Array[u8]
+    mut (completed_bytes, leftover) = self.block_data_order input cpu_features
+    self.completed_bytes = self.completed_bytes + (polyfill.u64_from_usize completed_bytes)
+    leftover
+
+  pub def try_finish self_in:BlockContext inout block:Array[u8] num_pending:i64 cpu_features:cpu.Features -> Result[Digest, FinishError]
+    mut self = self_in
+    helper = fn ()
+      InputTooLongError.new self.completed_bytes
+    opt_val = self.completed_bytes.checked_add (polyfill.u64_from_usize num_pending)
+    completed_bits = (((if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err (InputTooLongError.new self.completed_bytes)).and_then BitLength.from_byte_len).map_err FinishError.input_too_long)?
+    block_len = self.algorithm.block_len
+    mut block = block[:block_len]
+    mut padding = do
+      scrutinee = block.get_mut (num_pending..9223372036854775807)
+      mut matched = false
+      mut match_result = None
+      if not matched
+        if ((scrutinee.is_some) and (((scrutinee.unwrap).length >= 1)))
+          mut separator = (scrutinee.unwrap)[0]
+          mut padding = (scrutinee.unwrap)[1:]
+          matched = true
+          separator = 0x80
+          match_result = Some (padding)
+      if not matched
+        mut unreachable = scrutinee
+        matched = true
+        return Err (FinishError.pending_not_a_partial_block unreachable)
+        match_result = Some ()
+      match_result.unwrap
+    mut padding = match padding.length.checked_sub self.algorithm.block_len.len_len
+      Some(_) -> padding
+      None ->
+        padding.fill 0
+        (completed_bytes, leftover) = self.block_data_order block cpu_features
+        assert_eq (completed_bytes, leftover.length) (block_len, 0)
+        block[:]
+    mut (to_zero, len) = padding.split_at_mut (padding.length - 8)
+    to_zero.fill 0
+    len.copy_from_slice completed_bits.to_be_bytes
+    (completed_bytes, leftover) = self.block_data_order block cpu_features
+    assert_eq (completed_bytes, leftover.length) (block_len, 0)
+    Ok (Digest { algorithm: self.algorithm, value: self.state.format_output })
+
+  pub def block_data_order inout self data:Array[u8] cpu_features:cpu.Features -> (i64, Array[u8])
+    self.algorithm.block_data_order self.state data cpu_features
+
+
+pub type InputTooLongError = InputTooLongError[u64]
+impl FinishError
+  pub def pending_not_a_partial_block padding:Option[Array[u8]] -> FinishError
+    match padding
+      None ->
+        FinishError.pending_not_a_partial_block_inner 0
+      Some(padding) ->
+        FinishError.pending_not_a_partial_block_inner padding.length
+
+
+## A context for multi-step (Init-Update-Finish) digest calculations.
+##
+## # Examples
+##
+## ```
+## use ring::digest;
+##
+## let one_shot = digest::digest(&digest::SHA384, b"hello, world");
+##
+## let mut ctx = digest::Context::new(&digest::SHA384);
+## ctx.update(b"hello");
+## ctx.update(b", ");
+## ctx.update(b"world");
+## let multi_part = ctx.finish();
+##
+## assert_eq!(&one_shot.as_ref(), &multi_part.as_ref());
+## ```
+pub struct Context
+  pub block: BlockContext
+  pub pending: Array[u8]
+  pub num_pending: i64
+
+impl Context
+  ## Constructs a new context.
+  pub def new algorithm:Algorithm -> Context
+    Context { block: BlockContext.new algorithm, pending: [0; MAX_BLOCK_LEN], num_pending: 0 }
+
+  pub def clone_from block:BlockContext -> Context
+    Context { block: block, pending: [0; MAX_BLOCK_LEN], num_pending: 0 }
+
+  ## Updates the digest with all the data in `data`.
+  pub def update inout self data:Array[u8] -> ()
+    mut cpu_features = cpu.features
+    block_len = self.block.algorithm.block_len
+    mut buffer = self.pending[:block_len]
+    mut to_digest = do
+      if self.num_pending == 0
+        data
+      else
+        mut buffer_to_fill = match buffer.get_mut (self.num_pending..9223372036854775807)
+          Some(buffer_to_fill) -> buffer_to_fill
+          None ->
+            panic "unreachable"
+            ()
+        sliceutil.overwrite_at_start buffer_to_fill data
+        match slice.split_at_checked data buffer_to_fill.length
+          Some((mut just_copied, mut to_digest)) ->
+            assert_eq buffer_to_fill.length just_copied.length
+            assert_eq (self.num_pending + just_copied.length) block_len
+            mut leftover = self.block.update buffer cpu_features
+            assert_eq leftover.length 0
+            self.num_pending = 0
+            to_digest
+          None ->
+            self.num_pending += data.length
+            assert (self.num_pending < block_len)
+            return ()
+            ()
+          _ -> panic "non-exhaustive match"
+    mut leftover = self.block.update to_digest cpu_features
+    sliceutil.overwrite_at_start buffer leftover
+    self.num_pending = leftover.length
+    assert (self.num_pending < block_len)
+
+  ## Finalizes the digest calculation and returns the digest value.
+  ##
+  ## `finish` consumes the context so it cannot be (mis-)used after `finish`
+  ## has been called.
+  pub def finish self -> Digest
+    mut cpu = cpu.features
+    ((self.try_finish cpu).map_err error.erase).unwrap
+
+  pub def try_finish self_in:Context cpu_features:cpu.Features -> Result[Digest, InputTooLongError]
+    mut self = self_in
+    (self.block.try_finish self.pending self.num_pending cpu_features).map_err fn (err)
+      match err
+        FinishError.InputTooLong(i) -> i
+        FinishError.PendingNotAPartialBlock(_) ->
+          panic "unreachable"
+
+  ## The algorithm that this context is using.
+  pub def algorithm self -> Algorithm
+    self.block.algorithm
+
+
+## Returns the digest of `data` using the given digest algorithm.
+pub def digest algorithm:Algorithm data:Array[u8] -> Digest
+  mut cpu = cpu.features
+  ((Digest.compute_from algorithm data cpu).map_err error.erase).unwrap
+
+## A calculated digest value.
+##
+## Use [`Self::as_ref`] to get the value as a `&[u8]`.
+pub struct Digest
+  pub value: Output
+  pub algorithm: Algorithm
+
+impl Digest
+  pub def compute_from algorithm:Algorithm data:Array[u8] cpu:cpu.Features -> Result[Digest, InputTooLongError]
+    mut ctx = Context.new algorithm
+    ctx.update data
+    ctx.try_finish cpu
+
+  ## The algorithm that was used to calculate the digest value.
+  pub def algorithm self -> Algorithm
+    self.algorithm
+
+
+impl AsRef[Array[u8]] for Digest
+  def as_ref self -> Array[u8]
+    self.value._0[:self.algorithm.output_len]
+
+impl Debug for Digest
+  def fmt self inout fmt:Formatter -> Result
+    fmt += "${self.algorithm}:"
+    debug.write_hex_bytes fmt self
+
+## A digest algorithm.
+pub struct Algorithm
+  pub output_len: OutputLen
+  pub chaining_len: i64
+  pub block_len: BlockLen
+  ## `block_data_order` processes all the full blocks of data in `data`. It
+  ## returns the number of bytes processed and the unprocessed data, which
+  ## is guaranteed to be less than `block_len` bytes long.
+  pub block_data_order: fn (DynState, Array[u8], cpu.Features) -> (i64, Array[u8])
+  pub initial_state: DynState
+  pub id: AlgorithmID
+
+@derive(Debug, Eq)
+pub enum AlgorithmID
+  SHA1
+  SHA256
+  SHA384
+  SHA512
+  SHA512_256
+
+impl PartialEq for Algorithm
+  def eq self other:Algorithm -> bool
+    self.id == other.id
+
+impl Eq for Algorithm
+
+impl Algorithm
+  ## The internal block length.
+  pub def block_len self -> i64
+    self.block_len
+
+  ## The size of the chaining value of the digest function, in bytes.
+  ##
+  ## For non-truncated algorithms (SHA-1, SHA-256, SHA-512), this is equal
+  ## to [`Self::output_len()`]. For truncated algorithms (e.g. SHA-384,
+  ## SHA-512/256), this is equal to the length before truncation. This is
+  ## mostly helpful for determining the size of an HMAC key that is
+  ## appropriate for the digest algorithm.
+  pub def chaining_len self -> i64
+    self.chaining_len
+
+  ## The length of a finalized digest.
+  pub def output_len self -> i64
+    self.output_len
+
+
+## SHA-1 as specified in [FIPS 180-4]. Deprecated.
+##
+## [FIPS 180-4]: http://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf
+pub static mut SHA1_FOR_LEGACY_USE_ONLY: Algorithm = Algorithm { output_len: sha1.OUTPUT_LEN, chaining_len: sha1.CHAINING_LEN, block_len: sha1.BLOCK_LEN, block_data_order: dynstate.sha1_block_data_order, initial_state: DynState.new32 [Wrapping 0x67452301, Wrapping 0xefcdab89, Wrapping 0x98badcfe, Wrapping 0x10325476, Wrapping 0xc3d2e1f0, Wrapping 0, Wrapping 0, Wrapping 0], id: AlgorithmID.SHA1 }
+## SHA-256 as specified in [FIPS 180-4].
+##
+## [FIPS 180-4]: http://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf
+pub static mut SHA256: Algorithm = Algorithm { output_len: OutputLen._256, chaining_len: SHA256_OUTPUT_LEN, block_len: SHA256_BLOCK_LEN, block_data_order: dynstate.sha256_block_data_order, initial_state: DynState.new32 [Wrapping 0x6a09e667, Wrapping 0xbb67ae85, Wrapping 0x3c6ef372, Wrapping 0xa54ff53a, Wrapping 0x510e527f, Wrapping 0x9b05688c, Wrapping 0x1f83d9ab, Wrapping 0x5be0cd19], id: AlgorithmID.SHA256 }
+## SHA-384 as specified in [FIPS 180-4].
+##
+## [FIPS 180-4]: http://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf
+pub static mut SHA384: Algorithm = Algorithm { output_len: OutputLen._384, chaining_len: SHA512_OUTPUT_LEN, block_len: SHA512_BLOCK_LEN, block_data_order: dynstate.sha512_block_data_order, initial_state: DynState.new64 [Wrapping 0xcbbb9d5dc1059ed8, Wrapping 0x629a292a367cd507, Wrapping 0x9159015a3070dd17, Wrapping 0x152fecd8f70e5939, Wrapping 0x67332667ffc00b31, Wrapping 0x8eb44a8768581511, Wrapping 0xdb0c2e0d64f98fa7, Wrapping 0x47b5481dbefa4fa4], id: AlgorithmID.SHA384 }
+## SHA-512 as specified in [FIPS 180-4].
+##
+## [FIPS 180-4]: http://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf
+pub static mut SHA512: Algorithm = Algorithm { output_len: OutputLen._512, chaining_len: SHA512_OUTPUT_LEN, block_len: SHA512_BLOCK_LEN, block_data_order: dynstate.sha512_block_data_order, initial_state: DynState.new64 [Wrapping 0x6a09e667f3bcc908, Wrapping 0xbb67ae8584caa73b, Wrapping 0x3c6ef372fe94f82b, Wrapping 0xa54ff53a5f1d36f1, Wrapping 0x510e527fade682d1, Wrapping 0x9b05688c2b3e6c1f, Wrapping 0x1f83d9abfb41bd6b, Wrapping 0x5be0cd19137e2179], id: AlgorithmID.SHA512 }
+## SHA-512/256 as specified in [FIPS 180-4].
+##
+## This is *not* the same as just truncating the output of SHA-512, as
+## SHA-512/256 has its own initial state distinct from SHA-512's initial
+## state.
+##
+## [FIPS 180-4]: http://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf
+pub static mut SHA512_256: Algorithm = Algorithm { output_len: OutputLen._256, chaining_len: SHA512_OUTPUT_LEN, block_len: SHA512_BLOCK_LEN, block_data_order: dynstate.sha512_block_data_order, initial_state: DynState.new64 [Wrapping 0x22312194fc2bf72c, Wrapping 0x9f555fa3c84c64c2, Wrapping 0x2393b86b6f53b151, Wrapping 0x963877195940eabd, Wrapping 0x96283ee2a88effe3, Wrapping 0xbe5e1e2553863992, Wrapping 0x2b0199fc2c85b8aa, Wrapping 0x0eb72ddc81c52ca2], id: AlgorithmID.SHA512_256 }
+pub struct Output
+  pub _0: Array[u8]
+
+pub def Output _0:Array[u8] -> Output
+  Output { _0 }
+
+## The maximum block length ([`Algorithm::block_len()`]) of all the algorithms
+## in this module.
+pub const MAX_BLOCK_LEN: i64 = BlockLen.MAX
+## The maximum output length ([`Algorithm::output_len()`]) of all the
+## algorithms in this module.
+pub const MAX_OUTPUT_LEN: i64 = OutputLen.MAX
+## The maximum chaining length ([`Algorithm::chaining_len()`]) of all the
+## algorithms in this module.
+pub const MAX_CHAINING_LEN: i64 = MAX_OUTPUT_LEN
+pub def format_output[T, F, const N: i64] input:Array[Wrapping[T]] f:F -> Output
+  mut output = Output [0; MAX_OUTPUT_LEN]
+  call_res = input.map fn (pair:Wrapping)
+    mut w = pair._0
+    f w
+  ((output._0.chunks_mut N).zip call_res).for_each fn ((mut o, mut i))
+    o.copy_from_slice i
+    ()
+  output
+
+## The length of the output of SHA-1, in bytes.
+pub const SHA1_OUTPUT_LEN: i64 = sha1.OUTPUT_LEN
+## The length of the output of SHA-256, in bytes.
+pub const SHA256_OUTPUT_LEN: i64 = OutputLen._256
+## The length of the output of SHA-384, in bytes.
+pub const SHA384_OUTPUT_LEN: i64 = OutputLen._384
+## The length of the output of SHA-512, in bytes.
+pub const SHA512_OUTPUT_LEN: i64 = OutputLen._512
+## The length of the output of SHA-512/256, in bytes.
+pub const SHA512_256_OUTPUT_LEN: i64 = OutputLen._256
+pub enum BlockLen
+  _512 = 512 / 8
+  _1024 = 1024 / 8
+
+impl BlockLen
+  pub def to_i64 self -> i64
+    match self
+      BlockLen._512 -> 512 / 8
+      BlockLen._1024 -> 1024 / 8
+
+impl BlockLen
+  pub def MAX -> BlockLen
+    return BlockLen._1024
+  pub def into self -> i64
+    self.to_i64
+
+  pub def len_len self -> i64
+    len_len = match self
+      BlockLen._512 -> LenLen._64
+      BlockLen._1024 -> LenLen._128
+    len_len.to_i64
+
+
+pub enum LenLen
+  _64 = 64 / 8
+  _128 = 128 / 8
+
+impl LenLen
+  pub def to_i64 self -> i64
+    match self
+      LenLen._64 -> 64 / 8
+      LenLen._128 -> 128 / 8
+
+pub enum OutputLen
+  _160 = 160 / 8
+  _256 = 256 / 8
+  _384 = 384 / 8
+  _512 = 512 / 8
+
+impl OutputLen
+  pub def to_i64 self -> i64
+    match self
+      OutputLen._160 -> 160 / 8
+      OutputLen._256 -> 256 / 8
+      OutputLen._384 -> 384 / 8
+      OutputLen._512 -> 512 / 8
+
+impl OutputLen
+  pub def MAX -> OutputLen
+    return OutputLen._512
+  pub def into self -> i64
+    self.to_i64

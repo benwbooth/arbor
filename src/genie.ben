@@ -1,0 +1,327 @@
+## Auto-ported from genie.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import tracing
+pub from arbor_config.animations import MinimizeEffect
+pub from arbor_config.animations import WindowMinimizeAnim
+pub from arbor_ipc import SetDockTargets
+pub from glam import Mat3
+pub from glam import Vec2
+pub from glam import Vec3
+pub from smithay.backend.allocator import Fourcc
+pub from smithay.backend.renderer.element import Kind
+pub from smithay.backend.renderer.gles import GlesRenderer
+pub from smithay.backend.renderer.gles import GlesTexture
+pub from smithay.backend.renderer.gles import Uniform
+pub from smithay.backend.renderer import Texture
+pub from smithay.desktop import layer_map_for_output
+pub from smithay.output import Output
+pub from smithay.utils import Logical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Scale
+pub from smithay.utils import Size
+pub from smithay.utils import Transform
+pub from arbor.animation import Animation
+pub from arbor.animation import Clock
+pub from arbor.render_helpers.shader_element import ShaderRenderElement
+pub from arbor.render_helpers.shaders import mat3_uniform
+pub from arbor.render_helpers.shaders import ProgramType
+pub from arbor.render_helpers.shaders import Shaders
+pub from arbor.render_helpers.xray import XrayPos
+pub from arbor.render_helpers import render_to_texture
+pub from arbor.render_helpers import RenderCtx
+pub from arbor.render_helpers import RenderTarget
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+pub type Rect = Rectangle[f64, Logical]
+## Size of the box a window shrinks into when the shell gave no dock slot for it.
+pub const FALLBACK_SIZE: f64 = 64.0
+## The dock slots on one output.
+@derive(Debug, Default)
+pub struct OutputTargets
+  ## Layer-shell namespace the rectangles are local to (`None`: output-local).
+  pub namespace: Option[String]
+  pub edge: Option[Edge]
+  pub rects: Dict[u64, Rect]
+
+impl OutputTargets
+  pub def default -> OutputTargets
+    OutputTargets
+      namespace: None
+      edge: None
+      rects: Dict {}
+  pub def default_val -> OutputTargets = OutputTargets.default
+
+@derive(Debug, Default)
+pub struct Genie
+  ## Dock slots per output name.
+  pub targets: Dict[String, OutputTargets]
+  ## The last state seen per window id.
+  pub known: Dict[u64, Known]
+  pub anims: Array[GenieAnim]
+
+impl Genie
+  pub def default -> Genie
+    Genie
+      targets: Dict {}
+      known: Dict {}
+      anims: []
+  pub def default_val -> Genie = Genie.default
+
+@derive(Debug)
+pub struct Known
+  pub minimized: bool
+  ## Where the window was last seen on screen (output, output-local rectangle).
+  pub seen: Option[(Output, Rect)]
+
+## A window as seen this pass, for [`Genie::update`].
+pub struct SeenWindow
+  pub id: u64
+  pub minimized: bool
+  ## Where it is drawn now (output, output-local rectangle), if on screen.
+  pub seen: Option[(Output, Rect)]
+
+## What [`Genie::update`] wants done: capture these windows and start their effect.
+@derive(Debug)
+pub struct Start
+  pub id: u64
+  pub minimize: bool
+  pub output: Output
+  pub rect: Rect
+
+@derive(Debug)
+pub struct GenieAnim
+  pub id: u64
+  pub output: Output
+  pub texture: GlesTexture
+  ## The window's on-screen rectangle (output-local): where it was (minimize) or where it is
+  ## going (restore, followed every frame).
+  pub window: Rect
+  ## The dock slot (output-local), once known. A minimizing window follows its slot as the
+  ## dock makes room; a restoring one keeps the slot it came out of.
+  pub target: Mutex[Option[Target]]
+  pub minimize: bool
+  pub effect: MinimizeEffect
+  pub anim: Animation
+  pub element: ShaderRenderElement
+
+impl Genie
+  pub def set_targets inout self req:SetDockTargets -> ()
+    mut rects: Dict[u64, Rect] = Dict {}
+    for t_item in req.targets
+      mut t = t_item
+      ok = (([t.x, t.y, t.width, t.height].all (fn (v) = (v == v) and (v < 1.7976931348623157e308) and (v > -1.7976931348623157e308))) and (t.width > 0.0)) and (t.height > 0.0)
+      if (ok and true)
+        mut rect = Rect.new (Point.r_from (t.x, t.y)) (Size.r_from (t.width, t.height))
+        rects.insert t.window_id rect
+    if rects.is_empty
+      _ = self.targets.remove req.output
+    else
+      namespace = req.namespace.filter (fn (ns) = not ns.is_empty)
+      edge = match req.edge
+        Some("bottom") -> Some Edge.Bottom
+        Some("top") -> Some Edge.Top
+        Some("left") -> Some Edge.Left
+        Some("right") -> Some Edge.Right
+        _ -> None
+      self.targets.insert req.output (OutputTargets { namespace: namespace, edge: edge, rects: rects })
+
+  ## The dock slot of window `id` on `output`, output-local.
+  pub def lookup self id:u64 output:Output -> Option[Target]
+    mut targets = (self.targets.get output.name)?
+    mut rect = (targets.rects.get id)?
+    mut rect_2 = match targets.namespace
+      None -> rect
+      Some(ns) ->
+        mut map = layer_map_for_output output
+        mut layer = (map.layers.find (fn (mut l) = l.namespace == ns))?
+        mut geo = (map.layer_geometry layer)?
+        Rect.new (rect.loc + geo.loc.to_f64) rect.size
+    Some (Target { rect: rect_2, edge: targets.edge })
+
+  pub def is_animating self -> bool
+    not self.anims.is_empty
+
+  pub def is_animating_on self output:Output -> bool
+    self.anims.any (fn (a: GenieAnim) = a.output == output)
+
+  ## Outputs with an effect running.
+  pub def outputs self -> Iterator
+    self.anims.map (fn (a: GenieAnim) = a.output)
+
+  ## Compares the windows with the last pass. Returns the effects to start, and the windows
+  ## whose tile should be shown again (their restore effect ended or was dropped).
+  pub def update inout self windows:Array[SeenWindow] enabled:bool -> (Array[Start], Array[u64])
+    mut starts: Array[Start] = []
+    mut unhide = []
+    mut known: Dict[u64, Known] = Dict {}
+    for w_item in windows
+      mut w = w_item
+      _rmk0 = w.id
+      _rmv1 = self.known.get _rmk0
+      _ = self.known.remove _rmk0
+      prev = _rmv1
+      if let Some(prev) = prev
+        if (prev.minimized != w.minimized) and enabled
+          if w.minimized
+            if let Some((output, rect)) = prev.seen
+              starts.push (Start { id: w.id, minimize: true, output: output, rect: rect })
+          elif let Some((output, rect)) = w.seen
+            starts.push (Start { id: w.id, minimize: false, output: output, rect: rect })
+      if not w.minimized
+        if let Some((output, rect)) = w.seen
+          for anim_item in self.anims
+            mut anim = anim_item
+            if ((anim.id == w.id) and (not anim.minimize)) and (anim.output == output)
+              anim.window = rect
+      seen = if w.minimized
+        prev.and_then (fn (p: Known) = p.seen)
+      else
+        w.seen
+      known.insert w.id (Known { minimized: w.minimized, seen: seen })
+    self.known = known
+    self.anims.retain fn (mut a)
+      replaced = starts.any (fn (s: Start) = s.id == a.id)
+      keep = ((self.known.contains_key a.id) and (not replaced)) and (not a.anim.is_done)
+      if (not keep) and (not a.minimize)
+        unhide.push a.id
+      keep
+    if (not starts.is_empty) or (not unhide.is_empty)
+      ids = starts.map (fn (s: Start) = (s.id, s.minimize, s.rect))
+      log.debug "genie: start $ids, show again $unhide"
+    (starts, unhide)
+
+  ## Captures the window (`tile`, drawn at `rect`) and starts its effect.
+  pub def start[W: LayoutElement] inout self inout renderer:GlesRenderer tile:Tile[W] start:Start clock:Clock config:WindowMinimizeAnim -> Result[(), String]
+    _span = tracing.span "Genie::start"
+    if ((Shaders.get renderer).program ProgramType.Genie).is_none
+      return (Err "no genie shader")
+    mut scale = Scale.r_from start.output.current_scale.fractional_scale
+    mut size = ((Rect.from_size tile.tile_size).to_physical_precise_round scale).size
+    if not ((size.w > 0) and (size.h > 0))
+      return (Err "empty window")
+    mut elements = []
+    tile.render_unhidden (RenderCtx { renderer: renderer, target: RenderTarget.Output, xray: None }) Point.default_val XrayPos.default_val false (fn (mut elem) = elements.push elem)
+    let (texture, _sync) = (render_to_texture renderer size scale Transform.Normal Fourcc.Abgr8888 elements)?
+    let (mut r_from, mut to) = if (start.minimize) == true then (0.0, 1.0) else (1.0, 0.0)
+    anim = Animation.new clock r_from to 0.0 config.anim
+    target = Mutex.new (self.lookup start.id start.output)
+    _fmt2 = if (start.minimize) == true then "minimize" else "restore"
+    log.debug "genie: $_fmt2 window ${start.id} from ${start.rect} to $target (${config.effect})"
+    self.anims.push (GenieAnim { id: start.id, output: start.output, texture: texture, window: start.rect, target: target, minimize: start.minimize, effect: config.effect, anim: anim, element: ShaderRenderElement.empty ProgramType.Genie Kind.Unspecified })
+    Ok ()
+
+  ## Follows the dock slots: a minimizing window's slot moves as the dock makes room for it,
+  ## and a restoring window whose slot wasn't known yet picks it up. Called once per pass,
+  ## never while rendering (the layer map is locked then).
+  pub def refresh_targets self -> ()
+    for anim_item in self.anims
+      mut anim = anim_item
+      if anim.minimize or anim.target.get.is_none
+        if let Some(rect) = self.lookup anim.id anim.output
+          anim.target.set (Some rect)
+
+  ## The effects on `output`, topmost first.
+  pub def render self output:Output push_in:fn (ShaderRenderElement) -> () -> ()
+    mut push = push_in
+    let Some(mut r_mode) = output.current_mode else
+      return ()
+    mut scale = output.current_scale.fractional_scale
+    mut out_size = (output.current_transform.transform_size r_mode.size).to_f64.to_logical scale
+    for anim_item in self.anims.rev
+      mut anim = anim_item
+      if anim.output != output
+        continue
+      if let Some(mut elem) = anim.render out_size scale
+        push elem
+
+
+## A dock slot, output-local, and the edge its dock is on (if the shell said).
+@derive(Debug, Eq)
+pub struct Target
+  pub rect: Rect
+  pub edge: Option[Edge]
+
+## Which way the dock is from the window.
+@derive(Debug, Eq)
+pub enum Edge
+  Bottom
+  Top
+  Left
+  Right
+
+impl Edge
+  ## The edge of the output nearest to `target`.
+  pub def of target:Rect out:Size[f64, Logical] -> Edge
+    c = target.loc + (target.size.downscale 2.0).to_point
+    mut d = [(out.h - c.y, Edge.Bottom), (c.y, Edge.Top), (c.x, Edge.Left), (out.w - c.x, Edge.Right)]
+    ((d.min_by (fn (mut a, mut b) = a.0.total_cmp b.0)).map (fn ((_, e)) = e)).unwrap
+
+  ## Output coordinates to the shader's frame, where the dock is below (+y).
+  pub def to_canon self -> Mat3
+    match self
+      Edge.Bottom -> Mat3.IDENTITY
+      Edge.Top -> Mat3.from_scale (Vec2.new 1.0 -1.0)
+      Edge.Left -> Mat3.from_cols (Vec3.new 0.0 -1.0 0.0) Vec3.X Vec3.Z
+      Edge.Right -> Mat3.from_cols Vec3.Y Vec3.X Vec3.Z
+
+
+pub def rect_to_canon m:Mat3 r:Rect -> Array[f32]
+  a = m.transform_point2 (Vec2.new (r.loc.x as f32) (r.loc.y as f32))
+  b = m.transform_point2 (Vec2.new ((r.loc.x + r.size.w) as f32) ((r.loc.y + r.size.h) as f32))
+  lo = if (a < b) == true then a else b
+  hi = if (a > b) == true then a else b
+  [lo.x, lo.y, hi.x, hi.y]
+
+impl GenieAnim
+  pub def render self out_size:Size[f64, Logical] scale:f64 -> Option[ShaderRenderElement]
+    _cl3 = self.anim.value
+    progress = if (_cl3 < 0.0) == true then 0.0 else (if (_cl3 > 1.0) == true then 1.0 else _cl3)
+    log.trace "genie: window ${self.id} progress ${_ben_fmt_float progress 4}"
+    mut win = self.window
+    if (win.size.w < 1.0) or (win.size.h < 1.0)
+      return None
+    matched = match self.target.get
+      Some(t) -> (t.rect, t.edge, self.effect == MinimizeEffect.Genie)
+      None ->
+        _cl4 = win.loc.x + (win.size.w / 2.0)
+        cx = if (_cl4 < 0.0) == true then 0.0 else (if (_cl4 > out_size.w) == true then out_size.w else _cl4)
+        t = Rect.new (Point.r_from (cx - (FALLBACK_SIZE / 2.0), out_size.h - FALLBACK_SIZE)) (Size.r_from (FALLBACK_SIZE, FALLBACK_SIZE))
+        (t, Some Edge.Bottom, false)
+    let (mut target, mut edge, genie) = matched
+    mut edge_2 = edge ?? (Edge.of target out_size)
+    mut to_canon = edge_2.to_canon
+    mut area = win.merge target
+    mut area_2 = Rect.new (area.loc - (Point.r_from (2.0, 2.0))) (area.size + (Size.r_from (4.0, 4.0)))
+    mut input_to_canon = (to_canon * (Mat3.from_translation (Vec2.new (area_2.loc.x as f32) (area_2.loc.y as f32)))) * (Mat3.from_scale (Vec2.new (area_2.size.w as f32) (area_2.size.h as f32)))
+    mut canon_to_tex = ((Mat3.from_scale (Vec2.new (1.0 / (win.size.w as f32)) (1.0 / (win.size.h as f32)))) * (Mat3.from_translation (Vec2.new (-(win.loc.x as f32)) (-(win.loc.y as f32))))) * to_canon.inverse
+    tex_size = self.texture.size
+    mut uniforms: Array[Uniform] = [mat3_uniform "input_to_canon" input_to_canon, mat3_uniform "canon_to_tex" canon_to_tex, Uniform.new "win" (rect_to_canon to_canon win), Uniform.new "tgt" (rect_to_canon to_canon target), Uniform.new "progress" (progress as f32), Uniform.new "mode" (if (genie) == true then 0.0 else 1.0), Uniform.new "tex_size" [tex_size.w as f32, tex_size.h as f32]]
+    mut elem = self.element
+    elem.update area_2.size None (scale as f32) 1.0 uniforms (Dict { "niri_tex": self.texture })
+    Some (elem.with_location area_2.loc)

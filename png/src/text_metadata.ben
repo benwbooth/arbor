@@ -1,0 +1,366 @@
+## Auto-ported from text_metadata.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import png.chunk as chunk
+import png.encoder as encoder
+import flate2
+pub from lib import DecodingError
+pub from lib import EncodingError
+pub from fdeflate import BoundedDecompressionError
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## Default decompression limit for compressed text chunks.
+pub const DECOMPRESSION_LIMIT: i64 = 2097152
+## Text encoding errors that is wrapped by the standard EncodingError type
+@derive(Debug)
+pub enum TextEncodingError
+  ## Unrepresentable characters in string
+  Unrepresentable
+  ## Keyword longer than 79 bytes or empty
+  InvalidKeywordSize
+  ## Error encountered while compressing text
+  CompressionError
+
+## Text decoding error that is wrapped by the standard DecodingError type
+@derive(Debug)
+pub enum TextDecodingError
+  ## Unrepresentable characters in string
+  Unrepresentable
+  ## Keyword longer than 79 bytes or empty
+  InvalidKeywordSize
+  ## Missing null separator
+  MissingNullSeparator
+  ## Compressed text cannot be uncompressed
+  InflationError
+  ## Needs more space to decompress
+  OutOfDecompressionSpace
+  ## Using an unspecified value for the compression method
+  InvalidCompressionMethod
+  ## Using a byte that is not 0 or 255 as compression flag in iTXt chunk
+  InvalidCompressionFlag
+  ## Missing the compression flag
+  MissingCompressionFlag
+
+## A generalized text chunk trait
+pub protocol EncodableTextChunk
+  ## Encode text chunk as `Vec<u8>` to a `Write`
+  def encode[W] self inout w:W -> Result[(), EncodingError]
+
+## Struct representing a tEXt chunk
+@derive(Debug, Eq)
+pub struct TEXtChunk
+  ## Keyword field of the tEXt chunk. Needs to be between 1-79 bytes when encoded as Latin-1.
+  pub keyword: String
+  ## Text field of tEXt chunk. Can be at most 2GB.
+  pub text: String
+
+pub def decode_iso_8859_1 text:Array[u8] -> String
+  (text.map (fn (b:u8) = b as String)).string.join ""
+
+pub def encode_iso_8859_1 text:String -> Result[Array[u8], TextEncodingError]
+  crs_val = encode_iso_8859_1_iter text
+  crv_val = do
+    mut cro_val: Array[u8] = []
+    mut cre_val: Option[String] = None
+    for crx_val in crs_val
+      if crx_val.is_err
+        cre_val = Some (crx_val.unwrap_err)
+        break
+      cro_val.push crx_val.unwrap
+    if (cre_val.is_some) == true then Err (cre_val.unwrap) else Ok cro_val
+  crv_val
+
+pub def encode_iso_8859_1_into inout buf:Array[u8] text:String -> Result[(), TextEncodingError]
+  for b in encode_iso_8859_1_iter text
+    buf.push (b?)
+  Ok ()
+
+pub def encode_iso_8859_1_iter text:String -> Iterator
+  (_ben_utf8_chars text).map fn (c:String)
+    (u8.try_from (trunc_u32 c)).map_err (fn (_) = TextEncodingError.Unrepresentable)
+
+pub def decode_ascii text:Array[u8] -> Result[String, TextDecodingError]
+  if text.is_ascii
+    Ok ((Ok text).expect "unreachable")
+  else
+    Err TextDecodingError.Unrepresentable
+
+impl TEXtChunk
+  ## Constructs a new TEXtChunk.
+  ## Not sure whether it should take &str or String.
+  pub def new keyword:String text:String -> TEXtChunk
+    TEXtChunk { keyword: keyword, text: text }
+
+  ## Decodes a slice of bytes to a String using Latin-1 decoding.
+  ## The decoder runs in strict mode, and any decoding errors are passed along to the caller.
+  pub def decode keyword_slice:Array[u8] text_slice:Array[u8] -> Result[TEXtChunk, TextDecodingError]
+    if keyword_slice.is_empty or (keyword_slice.length > 79)
+      return Err TextDecodingError.InvalidKeywordSize
+    Ok (TEXtChunk { keyword: decode_iso_8859_1 keyword_slice, text: decode_iso_8859_1 text_slice })
+
+
+impl EncodableTextChunk for TEXtChunk
+  ## Encodes TEXtChunk to a Writer. The keyword and text are separated by a byte of zeroes.
+  def encode[W] self inout w:W -> Result[(), EncodingError]
+    mut data = (encode_iso_8859_1 self.keyword)?
+    if data.is_empty or (data.length > 79)
+      return Err TextEncodingError.InvalidKeywordSize
+    data.push 0
+    (encode_iso_8859_1_into data self.text)?
+    encoder.write_chunk w chunk.tEXt data
+
+## Struct representing a zTXt chunk
+@derive(Debug, Eq)
+pub struct ZTXtChunk
+  ## Keyword field of the tEXt chunk. Needs to be between 1-79 bytes when encoded as Latin-1.
+  pub keyword: String
+  ## Text field of zTXt chunk. It is compressed by default, but can be uncompressed if necessary.
+  pub text: OptCompressed
+
+## Private enum encoding the compressed and uncompressed states of zTXt/iTXt text field.
+@derive(Debug, Eq)
+pub enum OptCompressed
+  ## Compressed version of text field. Can be at most 2GB.
+  Compressed(Array[u8])
+  ## Uncompressed text field.
+  Uncompressed(String)
+
+impl ZTXtChunk
+  ## Creates a new ZTXt chunk.
+  pub def new keyword:String text:String -> ZTXtChunk
+    ZTXtChunk { keyword: keyword, text: OptCompressed.Uncompressed text }
+
+  pub def decode keyword_slice:Array[u8] compression_method:u8 text_slice:Array[u8] -> Result[ZTXtChunk, TextDecodingError]
+    if keyword_slice.is_empty or (keyword_slice.length > 79)
+      return Err TextDecodingError.InvalidKeywordSize
+    if compression_method != 0
+      return Err TextDecodingError.InvalidCompressionMethod
+    Ok (ZTXtChunk { keyword: decode_iso_8859_1 keyword_slice, text: OptCompressed.Compressed text_slice.to_vec })
+
+  ## Decompresses the inner text, mutating its own state. Can only handle decompressed text up to `DECOMPRESSION_LIMIT` bytes.
+  pub def decompress_text inout self -> Result[(), DecodingError]
+    self.decompress_text_with_limit DECOMPRESSION_LIMIT
+
+  ## Decompresses the inner text, mutating its own state. Can only handle decompressed text up to `limit` bytes.
+  pub def decompress_text_with_limit inout self limit:i64 -> Result[(), DecodingError]
+    match self.text
+      OptCompressed.Compressed(v) ->
+        mut uncompressed_raw = do
+          scrutinee = fdeflate.decompress_to_vec_bounded v[:] limit
+          mut matched = false
+          mut match_result = None
+          if not matched
+            if (scrutinee.is_ok)
+              mut s = (scrutinee.unwrap)
+              matched = true
+              match_result = Some (s)
+          if not matched
+            match scrutinee
+              Err(inner) ->
+                matched = true
+                return Err (DecodingError.r_from TextDecodingError.OutOfDecompressionSpace)
+                match_result = Some ()
+              _ -> ()
+          if not matched
+            match scrutinee
+              Err(_) ->
+                matched = true
+                return Err (DecodingError.r_from TextDecodingError.InflationError)
+                match_result = Some ()
+              _ -> ()
+          match_result.unwrap
+        self.text = OptCompressed.Uncompressed (decode_iso_8859_1 uncompressed_raw)
+      OptCompressed.Uncompressed(_) ->
+        ()
+    Ok ()
+
+  ## Decompresses the inner text, and returns it as a `String`.
+  ## If decompression uses more the 2MiB, first call decompress with limit, and then this method.
+  pub def get_text self -> Result[String, DecodingError]
+    match self.text
+      OptCompressed.Compressed(mut v) ->
+        mut uncompressed_raw = ((fdeflate.decompress_to_vec v).map_err (fn (_) = DecodingError.r_from TextDecodingError.InflationError))?
+        Ok (decode_iso_8859_1 uncompressed_raw)
+      OptCompressed.Uncompressed(s) ->
+        Ok s
+
+  ## Compresses the inner text, mutating its own state.
+  pub def compress_text inout self -> Result[(), EncodingError]
+    match self.text
+      OptCompressed.Uncompressed(mut s) ->
+        mut uncompressed_raw = (encode_iso_8859_1 s)?
+        mut encoder = ZlibEncoder.new [] Compression.fast
+        ((encoder.write_all uncompressed_raw).map_err (fn (_) = EncodingError.r_from TextEncodingError.CompressionError))?
+        self.text = OptCompressed.Compressed ((encoder.finish.map_err (fn (_) = EncodingError.r_from TextEncodingError.CompressionError))?)
+      OptCompressed.Compressed(_) ->
+        ()
+    Ok ()
+
+
+impl EncodableTextChunk for ZTXtChunk
+  def encode[W] self inout w:W -> Result[(), EncodingError]
+    mut data = (encode_iso_8859_1 self.keyword)?
+    if data.is_empty or (data.length > 79)
+      return Err TextEncodingError.InvalidKeywordSize
+    data.push 0
+    data.push 0
+    match self.text
+      OptCompressed.Compressed(v) ->
+        data.extend_from_slice v[:]
+      OptCompressed.Uncompressed(mut s) ->
+        mut uncompressed_raw = (encode_iso_8859_1 s)?
+        mut encoder = ZlibEncoder.new data Compression.fast
+        ((encoder.write_all uncompressed_raw).map_err (fn (_) = EncodingError.r_from TextEncodingError.CompressionError))?
+        data = (encoder.finish.map_err (fn (_) = EncodingError.r_from TextEncodingError.CompressionError))?
+    encoder.write_chunk w chunk.zTXt data
+
+## Struct encoding an iTXt chunk
+@derive(Debug, Eq)
+pub struct ITXtChunk
+  ## The keyword field. This needs to be between 1-79 bytes when encoded as Latin-1.
+  pub keyword: String
+  ## Indicates whether the text will be (or was) compressed in the PNG.
+  pub compressed: bool
+  ## A hyphen separated list of languages that the keyword is translated to. This is ASCII-7 encoded.
+  pub language_tag: String
+  ## Translated keyword. This is UTF-8 encoded.
+  pub translated_keyword: String
+  ## Text field of iTXt chunk. It is compressed by default, but can be uncompressed if necessary.
+  pub text: OptCompressed
+
+impl ITXtChunk
+  ## Constructs a new iTXt chunk. Leaves all but keyword and text to default values.
+  pub def new keyword:String text:String -> ITXtChunk
+    ITXtChunk { keyword: keyword, compressed: false, language_tag: "", translated_keyword: "", text: OptCompressed.Uncompressed text }
+
+  pub def decode keyword_slice:Array[u8] compression_flag:u8 compression_method:u8 language_tag_slice:Array[u8] translated_keyword_slice:Array[u8] text_slice:Array[u8] -> Result[ITXtChunk, TextDecodingError]
+    if keyword_slice.is_empty or (keyword_slice.length > 79)
+      return Err TextDecodingError.InvalidKeywordSize
+    keyword = decode_iso_8859_1 keyword_slice
+    compressed = match compression_flag
+      0 -> false
+      1 -> true
+      _ -> return Err TextDecodingError.InvalidCompressionFlag
+    if compressed and (compression_method != 0)
+      return Err TextDecodingError.InvalidCompressionMethod
+    language_tag = (decode_ascii language_tag_slice)?
+    translated_keyword = "${((Ok translated_keyword_slice).map_err (fn (_) = TextDecodingError.Unrepresentable))?}"
+    text = do
+      if (compressed and true)
+        OptCompressed.Compressed text_slice.to_vec
+      else
+        OptCompressed.Uncompressed (((String.from_utf8 text_slice.to_vec).map_err (fn (_) = TextDecodingError.Unrepresentable))?)
+    Ok (ITXtChunk { keyword: keyword, compressed: compressed, language_tag: language_tag, translated_keyword: translated_keyword, text: text })
+
+  ## Decompresses the inner text, mutating its own state. Can only handle decompressed text up to `DECOMPRESSION_LIMIT` bytes.
+  pub def decompress_text inout self -> Result[(), DecodingError]
+    self.decompress_text_with_limit DECOMPRESSION_LIMIT
+
+  ## Decompresses the inner text, mutating its own state. Can only handle decompressed text up to `limit` bytes.
+  pub def decompress_text_with_limit inout self limit:i64 -> Result[(), DecodingError]
+    match self.text
+      OptCompressed.Compressed(mut v) ->
+        mut uncompressed_raw = do
+          scrutinee = fdeflate.decompress_to_vec_bounded v limit
+          mut matched = false
+          mut match_result = None
+          if not matched
+            if (scrutinee.is_ok)
+              mut s = (scrutinee.unwrap)
+              matched = true
+              match_result = Some (s)
+          if not matched
+            match scrutinee
+              Err(inner) ->
+                matched = true
+                return Err (DecodingError.r_from TextDecodingError.OutOfDecompressionSpace)
+                match_result = Some ()
+              _ -> ()
+          if not matched
+            match scrutinee
+              Err(_) ->
+                matched = true
+                return Err (DecodingError.r_from TextDecodingError.InflationError)
+                match_result = Some ()
+              _ -> ()
+          match_result.unwrap
+        self.text = OptCompressed.Uncompressed (((String.from_utf8 uncompressed_raw).map_err (fn (_) = TextDecodingError.Unrepresentable))?)
+      OptCompressed.Uncompressed(_) ->
+        ()
+    Ok ()
+
+  ## Decompresses the inner text, and returns it as a `String`.
+  ## If decompression takes more than 2 MiB, try `decompress_text_with_limit` followed by this method.
+  pub def get_text self -> Result[String, DecodingError]
+    match self.text
+      OptCompressed.Compressed(mut v) ->
+        mut uncompressed_raw = ((fdeflate.decompress_to_vec v).map_err (fn (_) = DecodingError.r_from TextDecodingError.InflationError))?
+        (String.from_utf8 uncompressed_raw).map_err (fn (_) = TextDecodingError.Unrepresentable)
+      OptCompressed.Uncompressed(s) ->
+        Ok s
+
+  ## Compresses the inner text, mutating its own state.
+  pub def compress_text inout self -> Result[(), EncodingError]
+    match self.text
+      OptCompressed.Uncompressed(s) ->
+        mut uncompressed_raw = s.as_bytes
+        mut encoder = ZlibEncoder.new [] Compression.fast
+        ((encoder.write_all uncompressed_raw).map_err (fn (_) = EncodingError.r_from TextEncodingError.CompressionError))?
+        self.text = OptCompressed.Compressed ((encoder.finish.map_err (fn (_) = EncodingError.r_from TextEncodingError.CompressionError))?)
+      OptCompressed.Compressed(_) ->
+        ()
+    Ok ()
+
+
+impl EncodableTextChunk for ITXtChunk
+  def encode[W] self inout w:W -> Result[(), EncodingError]
+    mut data = (encode_iso_8859_1 self.keyword)?
+    if data.is_empty or (data.length > 79)
+      return Err TextEncodingError.InvalidKeywordSize
+    data.push 0
+    if self.compressed
+      data.push 1
+    else
+      data.push 0
+    data.push 0
+    if not self.language_tag.is_ascii
+      return Err (EncodingError.r_from TextEncodingError.Unrepresentable)
+    data.extend self.language_tag.bytes
+    data.push 0
+    data.extend_from_slice self.translated_keyword.bytes
+    data.push 0
+    if self.compressed
+      match self.text
+        OptCompressed.Compressed(v) ->
+          data.extend_from_slice v[:]
+        OptCompressed.Uncompressed(s) ->
+          mut uncompressed_raw = s.as_bytes
+          mut encoder = ZlibEncoder.new data Compression.fast
+          ((encoder.write_all uncompressed_raw).map_err (fn (_) = EncodingError.r_from TextEncodingError.CompressionError))?
+          data = (encoder.finish.map_err (fn (_) = EncodingError.r_from TextEncodingError.CompressionError))?
+    else
+      match self.text
+        OptCompressed.Compressed(mut v) ->
+          mut uncompressed_raw = ((fdeflate.decompress_to_vec v).map_err (fn (_) = EncodingError.r_from TextEncodingError.CompressionError))?
+          data.extend_from_slice uncompressed_raw[:]
+        OptCompressed.Uncompressed(s) ->
+          data.extend_from_slice s.as_bytes
+    encoder.write_chunk w chunk.iTXt data

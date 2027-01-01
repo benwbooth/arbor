@@ -1,0 +1,245 @@
+## Auto-ported from a11y.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import calloop.channel
+import tracing
+import app_ui
+pub from accesskit import ActionHandler
+pub from accesskit import ActionRequest
+pub from accesskit import ActivationHandler
+pub from accesskit import DeactivationHandler
+pub from accesskit import Live
+pub from accesskit import Node
+pub from accesskit import NodeId
+pub from accesskit import Role
+pub from accesskit import Tree
+pub from accesskit import TreeUpdate
+pub from accesskit_unix import Adapter
+pub from arbor_config import MruScope
+pub from calloop import LoopHandle
+pub from arbor.arbor import Arbor
+pub from arbor.arbor import KeyboardFocus
+pub from arbor.arbor import State
+pub from arbor.layout.workspace import WorkspaceId
+pub from arbor.utils import with_toplevel_role
+pub from arbor.window.mapped import MappedId
+
+pub const ID_ROOT: NodeId = NodeId 0
+pub const ID_ANNOUNCEMENT: NodeId = NodeId 1
+pub const ID_SCREENSHOT_UI: NodeId = NodeId 2
+pub const ID_EXIT_CONFIRM_DIALOG: NodeId = NodeId 3
+pub const ID_OVERVIEW: NodeId = NodeId 4
+pub const ID_MRU: NodeId = NodeId 5
+pub struct A11y
+  pub event_loop: LoopHandle[State]
+  pub focus: NodeId
+  pub workspace_id: Option[WorkspaceId]
+  pub mru_selection: Option[MappedId]
+  pub mru_scope: Option[MruScope]
+  pub last_mru_title: String
+  pub last_announcement: String
+  pub to_accesskit: Option[Channel[TreeUpdate]]
+
+pub enum Msg
+  InitialTree
+  Deactivate
+  Action(ActionRequest)
+
+impl A11y
+  pub def new event_loop:LoopHandle[State] -> A11y
+    A11y { event_loop: event_loop, focus: ID_ROOT, workspace_id: None, mru_selection: None, mru_scope: None, last_mru_title: "", last_announcement: "", to_accesskit: None }
+
+  pub def start inout self -> ()
+    let (tx, mut rx) = calloop.channel.channel
+    _ch0 = make_chan[TreeUpdate] 8
+    let (to_accesskit, mut from_main) = (_ch0, _ch0)
+    mut handler = Handler { tx: tx }
+    value = fn ()
+      mut adapter = Adapter.new handler handler handler
+      while true
+        _rcv1 = from_main.recv
+        let Ok(tree) = if (_rcv1.is_some) == true then Ok (_rcv1.unwrap) else Err "closed" else
+          break
+        mut is_focused = tree.focus != ID_ROOT
+        adapter.update_if_active (fn () = tree)
+        adapter.update_window_focus_state is_focused
+      ()
+    result = (sync.ThreadBuilder.new.name "AccessKit Adapter").spawn fn ()
+      mut adapter = Adapter.new handler handler handler
+      while true
+        _rcv1 = from_main.recv
+        let Ok(tree) = if (_rcv1.is_some) == true then Ok (_rcv1.unwrap) else Err "closed" else
+          break
+        mut is_focused = tree.focus != ID_ROOT
+        adapter.update_if_active (fn () = tree)
+        adapter.update_window_focus_state is_focused
+      ()
+    res = result
+    match res
+      Ok(_handle) ->
+        ()
+      Err(err) ->
+        log.warn "error spawning the AccessKit adapter thread: $err"
+        return ()
+    result_2 = self.event_loop.insert_source rx fn (e, _, mut state)
+      match e
+        calloop.channel.Event.Msg(mut msg) -> state.arbor.on_a11y_msg msg
+        calloop.channel.Event.Closed -> ()
+    result_2.unwrap
+    self.to_accesskit = Some to_accesskit
+
+  pub def update_tree inout self tree:TreeUpdate -> ()
+    log.trace "updating tree: $tree"
+    self.focus = tree.focus
+    let Some(mut tx) = self.to_accesskit else
+      return ()
+    match tx.try_send tree
+      Ok(()) ->
+        ()
+      Err("full") ->
+        log.warn "AccessKit channel is full, it probably deadlocked; disconnecting"
+        self.to_accesskit = None
+      Err("closed") ->
+        log.warn "AccessKit channel disconnected"
+        self.to_accesskit = None
+
+
+impl Arbor
+  pub def refresh_a11y inout self -> ()
+    if self.a11y.to_accesskit.is_none
+      return ()
+    _span = tracing.span "refresh_a11y"
+    mut announcement = None
+    ws_id = self.layout.active_workspace.map (fn (mut ws) = ws.id)
+    if let Some(ws_id) = ws_id
+      if self.a11y.workspace_id != (Some ws_id)
+        let (_, idx, mut ws) = (self.layout.workspaces.find (fn ((_, _, mut ws)) = ws.id == ws_id)).unwrap
+        mut buf = "Workspace ${idx + 1}"
+        if let Some(mut name) = ws.name
+          buf += " "
+          buf += name
+        announcement = Some buf
+    self.a11y.workspace_id = ws_id
+    focus = self.a11y_focus
+    mut update_mru_selection = false
+    if focus == ID_MRU
+      current = self.window_mru_ui.current_window_id
+      if self.a11y.mru_selection != current
+        update_mru_selection = true
+        self.a11y.mru_selection = current
+      scope = self.window_mru_ui.scope
+      if (not update_mru_selection) and (self.a11y.mru_scope != (Some scope))
+        announcement = Some self.window_mru_ui.a11y_scope_text
+      self.a11y.mru_scope = Some scope
+    else
+      self.a11y.mru_scope = None
+      self.a11y.mru_selection = None
+    update_focus = self.a11y.focus != focus
+    if not ((announcement.is_some or update_focus) or update_mru_selection)
+      return ()
+    mut nodes = []
+    if let Some(mut announcement) = announcement
+      if announcement == self.a11y.last_announcement
+        announcement.push " "
+      self.a11y.last_announcement = announcement
+      mut node = Node.new Role.Label
+      node.set_value announcement
+      node.set_live Live.Polite
+      nodes.push (ID_ANNOUNCEMENT, node)
+    if focus == ID_MRU
+      if (update_mru_selection and true)
+        if let Some(id) = self.a11y.mru_selection
+          if let Some((_, mut mapped)) = self.layout.windows.find (fn ((_, mut m)) = m.id == id)
+            with_toplevel_role mapped.toplevel fn (role)
+              mut title = role.title ?? "Unknown"
+              if self.a11y.last_mru_title == title
+                title += " "
+              self.a11y.last_mru_title = title
+              mut mru = Node.new Role.Button
+              mru.set_label self.a11y.last_mru_title
+              nodes.push (ID_MRU, mru)
+              ()
+        else
+          mut mru = Node.new Role.Group
+          scope = self.window_mru_ui.a11y_scope_text
+          mru.set_label "Recent windows empty, $scope"
+          nodes.push (ID_MRU, mru)
+    mut update = TreeUpdate { nodes: nodes, tree: None, focus: focus }
+    self.a11y.update_tree update
+
+  pub def a11y_announce inout self announcement_in:String -> ()
+    mut announcement = announcement_in
+    if self.a11y.to_accesskit.is_none
+      return ()
+    _span = tracing.span "a11y_announce"
+    if announcement == self.a11y.last_announcement
+      announcement += " "
+    self.a11y.last_announcement = announcement
+    mut node = Node.new Role.Label
+    node.set_value announcement
+    node.set_live Live.Polite
+    mut update = TreeUpdate { nodes: [(ID_ANNOUNCEMENT, node)], tree: None, focus: self.a11y.focus }
+    self.a11y.update_tree update
+
+  pub def a11y_announce_config_error inout self -> ()
+    if self.a11y.to_accesskit.is_none
+      return ()
+    self.a11y_announce (app_ui.config_error_notification.error_text false)
+
+  pub def a11y_announce_hotkey_overlay inout self -> ()
+    if self.a11y.to_accesskit.is_none
+      return ()
+    self.a11y_announce self.hotkey_overlay.a11y_text
+
+  pub def a11y_focus self -> NodeId
+    match self.keyboard_focus
+      KeyboardFocus.ScreenshotUi -> ID_SCREENSHOT_UI
+      KeyboardFocus.ExitConfirmDialog -> ID_EXIT_CONFIRM_DIALOG
+      KeyboardFocus.Overview -> ID_OVERVIEW
+      KeyboardFocus.Mru -> ID_MRU
+      _ -> ID_ROOT
+
+  pub def on_a11y_msg inout self msg:Msg -> ()
+    match msg
+      Msg.InitialTree ->
+        mut tree = self.a11y_build_full_tree
+        log.trace "sending initial tree: $tree"
+        self.a11y.update_tree tree
+      Msg.Deactivate ->
+        log.trace "deactivate"
+      Msg.Action(request) ->
+        log.trace "request: $request"
+
+  pub def a11y_build_full_tree self -> TreeUpdate
+    mut node = Node.new Role.Label
+    node.set_live Live.Polite
+    mut screenshot_ui = Node.new Role.Group
+    screenshot_ui.set_label "Screenshot UI"
+    exit_confirm_dialog = app_ui.exit_confirm_dialog.a11y_node
+    mut overview = Node.new Role.Group
+    overview.set_label "Overview"
+    mut mru = Node.new Role.Group
+    mru.set_label "Recent windows"
+    mut root = Node.new Role.Window
+    root.set_children [ID_ANNOUNCEMENT, ID_SCREENSHOT_UI, ID_EXIT_CONFIRM_DIALOG, ID_OVERVIEW, ID_MRU]
+    tree = Tree { root: ID_ROOT, toolkit_name: Some "arbor", toolkit_version: None }
+    focus = self.a11y_focus
+    TreeUpdate { nodes: [(ID_ROOT, root), (ID_ANNOUNCEMENT, node), (ID_SCREENSHOT_UI, screenshot_ui), (ID_EXIT_CONFIRM_DIALOG, exit_confirm_dialog), (ID_OVERVIEW, overview), (ID_MRU, mru)], tree: Some tree, focus: focus }
+
+
+pub struct Handler
+  pub tx: Channel[Msg]
+
+impl ActivationHandler for Handler
+  def request_initial_tree inout self -> Option[TreeUpdate]
+    if (self.tx.send Msg.InitialTree) == true then Ok () else Err "closed"
+    None
+
+impl DeactivationHandler for Handler
+  def deactivate_accessibility inout self -> ()
+    if (self.tx.send Msg.Deactivate) == true then Ok () else Err "closed"
+
+impl ActionHandler for Handler
+  def do_action inout self request:ActionRequest -> ()
+    if (self.tx.send (Msg.Action request)) == true then Ok () else Err "closed"

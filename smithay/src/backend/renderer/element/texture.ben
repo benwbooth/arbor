@@ -1,0 +1,441 @@
+## Auto-ported from texture.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import tracing
+import tracing.level_filters
+import tracing.log
+import tracing.dispatcher
+import tracing.__macro_support
+import tracing.metadata
+import tracing.callsite
+import tracing.subscriber
+import tracing.field
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from smithay.backend.allocator import Fourcc
+pub from smithay.backend.renderer import ContextId
+pub from smithay.backend.renderer import Frame
+pub from smithay.backend.renderer import ImportMem
+pub from smithay.backend.renderer import Renderer
+pub from smithay.backend.renderer import Texture
+pub from smithay.backend.renderer.utils import DamageBag
+pub from smithay.backend.renderer.utils import DamageSet
+pub from smithay.backend.renderer.utils import DamageSnapshot
+pub from smithay.backend.renderer.utils import OpaqueRegions
+pub from smithay.utils import Buffer
+pub from smithay.utils import Coordinate
+pub from smithay.utils import Logical
+pub from smithay.utils import Physical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Scale
+pub from smithay.utils import Size
+pub from smithay.utils import Transform
+pub from smithay.utils.user_data import UserDataMap
+pub from backend.renderer.element import CommitCounter
+pub from backend.renderer.element import Element
+pub from backend.renderer.element import Id
+pub from backend.renderer.element import Kind
+pub from backend.renderer.element import RenderElement
+pub from tracing import Level
+pub from tracing import Span
+pub from tracing import Event
+
+## A single texture buffer
+pub struct TextureBuffer[T: Texture]
+  pub id: Id
+  pub context_id: ContextId[T]
+  pub texture: T
+  pub scale: i32
+  pub transform: Transform
+  pub opaque_regions: Option[Array[Rectangle[i32, Buffer]]]
+
+impl[T: Texture] Debug for TextureBuffer[T]
+  def fmt self inout f:Formatter -> Result
+    mut names = ["id", "context_id", "texture", "scale", "transform", "opaque_regions"]
+    mut values: Array[dyn Debug] = [self.id, self.context_id, self.texture, self.scale, self.transform, self.opaque_regions]
+    Formatter.debug_struct_fields_finish f "TextureBuffer" names values
+
+impl[T: Texture] TextureBuffer[T]
+  pub def clone self -> TextureBuffer[T]
+    TextureBuffer { id: Clone.clone self.id, context_id: Clone.clone self.context_id, texture: Clone.clone self.texture, scale: Clone.clone self.scale, transform: Clone.clone self.transform, opaque_regions: Clone.clone self.opaque_regions }
+
+impl[T: Texture] TextureBuffer[T]
+  ## Create a [`TextureBuffer`] from an existing texture
+  pub def from_texture[R: Renderer] renderer:R texture:T scale:i32 transform:Transform opaque_regions:Option[Array[Rectangle[i32, Buffer]]] -> TextureBuffer[T]
+    TextureBuffer { id: Id.new, context_id: renderer.context_id, texture: texture, scale: scale, transform: transform, opaque_regions: opaque_regions }
+
+  ## Create [`TextureBuffer`] from a chunk of memory
+  pub def from_memory[R: Renderer + ImportMem] inout renderer:R data:Array[u8] format:Fourcc size:Size[i32, Buffer] flipped:bool scale:i32 transform:Transform opaque_regions:Option[Array[Rectangle[i32, Buffer]]] -> Result[TextureBuffer[T], Error]
+    mut texture = (renderer.import_memory data format size flipped)?
+    Ok (TextureBuffer.from_texture renderer texture scale transform opaque_regions)
+
+  ## Format of the underlying texture
+  pub def format self -> Option[Fourcc] where T: Texture
+    self.texture.format
+
+
+## A texture backed render buffer
+pub struct TextureRenderBuffer[T: Texture]
+  pub id: Id
+  pub context_id: ContextId[T]
+  pub texture: T
+  pub scale: i32
+  pub transform: Transform
+  pub opaque_regions: Option[Array[Rectangle[i32, Buffer]]]
+  pub damage_tracker: Mutex[DamageBag[i32, Buffer]]
+
+impl[T: Texture] Debug for TextureRenderBuffer[T]
+  def fmt self inout f:Formatter -> Result
+    mut names = ["id", "context_id", "texture", "scale", "transform", "opaque_regions", "damage_tracker"]
+    mut values: Array[dyn Debug] = [self.id, self.context_id, self.texture, self.scale, self.transform, self.opaque_regions, self.damage_tracker]
+    Formatter.debug_struct_fields_finish f "TextureRenderBuffer" names values
+
+impl[T: Texture] TextureRenderBuffer[T]
+  pub def clone self -> TextureRenderBuffer[T]
+    TextureRenderBuffer { id: Clone.clone self.id, context_id: Clone.clone self.context_id, texture: Clone.clone self.texture, scale: Clone.clone self.scale, transform: Clone.clone self.transform, opaque_regions: Clone.clone self.opaque_regions, damage_tracker: Clone.clone self.damage_tracker }
+
+impl[T: Texture] TextureRenderBuffer[T]
+  ## Create [`TextureRenderBuffer`] from an existing texture
+  pub def from_texture[R: Renderer] renderer:R texture:T scale:i32 transform:Transform opaque_regions:Option[Array[Rectangle[i32, Buffer]]] -> TextureRenderBuffer[T]
+    TextureRenderBuffer { id: Id.new, context_id: renderer.context_id, texture: texture, scale: scale, transform: transform, opaque_regions: opaque_regions, damage_tracker: Mutex.new DamageBag.default_val }
+
+  ## Create [`TextureRenderBuffer`] from a chunk of memory
+  pub def from_memory[R: Renderer + ImportMem] inout renderer:R data:Array[u8] format:Fourcc size:Size[i32, Buffer] flipped:bool scale:i32 transform:Transform opaque_regions:Option[Array[Rectangle[i32, Buffer]]] -> Result[TextureRenderBuffer[T], Error]
+    mut texture = (renderer.import_memory data format size flipped)?
+    Ok (TextureRenderBuffer.from_texture renderer texture scale transform opaque_regions)
+
+  ## Replace the stored texture
+  pub def update_from_texture[R: Renderer] inout self renderer:R texture:T scale:i32 transform:Transform opaque_regions:Option[Array[Rectangle[i32, Buffer]]] -> ()
+    match (self.context_id, renderer.context_id)
+      (mut left_val, mut right_val) ->
+        if not (left_val == right_val)
+          mut kind = AssertKind.Eq
+          panicking.assert_failed kind left_val right_val Option.None
+      _ -> ()
+    self.texture = texture
+    self.scale = scale
+    self.transform = transform
+    self.opaque_regions = opaque_regions
+    self.damage_tracker.with_lock (fn (guard) = guard.reset)
+
+  ## Update the texture from a chunk of memory
+  pub def update_from_memory[R: Renderer + ImportMem] inout self inout renderer:R data:Array[u8] region:Rectangle[i32, Buffer] opaque_regions:Option[Array[Rectangle[i32, Buffer]]] -> Result[(), Error]
+    match (self.context_id, renderer.context_id)
+      (mut left_val, mut right_val) ->
+        if not (left_val == right_val)
+          mut kind = AssertKind.Eq
+          panicking.assert_failed kind left_val right_val Option.None
+      _ -> ()
+    (renderer.update_memory self.texture data region)?
+    self.damage_tracker.with_lock (fn (guard) = guard.add [region])
+    self.opaque_regions = opaque_regions
+    Ok ()
+
+  ## Render to the texture
+  pub def render inout self -> RenderContext[T]
+    RenderContext { buffer: self, damage: [], opaque_regions: None }
+
+  ## Format of the underlying texture
+  pub def format self -> Option[Fourcc]
+    self.texture.format
+
+
+## A render context for [`TextureRenderBuffer`]
+pub struct RenderContext[T: Texture]
+  pub buffer: TextureRenderBuffer[T]
+  pub damage: Array[Rectangle[i32, Buffer]]
+  pub opaque_regions: Option[Option[Array[Rectangle[i32, Buffer]]]]
+
+impl[T: Texture] Debug for RenderContext[T]
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field3_finish f "RenderContext" "buffer" self.buffer "damage" self.damage "opaque_regions" self.opaque_regions
+
+impl[T: Texture] RenderContext[T]
+  ## Draw to the buffer
+  pub def draw[F, E] inout self f:F -> Result[(), E]
+    mut draw_damage = (f self.buffer.texture)?
+    self.damage.extend draw_damage
+    Ok ()
+
+  ## Update the opaque regions
+  pub def update_opaque_regions inout self opaque_regions:Option[Array[Rectangle[i32, Buffer]]] -> ()
+    self.opaque_regions = Some opaque_regions
+
+
+impl[T: Texture] RenderContext[T]
+  pub def drop inout self -> ()
+    self.buffer.damage_tracker.with_lock (fn (guard) = guard.add self.damage)
+    if let Some(opaque_regions) = self.opaque_regions.take
+      self.buffer.opaque_regions = opaque_regions
+
+## A render element for a [`TextureRenderBuffer`]
+pub struct TextureRenderElement[T: Texture]
+  pub location: Point[f64, Physical]
+  pub id: Id
+  pub context_id: ContextId[T]
+  pub texture: T
+  pub scale: i32
+  pub transform: Transform
+  pub alpha: f32
+  pub src: Option[Rectangle[f64, Logical]]
+  pub size: Option[Size[i32, Logical]]
+  pub opaque_regions: Option[Array[Rectangle[i32, Logical]]]
+  pub snapshot: DamageSnapshot[i32, Buffer]
+  pub kind: Kind
+
+impl[T: Texture] Debug for TextureRenderElement[T]
+  def fmt self inout f:Formatter -> Result
+    mut names = ["location", "id", "context_id", "texture", "scale", "transform", "alpha", "src", "size", "opaque_regions", "snapshot", "kind"]
+    mut values: Array[dyn Debug] = [self.location, self.id, self.context_id, self.texture, self.scale, self.transform, self.alpha, self.src, self.size, self.opaque_regions, self.snapshot, self.kind]
+    Formatter.debug_struct_fields_finish f "TextureRenderElement" names values
+
+impl[T: Texture] TextureRenderElement[T]
+  pub def damage_since self commit:Option[CommitCounter] -> DamageSet[i32, Buffer]
+    (self.snapshot.damage_since commit) ?? (DamageSet.from_slice [Rectangle.from_size self.texture.size])
+
+
+impl[T: Texture] TextureRenderElement[T]
+  ## Create a [`TextureRenderElement`] from a [`TextureRenderBuffer`]
+  pub def from_texture_render_buffer location:Point[f64, Physical] buffer:TextureRenderBuffer[T] alpha:Option[f32] src:Option[Rectangle[f64, Logical]] size:Option[Size[i32, Logical]] kind:Kind -> TextureRenderElement[T]
+    TextureRenderElement.from_texture_with_damage buffer.id buffer.context_id location buffer.texture buffer.scale buffer.transform alpha src size buffer.opaque_regions (buffer.damage_tracker.with_lock (fn (guard) = guard.snapshot)) kind
+
+  ## Create a [`TextureRenderElement`] from a [`TextureBuffer`]
+  pub def from_texture_buffer location:Point[f64, Physical] buffer:TextureBuffer[T] alpha:Option[f32] src:Option[Rectangle[f64, Logical]] size:Option[Size[i32, Logical]] kind:Kind -> TextureRenderElement[T]
+    TextureRenderElement.from_static_texture buffer.id buffer.context_id location buffer.texture buffer.scale buffer.transform alpha src size buffer.opaque_regions kind
+
+
+impl[T: Texture] TextureRenderElement[T]
+  ## Create a [`TextureRenderElement`] from an
+  ## existing texture and a [`DamageSnapshot`]
+  pub def from_texture_with_damage id:Id context_id:ContextId[T] location:Point[f64, Physical] texture:T scale:i32 transform:Transform alpha:Option[f32] src:Option[Rectangle[f64, Logical]] size:Option[Size[i32, Logical]] opaque_regions:Option[Array[Rectangle[i32, Buffer]]] snapshot:DamageSnapshot[i32, Buffer] kind:Kind -> TextureRenderElement[T]
+    _opaque_regions11 = opaque_regions.map fn (regions:Array[Rectangle[i32, Buffer]])
+      regions.map (fn (region:Rectangle[i32, Buffer]) = region.to_logical scale transform texture.size)
+    TextureRenderElement { location: location, id: id, context_id: context_id, texture: texture, scale: scale, transform: transform, alpha: alpha ?? 1.0, src: src, size: size, opaque_regions: _opaque_regions11, snapshot: snapshot, kind: kind }
+
+  ## Create a static [`TextureRenderElement`] from
+  ## an existing texture
+  pub def from_static_texture id:Id context_id:ContextId[T] location:Point[f64, Physical] texture:T scale:i32 transform:Transform alpha:Option[f32] src:Option[Rectangle[f64, Logical]] size:Option[Size[i32, Logical]] opaque_regions:Option[Array[Rectangle[i32, Buffer]]] kind:Kind -> TextureRenderElement[T]
+    TextureRenderElement.from_texture_with_damage id context_id location texture scale transform alpha src size opaque_regions DamageSnapshot.empty kind
+
+  pub def logical_size self -> Size[i32, Logical]
+    call_res = self.size.or_else fn ()
+      self.src.map (fn (src:Rectangle[f64, Logical]) = Size.r_from (trunc_i32 src.size.w, trunc_i32 src.size.h))
+    call_res ?? (self.texture.size.to_logical self.scale self.transform)
+
+  pub def physical_size self scale:Scale[f64] -> Size[i32, Physical]
+    logical_size = self.logical_size
+    (((logical_size.to_f64.to_physical scale).to_point + self.location).to_i32_round - self.location.to_i32_round).to_size
+
+  pub def src self -> Rectangle[f64, Logical]
+    (self.src) ?? (Rectangle.from_size self.logical_size.to_f64)
+
+  pub def scale self -> Scale[f64]
+    size = self.logical_size
+    src = self.src
+    Scale.r_from (((trunc_i64 size.w) as f64) / src.size.w, ((trunc_i64 size.h) as f64) / src.size.h)
+
+  pub def rect_to_global[N] self rect:Rectangle[N, Logical] -> Rectangle[f64, Logical] where N: Coordinate
+    mut scale = self.scale
+    mut rect = rect.to_f64
+    rect.loc -= (self.src.map (fn (rect:Rectangle[f64, Logical]) = rect.loc)) ?? ""
+    rect.upscale scale
+
+
+impl[T] Element for TextureRenderElement[T] where T: Texture
+  def id self -> Id
+    self.id
+  def current_commit self -> CommitCounter
+    self.snapshot.current_commit
+  def geometry self scale:Scale[f64] -> Rectangle[i32, Physical]
+    Rectangle.new self.location.to_i32_round (self.physical_size scale)
+  def transform self -> Transform
+    self.transform
+  def src self -> Rectangle[f64, Buffer]
+    size = self.logical_size
+    self.src.to_buffer ((trunc_i64 self.scale) as f64) self.transform size.to_f64
+  def damage_since self scale:Scale[f64] commit:Option[CommitCounter] -> DamageSet[i32, Physical]
+    src = self.src
+    texture_size = self.texture.size
+    physical_size = self.physical_size scale
+    logical_size = self.logical_size
+    (self.damage_since commit).filter_map fn (rect)
+      call_res = ((rect.to_f64.to_logical ((trunc_i64 self.scale) as f64) self.transform texture_size.to_f64).intersection src).map fn (rect_in)
+        mut rect = rect_in
+        (self.rect_to_global rect).to_i32_up
+      call_res.map fn (rect)
+        surface_scale = physical_size.to_f64 / (logical_size.to_f64.to_physical scale)
+        rect.to_physical_precise_up (surface_scale * scale)
+  def opaque_regions self scale:Scale[f64] -> OpaqueRegions[i32, Physical]
+    if self.alpha < 1.0
+      return OpaqueRegions.default_val
+    src = self.src
+    physical_size = self.physical_size scale
+    logical_size = self.logical_size
+    call_res = self.opaque_regions.map fn (r:Array[Rectangle[i32, Logical]])
+      r.filter_map fn (rect:Rectangle[i32, Logical])
+        call_res_2 = (rect.to_f64.intersection src).map fn (rect_in)
+          mut rect = rect_in
+          (self.rect_to_global rect).to_i32_up
+        call_res_2.map fn (rect)
+          surface_scale = physical_size.to_f64 / (logical_size.to_f64.to_physical scale)
+          rect.to_physical_precise_up (surface_scale * scale)
+    call_res ?? ""
+  def alpha self -> f32
+    self.alpha
+  def kind self -> Kind
+    self.kind
+
+impl[R, T] RenderElement[R] for TextureRenderElement[T] where R: Renderer, T: Texture
+  def draw self inout frame:Frame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] damage:Array[Rectangle[i32, Physical]] opaque_regions:Array[Rectangle[i32, Physical]] _cache:Option[UserDataMap] -> Result[(), Error]
+    mut __tracing_attr_span = 0
+    mut __tracing_attr_guard = 0
+    mut cond = ((tracing.Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+    if not cond
+      cond = do
+        match_val = match Level.TRACE
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            true
+          else
+            false
+        else
+          false
+    if (cond and true)
+      __tracing_attr_span = do
+        __CALLSITE: DefaultCallsite = do
+          block_val = do
+            NAME: FieldName[__cg920578730_164] = tracing.__macro_support.FieldName.new "src"
+            NAME
+          block_val_2 = do
+            NAME: FieldName[__cg920578730_165] = tracing.__macro_support.FieldName.new "dst"
+            NAME
+          block_val_3 = do
+            NAME: FieldName[__cg920578730_166] = tracing.__macro_support.FieldName.new "damage"
+            NAME
+          block_val_4 = do
+            NAME: FieldName[__cg920578730_167] = tracing.__macro_support.FieldName.new "opaque_regions"
+            NAME
+          block_val_5 = do
+            NAME: FieldName[__cg920578730_168] = tracing.__macro_support.FieldName.new "_cache"
+            NAME
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "draw" "smithay::backend::renderer::element::texture" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/renderer/element/texture.rs") (tracing_core.__macro_support.Option.Some 690) (tracing_core.__macro_support.Option.Some "smithay::backend::renderer::element::texture") (tracing_core.field.FieldSet.new [block_val, block_val_2, block_val_3, block_val_4, block_val_5] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+          tracing.callsite.DefaultCallsite.new META
+        mut interest = tracing.subscriber.Interest.never
+        mut cond_2 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+        if cond_2
+          cond_2 = do
+            interest = __CALLSITE.interest
+            not interest.is_never
+        if cond_2 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          mut meta = __CALLSITE.metadata
+          block_val_6 = do
+            meta.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug src), tracing.__macro_support.Option.Some (tracing.field.debug dst), tracing.__macro_support.Option.Some (tracing.field.debug damage), tracing.__macro_support.Option.Some (tracing.field.debug opaque_regions), tracing.__macro_support.Option.Some (tracing.field.debug _cache)]
+          Span.new meta block_val_6
+        else
+          span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+          match_val_2 = match Level.TRACE
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              block_val_7 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug src), tracing.__macro_support.Option.Some (tracing.field.debug dst), tracing.__macro_support.Option.Some (tracing.field.debug damage), tracing.__macro_support.Option.Some (tracing.field.debug opaque_regions), tracing.__macro_support.Option.Some (tracing.field.debug _cache)]
+              span.record_all block_val_7
+            else
+              ()
+          else
+            ()
+          span
+      __tracing_attr_guard = __tracing_attr_span.enter
+    if (false and true)
+      mut match_result: Option[Result[(), Error]] = None
+      while true
+        ()
+      __tracing_attr_fake_return: Result[(), Error] = match_result.unwrap
+      return __tracing_attr_fake_return
+    if frame.context_id != self.context_id
+      __CALLSITE: DefaultCallsite = do
+        META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/renderer/element/texture.rs:702" "smithay::backend::renderer::element::texture" Level.WARN (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/renderer/element/texture.rs") (tracing_core.__macro_support.Option.Some 702) (tracing_core.__macro_support.Option.Some "smithay::backend::renderer::element::texture") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+        tracing.callsite.DefaultCallsite.new META
+      mut cond_3 = ((Level.WARN <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.WARN <= tracing.level_filters.LevelFilter.current))
+      if cond_3
+        cond_3 = do
+          mut interest = __CALLSITE.interest
+          (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+      mut enabled = cond_3
+      if (enabled and true)
+        block_val_8 = do
+          __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "trying to render texture from different renderer context"]
+        helper = fn (value_set_in:ValueSet)
+          mut value_set = value_set_in
+          mut meta = __CALLSITE.metadata
+          Event.dispatch meta value_set
+          match_val_3 = match Level.WARN
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_3 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.WARN
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  tracing.__macro_support.__tracing_log meta logger log_meta value_set
+            else
+              ()
+          else
+            ()
+          ()
+        helper block_val_8
+      else
+        match_val_4 = match Level.WARN
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_4 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.WARN
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                block_val_9 = do
+                  __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "trying to render texture from different renderer context"]
+                tracing.__macro_support.__tracing_log meta logger log_meta block_val_9
+          else
+            ()
+        else
+          ()
+      return Ok ()
+    frame.render_texture_from_to self.texture src dst damage opaque_regions self.transform self.alpha
+
+pub const __cg920578730_164 = tracing.__macro_support.FieldName.len "src"
+pub const __cg920578730_165 = tracing.__macro_support.FieldName.len "dst"
+pub const __cg920578730_166 = tracing.__macro_support.FieldName.len "damage"
+pub const __cg920578730_167 = tracing.__macro_support.FieldName.len "opaque_regions"
+pub const __cg920578730_168 = tracing.__macro_support.FieldName.len "_cache"

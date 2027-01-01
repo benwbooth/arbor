@@ -1,0 +1,167 @@
+## Auto-ported from unix.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import libc
+import process
+import net
+import app_libc
+pub from net import UnixStream
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub struct Remove
+  pub state: State
+  pub child: process.Child
+
+
+impl Remove
+  pub def drop inout self -> ()
+    lock = self.state.map
+    mut map = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store map
+        lock.unlock
+
+
+pub type FnSigaction = fn (i32, i64, i64) -> ()
+
+pub type FnHandler = fn (i32) -> ()
+
+pub static mut INIT: Once = Once.new
+pub static mut STATE: Ptr[State] = trunc_i64 0
+pub struct State
+  pub prev: libc.sigaction
+  pub write: UnixStream
+  pub read: UnixStream
+  pub map: Mutex[StateMap]
+
+pub type StateMap = Dict[i64, (UnixStream, Option[ExitStatus])]
+pub def wait_timeout inout child:process.Child dur:i64 -> Result[Option[ExitStatus], String]
+  INIT.call_once State.init
+  STATE.wait_timeout child dur
+
+impl State
+  pub def init -> ()
+    (read, write) = UnixStream.pair.unwrap
+    (read.set_nonblocking true).unwrap
+    (write.set_nonblocking true).unwrap
+    mut state = State { prev: libc.sigaction {}, write: write, read: read, map: Mutex.new (Dict {}) }
+    mut new: libc.sigaction = libc.sigaction {}
+    new.sa_sigaction = 0
+    new.sa_flags = (libc.SA_NOCLDSTOP | libc.SA_RESTART) | libc.SA_SIGINFO
+    STATE = 0
+    assert_eq (libc.sigaction libc.SIGCHLD new STATE.prev) 0
+
+  pub def wait_timeout self inout child:process.Child dur:i64 -> Result[Option[ExitStatus], String]
+    mut (read, write) = UnixStream.pair?
+    (read.set_nonblocking true)?
+    (write.set_nonblocking true)?
+    lock = self.map
+    mut map = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store map
+        lock.unlock
+    if let Some(mut status) = child.try_wait?
+      return Ok (Some status)
+    assert (map.insert child (write, None)).is_none
+    if lock_held
+      lock.raw_store map
+      lock.unlock
+      lock_held = false
+    remove = Remove { state: self, child: child }
+    start = os_monotonic_ms
+    mut fds = [libc.pollfd { fd: 0, events: libc.POLLIN, revents: 0 }, libc.pollfd { fd: 0, events: libc.POLLIN, revents: 0 }]
+    while true
+      elapsed = os_monotonic_ms - start
+      if elapsed >= dur
+        break
+      mut timeout = dur - elapsed
+      mut timeout = (((timeout / 1000).checked_mul 1000).and_then (fn (amt) = amt.checked_add ((trunc_u64 ((timeout % 1000) * 1000000)) / 1000000))) ?? u64.max_value
+      mut timeout = trunc_i32 (cmp.min (trunc_u64 max_value) timeout)
+      r = libc.poll 0 2 timeout
+      mut timeout = match r
+        0 -> true
+        mut n if n > 0 -> false
+        mut n ->
+          err = libc.strerror libc.errno
+          if err.kind == "Interrupted"
+            continue
+            ()
+          else
+            panic "error in select = $n: $err"
+      lock_2 = self.map
+      mut map = lock_2.raw_lock
+      mut lock_held_2 = true
+      defer
+        if lock_held_2
+          lock_2.raw_store map
+          lock_2.unlock
+      if drain self.read
+        self.process_sigchlds map
+      if (drain read) or timeout
+        break
+    lock_3 = self.map
+    mut map = lock_3.raw_lock
+    mut lock_held_3 = true
+    defer
+      if lock_held_3
+        lock_3.raw_store map
+        lock_3.unlock
+    mut (_write, ret) = (map.remove (trunc_i64 remove.child)).unwrap
+    if lock_held_3
+      lock_3.raw_store map
+      lock_3.unlock
+      lock_held_3 = false
+    Ok ret
+
+  pub def process_sigchlds self inout map:StateMap -> ()
+    for entry in map
+      mut k = entry.0
+      mut write = (entry.1).0
+      mut status = (entry.1).1
+      if status.is_some
+        continue
+      status = k.try_wait.unwrap
+      if status.is_some
+        notify write
+
+
+pub def drain file_in:UnixStream -> bool
+  mut file = file_in
+  mut ret = false
+  mut buf = [0; 16]
+  while true
+    match file.read buf
+      Ok(0) -> return true
+      Ok(_) -> ret = true
+      Err(e) ->
+        if e.kind == "WouldBlock"
+          return ret
+        else
+          panic "bad read: $e"
+  ()
+
+pub def notify file_in:UnixStream -> ()
+  mut file = file_in
+  match file.write [1]
+    Ok ->
+      ()
+    Err(e) ->
+      if e.kind != "WouldBlock"
+        panic "bad error on write fd: $e"
+
+pub def sigchld_handler signum:i32 info:i64 ptr:i64 -> ()
+  mut state = STATE
+  notify state.write
+  mut fnptr = state.prev.sa_sigaction
+  if fnptr == 0
+    return ()
+  if (state.prev.sa_flags & libc.SA_SIGINFO) == 0
+    action = (fnptr) as FnHandler
+    action signum
+  else
+    action = (fnptr) as FnSigaction
+    action signum info ptr

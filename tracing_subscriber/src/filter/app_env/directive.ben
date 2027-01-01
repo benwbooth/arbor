@@ -1,0 +1,411 @@
+## Auto-ported from directive.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from tracing_subscriber.filter.directive import FilterVec
+pub from tracing_subscriber.filter.directive import ParseError
+pub from tracing_subscriber.filter.directive import StaticDirective
+pub from tracing_subscriber.filter.directive import DirectiveSet
+pub from tracing_subscriber.filter.directive import Match
+import tracing_subscriber.filter.app_env.field as field
+pub from tracing_subscriber.filter.app_env import FieldMap
+pub from tracing_subscriber.filter.level import LevelFilter
+pub from tracing_core import span
+pub from tracing_core import Level
+pub from tracing_core import Metadata
+
+@derive(Debug)
+pub enum ParseState
+  Start
+  LevelOrTarget(start: i64)
+  Span(span_start: i64)
+  Field(field_start: i64)
+  Fields
+  Target
+  Level(level_start: i64)
+  Complete
+
+
+## A single filtering directive.
+@derive(Debug, Eq)
+pub struct Directive
+  pub in_span: Option[String]
+  pub fields: Array[field.Match]
+  pub target: Option[String]
+  pub level: LevelFilter
+
+## A set of dynamic filtering directives.
+pub type Dynamics = DirectiveSet[Directive]
+## A set of static filtering directives.
+pub type Statics = DirectiveSet[StaticDirective]
+pub type CallsiteMatcher = MatchSet[field.CallsiteMatch]
+pub type SpanMatcher = MatchSet[field.SpanMatch]
+@derive(Debug, Eq)
+pub struct MatchSet[T]
+  pub field_matches: FilterVec[T]
+  pub base_level: LevelFilter
+
+impl Directive
+  pub def has_name self -> bool
+    self.in_span.is_some
+
+  pub def has_fields self -> bool
+    not self.fields.is_empty
+
+  pub def to_static self -> Option[StaticDirective]
+    if not self.is_static
+      return None
+    mut field_names = self.fields.map field.Match.name
+    Some (StaticDirective.new self.target field_names self.level)
+
+  pub def is_static self -> bool
+    (not self.has_name) and (not (self.fields.any field.Match.has_value))
+
+  pub def is_dynamic self -> bool
+    self.has_name or self.has_fields
+
+  pub def field_matcher self meta:Metadata -> Option[field.CallsiteMatch]
+    fieldset = meta.fields
+    call_res = self.fields.filter_map fn (pair:field.Match)
+      mut name = pair.name
+      mut value = pair.value
+      if let Some(field) = fieldset.field name
+        value = value?
+        Some (Ok (field, value))
+      else
+        Some (Err ())
+    fields = call_res.ok?
+    Some (field.CallsiteMatch { fields: fields, level: self.level })
+
+  pub def make_tables directives:IntoIterator -> (Dynamics, Statics)
+    mut (dyns, stats) = directives.partition (fn (_x) = _x.is_dynamic)
+    statics = (stats.filter_map (fn (d:Directive) = d.to_static)).chain (dyns.filter_map (fn (_x) = _x.to_static))
+    (Dynamics.from_iter dyns, statics)
+
+  pub def deregexify inout self -> ()
+    for _field in self.fields
+      mut field = _field
+      match_val = match field.value.take
+        Some(field.ValueMatch.Pat(pat)) -> Some (field.ValueMatch.Debug pat.into_debug_match)
+        mut x -> x
+      field.value = match_val
+
+  pub def parse r_from:String regex:bool -> Result[Directive, ParseError]
+    mut cur = Directive { level: LevelFilter.TRACE, target: None, in_span: None, fields: [] }
+    mut state = ParseState.Start
+    for (mut i, mut c) in r_from.trim.char_indices
+      state = do
+        scrutinee = (state, c)
+        mut matched = false
+        mut match_result: Option[ParseState.Span] = None
+        if not matched
+          if ((scrutinee.0 == ParseState.Start) and (scrutinee.1 == "["))
+            matched = true
+            match_result = Some (ParseState.Span (i + 1))
+        if not matched
+          if ((scrutinee.0 == ParseState.Start))
+            mut c = scrutinee.1
+            if ((not (["-", ":", "_"].contains c)) and (not c.is_alphanumeric))
+              matched = true
+              return Err ParseError.new
+        if not matched
+          if ((scrutinee.0 == ParseState.Start))
+            matched = true
+            match_result = Some (ParseState.LevelOrTarget i)
+        if not matched
+          match scrutinee.0
+            ParseState.LevelOrTarget(start) ->
+              if (scrutinee.1 == "=")
+                matched = true
+                cur.target = Some r_from[start:i]
+                match_result = Some (ParseState.Level (i + 1))
+            _ -> ()
+        if not matched
+          match scrutinee.0
+            ParseState.LevelOrTarget(start) ->
+              if (scrutinee.1 == "[")
+                matched = true
+                cur.target = Some r_from[start:i]
+                match_result = Some (ParseState.Span (i + 1))
+            _ -> ()
+        if not matched
+          match scrutinee.0
+            ParseState.LevelOrTarget(start) ->
+              if (scrutinee.1 == ",")
+                matched = true
+                match_val = do
+                  scrutinee_2 = r_from[start:]
+                  match scrutinee_2
+                    "" -> (LevelFilter.TRACE, None)
+                    _ ->
+                      mut level_or_target = scrutinee_2
+                      match LevelFilter.from_str level_or_target
+                        Ok(level) -> (level, None)
+                        Err(_) -> (LevelFilter.TRACE, Some level_or_target)
+                mut (level, target) = match_val
+                cur.level = level
+                cur.target = target
+                match_result = Some (ParseState.Complete)
+            _ -> ()
+        if not matched
+          mut state = scrutinee.0
+          match scrutinee.0
+            ParseState.LevelOrTarget(_) ->
+              matched = true
+              match_result = Some (state)
+            _ -> ()
+        if not matched
+          if ((scrutinee.0 == ParseState.Target) and (scrutinee.1 == "="))
+            matched = true
+            match_result = Some (ParseState.Level (i + 1))
+        if not matched
+          match scrutinee.0
+            ParseState.Span(span_start) ->
+              if (scrutinee.1 == "]")
+                matched = true
+                cur.in_span = Some r_from[span_start:i]
+                match_result = Some (ParseState.Target)
+            _ -> ()
+        if not matched
+          match scrutinee.0
+            ParseState.Span(span_start) ->
+              if (scrutinee.1 == "{")
+                matched = true
+                match_val_2 = match r_from[span_start:i]
+                  "" -> None
+                  _ -> Some r_from[span_start:i]
+                cur.in_span = match_val_2
+                match_result = Some (ParseState.Field (i + 1))
+            _ -> ()
+        if not matched
+          mut state = scrutinee.0
+          match scrutinee.0
+            ParseState.Span(_) ->
+              matched = true
+              match_result = Some (state)
+            _ -> ()
+        if not matched
+          match scrutinee.0
+            ParseState.Field(field_start) ->
+              if (scrutinee.1 == "}")
+                matched = true
+                match_val_3 = do
+                  scrutinee_3 = r_from[field_start:i]
+                  match scrutinee_3
+                    "" -> return Err ParseError.new
+                    _ ->
+                      mut field = scrutinee_3
+                      (field.Match.parse field regex)?
+                cur.fields.push match_val_3
+                match_result = Some (ParseState.Fields)
+            _ -> ()
+        if not matched
+          match scrutinee.0
+            ParseState.Field(field_start) ->
+              if (scrutinee.1 == ",")
+                matched = true
+                match_val_4 = do
+                  scrutinee_4 = r_from[field_start:i]
+                  match scrutinee_4
+                    "" -> return Err ParseError.new
+                    _ ->
+                      mut field = scrutinee_4
+                      (field.Match.parse field regex)?
+                cur.fields.push match_val_4
+                match_result = Some (ParseState.Field (i + 1))
+            _ -> ()
+        if not matched
+          mut state = scrutinee.0
+          match scrutinee.0
+            ParseState.Field(_) ->
+              matched = true
+              match_result = Some (state)
+            _ -> ()
+        if not matched
+          if ((scrutinee.0 == ParseState.Fields) and (scrutinee.1 == "]"))
+            matched = true
+            match_result = Some (ParseState.Target)
+        if not matched
+          match scrutinee.0
+            ParseState.Level(level_start) ->
+              if (scrutinee.1 == ",")
+                matched = true
+                match_val_5 = do
+                  scrutinee_5 = r_from[level_start:i]
+                  match scrutinee_5
+                    "" -> LevelFilter.TRACE
+                    _ ->
+                      mut level = scrutinee_5
+                      (LevelFilter.from_str level)?
+                cur.level = match_val_5
+                match_result = Some (ParseState.Complete)
+            _ -> ()
+        if not matched
+          mut state = scrutinee.0
+          match scrutinee.0
+            ParseState.Level(_) ->
+              matched = true
+              match_result = Some (state)
+            _ -> ()
+        if not matched
+          matched = true
+          return Err ParseError.new
+        match_result.unwrap
+    match state
+      ParseState.LevelOrTarget(start) ->
+        match_val_6 = do
+          scrutinee_6 = r_from[start:]
+          match scrutinee_6
+            "" -> (LevelFilter.TRACE, None)
+            _ ->
+              mut level_or_target = scrutinee_6
+              match LevelFilter.from_str level_or_target
+                Ok(level) -> (level, None)
+                Err(_) -> (LevelFilter.TRACE, Some level_or_target)
+        mut (level, target) = match_val_6
+        cur.level = level
+        cur.target = target
+      ParseState.Level(level_start) ->
+        match_val_7 = do
+          scrutinee_7 = r_from[level_start:]
+          match scrutinee_7
+            "" -> LevelFilter.TRACE
+            _ ->
+              mut level = scrutinee_7
+              (LevelFilter.from_str level)?
+        cur.level = match_val_7
+      ParseState.Target ->
+        ()
+      ParseState.Complete ->
+        ()
+      _ ->
+        return Err ParseError.new
+    Ok cur
+
+
+impl Match for Directive
+  def cares_about self meta:Metadata -> bool
+    if let Some(target) = self.target
+      if not (meta.target.starts_with target[:])
+        return false
+    if let Some(name) = self.in_span
+      if name != meta.name
+        return false
+    actual_fields = meta.fields
+    for _expected_field in self.fields
+      mut expected_field = _expected_field
+      if (actual_fields.field expected_field.name).is_none
+        return false
+    true
+  def level self -> LevelFilter
+    self.level
+
+impl FromStr for Directive
+  type Err = ParseError
+  def from_str r_from:String -> Result[Directive, Self.Err]
+    Directive.parse r_from true
+
+impl Directive
+  pub def default -> Directive
+    Directive { level: LevelFilter.OFF, target: None, in_span: None, fields: [] }
+
+  pub def default_val -> Directive = Directive.default
+
+impl PartialOrd for Directive
+  def partial_cmp self other:Directive -> Option[Ordering]
+    Some (if (self < other) == true then -1 else (if (self > other) == true then 1 else 0))
+
+impl Ord for Directive
+  def cmp self other:Directive -> Ordering
+    cmp_ord = if ((self.target.map (fn (_x) = _x.length)) < (other.target.map (fn (_x) = _x.length))) == true then -1 else (if ((self.target.map (fn (_x) = _x.length)) > (other.target.map (fn (_x) = _x.length))) == true then 1 else 0)
+    cmp_ord_2 = if (cmp_ord != 0) == true then cmp_ord else (if (self.in_span.is_some < other.in_span.is_some) == true then -1 else (if (self.in_span.is_some > other.in_span.is_some) == true then 1 else 0))
+    helper = fn ()
+      cmp_ord_3 = if (self.target < other.target) == true then -1 else (if (self.target > other.target) == true then 1 else 0)
+      cmp_ord_4 = if (cmp_ord_3 != 0) == true then cmp_ord_3 else (if (self.in_span < other.in_span) == true then -1 else (if (self.in_span > other.in_span) == true then 1 else 0))
+      if (cmp_ord_4 != 0) == true then cmp_ord_4 else (if (self.fields[:] < other.fields[:]) == true then -1 else (if (self.fields[:] > other.fields[:]) == true then 1 else 0))
+    cmp_ord_5 = if (self.target < other.target) == true then -1 else (if (self.target > other.target) == true then 1 else 0)
+    cmp_ord_6 = if (cmp_ord_5 != 0) == true then cmp_ord_5 else (if (self.in_span < other.in_span) == true then -1 else (if (self.in_span > other.in_span) == true then 1 else 0))
+    cmp_ord_7 = if (cmp_ord_2 != 0) == true then cmp_ord_2 else (if (self.fields.length < other.fields.length) == true then -1 else (if (self.fields.length > other.fields.length) == true then 1 else 0))
+    ordering = (if (cmp_ord_7 != 0) == true then cmp_ord_7 else (if (cmp_ord_6 != 0) == true then cmp_ord_6 else (if (self.fields[:] < other.fields[:]) == true then -1 else (if (self.fields[:] > other.fields[:]) == true then 1 else 0)))).reverse
+    ordering
+
+impl fmt.Display for Directive
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut wrote_any = false
+    if let Some(mut target) = self.target
+      (fmt.Display.fmt target f)?
+      wrote_any = true
+    if self.in_span.is_some or (not self.fields.is_empty)
+      (f.write_str "[")?
+      if let Some(mut span) = self.in_span
+        (fmt.Display.fmt span f)?
+      mut fields = self.fields
+      if let Some(field) = fields.next
+        f += "{$field"
+        for field in fields
+          f += ",$field"
+        (f.write_str "}")?
+      (f.write_str "]")?
+      wrote_any = true
+    if (wrote_any and true)
+      (f.write_str "=")?
+    fmt.Display.fmt self.level f
+
+impl From[LevelFilter] for Directive
+  def r_from level:LevelFilter -> Directive
+    Directive { in_span: None, fields: [], target: None, level: level }
+
+impl From[Level] for Directive
+  def r_from level:Level -> Directive
+    LevelFilter.from_level level
+
+impl Dynamics
+  pub def matcher self metadata:Metadata -> Option[CallsiteMatcher]
+    mut base_level = None
+    field_matches = (self.directives_for metadata).filter_map fn (d_in)
+      mut d = d_in
+      if let Some(mut f) = d.field_matcher metadata
+        return Some f
+      mut matched = false
+      if not matched
+        if (base_level.is_some)
+          mut b = (base_level.unwrap)
+          if (d.level > b)
+            matched = true
+            base_level = Some d.level
+      if not matched
+        if (base_level.is_none)
+          matched = true
+          base_level = Some d.level
+      if not matched
+        matched = true
+        ()
+      None
+    if let Some(mut base_level) = base_level
+      Some (CallsiteMatcher { field_matches: field_matches, base_level: base_level })
+    elif not field_matches.is_empty
+      Some (CallsiteMatcher { field_matches: field_matches, base_level: base_level ?? LevelFilter.OFF })
+    else
+      None
+
+  pub def has_value_filters self -> bool
+    self.directives.any fn (d)
+      d.fields.any (fn (f) = f.value.is_some)
+
+
+impl CallsiteMatcher
+  ## Create a new `SpanMatch` for a given instance of the matched callsite.
+  pub def to_span_match self attrs:span.Attributes -> SpanMatcher
+    field_matches = self.field_matches.map fn (m)
+      scrutinee = m.to_span_match
+      attrs.record scrutinee.visitor
+      scrutinee
+    SpanMatcher { field_matches: field_matches, base_level: self.base_level }
+
+
+impl SpanMatcher
+  ## Returns the level currently enabled for this callsite.
+  pub def level self -> LevelFilter
+    (self.field_matches.filter_map field.SpanMatch.filter).max ?? self.base_level
+
+  pub def record_update self record:span.Record -> ()
+    for m in self.field_matches
+      record.record m.visitor

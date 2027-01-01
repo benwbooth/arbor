@@ -1,0 +1,223 @@
+## Auto-ported from mutter_display_config.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import log
+import dbus
+import zbus.fdo
+import arbor_config
+import arbor_ipc
+import arbor_config.output
+import zbus
+pub from smithay.utils import Size
+pub from app_dbus import Start
+pub from arbor.backend import IpcOutputMap
+pub from arbor.utils import is_laptop_panel
+pub from arbor.utils.scale import supported_scales
+pub from dbus import serve_at, build, request_name_with_flags, RequestNameFlags, RequestNameReply
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+pub struct DisplayConfig
+  pub to_arbor: Channel[Dict[String, Option[arbor_config.Output]]]
+  pub ipc_outputs: Mutex[IpcOutputMap]
+
+@derive(Json)
+pub struct Monitor
+  pub names: (String, String, String, String)
+  pub modes: Array[Mode]
+  pub properties: Dict[String, json.Json]
+
+@derive(Json)
+pub struct Mode
+  pub id: String
+  pub width: i32
+  pub height: i32
+  pub refresh_rate: f64
+  pub preferred_scale: f64
+  pub supported_scales: Array[f64]
+  pub properties: Dict[String, json.Json]
+
+@derive(Json)
+pub struct LogicalMonitor
+  pub x: i32
+  pub y: i32
+  pub scale: f64
+  pub transform: u32
+  pub is_primary: bool
+  pub monitors: Array[(String, String, String, String)]
+  pub properties: Dict[String, json.Json]
+
+@derive(FromJson)
+pub struct LogicalMonitorConfiguration
+  pub x: i32
+  pub y: i32
+  pub scale: f64
+  pub transform: u32
+  pub _is_primary: bool
+  pub monitors: Array[(String, String, Dict[String, json.Json])]
+
+impl DisplayConfig
+  pub def get_current_state self -> Result[(u32, Array[Monitor], Array[LogicalMonitor], Dict[String, json.Json]), String]
+    mut monitors: Array[Monitor] = []
+    mut logical_monitors: Array[LogicalMonitor] = []
+    for output_item in self.ipc_outputs.with_lock (fn (_mg0) = _mg0.values)
+      mut output = output_item
+      mut c = output.name
+      mut is_laptop_panel = is_laptop_panel c
+      display_name = make_display_name output is_laptop_panel
+      mut properties = Dict {}
+      properties.insert "display-name" (OwnedValue.r_from (zvariant.Str.app_from display_name))
+      properties.insert "is-builtin" (OwnedValue.r_from is_laptop_panel)
+      result = output.modes.map fn (m)
+        let arbor_ipc.Mode { width, height, refresh_rate, is_preferred } = m
+        width_2 = i32.r_from width
+        height_2 = i32.r_from height
+        refresh_rate_2 = (refresh_rate as f64) / 1000.0
+        Mode { id: "${width_2}x$height_2@${_ben_fmt_float refresh_rate_2 3}", width: width_2, height: height_2, refresh_rate: refresh_rate_2, preferred_scale: 1.0, supported_scales: supported_scales (Size.r_from (width_2, height_2)), properties: Dict { "is-preferred": OwnedValue.r_from is_preferred } }
+      mut modes: Array[Mode] = result
+      if let Some(r_mode) = output.current_mode
+        modes[r_mode].properties.insert "is-current" (OwnedValue.r_from true)
+      connector = c
+      model = output.model
+      make = output.make
+      serial = output.serial ?? connector
+      names = (connector, make, model, serial)
+      if let Some(logical) = output.logical
+        transform = match logical.transform
+          arbor_ipc.Transform.Normal -> 0
+          arbor_ipc.Transform._90 -> 1
+          arbor_ipc.Transform._180 -> 2
+          arbor_ipc.Transform._270 -> 3
+          arbor_ipc.Transform.Flipped -> 4
+          arbor_ipc.Transform.Flipped90 -> 5
+          arbor_ipc.Transform.Flipped180 -> 6
+          arbor_ipc.Transform.Flipped270 -> 7
+        logical_monitors.push (LogicalMonitor { x: logical.x, y: logical.y, scale: logical.scale, transform: transform, is_primary: false, monitors: [names], properties: Dict {} })
+      monitors.push (Monitor { names: names, modes: modes, properties: properties })
+    monitors.sort_unstable_by (fn (a, b) = if (a.names.0 < b.names.0) == true then -1 else (if (a.names.0 > b.names.0) == true then 1 else 0))
+    logical_monitors.sort_unstable_by (fn (a, b) = if (a.monitors[0].0 < b.monitors[0].0) == true then -1 else (if (a.monitors[0].0 > b.monitors[0].0) == true then 1 else 0))
+    mut properties = Dict { "layout-mode": OwnedValue.r_from 1 }
+    Ok (0, monitors, logical_monitors, properties)
+
+  pub def apply_monitors_config self _serial:u32 method:u32 logical_monitor_configs:Array[LogicalMonitorConfiguration] _properties:Dict[String, json.Json] -> Result[(), String]
+    lock_mtx = self.ipc_outputs
+    mut current_conf = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store current_conf
+        lock_mtx.unlock
+    mut new_conf = Dict {}
+    for requested_config in logical_monitor_configs
+      if requested_config.monitors.length > 1
+        return Err (zbus.fdo.Error.Failed "Mirroring is not yet supported")
+      for (connector, r_mode, _props) in requested_config.monitors
+        if not (current_conf.values.any (fn (o) = o.name == connector))
+          return Err (zbus.fdo.Error.Failed "Connector '$connector' not found")
+        mut _su1 = arbor_config.Output.default
+        _su1.off = false
+        _su1.name = connector
+        _su1.scale = Some (arbor_config.FloatOrInt requested_config.scale)
+        matched = match requested_config.transform
+          0 -> arbor_ipc.Transform.Normal
+          1 -> arbor_ipc.Transform._90
+          2 -> arbor_ipc.Transform._180
+          3 -> arbor_ipc.Transform._270
+          4 -> arbor_ipc.Transform.Flipped
+          5 -> arbor_ipc.Transform.Flipped90
+          6 -> arbor_ipc.Transform.Flipped180
+          7 -> arbor_ipc.Transform.Flipped270
+          x ->
+            return Err (zbus.fdo.Error.Failed "Unknown transform $x")
+        _su1.transform = matched
+        _su1.position = Some (arbor_config.Position { x: requested_config.x, y: requested_config.y })
+        result = (arbor_ipc.ConfiguredMode.from_str r_mode).map_err fn (e)
+          zbus.fdo.Error.Failed "Could not parse mode '$r_mode': $e"
+        _su1.r_mode = Some (arbor_config.output.Mode { custom: false, r_mode: result? })
+        new_conf.insert connector (Some _su1)
+    if new_conf.is_empty
+      return Err (zbus.fdo.Error.Failed "At least one output must be enabled")
+    for output in current_conf.values
+      if not (new_conf.contains_key output.name)
+        new_conf.insert output.name None
+    if method == 0
+      return Ok ()
+    if let Err(err) = if (self.to_arbor.send new_conf) == true then Ok () else Err "closed"
+      log.warn "error sending message to the compositor: $err"
+      return Err (fdo.Error.Failed "internal error")
+    Ok ()
+
+  pub def monitors_changed ctxt:SignalEmitter -> Result[(), String]
+  pub def power_save_mode self -> i32
+    -1
+
+  pub def set_power_save_mode self _mode:i32 -> Result[(), String]
+    Err zbus.Error.Unsupported
+
+  pub def panel_orientation_managed self -> bool
+    false
+
+  pub def apply_monitors_config_allowed self -> bool
+    true
+
+  pub def night_light_supported self -> bool
+    false
+
+
+impl DisplayConfig
+  pub def new to_arbor:Channel[Dict[String, Option[arbor_config.Output]]] ipc_outputs:Mutex[IpcOutputMap] -> DisplayConfig
+    DisplayConfig { to_arbor: to_arbor, ipc_outputs: ipc_outputs }
+
+
+impl Start for DisplayConfig
+  def start self -> Result[dbus.ZbusConn, String]
+    mut conn = dbus.zbus_session?
+    mut flags = (RequestNameFlags.AllowReplacement | RequestNameFlags.ReplaceExisting) | RequestNameFlags.DoNotQueue
+    (conn.object_server.at "/org/gnome/Mutter/DisplayConfig" self)?
+    (conn.request_name_with_flags "org.gnome.Mutter.DisplayConfig" flags)?
+    Ok conn
+
+pub def make_display_name output:arbor_ipc.Output is_laptop_panel:bool -> String
+  if (is_laptop_panel and true)
+    return "Built-in display"
+  make = output.make
+  model = output.model
+  result = output.physical_size.map fn ((width_mm, height_mm))
+    mut diagonal = (f64.hypot (f64.r_from width_mm) (f64.r_from height_mm)) / 25.4
+    format_diagonal diagonal
+  if let Some(diagonal) = result
+    "$make $diagonal"
+  elif model != "Unknown"
+    "$make $model"
+  else
+    make
+
+pub def format_diagonal diagonal_inches:f64 -> String
+  known = [12.1, 13.3, 15.6]
+  if let Some(d) = known.find (fn (d: f64) = (math_fabs (d - diagonal_inches)) < 0.1)
+    "${_ben_fmt_float d 1}″"
+  else
+    "${trunc_u32 (math_round diagonal_inches)}″"

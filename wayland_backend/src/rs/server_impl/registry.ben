@@ -1,0 +1,131 @@
+## Auto-ported from registry.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from wayland_backend.r_protocol import Argument
+pub from wayland_backend.r_protocol import Interface
+pub from wayland_backend.types.server import GlobalInfo
+pub from wayland_backend.types.server import InvalidId
+pub from rs.server_impl.client import Client
+pub from rs.server_impl.client import ClientStore
+pub from rs.server_impl.handle import PendingDestructor
+pub from rs.server_impl import ClientId
+pub from rs.server_impl import GlobalHandler
+pub from rs.server_impl import GlobalId
+pub from rs.server_impl import InnerGlobalId
+pub from rs.server_impl import InnerObjectId
+pub from rs.server_impl import ObjectId
+
+@derive(Debug)
+pub struct Global[D]
+  pub id: InnerGlobalId
+  pub interface: Interface
+  pub version: u32
+  pub handler: dyn GlobalHandler
+  pub disabled: bool
+
+@derive(Debug)
+pub struct Registry[D]
+  pub globals: Array[Option[Global[D]]]
+  pub known_registries: Array[InnerObjectId]
+  pub last_serial: u32
+
+impl[D] Registry[D]
+  pub def new -> Registry[D]
+    Registry { globals: [], known_registries: [], last_serial: 0 }
+
+  pub def next_serial inout self -> u32
+    self.last_serial = self.last_serial + 1
+    self.last_serial
+
+  pub def create_global inout self interface:Interface version:u32 handler:dyn GlobalHandler inout clients:ClientStore[D] -> InnerGlobalId
+    if version > interface.version
+      panic "Cannot create global ${interface.name} version $version: maximum supported version is ${interface.version}"
+    serial = self.next_serial
+    match_val = match self.globals.enumerate.find (fn (pair) = pair.1.is_none)
+      Some((mut id, mut place)) -> (id, place)
+      None ->
+        self.globals.push None
+        (self.globals.length - 1, self.globals.last_mut.unwrap)
+      _ -> panic "non-exhaustive match"
+    mut (id, place) = match_val
+    id_val = InnerGlobalId { id: (trunc_u32 id) + 1, serial: serial }
+    place = Some (Global { id: id_val, interface: interface, version: version, handler: handler, disabled: false })
+    (self.send_global_to_all id_val clients).unwrap
+    id_val
+
+  pub def get_global self id:InnerGlobalId -> Result[Global[D], InvalidId]
+    match ((self.globals.get ((trunc_i64 id.id) - 1)).and_then (fn (o:Option[Global[D]]) = o)).filter (fn (o:Global[D]) = o.id == id)
+      Some(val) -> Ok val
+      None -> Err InvalidId
+
+  pub def get_info self id:InnerGlobalId -> Result[GlobalInfo, InvalidId]
+    global = (self.get_global id)?
+    Ok (GlobalInfo { interface: global.interface, version: global.version, disabled: global.disabled })
+
+  pub def get_handler self id:InnerGlobalId -> Result[dyn GlobalHandler, InvalidId]
+    global = (self.get_global id)?
+    Ok global.handler
+
+  pub def check_bind self client:Client[D] name:u32 interface_name:String version:u32 -> Option[(Interface, InnerGlobalId, dyn GlobalHandler)]
+    if (name == 0) or (version == 0)
+      return None
+    target_global = ((self.globals.get (trunc_i64 (name - 1))).and_then (fn (o:Option[Global[D]]) = o))?
+    if target_global.interface.name.as_bytes != interface_name.to_bytes
+      return None
+    if target_global.version < version
+      return None
+    if not (target_global.handler.can_view (ClientId { id: client.id }) client.data (GlobalId { id: target_global.id }))
+      return None
+    Some (target_global.interface, target_global.id, target_global.handler)
+
+  pub def cleanup inout self dead_clients:Array[Client[D]] pending_destructors:Array[PendingDestructor[D]] -> ()
+    self.known_registries.retain fn (obj_id)
+      (not (dead_clients.any (fn (cid:Client[D]) = cid.id == obj_id.client_id))) and (not (pending_destructors.any (fn (pair) = pair.2 == obj_id)))
+
+  pub def disable_global inout self id:InnerGlobalId inout clients:ClientStore[D] -> ()
+    mut global = match self.globals.get_mut ((trunc_i64 id.id) - 1)
+      Some(Some(mut g)) if g.id == id -> g
+      _ -> return ()
+    if not global.disabled
+      global.disabled = true
+      for registry in self.known_registries
+        if let Ok(mut client) = clients.get_client_mut registry.client_id
+          send_global_remove_to client global (ObjectId { id: registry })
+
+  pub def remove_global inout self id:InnerGlobalId inout clients:ClientStore[D] -> Option[Global[D]]
+    self.disable_global id clients
+    if let Some(place) = self.globals.get_mut ((trunc_i64 id.id) - 1)
+      if (place.map (fn (g:Global[D]) = g.id == id)) ?? false
+        place.take
+      else
+        None
+    else
+      None
+
+  pub def new_registry inout self registry:InnerObjectId inout client:Client[D] -> Result[(), InvalidId]
+    (self.send_all_globals_to registry client)?
+    self.known_registries.push registry
+    Ok ()
+
+  pub def send_all_globals_to self registry:InnerObjectId inout client:Client[D] -> Result[(), InvalidId]
+    for _global in self.globals.flat_map (fn (opt:Option[Global[D]]) = opt)
+      mut global = _global
+      if (not global.disabled) and (global.handler.can_view (ClientId { id: client.id }) client.data (GlobalId { id: global.id }))
+        (send_global_to client global (ObjectId { id: registry }))?
+    Ok ()
+
+  pub def send_global_to_all self global_id:InnerGlobalId inout clients:ClientStore[D] -> Result[(), InvalidId]
+    mut global = (self.get_global global_id)?
+    if global.disabled
+      return Err InvalidId
+    for registry in self.known_registries
+      if let Ok(mut client) = clients.get_client_mut registry.client_id
+        if (not global.disabled) and (global.handler.can_view (ClientId { id: client.id }) client.data (GlobalId { id: global.id }))
+          send_global_to client global (ObjectId { id: registry })
+    Ok ()
+
+
+pub def send_global_to[D] inout client:Client[D] global:Global[D] registry:ObjectId -> Result[(), InvalidId]
+  client.send_event (message registry 0 [Argument.Uint global.id.id, Argument.Str (Some (Ok global.interface.name).unwrap), Argument.Uint global.version]) None
+
+pub def send_global_remove_to[D] inout client:Client[D] global:Global[D] registry:ObjectId -> Result[(), InvalidId]
+  client.send_event (message registry 1 [Argument.Uint global.id.id]) None

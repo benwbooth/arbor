@@ -1,0 +1,320 @@
+## Auto-ported from ipc.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import json
+import fs
+import libc
+import sync
+import log
+import net
+pub from net import UnixListener
+pub from net import UnixStream
+pub from wl_proxy import poll
+pub from wl_proxy import recv_with_fds
+pub from wl_proxy import send_with_fds
+pub from wl_proxy import Hub
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+## Accepts IPC clients on `listener` (the session's IPC socket) and proxies each, forever.
+pub def start listener:UnixListener hub:Hub wayland_name:String -> Result[(), String]
+  (listener.set_nonblocking true)?
+  value_2 = fn ()
+    mut loop_res = None
+    while true
+      match listener.accept
+        Ok((mut stream, _)) ->
+          mut hub_2 = hub
+          mut wayland_name_2 = wayland_name
+          value = fn ()
+            result = panic.AssertUnwindSafe fn ()
+              serve stream hub_2 wayland_name_2
+            res = panic.catch_unwind result
+            if res.is_err
+              log.warn "ipc-proxy: panicked; connection dropped"
+              ()
+            else
+              ()
+          result_2 = (sync.ThreadBuilder.new.name "ipc-proxy").spawn fn ()
+            result = panic.AssertUnwindSafe fn ()
+              serve stream hub_2 wayland_name_2
+            res = panic.catch_unwind result
+            if res.is_err
+              log.warn "ipc-proxy: panicked; connection dropped"
+              ()
+            else
+              ()
+          result_2
+        Err(mut err) if err.kind == "WouldBlock" ->
+          poll [(listener.as_fd, libc.POLLIN)] -1
+        Err(mut err) if err.kind == "Interrupted" -> ()
+        Err(err) ->
+          log.warn "ipc-proxy: error accepting: $err"
+          sync.sleep_ms 100
+    loop_res.unwrap
+  result_3 = (sync.ThreadBuilder.new.name "ipc-proxy-accept").spawn fn ()
+    mut loop_res = None
+    while true
+      match listener.accept
+        Ok((mut stream, _)) ->
+          mut hub_2 = hub
+          mut wayland_name_2 = wayland_name
+          value = fn ()
+            result = panic.AssertUnwindSafe fn ()
+              serve stream hub_2 wayland_name_2
+            res = panic.catch_unwind result
+            if res.is_err
+              log.warn "ipc-proxy: panicked; connection dropped"
+              ()
+            else
+              ()
+          result_2 = (sync.ThreadBuilder.new.name "ipc-proxy").spawn fn ()
+            result = panic.AssertUnwindSafe fn ()
+              serve stream hub_2 wayland_name_2
+            res = panic.catch_unwind result
+            if res.is_err
+              log.warn "ipc-proxy: panicked; connection dropped"
+              ()
+            else
+              ()
+          result_2
+        Err(mut err) if err.kind == "WouldBlock" ->
+          poll [(listener.as_fd, libc.POLLIN)] -1
+        Err(mut err) if err.kind == "Interrupted" -> ()
+        Err(err) ->
+          log.warn "ipc-proxy: error accepting: $err"
+          sync.sleep_ms 100
+    loop_res.unwrap
+  result_3?
+  Ok ()
+
+## Splits a byte stream into lines (newline included).
+@derive(Default)
+pub struct Lines
+  pub buf: Array[u8]
+
+impl Lines
+  pub def default -> Lines
+    Lines
+      buf: []
+  pub def default_val -> Lines = Lines.default
+
+impl Lines
+  pub def push inout self bytes:Array[u8] -> Array[Array[u8]]
+    self.buf.extend_from_slice bytes
+    mut out = []
+    while let Some(i) = self.buf.position (fn (b) = b == 10)
+      out.push (self.buf.drain (0..=i))
+    out
+
+
+## For requests that leave state in the compositor: which state (the latest request per key is
+## sent to the next compositor).
+pub def state_key line:Array[u8] -> Option[String]
+  mut v: json.Json = (json.try_parse line).ok?
+  if let Some(mut glass) = v.get_mut "SetGlass"
+    _ = (glass.as_object_mut?).remove "shapes"
+    return Some "SetGlass:$glass"
+  mut out = (v.get_opt "Output")?
+  action = (out.get_opt "action")?
+  kind = match action
+    Json.Object(mut m) -> m.keys.next?
+    other -> "$other"
+  _fmt0 = (out.get_opt "output")?
+  Some "Output:$_fmt0:$kind"
+
+pub def is_event_stream_request line:Array[u8] -> bool
+  (line.trim_ascii == [34, 69, 118, 101, 110, 116, 83, 116, 114, 101, 97, 109, 34])
+
+pub def write_all stream:UnixStream bytes_in:Array[u8] -> Result[(), String]
+  mut bytes = bytes_in
+  while not bytes.is_empty
+    match send_with_fds stream.as_fd bytes []
+      Ok(n) -> bytes = bytes[n:]
+      Err(mut err) if err.kind == "WouldBlock" ->
+        (poll [(stream.as_fd, libc.POLLOUT)] 1000)?
+      Err(err) -> return Err err
+  Ok ()
+
+## The `WAYLAND_DISPLAY` of the process at the other end of `client`, when it names a
+## different compositor than ours (`wayland_name`): a test session's shell that inherited this
+## session's ARBOR_SOCKET.
+## The pid at the other end of `client` (SO_PEERCRED).
+pub def peer_pid client:UnixStream -> Option[i32]
+  mut cred = libc.ucred { pid: 0, uid: 0, gid: 0 }
+  mut len = trunc_u32 (sizeof libc.ucred)
+  rv = unsafe
+    libc.getsockopt client.as_raw_fd libc.SOL_SOCKET libc.SO_PEERCRED (ffi.addr_of cred) len
+  if (((rv == 0) and (cred.pid > 0))) == true then Some cred.pid else None
+
+## "pid command line (parent: pid command line)" for the log.
+pub def describe_process pid:i32 -> String
+  result = (fs.read_text "/proc/$pid/stat").ok.and_then fn (mut s)
+    _rfi1 = str_rfind s ")"
+    mut rest = s[(((if _rfi1 >= 0 then Some _rfi1 else None)?) + 2):]
+    _prs2 = ((rest.split_whitespace.nth 1)?).parse[i32]
+    (if (_prs2.is_some) == true then Ok (_prs2.unwrap) else Err "parse error").ok
+  mut ppid = result ?? 0
+  call_res = do
+    pid_2: i32 = pid
+    result_2 = (fs.read_bytes "/proc/$pid_2/cmdline").map fn (mut c: Array[u8])
+      s: String = c.replace "\0" " "
+      (_ben_arr_take_str (_ben_utf8_chars s.trim) (200 as i64)).string.join ""
+    result_2 ?? ""
+  call_res_2 = do
+    pid_3: i32 = ppid
+    result_3 = (fs.read_bytes "/proc/$pid_3/cmdline").map fn (mut c: Array[u8])
+      s: String = c.replace "\0" " "
+      (_ben_arr_take_str (_ben_utf8_chars s.trim) (200 as i64)).string.join ""
+    result_3 ?? ""
+  "$pid $call_res (parent: $ppid $call_res_2)"
+
+pub def foreign_display client:UnixStream wayland_name:String -> Option[String]
+  mut cred = libc.ucred { pid: 0, uid: 0, gid: 0 }
+  mut len = trunc_u32 (sizeof libc.ucred)
+  rv = unsafe
+    libc.getsockopt client.as_raw_fd libc.SOL_SOCKET libc.SO_PEERCRED (ffi.addr_of cred) len
+  if (rv != 0) or (cred.pid <= 0)
+    return None
+  environ = (fs.read_bytes "/proc/${cred.pid}/environ").ok?
+  result = (environ.split (fn (b) = b == 0)).find_map fn (mut kv)
+    _sp3 = kv
+    _pfx4 = [87, 65, 89, 76, 65, 78, 68, 95, 68, 73, 83, 80, 76, 65, 89, 61]
+    if (_sp3.starts_with _pfx4) == true then Some _sp3[_pfx4.length:] else None
+  mut display = result?
+  mut display_2 = display
+  name = (display_2.rsplit "/").next ?? display_2
+  if (((not name.is_empty) and (name != wayland_name))) == true then Some display_2 else None
+
+## Requests a client of another compositor must not make here: turning the screens off
+## (a test shell's idle timer blanked Ben's real monitor every 15-25 minutes) and quitting.
+pub def refused_for_foreign line:Array[u8] -> bool
+  (json.try_parse[arbor_ipc.Request] line) is Ok(arbor_ipc.Request.Action(arbor_ipc.Action.PowerOffMonitors {} | arbor_ipc.Action.Quit { .. }))
+
+pub def serve client:UnixStream hub:Hub wayland_name:String -> ()
+  foreign = foreign_display client wayland_name
+  let Ok((mut server, mut generation)) = hub.connect_ipc 0 else
+    return ()
+  client.set_nonblocking true
+  server.set_nonblocking true
+  mut from_client = Lines.default_val
+  mut from_server = Lines.default_val
+  mut pending: Array[Array[u8]] = []
+  mut stream: Option[Array[u8]] = None
+  mut skip = 0
+  mut state: Array[(String, Array[u8])] = []
+  mut buf = [0; 64 * 1024]
+  mut client_eof = false
+  while true
+    client_events = if (client_eof) == true then 0 else libc.POLLIN
+    let Ok(mut revents) = poll [(client.as_fd, client_events), (server.as_fd, libc.POLLIN)] -1 else
+      return ()
+    mut _sc5 = (not client_eof)
+    if _sc5
+      call_res = do
+        r: i16 = revents[0]
+        (r & ((libc.POLLIN | libc.POLLHUP) | libc.POLLERR)) != 0
+      _sc5 = call_res
+    if (_sc5 and true)
+      mut fds = []
+      match recv_with_fds client.as_fd buf fds
+        Ok(0) ->
+          client_eof = true
+          server.shutdown Shutdown.Write
+        Ok(n) ->
+          for line_item in from_client.push buf[:n]
+            mut line = line_item
+            if refused_for_foreign line
+              who = ((peer_pid client).map describe_process) ?? "unknown process"
+              log.warn "ipc-proxy: ${line.trim} requested by $who"
+            if let Some(their) = foreign
+              if refused_for_foreign line
+                log.warn "ipc-proxy: refused ${line.trim} from a client of another compositor (WAYLAND_DISPLAY=$their)"
+                reply = Dict { "Err": "refused: this client belongs to another compositor (WAYLAND_DISPLAY=$their)" }
+                write_all client "$reply\n".bytes
+                continue
+            if let Some(key) = state_key line
+              state.retain (fn ((k, _)) = k != key)
+              state.push (key, line)
+            if (write_all server line).is_err
+              ()
+            pending.push_back line
+        Err(mut err) if err.kind == "WouldBlock" -> ()
+        Err(err) ->
+          log.debug "ipc-proxy: client error: $err"
+          return ()
+    mut gone = false
+    call_res_2 = do
+      r: i16 = revents[1]
+      (r & ((libc.POLLIN | libc.POLLHUP) | libc.POLLERR)) != 0
+    if (call_res_2 and true)
+      mut fds = []
+      match recv_with_fds server.as_fd buf fds
+        Ok(0) -> gone = true
+        Ok(n) ->
+          for line_item_2 in from_server.push buf[:n]
+            mut line = line_item_2
+            if skip > 0
+              skip -= 1
+              continue
+            if stream.is_none
+              if let Some(mut request) = pending.pop_front
+                if is_event_stream_request request
+                  stream = Some request
+            if let Err(err) = write_all client line
+              log.debug "ipc-proxy: error writing to the client: $err"
+              return ()
+        Err(mut err) if err.kind == "WouldBlock" -> ()
+        Err(_) -> gone = true
+    if (gone and true)
+      if (client_eof and pending.is_empty) and stream.is_none
+        return ()
+      if not (hub.wait_gone generation (3 * 1000))
+        log.debug "ipc-proxy: the compositor closed the connection"
+        return ()
+      let Ok((next, g)) = hub.connect_ipc generation else
+        return ()
+      server = next
+      generation = g
+      server.set_nonblocking true
+      from_server = Lines.default_val
+      skip = 0
+      if let Some(mut request) = stream
+        skip += 1
+        write_all server request
+      for (_, mut request) in state
+        if pending.contains request
+          continue
+        skip += 1
+        write_all server request
+      for request_item in pending
+        mut request = request_item
+        write_all server request
+      if (client_eof and true)
+        server.shutdown Shutdown.Write
+      log.debug "ipc-proxy: connection carried over to the new compositor"

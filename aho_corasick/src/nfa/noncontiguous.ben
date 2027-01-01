@@ -1,0 +1,1194 @@
+## Auto-ported from noncontiguous.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import iter
+import cmp
+import rs_compat
+import sync
+import process
+import log
+pub from aho_corasick.automaton import Automaton
+pub from aho_corasick.util.alphabet import ByteClassSet
+pub from aho_corasick.util.alphabet import ByteClasses
+pub from aho_corasick.util.app_error import BuildError
+pub from aho_corasick.util.app_error import MatchError
+import aho_corasick.util.prefilter as prefilter
+pub from aho_corasick.util.prefilter import opposite_ascii_case
+pub from aho_corasick.util.prefilter import Prefilter
+pub from aho_corasick.util.primitives import IteratorIndexExt
+pub from aho_corasick.util.primitives import PatternID
+pub from aho_corasick.util.primitives import SmallIndex
+pub from aho_corasick.util.primitives import StateID
+pub from aho_corasick.util.remapper import Remapper
+pub from aho_corasick.util.search import Anchored
+pub from aho_corasick.util.search import MatchKind
+pub from aho_corasick.util.special import Special
+pub from aho_corasick.automaton import fmt_state_indicator
+pub from aho_corasick.automaton import sparse_transitions
+pub from aho_corasick.util.debug import DebugByte
+
+pub def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+## A noncontiguous NFA implementation of Aho-Corasick.
+##
+## When possible, prefer using [`AhoCorasick`](crate::AhoCorasick) instead of
+## this type directly. Using an `NFA` directly is typically only necessary
+## when one needs access to the [`Automaton`] trait implementation.
+##
+## This NFA represents the "core" implementation of Aho-Corasick in this
+## crate. Namely, constructing this NFA involving building a trie and then
+## filling in the failure transitions between states, similar to what is
+## described in any standard textbook description of Aho-Corasick.
+##
+## In order to minimize heap usage and to avoid additional construction costs,
+## this implementation represents the transitions of all states as distinct
+## sparse memory allocations. This is where it gets its name from. That is,
+## this NFA has no contiguous memory allocation for its transition table. Each
+## state gets its own allocation.
+##
+## While the sparse representation keeps memory usage to somewhat reasonable
+## levels, it is still quite large and also results in somewhat mediocre
+## search performance. For this reason, it is almost always a good idea to
+## use a [`contiguous::NFA`](crate::nfa::contiguous::NFA) instead. It is
+## marginally slower to build, but has higher throughput and can sometimes use
+## an order of magnitude less memory. The main reason to use a noncontiguous
+## NFA is when you need the fastest possible construction time, or when a
+## contiguous NFA does not have the desired capacity. (The total number of NFA
+## states it can have is fewer than a noncontiguous NFA.)
+##
+## # Example
+##
+## This example shows how to build an `NFA` directly and use it to execute
+## [`Automaton::try_find`]:
+##
+## ```
+## use aho_corasick::{
+## automaton::Automaton,
+## nfa::noncontiguous::NFA,
+## Input, Match,
+## };
+##
+## let patterns = &["b", "abc", "abcd"];
+## let haystack = "abcd";
+##
+## let nfa = NFA::new(patterns).unwrap();
+## assert_eq!(
+## Some(Match::must(0, 1..2)),
+## nfa.try_find(&Input::new(haystack))?,
+## );
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+##
+## It is also possible to implement your own version of `try_find`. See the
+## [`Automaton`] documentation for an example.
+pub struct NFA
+  ## The match semantics built into this NFA.
+  pub match_kind: MatchKind
+  ## A set of states. Each state defines its own transitions, a fail
+  ## transition and a set of indices corresponding to matches.
+  ##
+  ## The first state is always the fail state, which is used only as a
+  ## sentinel. Namely, in the final NFA, no transition into the fail state
+  ## exists. (Well, they do, but they aren't followed. Instead, the state's
+  ## failure transition is followed.)
+  ##
+  ## The second state (index 1) is always the dead state. Dead states are
+  ## in every automaton, but only used when leftmost-{first,longest} match
+  ## semantics are enabled. Specifically, they instruct search to stop
+  ## at specific points in order to report the correct match location. In
+  ## the standard Aho-Corasick construction, there are no transitions to
+  ## the dead state.
+  ##
+  ## The third state (index 2) is generally intended to be the starting or
+  ## "root" state.
+  pub states: Array[State]
+  ## Transitions stored in a sparse representation via a linked list.
+  ##
+  ## Each transition contains three pieces of information: the byte it
+  ## is defined for, the state it transitions to and a link to the next
+  ## transition in the same state (or `StateID::ZERO` if it is the last
+  ## transition).
+  ##
+  ## The first transition for each state is determined by `State::sparse`.
+  ##
+  ## Note that this contains a complete set of all transitions in this NFA,
+  ## including states that have a dense representation for transitions.
+  ## (Adding dense transitions for a state doesn't remove its sparse
+  ## transitions, since deleting transitions from this particular sparse
+  ## representation would be fairly expensive.)
+  pub sparse: Array[Transition]
+  ## Transitions stored in a dense representation.
+  ##
+  ## A state has a row in this table if and only if `State::dense` is
+  ## not equal to `StateID::ZERO`. When not zero, there are precisely
+  ## `NFA::byte_classes::alphabet_len()` entries beginning at `State::dense`
+  ## in this table.
+  ##
+  ## Generally a very small minority of states have a dense representation
+  ## since it uses so much memory.
+  pub dense: Array[StateID]
+  ## Matches stored in linked list for each state.
+  ##
+  ## Like sparse transitions, each match has a link to the next match in the
+  ## state.
+  ##
+  ## The first match for each state is determined by `State::matches`.
+  pub matches: Array[Match]
+  ## The length, in bytes, of each pattern in this NFA. This slice is
+  ## indexed by `PatternID`.
+  ##
+  ## The number of entries in this vector corresponds to the total number of
+  ## patterns in this automaton.
+  pub pattern_lens: Array[SmallIndex]
+  ## A prefilter for quickly skipping to candidate matches, if pertinent.
+  pub prefilter: Option[Prefilter]
+  ## A set of equivalence classes in terms of bytes. We compute this while
+  ## building the NFA, but don't use it in the NFA's states. Instead, we
+  ## use this for building the DFA. We store it on the NFA since it's easy
+  ## to compute while visiting the patterns.
+  pub byte_classes: ByteClasses
+  ## The length, in bytes, of the shortest pattern in this automaton. This
+  ## information is useful for detecting whether an automaton matches the
+  ## empty string or not.
+  pub min_pattern_len: i64
+  ## The length, in bytes, of the longest pattern in this automaton. This
+  ## information is useful for keeping correct buffer sizes when searching
+  ## on streams.
+  pub max_pattern_len: i64
+  ## The information required to deduce which states are "special" in this
+  ## NFA.
+  ##
+  ## Since the DEAD and FAIL states are always the first two states and
+  ## there are only ever two start states (which follow all of the match
+  ## states), it follows that we can determine whether a state is a fail,
+  ## dead, match or start with just a few comparisons on the ID itself:
+  ##
+  ## is_dead(sid): sid == NFA::DEAD
+  ## is_fail(sid): sid == NFA::FAIL
+  ## is_match(sid): NFA::FAIL < sid && sid <= max_match_id
+  ## is_start(sid): sid == start_unanchored_id || sid == start_anchored_id
+  ##
+  ## Note that this only applies to the NFA after it has been constructed.
+  ## During construction, the start states are the first ones added and the
+  ## match states are inter-leaved with non-match states. Once all of the
+  ## states have been added, the states are shuffled such that the above
+  ## predicates hold.
+  pub special: Special
+
+impl NFA
+  ## Create a new Aho-Corasick noncontiguous NFA using the default
+  ## configuration.
+  ##
+  ## Use a [`Builder`] if you want to change the configuration.
+  pub def new[I, P] patterns:I -> Result[NFA, BuildError]
+    NFA.builder.build patterns
+
+  ## A convenience method for returning a new Aho-Corasick noncontiguous NFA
+  ## builder.
+  ##
+  ## This usually permits one to just import the `NFA` type.
+  pub def builder -> Builder
+    Builder.new
+
+
+impl NFA
+  pub def DEAD -> StateID
+    return StateID.new_unchecked 0
+  pub def FAIL -> StateID
+    return StateID.new_unchecked 1
+  ## Returns the equivalence classes of bytes found while constructing
+  ## this NFA.
+  ##
+  ## Note that the NFA doesn't actually make use of these equivalence
+  ## classes. Instead, these are useful for building the DFA when desired.
+  pub def byte_classes self -> ByteClasses
+    self.byte_classes
+
+  ## Returns a slice containing the length of each pattern in this searcher.
+  ## It is indexed by `PatternID` and has length `NFA::patterns_len`.
+  ##
+  ## This is exposed for convenience when building a contiguous NFA. But it
+  ## can be reconstructed from the `Automaton` API if necessary.
+  pub def pattern_lens_raw self -> Array[SmallIndex]
+    self.pattern_lens
+
+  ## Returns a slice of all states in this non-contiguous NFA.
+  pub def states self -> Array[State]
+    self.states
+
+  ## Returns the underlying "special" state information for this NFA.
+  pub def special self -> Special
+    self.special
+
+  ## Swaps the states at `id1` and `id2`.
+  ##
+  ## This does not update the transitions of any state to account for the
+  ## state swap.
+  pub def swap_states inout self id1:StateID id2:StateID -> ()
+    self.states.swap id1.as_usize id2.as_usize
+
+  ## Re-maps all state IDs in this NFA according to the `map` function
+  ## given.
+  pub def remap inout self map:fn (StateID) -> StateID -> ()
+    alphabet_len = self.byte_classes.alphabet_len
+    for found_idx in 0..self.states.length
+      self.states[found_idx].r_fail = map self.states[found_idx].r_fail
+      mut link = self.states[found_idx].sparse
+      while link != StateID.ZERO
+        mut t = self.sparse[link]
+        t.next = map t.next
+        link = t.link
+      if self.states[found_idx].dense != StateID.ZERO
+        start = self.states[found_idx].dense.as_usize
+        for _next in self.dense[start:][:alphabet_len]
+          mut next = _next
+          next = map next
+
+  ## Iterate over all of the transitions for the given state ID.
+  pub def iter_trans self sid:StateID -> Iterator
+    mut link = self.states[sid].sparse
+    iter.from_fn fn ()
+      if link == StateID.ZERO
+        return None
+      t = self.sparse[link]
+      link = t.link
+      Some t
+
+  ## Iterate over all of the matches for the given state ID.
+  pub def iter_matches self sid:StateID -> Iterator
+    mut link = self.states[sid].matches
+    iter.from_fn fn ()
+      if link == StateID.ZERO
+        return None
+      m = self.matches[link]
+      link = m.link
+      Some m.pid
+
+  ## Return the link following the one given. If the one given is the last
+  ## link for the given state, then return `None`.
+  ##
+  ## If no previous link is given, then this returns the first link in the
+  ## state, if one exists.
+  ##
+  ## This is useful for manually iterating over the transitions in a single
+  ## state without borrowing the NFA. This permits mutating other parts of
+  ## the NFA during iteration. Namely, one can access the transition pointed
+  ## to by the link via `self.sparse[link]`.
+  pub def next_link self sid:StateID prev:Option[StateID] -> Option[StateID]
+    mut link = prev.map_or self.states[sid].sparse (fn (p) = self.sparse[p].link)
+    if link == StateID.ZERO
+      None
+    else
+      Some link
+
+  ## Follow the transition for the given byte in the given state. If no such
+  ## transition exists, then the FAIL state ID is returned.
+  pub def follow_transition self sid:StateID byte:u8 -> StateID
+    s = self.states[sid]
+    if s.dense == StateID.ZERO
+      self.follow_transition_sparse sid byte
+    else
+      r_class = usize.r_from (self.byte_classes.get byte)
+      self.dense[s.dense.as_usize + r_class]
+
+  ## Like `follow_transition`, but always uses the sparse representation.
+  pub def follow_transition_sparse self sid:StateID byte:u8 -> StateID
+    for t in self.iter_trans sid
+      if byte <= t.byte
+        if byte == t.byte
+          return t.next
+        break
+    NFA.FAIL
+
+  ## Set the transition for the given byte to the state ID given.
+  ##
+  ## Note that one should not set transitions to the FAIL state. It is not
+  ## technically incorrect, but it wastes space. If a transition is not
+  ## defined, then it is automatically assumed to lead to the FAIL state.
+  pub def add_transition inout self prev:StateID byte:u8 next:StateID -> Result[(), BuildError]
+    if self.states[prev].dense != StateID.ZERO
+      dense = self.states[prev].dense
+      r_class = usize.r_from (self.byte_classes.get byte)
+      self.dense[dense.as_usize + r_class] = next
+    head = self.states[prev].sparse
+    if (head == StateID.ZERO) or (byte < self.sparse[head].byte)
+      new_link = self.alloc_transition?
+      self.sparse[new_link] = Transition { byte: byte, next: next, link: head }
+      self.states[prev].sparse = new_link
+      return Ok ()
+    elif byte == self.sparse[head].byte
+      self.sparse[head].next = next
+      return Ok ()
+    mut (link_prev, link_next) = (head, self.sparse[head].link)
+    while (link_next != StateID.ZERO) and (byte > self.sparse[link_next].byte)
+      link_prev = link_next
+      link_next = self.sparse[link_next].link
+    if (link_next == StateID.ZERO) or (byte < self.sparse[link_next].byte)
+      link = self.alloc_transition?
+      self.sparse[link] = Transition { byte: byte, next: next, link: link_next }
+      self.sparse[link_prev].link = link
+    else
+      assert_eq byte self.sparse[link_next].byte
+      self.sparse[link_next].next = next
+    Ok ()
+
+  ## This sets every possible transition (all 255 of them) for the given
+  ## state to the name `next` value.
+  ##
+  ## This is useful for efficiently initializing start/dead states.
+  ##
+  ## # Panics
+  ##
+  ## This requires that the state has no transitions added to it already.
+  ## If it has any transitions, then this panics. It will also panic if
+  ## the state has been densified prior to calling this.
+  pub def init_full_state inout self prev:StateID next:StateID -> Result[(), BuildError]
+    assert_eq StateID.ZERO self.states[prev].dense
+    assert_eq StateID.ZERO self.states[prev].sparse
+    mut prev_link = StateID.ZERO
+    for byte in 0..=255
+      new_link = self.alloc_transition?
+      self.sparse[new_link] = Transition { byte: byte, next: next, link: StateID.ZERO }
+      if prev_link == StateID.ZERO
+        self.states[prev].sparse = new_link
+      else
+        self.sparse[prev_link].link = new_link
+      prev_link = new_link
+    Ok ()
+
+  ## Add a match for the given pattern ID to the state for the given ID.
+  pub def add_match inout self sid:StateID pid:PatternID -> Result[(), BuildError]
+    head = self.states[sid].matches
+    mut link = head
+    while self.matches[link].link != StateID.ZERO
+      link = self.matches[link].link
+    new_match_link = self.alloc_match?
+    self.matches[new_match_link].pid = pid
+    if link == StateID.ZERO
+      self.states[sid].matches = new_match_link
+    else
+      self.matches[link].link = new_match_link
+    Ok ()
+
+  ## Copy matches from the `src` state to the `dst` state. This is useful
+  ## when a match state can be reached via a failure transition. In which
+  ## case, you'll want to copy the matches (if any) from the state reached
+  ## by the failure transition to the original state you were at.
+  pub def copy_matches inout self src:StateID dst:StateID -> Result[(), BuildError]
+    head_dst = self.states[dst].matches
+    mut link_dst = head_dst
+    while self.matches[link_dst].link != StateID.ZERO
+      link_dst = self.matches[link_dst].link
+    mut link_src = self.states[src].matches
+    while link_src != StateID.ZERO
+      call_res = (StateID.new self.matches.length).map_err fn (e)
+        BuildError.state_id_overflow StateID.MAX.as_u64 e.attempted
+      new_match_link = call_res?
+      self.matches.push (Match { pid: self.matches[link_src].pid, link: StateID.ZERO })
+      if link_dst == StateID.ZERO
+        self.states[dst].matches = new_match_link
+      else
+        self.matches[link_dst].link = new_match_link
+      link_dst = new_match_link
+      link_src = self.matches[link_src].link
+    Ok ()
+
+  ## Create a new entry in `NFA::trans`, if there's room, and return that
+  ## entry's ID. If there's no room, then an error is returned.
+  pub def alloc_transition inout self -> Result[StateID, BuildError]
+    call_res = (StateID.new self.sparse.length).map_err fn (e)
+      BuildError.state_id_overflow StateID.MAX.as_u64 e.attempted
+    mut id = call_res?
+    self.sparse.push Transition.default_val
+    Ok id
+
+  ## Create a new entry in `NFA::matches`, if there's room, and return that
+  ## entry's ID. If there's no room, then an error is returned.
+  pub def alloc_match inout self -> Result[StateID, BuildError]
+    call_res = (StateID.new self.matches.length).map_err fn (e)
+      BuildError.state_id_overflow StateID.MAX.as_u64 e.attempted
+    mut id = call_res?
+    self.matches.push Match.default_val
+    Ok id
+
+  ## Create a new set of `N` transitions in this NFA's dense transition
+  ## table. The ID return corresponds to the index at which the `N`
+  ## transitions begin. So `id+0` is the first transition and `id+(N-1)` is
+  ## the last.
+  ##
+  ## `N` is determined via `NFA::byte_classes::alphabet_len`.
+  pub def alloc_dense_state inout self -> Result[StateID, BuildError]
+    call_res = (StateID.new self.dense.length).map_err fn (e)
+      BuildError.state_id_overflow StateID.MAX.as_u64 e.attempted
+    mut id = call_res?
+    self.dense.extend ((iter.repeat NFA.FAIL).take self.byte_classes.alphabet_len)
+    Ok id
+
+  ## Allocate and add a fresh state to the underlying NFA and return its
+  ## ID (guaranteed to be one more than the ID of the previously allocated
+  ## state). If the ID would overflow `StateID`, then this returns an error.
+  pub def alloc_state inout self depth:i64 -> Result[StateID, BuildError]
+    mut depth = (SmallIndex.new depth).expect "patterns longer than SmallIndex::MAX are not allowed"
+    call_res = (StateID.new self.states.length).map_err fn (e)
+      BuildError.state_id_overflow StateID.MAX.as_u64 e.attempted
+    mut id = call_res?
+    self.states.push (State { sparse: StateID.ZERO, dense: StateID.ZERO, matches: StateID.ZERO, r_fail: self.special.start_unanchored_id, depth: depth })
+    Ok id
+
+
+impl Automaton for NFA
+  def start_state self anchored:Anchored -> Result[StateID, MatchError]
+    match anchored
+      Anchored.No ->
+        Ok self.special.start_unanchored_id
+      Anchored.Yes ->
+        Ok self.special.start_anchored_id
+  def next_state self anchored:Anchored sid:StateID byte:u8 -> StateID
+    while true
+      next = self.follow_transition sid byte
+      if next != NFA.FAIL
+        return next
+      if anchored.is_anchored
+        return NFA.DEAD
+      sid = self.states[sid].r_fail
+    ()
+  def is_special self sid:StateID -> bool
+    sid <= self.special.max_special_id
+  def is_dead self sid:StateID -> bool
+    sid == NFA.DEAD
+  def is_match self sid:StateID -> bool
+    (not (self.is_dead sid)) and (sid <= self.special.max_match_id)
+  def is_start self sid:StateID -> bool
+    (sid == self.special.start_unanchored_id) or (sid == self.special.start_anchored_id)
+  def match_kind self -> MatchKind
+    self.match_kind
+  def patterns_len self -> i64
+    self.pattern_lens.length
+  def pattern_len self pid:PatternID -> i64
+    self.pattern_lens[pid].as_usize
+  def min_pattern_len self -> i64
+    self.min_pattern_len
+  def max_pattern_len self -> i64
+    self.max_pattern_len
+  def match_len self sid:StateID -> i64
+    (self.iter_matches sid).length
+  def match_pattern self sid:StateID index:i64 -> PatternID
+    ((self.iter_matches sid).nth index).unwrap
+  def memory_usage self -> i64
+    (((((self.states.length * (sizeof State)) + (self.sparse.length * (sizeof Transition))) + (self.matches.length * (sizeof Match))) + (self.dense.length * StateID.SIZE)) + (self.pattern_lens.length * SmallIndex.SIZE)) + (self.prefilter.map_or 0 (fn (p) = p.memory_usage))
+  def prefilter self -> Option[Prefilter]
+    self.prefilter
+
+## A representation of a sparse NFA state for an Aho-Corasick automaton.
+##
+## It contains the transitions to the next state, a failure transition for
+## cases where there exists no other transition for the current input byte
+## and the matches implied by visiting this state (if any).
+@derive(Debug)
+pub struct State
+  ## A pointer to `NFA::trans` corresponding to the head of a linked list
+  ## containing all of the transitions for this state.
+  ##
+  ## This is `StateID::ZERO` if and only if this state has zero transitions.
+  pub sparse: StateID
+  ## A pointer to a row of `N` transitions in `NFA::dense`. These
+  ## transitions correspond precisely to what is obtained by traversing
+  ## `sparse`, but permits constant time lookup.
+  ##
+  ## When this is zero (which is true for most states in the default
+  ## configuration), then this state has no dense representation.
+  ##
+  ## Note that `N` is equal to `NFA::byte_classes::alphabet_len()`. This is
+  ## typically much less than 256 (the maximum value).
+  pub dense: StateID
+  ## A pointer to `NFA::matches` corresponding to the head of a linked list
+  ## containing all of the matches for this state.
+  ##
+  ## This is `StateID::ZERO` if and only if this state is not a match state.
+  pub matches: StateID
+  ## The state that should be transitioned to if the current byte in the
+  ## haystack does not have a corresponding transition defined in this
+  ## state.
+  pub r_fail: StateID
+  ## The depth of this state. Specifically, this is the distance from this
+  ## state to the starting state. (For the special sentinel states DEAD and
+  ## FAIL, their depth is always 0.) The depth of a starting state is 0.
+  ##
+  ## Note that depth is currently not used in this non-contiguous NFA. It
+  ## may in the future, but it is used in the contiguous NFA. Namely, it
+  ## permits an optimization where states near the starting state have their
+  ## transitions stored in a dense fashion, but all other states have their
+  ## transitions stored in a sparse fashion. (This non-contiguous NFA uses
+  ## a sparse representation for all states unconditionally.) In any case,
+  ## this is really the only convenient place to compute and store this
+  ## information, which we need when building the contiguous NFA.
+  pub depth: SmallIndex
+
+impl State
+  ## Return true if and only if this state is a match state.
+  pub def is_match self -> bool
+    self.matches != StateID.ZERO
+
+  ## Returns the failure transition for this state.
+  pub def r_fail self -> StateID
+    self.r_fail
+
+  ## Returns the depth of this state. That is, the number of transitions
+  ## this state is from the start state of the NFA.
+  pub def depth self -> SmallIndex
+    self.depth
+
+
+## A single transition in a non-contiguous NFA.
+@derive(Default)
+pub struct Transition
+  pub byte: u8
+  pub next: StateID
+  pub link: StateID
+
+impl Transition
+  pub def default -> Transition
+    Transition
+      byte: 0
+      next: StateID.default_val
+      link: StateID.default_val
+  pub def default_val -> Transition = Transition.default
+
+impl Transition
+  ## Return the byte for which this transition is defined.
+  pub def byte self -> u8
+    self.byte
+
+  ## Return the ID of the state that this transition points to.
+  pub def next self -> StateID
+    self.next
+
+  ## Return the ID of the next transition.
+  pub def link self -> StateID
+    self.link
+
+
+impl Debug for Transition
+  def fmt self inout f:Formatter -> Result
+    f += "Transition(byte: ${self.byte}, next: ${self.next.as_usize}, link: ${self.link.as_usize})"
+
+## A single match in a non-contiguous NFA.
+@derive(Default)
+pub struct Match
+  pub pid: PatternID
+  pub link: StateID
+
+impl Match
+  pub def default -> Match
+    Match
+      pid: PatternID.default_val
+      link: StateID.default_val
+  pub def default_val -> Match = Match.default
+
+impl Match
+  ## Return the pattern ID for this match.
+  pub def pattern self -> PatternID
+    self.pid
+
+  ## Return the ID of the next match.
+  pub def link self -> StateID
+    self.link
+
+
+impl Debug for Match
+  def fmt self inout f:Formatter -> Result
+    f += "Match(pid: ${self.pattern.as_usize}, link: ${self.link.as_usize})"
+
+## A builder for configuring an Aho-Corasick noncontiguous NFA.
+##
+## This builder has a subset of the options available to a
+## [`AhoCorasickBuilder`](crate::AhoCorasickBuilder). Of the shared options,
+## their behavior is identical.
+@derive(Debug)
+pub struct Builder
+  pub match_kind: MatchKind
+  pub prefilter: bool
+  pub ascii_case_insensitive: bool
+  pub dense_depth: i64
+
+impl Builder
+  pub def default -> Builder
+    Builder { match_kind: MatchKind.default_val, prefilter: true, ascii_case_insensitive: false, dense_depth: 3 }
+
+  pub def default_val -> Builder = Builder.default
+
+impl Builder
+  ## Create a new builder for configuring an Aho-Corasick noncontiguous NFA.
+  pub def new -> Builder
+    Builder.default_val
+
+  ## Build an Aho-Corasick noncontiguous NFA from the given iterator of
+  ## patterns.
+  ##
+  ## A builder may be reused to create more NFAs.
+  pub def build[I, P] self patterns:I -> Result[NFA, BuildError]
+    log.debug "building non-contiguous NFA"
+    mut nfa = (((Compiler.new self)?).compile patterns)?
+    log.debug "non-contiguous NFA built, <states: ${nfa.states.length}, size: ${nfa.memory_usage}>"
+    Ok nfa
+
+  ## Set the desired match semantics.
+  ##
+  ## See
+  ## [`AhoCorasickBuilder::match_kind`](crate::AhoCorasickBuilder::match_kind)
+  ## for more documentation and examples.
+  pub def match_kind inout self kind:MatchKind -> Builder
+    self.match_kind = kind
+    self
+
+  ## Enable ASCII-aware case insensitive matching.
+  ##
+  ## See
+  ## [`AhoCorasickBuilder::ascii_case_insensitive`](crate::AhoCorasickBuilder::ascii_case_insensitive)
+  ## for more documentation and examples.
+  pub def ascii_case_insensitive inout self yes:bool -> Builder
+    self.ascii_case_insensitive = yes
+    self
+
+  ## Set the limit on how many states use a dense representation for their
+  ## transitions. Other states will generally use a sparse representation.
+  ##
+  ## See
+  ## [`AhoCorasickBuilder::dense_depth`](crate::AhoCorasickBuilder::dense_depth)
+  ## for more documentation and examples.
+  pub def dense_depth inout self depth:i64 -> Builder
+    self.dense_depth = depth
+    self
+
+  ## Enable heuristic prefilter optimizations.
+  ##
+  ## See
+  ## [`AhoCorasickBuilder::prefilter`](crate::AhoCorasickBuilder::prefilter)
+  ## for more documentation and examples.
+  pub def prefilter inout self yes:bool -> Builder
+    self.prefilter = yes
+    self
+
+
+## A compiler uses a builder configuration and builds up the NFA formulation
+## of an Aho-Corasick automaton. This roughly corresponds to the standard
+## formulation described in textbooks, with some tweaks to support leftmost
+## searching.
+@derive(Debug)
+pub struct Compiler
+  pub builder: Builder
+  pub prefilter: prefilter.Builder
+  pub nfa: NFA
+  pub byteset: ByteClassSet
+
+impl Compiler
+  pub def new builder:Builder -> Result[Compiler, BuildError]
+    prefilter = (Builder.new builder.match_kind).ascii_case_insensitive builder.ascii_case_insensitive
+    Ok (Compiler { builder: builder, prefilter: prefilter, nfa: NFA { match_kind: builder.match_kind, states: [], sparse: [], dense: [], matches: [], pattern_lens: [], prefilter: None, byte_classes: ByteClasses.singletons, min_pattern_len: 9223372036854775807, max_pattern_len: 0, special: Special.zero }, byteset: ByteClassSet.empty })
+
+  pub def compile[I, P] self_in:Compiler patterns:I -> Result[NFA, BuildError]
+    mut self = self_in
+    self.nfa.sparse.push Transition.default_val
+    self.nfa.matches.push Match.default_val
+    self.nfa.dense.push NFA.DEAD
+    (self.nfa.alloc_state 0)?
+    (self.nfa.alloc_state 0)?
+    self.nfa.special.start_unanchored_id = (self.nfa.alloc_state 0)?
+    self.nfa.special.start_anchored_id = (self.nfa.alloc_state 0)?
+    self.init_unanchored_start_state?
+    self.add_dead_state_loop?
+    (self.build_trie patterns)?
+    self.nfa.states.shrink_to_fit
+    self.nfa.byte_classes = self.byteset.byte_classes
+    self.set_anchored_start_state?
+    self.add_unanchored_start_state_loop
+    self.densify?
+    self.fill_failure_transitions?
+    self.close_start_state_loop_for_leftmost
+    self.shuffle
+    self.nfa.prefilter = self.prefilter.build
+    self.nfa.special.max_special_id = if (self.nfa.prefilter.is_some) == true then self.nfa.special.start_anchored_id else self.nfa.special.max_match_id
+    self.nfa.sparse.shrink_to_fit
+    self.nfa.dense.shrink_to_fit
+    self.nfa.matches.shrink_to_fit
+    self.nfa.pattern_lens.shrink_to_fit
+    Ok self.nfa
+
+  ## This sets up the initial prefix trie that makes up the Aho-Corasick
+  ## automaton. Effectively, it creates the basic structure of the
+  ## automaton, where every pattern given has a path from the start state to
+  ## the end of the pattern.
+  pub def build_trie[I, P] inout self patterns:I -> Result[(), BuildError]
+    mut _brk_PATTERNS = false
+    mut _cnt_PATTERNS = false
+    for (mut i, mut pat) in patterns.enumerate
+      call_res = (PatternID.new i).map_err fn (e)
+        BuildError.pattern_id_overflow PatternID.MAX.as_u64 e.attempted
+      mut pid = call_res?
+      mut pat = pat
+      mut patlen = ((SmallIndex.new pat.length).map_err (fn (_) = BuildError.pattern_too_long pid pat.length))?
+      self.nfa.min_pattern_len = cmp.min self.nfa.min_pattern_len pat.length
+      self.nfa.max_pattern_len = cmp.max self.nfa.max_pattern_len pat.length
+      assert_eq i self.nfa.pattern_lens.length
+      self.nfa.pattern_lens.push patlen
+      if self.builder.prefilter
+        self.prefilter.add pat
+      mut prev = self.nfa.special.start_unanchored_id
+      mut saw_match = false
+      for (mut depth, mut b) in pat.enumerate
+        saw_match = saw_match or self.nfa.states[prev].is_match
+        if self.builder.match_kind.is_leftmost_first and saw_match
+          _cnt_PATTERNS = true
+          break
+        self.byteset.set_range b b
+        if self.builder.ascii_case_insensitive
+          mut b = opposite_ascii_case b
+          self.byteset.set_range b b
+        mut next = self.nfa.follow_transition prev b
+        if next != NFA.FAIL
+          prev = next
+        else
+          mut next = (self.nfa.alloc_state depth)?
+          (self.nfa.add_transition prev b next)?
+          if self.builder.ascii_case_insensitive
+            mut b = opposite_ascii_case b
+            (self.nfa.add_transition prev b next)?
+          prev = next
+      if _brk_PATTERNS
+        break
+      if _cnt_PATTERNS
+        _cnt_PATTERNS = false
+        continue
+      (self.nfa.add_match prev pid)?
+    Ok ()
+
+  ## This routine creates failure transitions according to the standard
+  ## textbook formulation of the Aho-Corasick algorithm, with a couple small
+  ## tweaks to support "leftmost" semantics.
+  ##
+  ## Building failure transitions is the most interesting part of building
+  ## the Aho-Corasick automaton, because they are what allow searches to
+  ## be performed in linear time. Specifically, a failure transition is
+  ## a single transition associated with each state that points back to
+  ## the longest proper suffix of the pattern being searched. The failure
+  ## transition is followed whenever there exists no transition on the
+  ## current state for the current input byte. If there is no other proper
+  ## suffix, then the failure transition points back to the starting state.
+  ##
+  ## For example, let's say we built an Aho-Corasick automaton with the
+  ## following patterns: 'abcd' and 'cef'. The trie looks like this:
+  ##
+  ## ```ignore
+  ## a - S1 - b - S2 - c - S3 - d - S4*
+  ## /
+  ## S0 - c - S5 - e - S6 - f - S7*
+  ## ```
+  ##
+  ## At this point, it should be fairly straight-forward to see how this
+  ## trie can be used in a simplistic way. At any given position in the
+  ## text we're searching (called the "subject" string), all we need to do
+  ## is follow the transitions in the trie by consuming one transition for
+  ## each byte in the subject string. If we reach a match state, then we can
+  ## report that location as a match.
+  ##
+  ## The trick comes when searching a subject string like 'abcef'. We'll
+  ## initially follow the transition from S0 to S1 and wind up in S3 after
+  ## observng the 'c' byte. At this point, the next byte is 'e' but state
+  ## S3 has no transition for 'e', so the search fails. We then would need
+  ## to restart the search at the next position in 'abcef', which
+  ## corresponds to 'b'. The match would fail, but the next search starting
+  ## at 'c' would finally succeed. The problem with this approach is that
+  ## we wind up searching the subject string potentially many times. In
+  ## effect, this makes the algorithm have worst case `O(n * m)` complexity,
+  ## where `n ~ len(subject)` and `m ~ len(all patterns)`. We would instead
+  ## like to achieve a `O(n + m)` worst case complexity.
+  ##
+  ## This is where failure transitions come in. Instead of dying at S3 in
+  ## the first search, the automaton can instruct the search to move to
+  ## another part of the automaton that corresponds to a suffix of what
+  ## we've seen so far. Recall that we've seen 'abc' in the subject string,
+  ## and the automaton does indeed have a non-empty suffix, 'c', that could
+  ## potentially lead to another match. Thus, the actual Aho-Corasick
+  ## automaton for our patterns in this case looks like this:
+  ##
+  ## ```ignore
+  ## a - S1 - b - S2 - c - S3 - d - S4*
+  ## /                      /
+  ## /       ----------------
+  ## /       /
+  ## S0 - c - S5 - e - S6 - f - S7*
+  ## ```
+  ##
+  ## That is, we have a failure transition from S3 to S5, which is followed
+  ## exactly in cases when we are in state S3 but see any byte other than
+  ## 'd' (that is, we've "failed" to find a match in this portion of our
+  ## trie). We know we can transition back to S5 because we've already seen
+  ## a 'c' byte, so we don't need to re-scan it. We can then pick back up
+  ## with the search starting at S5 and complete our match.
+  ##
+  ## Adding failure transitions to a trie is fairly simple, but subtle. The
+  ## key issue is that you might have multiple failure transition that you
+  ## need to follow. For example, look at the trie for the patterns
+  ## 'abcd', 'b', 'bcd' and 'cd':
+  ##
+  ## ```ignore
+  ## - a - S1 - b - S2* - c - S3 - d - S4*
+  ## /               /         /
+  ## /         -------   -------
+  ## /         /         /
+  ## S0 --- b - S5* - c - S6 - d - S7*
+  ## \                  /
+  ## \         --------
+  ## \       /
+  ## - c - S8 - d - S9*
+  ## ```
+  ##
+  ## The failure transitions for this trie are defined from S2 to S5,
+  ## S3 to S6 and S6 to S8. Moreover, state S2 needs to track that it
+  ## corresponds to a match, since its failure transition to S5 is itself
+  ## a match state.
+  ##
+  ## Perhaps simplest way to think about adding these failure transitions
+  ## is recursively. That is, if you know the failure transitions for every
+  ## possible previous state that could be visited (e.g., when computing the
+  ## failure transition for S3, you already know the failure transitions
+  ## for S0, S1 and S2), then you can simply follow the failure transition
+  ## of the previous state and check whether the incoming transition is
+  ## defined after following the failure transition.
+  ##
+  ## For example, when determining the failure state for S3, by our
+  ## assumptions, we already know that there is a failure transition from
+  ## S2 (the previous state) to S5. So we follow that transition and check
+  ## whether the transition connecting S2 to S3 is defined. Indeed, it is,
+  ## as there is a transition from S5 to S6 for the byte 'c'. If no such
+  ## transition existed, we could keep following the failure transitions
+  ## until we reach the start state, which is the failure transition for
+  ## every state that has no corresponding proper suffix.
+  ##
+  ## We don't actually use recursion to implement this, but instead, use a
+  ## breadth first search of the automaton. Our base case is the start
+  ## state, whose failure transition is just a transition to itself.
+  ##
+  ## When building a leftmost automaton, we proceed as above, but only
+  ## include a subset of failure transitions. Namely, we omit any failure
+  ## transitions that appear after a match state in the trie. This is
+  ## because failure transitions always point back to a proper suffix of
+  ## what has been seen so far. Thus, following a failure transition after
+  ## a match implies looking for a match that starts after the one that has
+  ## already been seen, which is of course therefore not the leftmost match.
+  ##
+  ## N.B. I came up with this algorithm on my own, and after scouring all of
+  ## the other AC implementations I know of (Perl, Snort, many on GitHub).
+  ## I couldn't find any that implement leftmost semantics like this.
+  ## Perl of course needs leftmost-first semantics, but they implement it
+  ## with a seeming hack at *search* time instead of encoding it into the
+  ## automaton. There are also a couple Java libraries that support leftmost
+  ## longest semantics, but they do it by building a queue of matches at
+  ## search time, which is even worse than what Perl is doing. ---AG
+  pub def fill_failure_transitions inout self -> Result[(), BuildError]
+    is_leftmost = self.builder.match_kind.is_leftmost
+    mut start_uid = self.nfa.special.start_unanchored_id
+    mut queue = []
+    mut seen = self.queued_set
+    mut prev_link = None
+    while let Some(link) = self.nfa.next_link start_uid prev_link
+      prev_link = Some link
+      mut t = self.nfa.sparse[link]
+      if (start_uid == t.next) or (seen.contains t.next)
+        continue
+      queue.push_back t.next
+      seen.insert t.next
+      if is_leftmost and self.nfa.states[t.next].is_match
+        self.nfa.states[t.next].r_fail = NFA.DEAD
+    while let Some(id) = queue.pop_front
+      mut prev_link = None
+      while let Some(link) = self.nfa.next_link id prev_link
+        prev_link = Some link
+        mut t = self.nfa.sparse[link]
+        if seen.contains t.next
+          continue
+        queue.push_back t.next
+        seen.insert t.next
+        if is_leftmost and self.nfa.states[t.next].is_match
+          self.nfa.states[t.next].r_fail = NFA.DEAD
+          continue
+        mut r_fail = self.nfa.states[id].r_fail
+        while (self.nfa.follow_transition r_fail t.byte) == NFA.FAIL
+          r_fail = self.nfa.states[r_fail].r_fail
+        r_fail = self.nfa.follow_transition r_fail t.byte
+        self.nfa.states[t.next].r_fail = r_fail
+        (self.nfa.copy_matches r_fail t.next)?
+      if not is_leftmost
+        (self.nfa.copy_matches self.nfa.special.start_unanchored_id id)?
+    Ok ()
+
+  ## Shuffle the states so that they appear in this sequence:
+  ##
+  ## DEAD, FAIL, MATCH..., START, START, NON-MATCH...
+  ##
+  ## The idea here is that if we know how special states are laid out in our
+  ## transition table, then we can determine what "kind" of state we're in
+  ## just by comparing our current state ID with a particular value. In this
+  ## way, we avoid doing extra memory lookups.
+  ##
+  ## Before shuffling begins, our states look something like this:
+  ##
+  ## DEAD, FAIL, START, START, (MATCH | NON-MATCH)...
+  ##
+  ## So all we need to do is move all of the MATCH states so that they
+  ## all appear before any NON-MATCH state, like so:
+  ##
+  ## DEAD, FAIL, START, START, MATCH... NON-MATCH...
+  ##
+  ## Then it's just a simple matter of swapping the two START states with
+  ## the last two MATCH states.
+  ##
+  ## (This is the same technique used for fully compiled DFAs in
+  ## regex-automata.)
+  pub def shuffle inout self -> ()
+    mut old_start_uid = self.nfa.special.start_unanchored_id
+    mut old_start_aid = self.nfa.special.start_anchored_id
+    assert (old_start_uid < old_start_aid)
+    assert_eq 3 old_start_aid.as_usize
+    mut remapper = Remapper.new self.nfa 0
+    mut next_avail = StateID.r_from 4
+    for _i in next_avail.as_usize..self.nfa.states.length
+      mut i = _i
+      mut sid = (StateID.new i).unwrap
+      if not self.nfa.states[sid].is_match
+        continue
+      remapper.swap self.nfa sid next_avail
+      next_avail = (StateID.new next_avail.one_more).unwrap
+    mut new_start_aid = (StateID.new (next_avail.as_usize.checked_sub 1).unwrap).unwrap
+    remapper.swap self.nfa old_start_aid new_start_aid
+    mut new_start_uid = (StateID.new (next_avail.as_usize.checked_sub 2).unwrap).unwrap
+    remapper.swap self.nfa old_start_uid new_start_uid
+    new_max_match_id = (StateID.new (next_avail.as_usize.checked_sub 3).unwrap).unwrap
+    self.nfa.special.max_match_id = new_max_match_id
+    self.nfa.special.start_unanchored_id = new_start_uid
+    self.nfa.special.start_anchored_id = new_start_aid
+    if self.nfa.states[self.nfa.special.start_anchored_id].is_match
+      self.nfa.special.max_match_id = self.nfa.special.start_anchored_id
+    remapper.remap self.nfa
+
+  ## Attempts to convert the transition representation of a subset of states
+  ## in this NFA from sparse to dense. This can greatly improve search
+  ## performance since states with a higher number of transitions tend to
+  ## correlate with very active states.
+  ##
+  ## We generally only densify states that are close to the start state.
+  ## These tend to be the most active states and thus benefit from a dense
+  ## representation more than other states.
+  ##
+  ## This tends to best balance between memory usage and performance. In
+  ## particular, the *vast majority* of all states in a typical Aho-Corasick
+  ## automaton have only 1 transition and are usually farther from the start
+  ## state and thus don't get densified.
+  ##
+  ## Note that this doesn't remove the sparse representation of transitions
+  ## for states that are densified. It could be done, but actually removing
+  ## entries from `NFA::sparse` is likely more expensive than it's worth.
+  pub def densify inout self -> Result[(), BuildError]
+    for _i in 0..self.nfa.states.length
+      mut i = _i
+      mut sid = (StateID.new i).unwrap
+      if (sid == NFA.DEAD) or (sid == NFA.FAIL)
+        continue
+      if self.nfa.states[sid].depth.as_usize >= self.builder.dense_depth
+        continue
+      dense = self.nfa.alloc_dense_state?
+      mut prev_link = None
+      while let Some(link) = self.nfa.next_link sid prev_link
+        prev_link = Some link
+        mut t = self.nfa.sparse[link]
+        r_class = usize.r_from (self.nfa.byte_classes.get t.byte)
+        index = dense.as_usize + r_class
+        self.nfa.dense[index] = t.next
+      self.nfa.states[sid].dense = dense
+    Ok ()
+
+  ## Returns a set that tracked queued states.
+  ##
+  ## This is only necessary when ASCII case insensitivity is enabled, since
+  ## it is the only way to visit the same state twice. Otherwise, this
+  ## returns an inert set that nevers adds anything and always reports
+  ## `false` for every member test.
+  pub def queued_set self -> QueuedSet
+    if self.builder.ascii_case_insensitive
+      QueuedSet.active
+    else
+      QueuedSet.inert
+
+  ## Initializes the unanchored start state by making it dense. This is
+  ## achieved by explicitly setting every transition to the FAIL state.
+  ## This isn't necessary for correctness, since any missing transition is
+  ## automatically assumed to be mapped to the FAIL state. We do this to
+  ## make the unanchored starting state dense, and thus in turn make
+  ## transition lookups on it faster. (Which is worth doing because it's
+  ## the most active state.)
+  pub def init_unanchored_start_state inout self -> Result[(), BuildError]
+    mut start_uid = self.nfa.special.start_unanchored_id
+    mut start_aid = self.nfa.special.start_anchored_id
+    (self.nfa.init_full_state start_uid NFA.FAIL)?
+    (self.nfa.init_full_state start_aid NFA.FAIL)?
+    Ok ()
+
+  ## Setup the anchored start state by copying all of the transitions and
+  ## matches from the unanchored starting state with one change: the failure
+  ## transition is changed to the DEAD state, so that for any undefined
+  ## transitions, the search will stop.
+  pub def set_anchored_start_state inout self -> Result[(), BuildError]
+    mut start_uid = self.nfa.special.start_unanchored_id
+    mut start_aid = self.nfa.special.start_anchored_id
+    mut (uprev_link, aprev_link) = (None, None)
+    while true
+      unext = self.nfa.next_link start_uid uprev_link
+      anext = self.nfa.next_link start_aid aprev_link
+      match_val = match (unext, anext)
+        (Some(mut ulink), Some(mut alink)) -> (ulink, alink)
+        (None, None) -> break
+        _ -> panic "unreachable"
+      mut (ulink, alink) = match_val
+      uprev_link = Some ulink
+      aprev_link = Some alink
+      self.nfa.sparse[alink].next = self.nfa.sparse[ulink].next
+    (self.nfa.copy_matches start_uid start_aid)?
+    self.nfa.states[start_aid].r_fail = NFA.DEAD
+    Ok ()
+
+  ## Set the failure transitions on the start state to loop back to the
+  ## start state. This effectively permits the Aho-Corasick automaton to
+  ## match at any position. This is also required for finding the next
+  ## state to terminate, namely, finding the next state should never return
+  ## a fail_id.
+  ##
+  ## This must be done after building the initial trie, since trie
+  ## construction depends on transitions to `fail_id` to determine whether a
+  ## state already exists or not.
+  pub def add_unanchored_start_state_loop inout self -> ()
+    mut start_uid = self.nfa.special.start_unanchored_id
+    mut prev_link = None
+    while let Some(link) = self.nfa.next_link start_uid prev_link
+      prev_link = Some link
+      if self.nfa.sparse[link].next == NFA.FAIL
+        self.nfa.sparse[link].next = start_uid
+
+  ## Remove the start state loop by rewriting any transitions on the start
+  ## state back to the start state with transitions to the dead state.
+  ##
+  ## The loop is only closed when two conditions are met: the start state
+  ## is a match state and the match kind is leftmost-first or
+  ## leftmost-longest.
+  ##
+  ## The reason for this is that under leftmost semantics, a start state
+  ## that is also a match implies that we should never restart the search
+  ## process. We allow normal transitions out of the start state, but if
+  ## none exist, we transition to the dead state, which signals that
+  ## searching should stop.
+  pub def close_start_state_loop_for_leftmost inout self -> ()
+    mut start_uid = self.nfa.special.start_unanchored_id
+    start = self.nfa.states[start_uid]
+    dense = start.dense
+    if self.builder.match_kind.is_leftmost and start.is_match
+      mut prev_link = None
+      while let Some(link) = self.nfa.next_link start_uid prev_link
+        prev_link = Some link
+        if self.nfa.sparse[link].next == start_uid
+          self.nfa.sparse[link].next = NFA.DEAD
+          if dense != StateID.ZERO
+            mut b = self.nfa.sparse[link].byte
+            r_class = usize.r_from (self.nfa.byte_classes.get b)
+            self.nfa.dense[dense.as_usize + r_class] = NFA.DEAD
+
+  ## Sets all transitions on the dead state to point back to the dead state.
+  ## Normally, missing transitions map back to the failure state, but the
+  ## point of the dead state is to act as a sink that can never be escaped.
+  pub def add_dead_state_loop inout self -> Result[(), BuildError]
+    (self.nfa.init_full_state NFA.DEAD NFA.DEAD)?
+    Ok ()
+
+
+## A set of state identifiers used to avoid revisiting the same state multiple
+## times when filling in failure transitions.
+##
+## This set has an "inert" and an "active" mode. When inert, the set never
+## stores anything and always returns `false` for every member test. This is
+## useful to avoid the performance and memory overhead of maintaining this
+## set when it is not needed.
+@derive(Debug)
+pub struct QueuedSet
+  pub set: Option[Set[StateID]]
+
+impl QueuedSet
+  ## Return an inert set that returns `false` for every state ID membership
+  ## test.
+  pub def inert -> QueuedSet
+    QueuedSet { set: None }
+
+  ## Return an active set that tracks state ID membership.
+  pub def active -> QueuedSet
+    QueuedSet { set: Some (Set {}) }
+
+  ## Inserts the given state ID into this set. (If the set is inert, then
+  ## this is a no-op.)
+  pub def insert inout self state_id:StateID -> ()
+    if let Some(mut set) = self.set
+      set.insert state_id
+
+  ## Returns true if and only if the given state ID is in this set. If the
+  ## set is inert, this always returns false.
+  pub def contains self state_id:StateID -> bool
+    match self.set
+      None ->
+        false
+      Some(set) ->
+        set.contains state_id
+
+
+impl Debug for NFA
+  def fmt self inout f:Formatter -> Result
+    f += "noncontiguous::NFA(" + "\n"
+    for (mut sid, mut state) in self.states.with_state_ids
+      if sid == NFA.FAIL
+        f += "F ${_ben_fmt_dec (sid.as_usize as i64) 6}:" + "\n"
+        continue
+      (fmt_state_indicator f self sid)?
+      f += "${_ben_fmt_dec (sid.as_usize as i64) 6}(${_ben_fmt_dec (state.r_fail.as_usize as i64) 6}): "
+      it = (sparse_transitions ((self.iter_trans sid).map (fn (t) = (t.byte, t.next)))).enumerate
+      for entry in it
+        mut i = entry.0
+        mut start = (entry.1).0
+        mut r_end = (entry.1).1
+        mut sid = (entry.1).2
+        if i > 0
+          f += ", "
+        if start == r_end
+          f += "${DebugByte start} => ${sid.as_usize}"
+        else
+          f += "${DebugByte start}-${DebugByte r_end} => ${sid.as_usize}"
+      f += "\n"
+      if self.is_match sid
+        f += "         matches: "
+        for (mut i, mut pid) in (self.iter_matches sid).enumerate
+          if i > 0
+            f += ", "
+          f += "${pid.as_usize}"
+        f += "\n"
+    f += "match kind: ${self.match_kind}" + "\n"
+    f += "prefilter: ${self.prefilter.is_some}" + "\n"
+    f += "state length: ${self.states.length}" + "\n"
+    f += "pattern length: ${self.patterns_len}" + "\n"
+    f += "shortest pattern length: ${self.min_pattern_len}" + "\n"
+    f += "longest pattern length: ${self.max_pattern_len}" + "\n"
+    f += "memory usage: ${self.memory_usage}" + "\n"
+    f += ")" + "\n"
+    Ok ()

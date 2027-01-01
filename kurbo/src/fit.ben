@@ -1,0 +1,596 @@
+## Auto-ported from fit.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import process
+pub from arrayvec import ArrayVec
+pub from lib import Affine
+pub from lib import BezPath
+pub from lib import CubicBez
+pub from lib import Line
+pub from lib import ParamCurve
+pub from lib import ParamCurveArclen
+pub from lib import ParamCurveNearest
+pub from lib import Point
+pub from lib import Vec2
+pub from kurbo.common import GAUSS_LEGENDRE_COEFFS_16
+pub from kurbo.common import factor_quartic_inner
+pub from kurbo.common import solve_cubic
+pub from kurbo.common import solve_itp_fallible
+pub from kurbo.common import solve_quadratic
+
+pub def _ben_powi base:f64 exp:i64 -> f64
+  mut res: f64 = 1.0
+  mut e = if exp < 0 then -exp else exp
+  mut i: i64 = 0
+  while i < e
+    res = res * base
+    i += 1
+  if exp < 0
+    return 1.0 / res
+  res
+pub def mod_2pi th:f64 -> f64
+  th_scaled = (th * consts.FRAC_1_PI) * 0.5
+  (3.141592653589793 * 2.0) * (th_scaled - (math_round th_scaled))
+
+
+pub def scale_f d:f64 -> f64
+  max_val = d - D_PENALTY_ELBOW
+  max_val_2 = 0.0
+  1.0 + ((if (max_val > max_val_2) == true then max_val else max_val_2) * D_PENALTY_SLOPE)
+
+
+## The source curve for curve fitting.
+##
+## This trait is a general representation of curves to be used as input to a curve
+## fitting process. It can represent source curves with cusps and corners, though
+## if the corners are known in advance, it may be better to run curve fitting on
+## subcurves bounded by the corners.
+##
+## The trait primarily works by sampling the source curve and computing the position
+## and derivative at each sample. Those derivatives are then used for multiple
+## sub-tasks, including ensuring G1 continuity at subdivision points, computing the
+## area and moment of the curve for curve fitting, and casting rays for evaluation
+## of a distance metric to test accuracy.
+##
+## A major motivation is computation of offset curves, which often have cusps, but
+## the presence and location of those cusps is not generally known. It is also
+## intended for conversion between curve types (for example, piecewise Euler spiral
+## or NURBS), and distortion effects such as perspective transform.
+##
+## Note general similarities to [`ParamCurve`] but also important differences.
+## Instead of separate [`eval`] and evaluation of derivative, have a single
+## [`sample_pt_deriv`] method which can be more efficient and also handles cusps more
+## robustly. Also there is no method for subsegment, as that is not needed and
+## would be annoying to implement.
+##
+## [`ParamCurve`]: crate::ParamCurve
+## [`eval`]: crate::ParamCurve::eval
+## [`sample_pt_deriv`]: ParamCurveFit::sample_pt_deriv
+pub protocol ParamCurveFit
+  ## Evaluate the curve and its tangent at parameter `t`.
+  ##
+  ## For a regular curve (one not containing a cusp or corner), the
+  ## derivative is a good choice for the tangent vector and the `sign`
+  ## parameter can be ignored. Otherwise, the `sign` parameter selects which
+  ## side of the discontinuity the tangent will be sampled from.
+  ##
+  ## Generally `t` is in the range [0..1].
+  def sample_pt_tangent self t:f64 sign:f64 -> CurveFitSample
+  ## Evaluate the point and derivative at parameter `t`.
+  ##
+  ## In curves with cusps, the derivative can go to zero.
+  def sample_pt_deriv self t:f64 -> (Point, Vec2)
+  ## Compute moment integrals.
+  ##
+  ## This method computes the integrals of y dx, x y dx, and y^2 dx over the
+  ## length of this curve. From these integrals it is fairly straightforward
+  ## to derive the moments needed for curve fitting.
+  ##
+  ## A default implementation is provided which does quadrature integration
+  ## with Green's theorem, in terms of samples evaluated with
+  ## [`sample_pt_deriv`].
+  ##
+  ## [`sample_pt_deriv`]: ParamCurveFit::sample_pt_deriv
+  def moment_integrals self range:Range[f64] -> (f64, f64, f64)
+    t0 = 0.5 * (range.start + range.r_end)
+    dt = 0.5 * (range.r_end - range.start)
+    call_res = GAUSS_LEGENDRE_COEFFS_16.map fn ((mut wi, mut xi))
+      t = t0 + (xi * dt)
+      (p, d) = self.sample_pt_deriv t
+      a = (wi * d.x) * p.y
+      x = p.x * a
+      y = p.y * a
+      (a, x, y)
+    mut acc = (0.0, 0.0, 0.0)
+    for pair in call_res
+      mut pair_2 = acc
+      mut a0 = pair_2.0
+      mut x0 = pair_2.1
+      mut y0 = pair_2.2
+      mut a1 = pair.0
+      mut x1 = pair.1
+      mut y1 = pair.2
+      acc = (a0 + a1, x0 + x1, y0 + y1)
+    (a, x, y) = acc
+    (a * dt, x * dt, y * dt)
+  ## Find a cusp or corner within the given range.
+  ##
+  ## If the range contains a corner or cusp, return it. If there is more
+  ## than one such discontinuity, any can be reported, as the function will
+  ## be called repeatedly after subdivision of the range.
+  ##
+  ## Do not report cusps at the endpoints of the range, as this may cause
+  ## potentially infinite subdivision. In particular, when a cusp is reported
+  ## and this method is called on a subdivided range bounded by the reported
+  ## cusp, then the subsequent call should not report a cusp there.
+  ##
+  ## The definition of what exactly constitutes a cusp is somewhat loose.
+  ## If a cusp is missed, then the curve fitting algorithm will attempt to
+  ## fit the curve with a smooth curve, which is generally not a disaster
+  ## will usually result in more subdivision. Conversely, it might be useful
+  ## to report near-cusps, specifically points of curvature maxima where the
+  ## curvature is large but still mathematically finite.
+  def break_cusp self range:Range[f64] -> Option[f64]
+
+## A sample point of a curve for fitting.
+pub struct CurveFitSample
+  ## A point on the curve at the sample location.
+  pub p: Point
+  ## A vector tangent to the curve at the sample location.
+  pub tangent: Vec2
+
+impl CurveFitSample
+  ## Intersect a ray orthogonal to the tangent with the given cubic.
+  ##
+  ## Returns a vector of `t` values on the cubic.
+  pub def intersect self c:CubicBez -> ArrayVec[f64, __cg1433201850_11]
+    p1 = 3.0 * (c.p1 - c.p0)
+    p2 = ((3.0 * c.p2.to_vec2) - (6.0 * c.p1.to_vec2)) + (3.0 * c.p0.to_vec2)
+    p3 = (c.p3 - c.p0) - (3.0 * (c.p2 - c.p1))
+    mut c0 = (c.p0 - self.p).dot self.tangent
+    mut c1 = p1.dot self.tangent
+    mut c2 = p2.dot self.tangent
+    mut c3 = p3.dot self.tangent
+    (solve_cubic c0 c1 c2 c3).filter fn (t_in)
+      mut t = t_in
+      (t >= 0.0) and (t <= 1.0)
+
+
+## Generate a Bézier path that fits the source curve.
+##
+## This function is still experimental and the signature might change; it's possible
+## it might become a method on the [`ParamCurveFit`] trait.
+##
+## This function recursively subdivides the curve in half by the parameter when the
+## accuracy is not met. That gives a reasonably optimized result but not necessarily
+## the minimum number of segments.
+##
+## In general, the resulting Bézier path should have a Fréchet distance less than
+## the provided `accuracy` parameter. However, this is not a rigorous guarantee, as
+## the error metric is computed approximately.
+##
+## This function is intended for use when the source curve is piecewise continuous,
+## with the discontinuities reported by the cusp method. In applications (such as
+## stroke expansion) where this property may not hold, it is up to the client to
+## detect and handle such cases. Even so, best effort is made to avoid infinite
+## subdivision.
+##
+## When a higher degree of optimization is desired (at considerably more runtime cost),
+## consider [`fit_to_bezpath_opt`] instead.
+pub def fit_to_bezpath source:ParamCurveFit accuracy:f64 -> BezPath
+  mut path = BezPath.new
+  fit_to_bezpath_rec source (0.0..1.0) accuracy path
+  path
+
+pub def fit_to_bezpath_rec source:ParamCurveFit range:Range[f64] accuracy:f64 inout path:BezPath -> ()
+  start = range.start
+  r_end = range.r_end
+  mut start_p = (source.sample_pt_tangent range.start 1.0).p
+  mut end_p = (source.sample_pt_tangent range.r_end -1.0).p
+  if (start_p.distance_squared end_p) <= (accuracy * accuracy)
+    if let Some(entry) = try_fit_line source accuracy range start_p end_p
+      mut c = entry.0
+      if path.is_empty
+        path.move_to c.p0
+      path.curve_to c.p1 c.p2 c.p3
+      return ()
+  t = do
+    if let Some(t) = source.break_cusp (start..r_end)
+      t
+    else
+      if let Some(entry) = fit_to_cubic source (start..r_end) accuracy
+        mut c = entry.0
+        if path.is_empty
+          path.move_to c.p0
+        path.curve_to c.p1 c.p2 c.p3
+        return ()
+        ()
+      else
+        0.5 * (start + r_end)
+  if (t == start) or (t == r_end)
+    mut p1 = start_p.lerp end_p (1.0 / 3.0)
+    mut p2 = end_p.lerp start_p (1.0 / 3.0)
+    if path.is_empty
+      path.move_to start_p
+    path.curve_to p1 p2 end_p
+    return ()
+  fit_to_bezpath_rec source (start..t) accuracy path
+  fit_to_bezpath_rec source (t..r_end) accuracy path
+
+pub const N_SAMPLE: i64 = 20
+## An acceleration structure for estimating curve distance
+pub struct CurveDist
+  pub samples: ArrayVec[CurveFitSample, N_SAMPLE]
+  pub arcparams: ArrayVec[f64, N_SAMPLE]
+  pub range: Range[f64]
+  ## A "spicy" curve is one with potentially extreme curvature variation,
+  ## so use arc length measurement for better accuracy.
+  pub spicy: bool
+
+impl CurveDist
+  pub def from_curve source:ParamCurveFit range:Range[f64] -> CurveDist
+    step = (range.r_end - range.start) * (1.0 / ((trunc_i64 (N_SAMPLE + 1)) as f64))
+    mut last_tan = None
+    mut spicy = false
+    SPICY_THRESH: f64 = 0.2
+    mut samples = ArrayVec.new
+    for i in 0..(N_SAMPLE + 2)
+      mut sample = source.sample_pt_tangent (range.start + (((trunc_i64 i) as f64) * step)) 1.0
+      if let Some(mut last_tan) = last_tan
+        cross = sample.tangent.cross last_tan
+        dot = sample.tangent.dot last_tan
+        if (if (cross < 0) == true then -cross else cross) > (SPICY_THRESH * (if (dot < 0) == true then -dot else dot))
+          spicy = true
+      last_tan = Some sample.tangent
+      if (i > 0) and (i < (N_SAMPLE + 1))
+        samples.push sample
+    CurveDist { samples: samples, arcparams: ArrayVec.default_val, range: range, spicy: spicy }
+
+  pub def compute_arc_params inout self source:ParamCurveFit -> ()
+    N_SUBSAMPLE: i64 = 10
+    (start, r_end) = (self.range.start, self.range.r_end)
+    dt = (r_end - start) * (1.0 / ((trunc_i64 ((N_SAMPLE + 1) * N_SUBSAMPLE)) as f64))
+    mut arclen = 0.0
+    for i in 0..(N_SAMPLE + 1)
+      for j in 0..N_SUBSAMPLE
+        mut t = start + (dt * (((trunc_i64 ((i * N_SUBSAMPLE) + j)) as f64) + 0.5))
+        (_, deriv) = source.sample_pt_deriv t
+        arclen += deriv.hypot
+      if i < N_SAMPLE
+        self.arcparams.push arclen
+    arclen_inv = arclen.recip
+    for _x in self.arcparams
+      mut x = _x
+      x *= arclen_inv
+
+  ## Evaluate distance based on arc length parametrization
+  pub def eval_arc self c:CubicBez acc2:f64 -> Option[f64]
+    EPS: f64 = 1.0e-9
+    c_arclen = c.arclen EPS
+    mut max_err2 = 0.0
+    for (mut sample, mut s) in self.samples.zip self.arcparams
+      mut t = c.inv_arclen (c_arclen * s) EPS
+      err = sample.p.distance_squared (c.eval t)
+      max_err2 = if (err > max_err2) == true then err else max_err2
+      if max_err2 > acc2
+        return None
+    Some max_err2
+
+  ## Evaluate distance to a cubic approximation.
+  ##
+  ## If distance exceeds stated accuracy, can return `None`. Note that
+  ## `acc2` is the square of the target.
+  ##
+  ## Returns the square of the error, which is intended to be a good
+  ## approximation of the Fréchet distance.
+  pub def eval_ray self c:CubicBez acc2:f64 -> Option[f64]
+    mut max_err2 = 0.0
+    for sample in self.samples
+      mut best = acc2 + 1.0
+      for _t in sample.intersect c
+        mut t = _t
+        mut err = sample.p.distance_squared (c.eval t)
+        best = if (best < err) == true then best else err
+      max_err2 = if (best > max_err2) == true then best else max_err2
+      if max_err2 > acc2
+        return None
+    Some max_err2
+
+  pub def eval_dist inout self source:ParamCurveFit c:CubicBez acc2:f64 -> Option[f64]
+    mut ray_dist = (self.eval_ray c acc2)?
+    if not self.spicy
+      return Some ray_dist
+    if self.arcparams.is_empty
+      self.compute_arc_params source
+    self.eval_arc c acc2
+
+
+## As described in [Simplifying Bézier paths], strictly optimizing for
+## Fréchet distance can create bumps. The problem is curves with long
+## control arms (distance from the control point to the corresponding
+## endpoint). We mitigate that by applying a penalty as a multiplier to
+## the measured error (approximate Fréchet distance). This is ReLU-like,
+## with a value of 1.0 below the elbow, and a given slope above it. The
+## values here have been determined empirically to give good results.
+##
+## [Simplifying Bézier paths]:
+## https://raphlinus.github.io/curves/2023/04/18/bezpath-simplify.html
+pub const D_PENALTY_ELBOW: f64 = 0.65
+pub const D_PENALTY_SLOPE: f64 = 2.0
+## Try fitting a line.
+##
+## This is especially useful for very short chords, in which the standard
+## cubic fit is not numerically stable. The tangents are not considered, so
+## it's useful in cusp and near-cusp situations where the tangents are not
+## reliable, as well.
+##
+## Returns the line raised to a cubic and the error, if within tolerance.
+pub def try_fit_line source:ParamCurveFit accuracy:f64 range:Range[f64] start:Point r_end:Point -> Option[(CubicBez, f64)]
+  acc2 = accuracy * accuracy
+  chord_l = Line.new start r_end
+  SHORT_N: i64 = 7
+  mut max_err2 = 0.0
+  dt = (range.r_end - range.start) / ((trunc_i64 (SHORT_N + 1)) as f64)
+  for i in 0..SHORT_N
+    mut t = range.start + (((trunc_i64 (i + 1)) as f64) * dt)
+    mut p = (source.sample_pt_deriv t).0
+    err2 = (chord_l.nearest p accuracy).distance_sq
+    if err2 > acc2
+      return None
+    max_err2 = if (err2 > max_err2) == true then err2 else max_err2
+  mut p1 = start.lerp r_end (1.0 / 3.0)
+  mut p2 = r_end.lerp start (1.0 / 3.0)
+  c = CubicBez.new start p1 p2 r_end
+  Some (c, max_err2)
+
+## Fit a single cubic to a range of the source curve.
+##
+## Returns the cubic segment and the square of the error.
+## Discussion question: should this be a method on the trait instead?
+pub def fit_to_cubic source:ParamCurveFit range:Range[f64] accuracy:f64 -> Option[(CubicBez, f64)]
+  mut start = source.sample_pt_tangent range.start 1.0
+  mut r_end = source.sample_pt_tangent range.r_end -1.0
+  d = r_end.p - start.p
+  chord2 = d.hypot2
+  mut acc2 = accuracy * accuracy
+  if chord2 <= acc2
+    return try_fit_line source accuracy range start.p r_end.p
+  mut th = d.atan2
+  mut th0 = mod_2pi (start.tangent.atan2 - th)
+  mut th1 = mod_2pi (th - r_end.tangent.atan2)
+  mut (area, x, y) = source.moment_integrals range
+  (x0, y0) = (start.p.x, start.p.y)
+  (dx, dy) = (d.x, d.y)
+  area -= dx * (y0 + (0.5 * dy))
+  dy_3 = dy * (1.0 / 3.0)
+  x -= dx * (((x0 * y0) + (0.5 * ((x0 * dy) + (y0 * dx)))) + (dy_3 * dx))
+  y -= dx * (((y0 * y0) + (y0 * dy)) + (dy_3 * dy))
+  x -= x0 * area
+  y = (0.5 * y) - (y0 * area)
+  moment = (d.x * x) + (d.y * y)
+  chord2_inv = chord2.recip
+  mut unit_area = area * chord2_inv
+  mut mx = moment * (_ben_powi (chord2_inv as f64) (2 as i64))
+  mut chord = math_sqrt chord2
+  aff = ((Affine.translate start.p.to_vec2) * (Affine.rotate th)) * (Affine.scale chord)
+  mut curve_dist = CurveDist.from_curve source range
+  mut best_c = None
+  mut best_err2 = None
+  for (mut cand, mut d0, mut d1) in cubic_fit th0 th1 unit_area mx
+    mut c = aff * cand
+    if let Some(mut err2) = curve_dist.eval_dist source c acc2
+      max_val = scale_f d0
+      max_val_2 = scale_f d1
+      scale = _ben_powi ((if (max_val > max_val_2) == true then max_val else max_val_2) as f64) (2 as i64)
+      mut err2 = err2 * scale
+      if (err2 < acc2) and ((best_err2.map (fn (best) = err2 < best)) ?? true)
+        best_c = Some c
+        best_err2 = Some err2
+  match (best_c, best_err2)
+    (Some(mut c), Some(mut err2)) -> Some (c, err2)
+    _ -> None
+
+## Returns curves matching area and moment, given unit chord.
+pub def cubic_fit th0:f64 th1:f64 area:f64 mx:f64 -> ArrayVec[(CubicBez, f64, f64), __cg1433201850_12]
+  (s0, c0) = th0.sin_cos
+  (s1, c1) = th1.sin_cos
+  a4 = (-9.0 * c0) * ((((((((2.0 * s1) * c1) * c0) + (s0 * (((2.0 * c1) * c1) - 1.0))) * c0) - ((2.0 * s1) * c1)) * c0) - ((c1 * c1) * s0))
+  mut a3 = 12.0 * (((((((((c1 * (((30.0 * area) * c1) - s1)) - (15.0 * area)) * c0) + (2.0 * s0)) - ((c1 * s0) * (c1 + ((30.0 * area) * s1)))) * c0) + (c1 * (s1 - ((15.0 * area) * c1)))) * c0) - ((s0 * c1) * c1))
+  mut a2 = 12.0 * (((((((((70.0 * mx) + (15.0 * area)) * s1) * s1) + (c1 * (((9.0 * s1) - ((70.0 * c1) * mx)) - ((5.0 * c1) * area)))) * c0) - (((5.0 * s0) * s1) * ((3.0 * s1) - ((4.0 * c1) * ((7.0 * mx) + area))))) * c0) - (c1 * (((9.0 * s1) - ((70.0 * c1) * mx)) - ((5.0 * c1) * area))))
+  mut a1 = 16.0 * (((((((12.0 * s0) - ((5.0 * c0) * ((42.0 * mx) - (17.0 * area)))) * s1) - (((70.0 * c1) * ((3.0 * mx) - area)) * s0)) - ((((75.0 * c0) * c1) * area) * area)) * s1) - (((((75.0 * c1) * c1) * area) * area) * s0))
+  mut a0 = (80.0 * s1) * (((42.0 * s1) * mx) - ((25.0 * area) * (s1 - (c1 * area))))
+  mut roots = ArrayVec__new[f64, __cg1433201850_13]
+  EPS: f64 = 1.0e-12
+  if (math_fabs a4) > EPS
+    mut a = a3 / a4
+    mut b = a2 / a4
+    mut c = a1 / a4
+    mut d = a0 / a4
+    if let Some(quads) = factor_quartic_inner a b c d false
+      for (mut qc1, mut qc0) in quads
+        mut qroots = solve_quadratic qc0 qc1 1.0
+        if qroots.is_empty
+          roots.push (-0.5 * qc1)
+        else
+          roots.extend qroots
+  elif (math_fabs a3) > EPS
+    roots.extend (solve_cubic a0 a1 a2 a3)
+  elif (((math_fabs a2) > EPS) or ((math_fabs a1) > EPS)) or ((math_fabs a0) > EPS)
+    roots.extend (solve_quadratic a0 a1 a2)
+  else
+    return [(CubicBez.new (0.0, 0.0) (1.0 / 3.0, 0.0) (2.0 / 3.0, 0.0) (1.0, 0.0), 1.0 / 3.0, 1.0 / 3.0)]
+  s01 = (s0 * c1) + (s1 * c0)
+  roots.filter_map fn (d0)
+    branch_val = do
+      if d0 > 0.0
+        d1 = ((d0 * s0) - (area * (10.0 / 3.0))) / (((0.5 * d0) * s01) - s1)
+        if d1 > 0.0
+          (d0, d1)
+        else
+          (s1 / s01, 0.0)
+      else
+        (0.0, s0 / s01)
+    mut (d0, d1) = branch_val
+    if (d0 >= 0.0) and (d1 >= 0.0)
+      Some (CubicBez.new (0.0, 0.0) (d0 * c0, d0 * s0) (1.0 - (d1 * c1), d1 * s1) (1.0, 0.0), d0, d1)
+    else
+      None
+
+## Generate a highly optimized Bézier path that fits the source curve.
+##
+## This function is still experimental and the signature might change; it's possible
+## it might become a method on the [`ParamCurveFit`] trait.
+##
+## This function is considerably slower than [`fit_to_bezpath`], as it computes
+## optimal subdivision points. Its result is expected to be very close to the optimum
+## possible Bézier path for the source curve, in that it has a minimal number of curve
+## segments, and a minimal error over all paths with that number of segments.
+##
+## See [`fit_to_bezpath`] for an explanation of the `accuracy` parameter.
+pub def fit_to_bezpath_opt source:ParamCurveFit accuracy:f64 -> BezPath
+  mut cusps = []
+  mut path = BezPath.new
+  mut t0 = 0.0
+  while true
+    t1 = cusps.last ?? 1.0
+    match fit_to_bezpath_opt_inner source accuracy (t0..t1) path
+      Some(mut t) ->
+        cusps.push t
+      None ->
+        match cusps.pop_opt
+          Some(t) ->
+            t0 = t
+          None ->
+            break
+  path
+
+## Fit a range without cusps.
+##
+## On Ok return, range has been added to the path. On Err return, report a cusp (and don't
+## mutate path).
+pub def fit_to_bezpath_opt_inner source:ParamCurveFit accuracy:f64 range:Range[f64] inout path:BezPath -> Option[f64]
+  if let Some(mut t) = source.break_cusp range
+    return Some t
+  mut err: f64 = 0.0
+  if let Some((mut c, mut err2)) = fit_to_cubic source range accuracy
+    err = math_sqrt err2
+    if err < accuracy
+      if range.start == 0.0
+        path.move_to c.p0
+      path.curve_to c.p1 c.p2 c.p3
+      return None
+  else
+    err = 2.0 * accuracy
+  mut t0: f64 = range.start as f64
+  mut t1: f64 = range.r_end as f64
+  mut n = 0
+  mut last_err: f64 = 0.0
+  while true
+    n += 1
+    match fit_opt_segment source accuracy (t0..t1)
+      FitResult.ParamVal(t) ->
+        t0 = t
+      FitResult.SegmentError(err) ->
+        last_err = err
+        break
+      FitResult.CuspFound(mut t) ->
+        return Some t
+  t0 = range.start as f64
+  EPS: f64 = 1.0e-9
+  helper = fn (x_in)
+    mut x = x_in
+    fit_opt_err_delta source x accuracy (t0..t1) n
+  mut f = helper
+  mut k1 = 0.2 / accuracy
+  mut ya = -err
+  mut yb = accuracy - last_err
+  match_val = match solve_itp_fallible f 0.0 accuracy EPS 1 k1 ya yb
+    Ok(x) -> x
+    Err(mut t) ->
+      return Some t
+  mut (_, x) = match_val
+  mut path_len = path.elements.length
+  end_f: f64 = range.r_end as f64
+  for i in 0..n
+    t_val: f64 = do
+      if i < (n - 1)
+        match fit_opt_segment source x (t0..end_f)
+          FitResult.ParamVal(t1) ->
+            t1
+          FitResult.SegmentError(_) ->
+            end_f
+          FitResult.CuspFound(mut t) ->
+            path.truncate path_len
+            return Some t
+            ()
+      else
+        end_f
+    mut (c, _) = (fit_to_cubic source (t0..t_val) accuracy).unwrap
+    if (i == 0) and (range.start == 0.0)
+      path.move_to c.p0
+    path.curve_to c.p1 c.p2 c.p3
+    t0 = t_val
+    if t0 == end_f
+      break
+  None
+
+pub def measure_one_seg source:ParamCurveFit range:Range[f64] limit:f64 -> Option[f64]
+  (fit_to_cubic source range limit).map (fn (pair) = math_sqrt pair.1)
+
+pub enum FitResult
+  ## The parameter (`t`) value that meets the desired accuracy.
+  ParamVal(f64)
+  ## Error of the measured segment.
+  SegmentError(f64)
+  ## The parameter value where a cusp was found.
+  CuspFound(f64)
+
+pub def fit_opt_segment source:ParamCurveFit accuracy:f64 range:Range[f64] -> FitResult
+  if let Some(mut t) = source.break_cusp range
+    return FitResult.CuspFound t
+  mut missing_err = accuracy * 2.0
+  mut err = (measure_one_seg source range accuracy) ?? missing_err
+  if err <= accuracy
+    return FitResult.SegmentError err
+  mut t0: f64 = range.start as f64
+  mut t1: f64 = range.r_end as f64
+  helper = fn (x)
+    if let Some(mut t) = source.break_cusp range
+      return Err t
+    mut err = (measure_one_seg source (t0..x) accuracy) ?? missing_err
+    Ok (err - accuracy)
+  mut f = helper
+  EPS: f64 = 1.0e-9
+  mut k1 = 2.0 / (t1 - t0)
+  scrutinee = solve_itp_fallible f t0 t1 EPS 1 k1 (-accuracy) (err - accuracy)
+  mut matched = false
+  mut match_result: Option[FitResult] = None
+  if not matched
+    if (scrutinee.is_ok)
+      mut t1 = ((scrutinee.unwrap)).0
+      matched = true
+      match_result = Some (FitResult.ParamVal t1)
+  if not matched
+    match scrutinee
+      Err(inner) ->
+        mut t = inner
+        matched = true
+        match_result = Some (FitResult.CuspFound t)
+      _ -> ()
+  match_result.unwrap
+
+pub def fit_opt_err_delta source:ParamCurveFit accuracy:f64 limit:f64 range:Range[f64] n:i64 -> Result[f64, f64]
+  mut t0: f64 = range.start as f64
+  mut t1: f64 = range.r_end as f64
+  for _ in 0..(n - 1)
+    t0 = match fit_opt_segment source accuracy (t0..t1)
+      FitResult.ParamVal(t0) -> t0
+      FitResult.SegmentError(_) -> return Ok accuracy
+      FitResult.CuspFound(mut t) ->
+        return Err t
+  err = (measure_one_seg source (t0..t1) limit) ?? (accuracy * 2.0)
+  Ok (accuracy - err)
+
+pub const __cg1433201850_11 = 3
+pub const __cg1433201850_12 = 4
+pub const __cg1433201850_13 = 4

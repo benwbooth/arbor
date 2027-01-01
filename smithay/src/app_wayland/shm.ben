@@ -1,0 +1,691 @@
+## Auto-ported from shm.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import reexports
+import backend
+import tracing.__macro_support
+import pool
+pub from wayland_server import Dispatch
+pub from wayland_server import DisplayHandle
+pub from wayland_server import GlobalDispatch
+pub from wayland_server import Resource
+pub from wayland_server import WEnum
+pub from wayland_server.backend import GlobalId
+pub from wayland_server.r_protocol import wl_buffer
+pub from wayland_server.r_protocol import wl_shm
+pub from wayland_server.r_protocol.wl_shm import WlShm
+pub from wayland_server.r_protocol.wl_shm_pool import WlShmPool
+pub from smithay.backend.allocator.format import get_bpp
+pub from smithay.utils import HookId
+pub from smithay.utils import UnmanagedResource
+pub from smithay.utils.hook import Hook
+pub from app_wayland.shm.pool import Pool
+pub from app_wayland.buffer import BufferHandler
+
+## State of SHM module
+pub struct ShmState
+  pub formats: Set[wl_shm.Format]
+  pub shm: GlobalId
+
+impl Debug for ShmState
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "ShmState" "formats" self.formats "shm" self.shm
+
+impl ShmState
+  ## Create a new SHM global advertizing the given formats.
+  ##
+  ## This global will always advertize `ARGB8888` and `XRGB8888` since these formats are required by the
+  ## protocol. Formats given as an argument are also advertized.
+  ##
+  ## The global is directly created on the provided [`Display`](wayland_server::Display),
+  ## and this function returns the a delegate type. The id provided by [`ShmState::global`] may be used to
+  ## remove this global in the future.
+  pub def new[D] display:DisplayHandle formats:IntoIterator -> ShmState where D: GlobalDispatch + Dispatch + Dispatch + BufferHandler + ShmHandler
+    mut formats = formats
+    formats.insert wl_shm.Format.Argb8888
+    formats.insert wl_shm.Format.Xrgb8888
+    shm = display.create_global 2 ()
+    ShmState { formats: formats, shm: shm }
+
+  ## Returns the id of the [`WlShm`] global.
+  pub def global self -> GlobalId
+    self.shm
+
+  ## Updates the list of formats advertised by the global.
+  ##
+  ## This will only affect new binds to the wl_shm global.
+  ##
+  ## Removing formats will cause old clients trying to create
+  ## a buffer of a now unsupported format to be killed.
+  ##
+  ## This function will never remove the mandatory formats `ARGB8888` and `XRGB8888`.
+  pub def update_formats inout self formats:IntoIterator -> ()
+    self.formats = formats
+    self.formats.insert wl_shm.Format.Argb8888
+    self.formats.insert wl_shm.Format.Xrgb8888
+
+
+## Shm global handler
+pub protocol ShmHandler
+  ## Return the Shm global state
+  def shm_state self -> ShmState
+
+## Error that can occur when accessing an SHM buffer
+pub enum BufferAccessError
+  ## This buffer is not managed by the SHM handler
+  NotManaged
+  ## An error occurred while accessing the memory map
+  ##
+  ## This can happen if the client advertized a wrong size
+  ## for the memory map.
+  ##
+  ## If this error occurs, the client has been killed as a result.
+  BadMap
+  ## This buffer cannot be read by the compositor
+  NotReadable
+  ## This buffer cannot be written to by the compositor
+  NotWritable
+
+impl Debug for BufferAccessError
+  def fmt self inout f:Formatter -> Result
+    match_val = match self
+      BufferAccessError.NotManaged -> "NotManaged"
+      BufferAccessError.BadMap -> "BadMap"
+      BufferAccessError.NotReadable -> "NotReadable"
+      BufferAccessError.NotWritable -> "NotWritable"
+    Formatter.write_str f match_val
+
+impl Error for BufferAccessError
+
+impl Display for BufferAccessError
+  def fmt self inout __formatter:Formatter -> Result
+    match self
+      BufferAccessError.NotManaged(_) ->
+        __formatter.write_str "non-SHM buffer"
+      BufferAccessError.BadMap ->
+        __formatter.write_str "invalid client buffer"
+      BufferAccessError.NotReadable ->
+        __formatter.write_str "Client has not indicated read permission for the buffer"
+      BufferAccessError.NotWritable ->
+        __formatter.write_str "Client has not indicated write permission for the buffer"
+
+impl From[UnmanagedResource] for BufferAccessError
+  def r_from unused:UnmanagedResource -> BufferAccessError
+    BufferAccessError.NotManaged
+
+## Call given closure with the contents of the given buffer
+##
+## If the buffer is managed by the provided `ShmGlobal`, its contents are
+## extracted and the closure is extracted with them:
+##
+## - The first argument is a pointer to the contents of the pool
+## - The second argument is the length of the contents of the pool
+## - The third argument is the specification of this buffer is this pool
+##
+## The pool cannot be provided as a slice since it is shared memory that could be mutated
+## by the client.
+##
+## If the buffer is not managed by the provided `ShmGlobal`, the closure is not called
+## and this method will return `Err(BufferAccessError::NotManaged)` (this will be the case for an
+## EGL buffer for example).
+##
+## # Safety
+## The pointer passed to the callback is only valid while the callback is running. The shared
+## memory may be mutated by the client at any time. Creating a reference or slice into this memory
+## is undefined behavior if it is mutated by the client while the reference exists.
+pub def with_buffer_contents[F, T] buffer:wl_buffer.WlBuffer f:F -> Result[T, BufferAccessError]
+  let Some(data) = buffer.data else
+    return Err BufferAccessError.NotManaged
+  helper = fn (ptr_in, len_in)
+    mut ptr = ptr_in
+    mut len = len_in
+    f ptr len data.data
+  call_res = data.pool.with_data fn (ptr_in, len_in)
+    mut ptr = ptr_in
+    mut len = len_in
+    f ptr len data.data
+  match call_res
+    Ok(mut t) -> Ok t
+    Err(()) ->
+      buffer.post_error wl_shm.Error.InvalidFd "Bad pool size."
+      Err BufferAccessError.BadMap
+    _ -> panic "non-exhaustive match"
+
+## Call given closure with the contents of the given buffer for mutable access
+##
+## If the buffer is managed by the provided `ShmGlobal`, its contents are
+## extracted and the closure is extracted with them:
+##
+## - The first argument is a pointer to the contents of the pool
+## - The second argument is the length of the contents of the pool
+## - The third argument is the specification of this buffer is this pool
+##
+## The pool cannot be provided as a slice since it is shared memory that could be mutated
+## by the client.
+##
+## If the buffer is not managed by the provided `ShmGlobal`, the closure is not called
+## and this method will return `Err(BufferAccessError::NotManaged)` (this will be the case for an
+## EGL buffer for example).
+##
+## # Safety
+## The pointer passed to the callback is only valid while the callback is running. The shared
+## memory may be mutated by the client at any time. Creating a reference or slice into this memory
+## is undefined behavior if it is mutated by the client while the reference exists.
+pub def with_buffer_contents_mut[F, T] buffer:wl_buffer.WlBuffer f:F -> Result[T, BufferAccessError]
+  let Some(data) = buffer.data else
+    return Err BufferAccessError.NotManaged
+  helper = fn (ptr_in, len_in)
+    mut ptr = ptr_in
+    mut len = len_in
+    f ptr len data.data
+  call_res = data.pool.with_data_mut fn (ptr_in, len_in)
+    mut ptr = ptr_in
+    mut len = len_in
+    f ptr len data.data
+  match call_res
+    Ok(mut t) -> Ok t
+    Err(()) ->
+      buffer.post_error wl_shm.Error.InvalidFd "Bad pool size."
+      Err BufferAccessError.BadMap
+    _ -> panic "non-exhaustive match"
+
+## Returns the bpp of the format
+##
+## Note: This will return 0 for formats that don't have a specified width.
+pub def wl_bytes_per_pixel format:WEnum[wl_shm.Format] -> i32
+  match_val = match format
+    WEnum.Value(mut f) ->
+      (shm_format_to_fourcc f).map_or 0 fn (fourcc_in)
+        mut fourcc = fourcc_in
+        (get_bpp fourcc).map_or 0 (fn (bpp) = bpp / 8)
+    WEnum.Unknown(_) -> 0
+  (i32.try_from match_val).unwrap
+
+## Convert from a [`Fourcc`](crate::backend::allocator::Fourcc) format to a wl_shm format
+pub const def fourcc_to_shm_format value:Fourcc -> Option[Format]
+  match value
+    backend.allocator.Fourcc.Argb8888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Argb8888
+    backend.allocator.Fourcc.Xrgb8888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb8888
+    backend.allocator.Fourcc.C8 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.C8
+    backend.allocator.Fourcc.Rgb332 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgb332
+    backend.allocator.Fourcc.Bgr233 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgr233
+    backend.allocator.Fourcc.Xrgb4444 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb4444
+    backend.allocator.Fourcc.Xbgr4444 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr4444
+    backend.allocator.Fourcc.Rgbx4444 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgbx4444
+    backend.allocator.Fourcc.Bgrx4444 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgrx4444
+    backend.allocator.Fourcc.Argb4444 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Argb4444
+    backend.allocator.Fourcc.Abgr4444 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Abgr4444
+    backend.allocator.Fourcc.Rgba4444 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgba4444
+    backend.allocator.Fourcc.Bgra4444 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgra4444
+    backend.allocator.Fourcc.Xrgb1555 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb1555
+    backend.allocator.Fourcc.Xbgr1555 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr1555
+    backend.allocator.Fourcc.Rgbx5551 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgbx5551
+    backend.allocator.Fourcc.Bgrx5551 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgrx5551
+    backend.allocator.Fourcc.Argb1555 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Argb1555
+    backend.allocator.Fourcc.Abgr1555 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Abgr1555
+    backend.allocator.Fourcc.Rgba5551 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgba5551
+    backend.allocator.Fourcc.Bgra5551 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgra5551
+    backend.allocator.Fourcc.Rgb565 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgb565
+    backend.allocator.Fourcc.Bgr565 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgr565
+    backend.allocator.Fourcc.Rgb888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgb888
+    backend.allocator.Fourcc.Bgr888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgr888
+    backend.allocator.Fourcc.Xbgr8888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr8888
+    backend.allocator.Fourcc.Rgbx8888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgbx8888
+    backend.allocator.Fourcc.Bgrx8888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgrx8888
+    backend.allocator.Fourcc.Abgr8888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Abgr8888
+    backend.allocator.Fourcc.Rgba8888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgba8888
+    backend.allocator.Fourcc.Bgra8888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgra8888
+    backend.allocator.Fourcc.Xrgb2101010 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb2101010
+    backend.allocator.Fourcc.Xbgr2101010 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr2101010
+    backend.allocator.Fourcc.Rgbx1010102 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgbx1010102
+    backend.allocator.Fourcc.Bgrx1010102 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgrx1010102
+    backend.allocator.Fourcc.Argb2101010 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Argb2101010
+    backend.allocator.Fourcc.Abgr2101010 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Abgr2101010
+    backend.allocator.Fourcc.Rgba1010102 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgba1010102
+    backend.allocator.Fourcc.Bgra1010102 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgra1010102
+    backend.allocator.Fourcc.Yuyv ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yuyv
+    backend.allocator.Fourcc.Yvyu ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yvyu
+    backend.allocator.Fourcc.Uyvy ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Uyvy
+    backend.allocator.Fourcc.Vyuy ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Vyuy
+    backend.allocator.Fourcc.Ayuv ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Ayuv
+    backend.allocator.Fourcc.Nv12 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Nv12
+    backend.allocator.Fourcc.Nv21 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Nv21
+    backend.allocator.Fourcc.Nv16 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Nv16
+    backend.allocator.Fourcc.Nv61 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Nv61
+    backend.allocator.Fourcc.Yuv410 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yuv410
+    backend.allocator.Fourcc.Yvu410 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yvu410
+    backend.allocator.Fourcc.Yuv411 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yuv411
+    backend.allocator.Fourcc.Yvu411 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yvu411
+    backend.allocator.Fourcc.Yuv420 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yuv420
+    backend.allocator.Fourcc.Yvu420 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yvu420
+    backend.allocator.Fourcc.Yuv422 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yuv422
+    backend.allocator.Fourcc.Yvu422 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yvu422
+    backend.allocator.Fourcc.Yuv444 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yuv444
+    backend.allocator.Fourcc.Yvu444 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yvu444
+    backend.allocator.Fourcc.R8 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.R8
+    backend.allocator.Fourcc.R16 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.R16
+    backend.allocator.Fourcc.Rg88 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rg88
+    backend.allocator.Fourcc.Gr88 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Gr88
+    backend.allocator.Fourcc.Rg1616 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rg1616
+    backend.allocator.Fourcc.Gr1616 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Gr1616
+    backend.allocator.Fourcc.Xrgb16161616f ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb16161616f
+    backend.allocator.Fourcc.Xbgr16161616f ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr16161616f
+    backend.allocator.Fourcc.Argb16161616f ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Argb16161616f
+    backend.allocator.Fourcc.Abgr16161616f ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Abgr16161616f
+    backend.allocator.Fourcc.Xyuv8888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xyuv8888
+    backend.allocator.Fourcc.Vuy888 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Vuy888
+    backend.allocator.Fourcc.Vuy101010 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Vuy101010
+    backend.allocator.Fourcc.Y210 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Y210
+    backend.allocator.Fourcc.Y212 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Y212
+    backend.allocator.Fourcc.Y216 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Y216
+    backend.allocator.Fourcc.Y410 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Y410
+    backend.allocator.Fourcc.Y412 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Y412
+    backend.allocator.Fourcc.Y416 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Y416
+    backend.allocator.Fourcc.Xvyu2101010 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xvyu2101010
+    backend.allocator.Fourcc.Xvyu12_16161616 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xvyu1216161616
+    backend.allocator.Fourcc.Xvyu16161616 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xvyu16161616
+    backend.allocator.Fourcc.Y0l0 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Y0l0
+    backend.allocator.Fourcc.X0l0 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.X0l0
+    backend.allocator.Fourcc.Y0l2 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Y0l2
+    backend.allocator.Fourcc.X0l2 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.X0l2
+    backend.allocator.Fourcc.Yuv420_8bit ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yuv4208bit
+    backend.allocator.Fourcc.Yuv420_10bit ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Yuv42010bit
+    backend.allocator.Fourcc.Xrgb8888_a8 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb8888A8
+    backend.allocator.Fourcc.Xbgr8888_a8 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr8888A8
+    backend.allocator.Fourcc.Rgbx8888_a8 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgbx8888A8
+    backend.allocator.Fourcc.Bgrx8888_a8 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgrx8888A8
+    backend.allocator.Fourcc.Rgb888_a8 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgb888A8
+    backend.allocator.Fourcc.Bgr888_a8 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgr888A8
+    backend.allocator.Fourcc.Rgb565_a8 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Rgb565A8
+    backend.allocator.Fourcc.Bgr565_a8 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Bgr565A8
+    backend.allocator.Fourcc.Nv24 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Nv24
+    backend.allocator.Fourcc.Nv42 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Nv42
+    backend.allocator.Fourcc.P210 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.P210
+    backend.allocator.Fourcc.P010 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.P010
+    backend.allocator.Fourcc.P012 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.P012
+    backend.allocator.Fourcc.P016 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.P016
+    backend.allocator.Fourcc.Axbxgxrx106106106106 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Axbxgxrx106106106106
+    backend.allocator.Fourcc.Nv15 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Nv15
+    backend.allocator.Fourcc.Q410 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Q410
+    backend.allocator.Fourcc.Q401 ->
+      Some reexports.wayland_server.r_protocol.wl_shm.Format.Q401
+    _ ->
+      None
+
+## Convert from a wl_shm format to a [`Fourcc`](crate::backend::allocator::Fourcc) format
+pub const def shm_format_to_fourcc value:Format -> Option[Fourcc]
+  match value
+    reexports.wayland_server.r_protocol.wl_shm.Format.Argb8888 ->
+      Some backend.allocator.Fourcc.Argb8888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb8888 ->
+      Some backend.allocator.Fourcc.Xrgb8888
+    reexports.wayland_server.r_protocol.wl_shm.Format.C8 ->
+      Some backend.allocator.Fourcc.C8
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgb332 ->
+      Some backend.allocator.Fourcc.Rgb332
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgr233 ->
+      Some backend.allocator.Fourcc.Bgr233
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb4444 ->
+      Some backend.allocator.Fourcc.Xrgb4444
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr4444 ->
+      Some backend.allocator.Fourcc.Xbgr4444
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgbx4444 ->
+      Some backend.allocator.Fourcc.Rgbx4444
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgrx4444 ->
+      Some backend.allocator.Fourcc.Bgrx4444
+    reexports.wayland_server.r_protocol.wl_shm.Format.Argb4444 ->
+      Some backend.allocator.Fourcc.Argb4444
+    reexports.wayland_server.r_protocol.wl_shm.Format.Abgr4444 ->
+      Some backend.allocator.Fourcc.Abgr4444
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgba4444 ->
+      Some backend.allocator.Fourcc.Rgba4444
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgra4444 ->
+      Some backend.allocator.Fourcc.Bgra4444
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb1555 ->
+      Some backend.allocator.Fourcc.Xrgb1555
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr1555 ->
+      Some backend.allocator.Fourcc.Xbgr1555
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgbx5551 ->
+      Some backend.allocator.Fourcc.Rgbx5551
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgrx5551 ->
+      Some backend.allocator.Fourcc.Bgrx5551
+    reexports.wayland_server.r_protocol.wl_shm.Format.Argb1555 ->
+      Some backend.allocator.Fourcc.Argb1555
+    reexports.wayland_server.r_protocol.wl_shm.Format.Abgr1555 ->
+      Some backend.allocator.Fourcc.Abgr1555
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgba5551 ->
+      Some backend.allocator.Fourcc.Rgba5551
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgra5551 ->
+      Some backend.allocator.Fourcc.Bgra5551
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgb565 ->
+      Some backend.allocator.Fourcc.Rgb565
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgr565 ->
+      Some backend.allocator.Fourcc.Bgr565
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgb888 ->
+      Some backend.allocator.Fourcc.Rgb888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgr888 ->
+      Some backend.allocator.Fourcc.Bgr888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr8888 ->
+      Some backend.allocator.Fourcc.Xbgr8888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgbx8888 ->
+      Some backend.allocator.Fourcc.Rgbx8888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgrx8888 ->
+      Some backend.allocator.Fourcc.Bgrx8888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Abgr8888 ->
+      Some backend.allocator.Fourcc.Abgr8888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgba8888 ->
+      Some backend.allocator.Fourcc.Rgba8888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgra8888 ->
+      Some backend.allocator.Fourcc.Bgra8888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb2101010 ->
+      Some backend.allocator.Fourcc.Xrgb2101010
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr2101010 ->
+      Some backend.allocator.Fourcc.Xbgr2101010
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgbx1010102 ->
+      Some backend.allocator.Fourcc.Rgbx1010102
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgrx1010102 ->
+      Some backend.allocator.Fourcc.Bgrx1010102
+    reexports.wayland_server.r_protocol.wl_shm.Format.Argb2101010 ->
+      Some backend.allocator.Fourcc.Argb2101010
+    reexports.wayland_server.r_protocol.wl_shm.Format.Abgr2101010 ->
+      Some backend.allocator.Fourcc.Abgr2101010
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgba1010102 ->
+      Some backend.allocator.Fourcc.Rgba1010102
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgra1010102 ->
+      Some backend.allocator.Fourcc.Bgra1010102
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yuyv ->
+      Some backend.allocator.Fourcc.Yuyv
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yvyu ->
+      Some backend.allocator.Fourcc.Yvyu
+    reexports.wayland_server.r_protocol.wl_shm.Format.Uyvy ->
+      Some backend.allocator.Fourcc.Uyvy
+    reexports.wayland_server.r_protocol.wl_shm.Format.Vyuy ->
+      Some backend.allocator.Fourcc.Vyuy
+    reexports.wayland_server.r_protocol.wl_shm.Format.Ayuv ->
+      Some backend.allocator.Fourcc.Ayuv
+    reexports.wayland_server.r_protocol.wl_shm.Format.Nv12 ->
+      Some backend.allocator.Fourcc.Nv12
+    reexports.wayland_server.r_protocol.wl_shm.Format.Nv21 ->
+      Some backend.allocator.Fourcc.Nv21
+    reexports.wayland_server.r_protocol.wl_shm.Format.Nv16 ->
+      Some backend.allocator.Fourcc.Nv16
+    reexports.wayland_server.r_protocol.wl_shm.Format.Nv61 ->
+      Some backend.allocator.Fourcc.Nv61
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yuv410 ->
+      Some backend.allocator.Fourcc.Yuv410
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yvu410 ->
+      Some backend.allocator.Fourcc.Yvu410
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yuv411 ->
+      Some backend.allocator.Fourcc.Yuv411
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yvu411 ->
+      Some backend.allocator.Fourcc.Yvu411
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yuv420 ->
+      Some backend.allocator.Fourcc.Yuv420
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yvu420 ->
+      Some backend.allocator.Fourcc.Yvu420
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yuv422 ->
+      Some backend.allocator.Fourcc.Yuv422
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yvu422 ->
+      Some backend.allocator.Fourcc.Yvu422
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yuv444 ->
+      Some backend.allocator.Fourcc.Yuv444
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yvu444 ->
+      Some backend.allocator.Fourcc.Yvu444
+    reexports.wayland_server.r_protocol.wl_shm.Format.R8 ->
+      Some backend.allocator.Fourcc.R8
+    reexports.wayland_server.r_protocol.wl_shm.Format.R16 ->
+      Some backend.allocator.Fourcc.R16
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rg88 ->
+      Some backend.allocator.Fourcc.Rg88
+    reexports.wayland_server.r_protocol.wl_shm.Format.Gr88 ->
+      Some backend.allocator.Fourcc.Gr88
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rg1616 ->
+      Some backend.allocator.Fourcc.Rg1616
+    reexports.wayland_server.r_protocol.wl_shm.Format.Gr1616 ->
+      Some backend.allocator.Fourcc.Gr1616
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb16161616f ->
+      Some backend.allocator.Fourcc.Xrgb16161616f
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr16161616f ->
+      Some backend.allocator.Fourcc.Xbgr16161616f
+    reexports.wayland_server.r_protocol.wl_shm.Format.Argb16161616f ->
+      Some backend.allocator.Fourcc.Argb16161616f
+    reexports.wayland_server.r_protocol.wl_shm.Format.Abgr16161616f ->
+      Some backend.allocator.Fourcc.Abgr16161616f
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xyuv8888 ->
+      Some backend.allocator.Fourcc.Xyuv8888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Vuy888 ->
+      Some backend.allocator.Fourcc.Vuy888
+    reexports.wayland_server.r_protocol.wl_shm.Format.Vuy101010 ->
+      Some backend.allocator.Fourcc.Vuy101010
+    reexports.wayland_server.r_protocol.wl_shm.Format.Y210 ->
+      Some backend.allocator.Fourcc.Y210
+    reexports.wayland_server.r_protocol.wl_shm.Format.Y212 ->
+      Some backend.allocator.Fourcc.Y212
+    reexports.wayland_server.r_protocol.wl_shm.Format.Y216 ->
+      Some backend.allocator.Fourcc.Y216
+    reexports.wayland_server.r_protocol.wl_shm.Format.Y410 ->
+      Some backend.allocator.Fourcc.Y410
+    reexports.wayland_server.r_protocol.wl_shm.Format.Y412 ->
+      Some backend.allocator.Fourcc.Y412
+    reexports.wayland_server.r_protocol.wl_shm.Format.Y416 ->
+      Some backend.allocator.Fourcc.Y416
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xvyu2101010 ->
+      Some backend.allocator.Fourcc.Xvyu2101010
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xvyu1216161616 ->
+      Some backend.allocator.Fourcc.Xvyu12_16161616
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xvyu16161616 ->
+      Some backend.allocator.Fourcc.Xvyu16161616
+    reexports.wayland_server.r_protocol.wl_shm.Format.Y0l0 ->
+      Some backend.allocator.Fourcc.Y0l0
+    reexports.wayland_server.r_protocol.wl_shm.Format.X0l0 ->
+      Some backend.allocator.Fourcc.X0l0
+    reexports.wayland_server.r_protocol.wl_shm.Format.Y0l2 ->
+      Some backend.allocator.Fourcc.Y0l2
+    reexports.wayland_server.r_protocol.wl_shm.Format.X0l2 ->
+      Some backend.allocator.Fourcc.X0l2
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yuv4208bit ->
+      Some backend.allocator.Fourcc.Yuv420_8bit
+    reexports.wayland_server.r_protocol.wl_shm.Format.Yuv42010bit ->
+      Some backend.allocator.Fourcc.Yuv420_10bit
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xrgb8888A8 ->
+      Some backend.allocator.Fourcc.Xrgb8888_a8
+    reexports.wayland_server.r_protocol.wl_shm.Format.Xbgr8888A8 ->
+      Some backend.allocator.Fourcc.Xbgr8888_a8
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgbx8888A8 ->
+      Some backend.allocator.Fourcc.Rgbx8888_a8
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgrx8888A8 ->
+      Some backend.allocator.Fourcc.Bgrx8888_a8
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgb888A8 ->
+      Some backend.allocator.Fourcc.Rgb888_a8
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgr888A8 ->
+      Some backend.allocator.Fourcc.Bgr888_a8
+    reexports.wayland_server.r_protocol.wl_shm.Format.Rgb565A8 ->
+      Some backend.allocator.Fourcc.Rgb565_a8
+    reexports.wayland_server.r_protocol.wl_shm.Format.Bgr565A8 ->
+      Some backend.allocator.Fourcc.Bgr565_a8
+    reexports.wayland_server.r_protocol.wl_shm.Format.Nv24 ->
+      Some backend.allocator.Fourcc.Nv24
+    reexports.wayland_server.r_protocol.wl_shm.Format.Nv42 ->
+      Some backend.allocator.Fourcc.Nv42
+    reexports.wayland_server.r_protocol.wl_shm.Format.P210 ->
+      Some backend.allocator.Fourcc.P210
+    reexports.wayland_server.r_protocol.wl_shm.Format.P010 ->
+      Some backend.allocator.Fourcc.P010
+    reexports.wayland_server.r_protocol.wl_shm.Format.P012 ->
+      Some backend.allocator.Fourcc.P012
+    reexports.wayland_server.r_protocol.wl_shm.Format.P016 ->
+      Some backend.allocator.Fourcc.P016
+    reexports.wayland_server.r_protocol.wl_shm.Format.Axbxgxrx106106106106 ->
+      Some backend.allocator.Fourcc.Axbxgxrx106106106106
+    reexports.wayland_server.r_protocol.wl_shm.Format.Nv15 ->
+      Some backend.allocator.Fourcc.Nv15
+    reexports.wayland_server.r_protocol.wl_shm.Format.Q410 ->
+      Some backend.allocator.Fourcc.Q410
+    reexports.wayland_server.r_protocol.wl_shm.Format.Q401 ->
+      Some backend.allocator.Fourcc.Q401
+    _ ->
+      None
+
+## Details of the contents of a buffer relative to its pool
+pub struct BufferData
+  ## Offset of the start of the buffer relative to the beginning of the pool in bytes
+  pub offset: i32
+  ## Width of the buffer in bytes
+  pub width: i32
+  ## Height of the buffer in bytes
+  pub height: i32
+  ## Stride of the buffer in bytes
+  pub stride: i32
+  ## Format used by this buffer
+  pub format: wl_shm.Format
+
+impl Copy for BufferData
+
+impl TrivialClone for BufferData
+
+impl BufferData
+  pub def clone self -> BufferData
+    self
+
+impl Debug for BufferData
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field5_finish f "BufferData" "offset" self.offset "width" self.width "height" self.height "stride" self.stride "format" self.format
+
+## User data of WlShmPool
+pub struct ShmPoolUserData
+  pub inner: Pool
+
+impl Debug for ShmPoolUserData
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field1_finish f "ShmPoolUserData" "inner" self.inner
+
+pub type DestructionHook = fn (inout dyn Any, wl_buffer.WlBuffer) -> ()
+## User data of shm WlBuffer
+pub struct ShmBufferUserData
+  pub pool: Pool
+  pub data: BufferData
+  pub destruction_hooks: Mutex[Array[Hook[DestructionHook]]]
+
+impl Debug for ShmBufferUserData
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field3_finish f "ShmBufferUserData" "pool" self.pool "data" self.data "destruction_hooks" self.destruction_hooks
+
+impl ShmBufferUserData
+  pub def add_destruction_hook self hook:fn (inout dyn Any, wl_buffer.WlBuffer) -> () -> HookId
+    mut hook: Hook[DestructionHook] = Hook.new hook
+    id = hook.id
+    self.destruction_hooks.with_lock (fn (guard) = guard.push hook)
+    id
+
+  pub def remove_destruction_hook self hook_id:HookId -> ()
+    lock = self.destruction_hooks
+    mut guard = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store guard
+        lock.unlock
+    if let Some(mut id) = guard.position (fn (hook) = hook.id == hook_id)
+      guard.remove id

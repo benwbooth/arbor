@@ -1,0 +1,151 @@
+## Auto-ported from properties.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import proptest
+import sharded_slab.tid as tid
+pub from indexmap import IndexMap
+pub from lib import Config
+pub from lib import DefaultConfig
+pub from lib import Slab
+
+pub const THREADS: Range[i64] = 1..4
+pub const ACTIONS: Range[i64] = 1..1000
+@derive(Debug)
+pub struct Action
+  pub tid: i64
+  pub kind: ActionKind
+
+@derive(Debug)
+pub enum ActionKind
+  Insert
+  VacantEntry
+  RemoveRandom(i64)
+  RemoveExistent(i64)
+  TakeRandom(i64)
+  TakeExistent(i64)
+  GetRandom(i64)
+  GetExistent(i64)
+
+pub def action_kind_strategy -> Strategy
+  proptest.prop_oneof (Just ActionKind.Insert) (Just ActionKind.VacantEntry) (prop.num.usize.ANY.prop_map ActionKind.RemoveRandom) (prop.num.usize.ANY.prop_map ActionKind.RemoveExistent) (prop.num.usize.ANY.prop_map ActionKind.TakeRandom) (prop.num.usize.ANY.prop_map ActionKind.TakeExistent) (prop.num.usize.ANY.prop_map ActionKind.GetRandom) (prop.num.usize.ANY.prop_map ActionKind.GetExistent)
+
+## Stores active entries (added and not yet removed).
+@derive(Default)
+pub struct Active
+  pub map: Dict[i64, u32]
+  pub prev_value: u32
+
+impl Active
+  pub def default -> Active
+    Active
+      map: Dict {}
+      prev_value: 0
+  pub def default_val -> Active = Active.default
+
+impl Active
+  pub def next_value inout self -> u32
+    self.prev_value += 1
+    self.prev_value
+
+  pub def get self key:i64 -> Option[u32]
+    self.map.get key
+
+  pub def get_any self seed:i64 -> Option[(i64, u32)]
+    if self.map.is_empty
+      return None
+    mut index = seed % self.map.length
+    (self.map.get_index index).map (fn ((a, b)) = (a, b))
+
+  pub def insert inout self key:i64 value:u32 -> ()
+    assert_eq (self.map.insert key value) None
+
+  pub def remove inout self key:i64 -> Option[u32]
+    self.map.swap_remove key
+
+  pub def remove_any inout self seed:i64 -> Option[(i64, u32)]
+    if self.map.is_empty
+      return None
+    mut index = seed % self.map.length
+    self.map.swap_remove_index index
+
+  pub def drain inout self -> Iterator
+    self.map.drain (0..9223372036854775807)
+
+
+pub def used_bits[C: Config] key:i64 -> i64
+  assert_eq (C.RESERVED_BITS + Slab.USED_BITS) ((sizeof i64) * 8)
+  key & ((~0) >> C.RESERVED_BITS)
+
+pub def apply_action[C: Config] slab:Slab[u32, C] inout active:Active action:ActionKind -> Result[(), TestCaseError]
+  match action
+    ActionKind.Insert ->
+      mut value = active.next_value
+      mut key = (slab.insert value).expect "unexpectedly exhausted slab"
+      prop_assert_eq (used_bits[C] key) key
+      active.insert key value
+    ActionKind.VacantEntry ->
+      mut value = active.next_value
+      mut entry = slab.vacant_entry.expect "unexpectedly exhausted slab"
+      mut key = entry.key
+      prop_assert_eq (used_bits[C] key) key
+      entry.insert value
+      active.insert key value
+    ActionKind.RemoveRandom(mut key) ->
+      mut used_key = used_bits[C] key
+      prop_assert_eq ((slab.get key).map (fn (e) = e)) ((slab.get used_key).map (fn (e) = e))
+      prop_assert_eq (slab.remove key) (active.remove used_key).is_some
+    ActionKind.RemoveExistent(mut seed) ->
+      if let Some((mut key, mut _value)) = active.remove_any seed
+        prop_assert (slab.contains key)
+        prop_assert (slab.remove key)
+    ActionKind.TakeRandom(mut key) ->
+      mut used_key = used_bits[C] key
+      prop_assert_eq ((slab.get key).map (fn (e) = e)) ((slab.get used_key).map (fn (e) = e))
+      prop_assert_eq (slab.take key) (active.remove used_key)
+    ActionKind.TakeExistent(mut seed) ->
+      if let Some((mut key, mut value)) = active.remove_any seed
+        prop_assert (slab.contains key)
+        prop_assert_eq (slab.take key) (Some value)
+    ActionKind.GetRandom(mut key) ->
+      mut used_key = used_bits[C] key
+      prop_assert_eq ((slab.get key).map (fn (e) = e)) ((slab.get used_key).map (fn (e) = e))
+      prop_assert_eq ((slab.get key).map (fn (e) = e)) (active.get used_key)
+      prop_assert_eq ((slab.get_owned key).map (fn (e) = e)) (active.get used_key)
+    ActionKind.GetExistent(mut seed) ->
+      if let Some((mut key, mut value)) = active.get_any seed
+        prop_assert (slab.contains key)
+        prop_assert_eq ((slab.get key).map (fn (e) = e)) (Some value)
+        prop_assert_eq ((slab.get_owned key).map (fn (e) = e)) (Some value)
+  Ok ()
+
+pub def run[C: Config] actions:Array[Action] -> Result[(), TestCaseError]
+  mut slab = Slab__new_with_config[C]
+  mut active = Active.default_val
+  for _action in actions
+    mut action = _action
+    call_res = tid.with action.tid fn ()
+      apply_action[C] slab active action.kind
+    call_res?
+  mut expected_values = []
+  for (mut key, mut value) in active.drain
+    prop_assert (slab.contains key)
+    prop_assert_eq ((slab.get key).map (fn (e) = e)) (Some value)
+    prop_assert_eq ((slab.get_owned key).map (fn (e) = e)) (Some value)
+    expected_values.push value
+  expected_values.sort
+  mut slab = (Arc.get_mut slab).unwrap
+  mut actual_values = slab.unique_iter
+  actual_values.sort
+  prop_assert_eq actual_values expected_values
+  Ok ()
+
+pub struct CustomConfig
+
+impl Config for CustomConfig
+  pub def INITIAL_PAGE_SIZE -> i64
+    return 32
+  pub def MAX_PAGES -> i64
+    return 15
+  pub def MAX_THREADS -> i64
+    return 256
+  pub def RESERVED_BITS -> i64
+    return 24

@@ -1,0 +1,173 @@
+## Auto-ported from compress.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import encoding
+pub from rustls.enums import CertificateCompressionAlgorithm
+pub from rustls.msgs.base import Payload
+pub from rustls.msgs.base import PayloadU24
+pub from rustls.msgs.codec import Codec
+pub from rustls.msgs.handshake import CertificatePayloadTls13
+pub from rustls.msgs.handshake import CompressedCertificatePayload
+pub from rustls.app_sync import Arc
+
+## Returns the supported `CertDecompressor` implementations enabled
+## by crate features.
+pub def default_cert_decompressors -> Array[dyn CertDecompressor]
+  [BROTLI_DECOMPRESSOR, ZLIB_DECOMPRESSOR]
+
+## An available certificate decompression algorithm.
+pub protocol CertDecompressor
+  ## Decompress `input`, writing the result to `output`.
+  ##
+  ## `output` is sized to match the declared length of the decompressed data.
+  ##
+  ## `Err(DecompressionFailed)` should be returned if decompression produces more, or fewer
+  ## bytes than fit in `output`, or if the `input` is in any way malformed.
+  def decompress self input:Array[u8] inout output:Array[u8] -> Result[(), DecompressionFailed]
+  ## Which algorithm this decompressor handles.
+  def algorithm self -> CertificateCompressionAlgorithm
+
+## Returns the supported `CertCompressor` implementations enabled
+## by crate features.
+pub def default_cert_compressors -> Array[dyn CertCompressor]
+  [BROTLI_COMPRESSOR, ZLIB_COMPRESSOR]
+
+## An available certificate compression algorithm.
+pub protocol CertCompressor
+  ## Compress `input`, returning the result.
+  ##
+  ## `input` is consumed by this function so (if the underlying implementation
+  ## supports it) the compression can be performed in-place.
+  ##
+  ## `level` is a hint as to how much effort to expend on the compression.
+  ##
+  ## `Err(CompressionFailed)` may be returned for any reason.
+  def compress self input:Array[u8] level:CompressionLevel -> Result[Array[u8], CompressionFailed]
+  ## Which algorithm this compressor handles.
+  def algorithm self -> CertificateCompressionAlgorithm
+
+## A hint for how many resources to dedicate to a compression.
+@derive(Debug, Eq)
+pub enum CompressionLevel
+  ## This compression is happening interactively during a handshake.
+  ##
+  ## Implementations may wish to choose a conservative compression level.
+  Interactive
+  ## The compression may be amortized over many connections.
+  ##
+  ## Implementations may wish to choose an aggressive compression level.
+  Amortized
+
+## A content-less error for when `CertDecompressor::decompress` fails.
+@derive(Debug)
+pub struct DecompressionFailed
+
+## A content-less error for when `CertCompressor::compress` fails.
+@derive(Debug)
+pub struct CompressionFailed
+
+## An LRU cache for compressions.
+##
+## The prospect of being able to reuse a given compression for many connections
+## means we can afford to spend more time on that compression (by passing
+## `CompressionLevel::Amortized` to the compressor).
+@derive(Debug)
+pub enum CompressionCache
+  ## No caching happens, and compression happens each time using
+  ## `CompressionLevel::Interactive`.
+  Disabled
+  ## Compressions are stored in an LRU cache.
+  Enabled(CompressionCacheInner)
+
+## Innards of an enabled CompressionCache.
+##
+## You cannot make one of these directly. Use [`CompressionCache::new`].
+@derive(Debug)
+pub struct CompressionCacheInner
+  ## Maximum size of underlying storage.
+  pub size: i64
+  ## LRU-order entries.
+  ##
+  ## First is least-used, last is most-used.
+  pub entries: Mutex[Array[CompressionCacheEntry]]
+
+impl CompressionCache
+  ## Make a `CompressionCache` that stores up to `size` compressed
+  ## certificate messages.
+  pub def new size:i64 -> CompressionCache
+    if size == 0
+      return CompressionCache.Disabled
+    CompressionCache.Enabled (CompressionCacheInner { size: size, entries: Mutex.new [] })
+
+  ## Return a `CompressionCacheEntry`, which is an owning
+  ## wrapper for a `CompressedCertificatePayload`.
+  ##
+  ## `compressor` is the compression function we have negotiated.
+  ## `original` is the uncompressed certificate message.
+  pub def compression_for self compressor:dyn CertCompressor original:CertificatePayloadTls13 -> Result[CompressionCacheEntry, CompressionFailed]
+    match self
+      CompressionCache.Disabled ->
+        CompressionCache.uncached_compression compressor original
+      CompressionCache.Enabled(_) ->
+        self.compression_for_impl compressor original
+
+  pub def compression_for_impl self compressor:dyn CertCompressor original:CertificatePayloadTls13 -> Result[CompressionCacheEntry, CompressionFailed]
+    match_val = do
+      scrutinee = self
+      mut matched = false
+      mut match_result = None
+      if not matched
+        match scrutinee
+          CompressionCache.Enabled(inner) ->
+            mut size = inner.size
+            mut entries = inner.entries
+            matched = true
+            match_result = Some ((size, entries))
+          _ -> ()
+      if not matched
+        matched = true
+        panic "unreachable"
+      match_result.unwrap
+    (max_size, entries) = match_val
+    if not original.context.0.is_empty
+      return CompressionCache.uncached_compression compressor original
+    encoding = original.get_encoding
+    algorithm = compressor.algorithm
+    mut cache = (entries.with_lock (fn (guard) = guard.map_err (fn (_) = CompressionFailed)))?
+    for (mut i, mut item) in cache.enumerate
+      if (item.algorithm == algorithm) and (item.original == encoding)
+        mut item = (cache.remove i).unwrap
+        cache.push_back item
+        return Ok item
+    uncompressed_len = trunc_u32 encoding.length
+    mut compressed = (compressor.compress encoding CompressionLevel.Amortized)?
+    mut new_entry = CompressionCacheEntry { algorithm: algorithm, original: encoding, compressed: CompressedCertificatePayload { alg: algorithm, uncompressed_len: uncompressed_len, compressed: PayloadU24.r_from (Payload.new compressed) } }
+    mut cache = (entries.with_lock (fn (guard_2) = guard_2.map_err (fn (_) = CompressionFailed)))?
+    if cache.length == max_size
+      cache.pop_front
+    cache.push_back new_entry
+    Ok new_entry
+
+  ## Compress `original` using `compressor` at `Interactive` level.
+  pub def uncached_compression compressor:dyn CertCompressor original:CertificatePayloadTls13 -> Result[CompressionCacheEntry, CompressionFailed]
+    algorithm = compressor.algorithm
+    mut encoding = original.get_encoding
+    uncompressed_len = trunc_u32 encoding.length
+    mut compressed = (compressor.compress encoding CompressionLevel.Interactive)?
+    Ok (CompressionCacheEntry { algorithm: algorithm, original: [], compressed: CompressedCertificatePayload { alg: algorithm, uncompressed_len: uncompressed_len, compressed: PayloadU24.r_from (Payload.new compressed) } })
+
+
+impl CompressionCache
+  pub def default -> CompressionCache
+    CompressionCache.new 4
+
+  pub def default_val -> CompressionCache = CompressionCache.default
+
+@derive(Debug)
+pub struct CompressionCacheEntry
+  pub algorithm: CertificateCompressionAlgorithm
+  pub original: Array[u8]
+  pub compressed: CompressedCertificatePayload
+
+impl CompressionCacheEntry
+  pub def compressed_cert_payload self -> CompressedCertificatePayload
+    self.compressed.as_borrowed

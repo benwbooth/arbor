@@ -1,0 +1,365 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import path
+import log
+import zbus.fdo as fdo
+import object_server.interface as interface
+import object_server.signal_emitter as signal_emitter
+import object_server.dispatch_notifier as dispatch_notifier
+import object_server.node as node
+import tracing
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from zbus_names import InterfaceName
+pub from zvariant import ObjectPath
+pub from zvariant import Value
+pub from lib import Connection
+pub from lib import Error
+pub from lib import Result
+pub from zbus.async_lock import RwLock
+pub from zbus.connection import WeakConnection
+pub from zbus.fdo import ObjectManager
+pub from zbus.message import Header
+pub from zbus.message import Message
+pub from object_server.interface  import ArcInterface
+pub from object_server.interface  import DispatchResult
+pub from object_server.interface  import Interface
+pub from object_server.interface  import InterfaceDeref
+pub from object_server.interface  import InterfaceDerefMut
+pub from object_server.interface  import InterfaceRef
+pub from object_server.signal_emitter  import SignalEmitter
+pub from object_server.dispatch_notifier  import ResponseDispatchNotifier
+pub from object_server.node  import Node
+
+pub type SignalContext = SignalEmitter
+## An object server, holding server-side D-Bus objects & interfaces.
+##
+## Object servers hold interfaces on various object paths, and expose them over D-Bus.
+##
+## All object paths will have the standard interfaces implemented on your behalf, such as
+## `org.freedesktop.DBus.Introspectable` or `org.freedesktop.DBus.Properties`.
+##
+## # Example
+##
+## This example exposes the `org.myiface.Example.Quit` method on the `/org/zbus/path`
+## path.
+##
+## ```no_run
+## # use std::error::Error;
+## use zbus::{Connection, interface};
+## use event_listener::Event;
+## # use async_io::block_on;
+##
+## struct Example {
+## // Interfaces are owned by the ObjectServer. They can have
+## // `&mut self` methods.
+## quit_event: Event,
+## }
+##
+## impl Example {
+## fn new(quit_event: Event) -> Self {
+## Self { quit_event }
+## }
+## }
+##
+## #[interface(name = "org.myiface.Example")]
+## impl Example {
+## // This will be the "Quit" D-Bus method.
+## async fn quit(&mut self) {
+## self.quit_event.notify(1);
+## }
+##
+## // See `interface` documentation to learn
+## // how to expose properties & signals as well.
+## }
+##
+## # block_on(async {
+## let connection = Connection::session().await?;
+##
+## let quit_event = Event::new();
+## let quit_listener = quit_event.listen();
+## let interface = Example::new(quit_event);
+## connection
+## .object_server()
+## .at("/org/zbus/path", interface)
+## .await?;
+##
+## quit_listener.await;
+## # Ok::<_, Box<dyn Error + Send + Sync>>(())
+## # })?;
+## # Ok::<_, Box<dyn Error + Send + Sync>>(())
+## ```
+@derive(Debug)
+pub struct ObjectServer
+  pub conn: WeakConnection
+  pub root: Mutex[Node]
+
+impl ObjectServer
+  ## Create a new D-Bus `ObjectServer`.
+  pub def new conn:Connection -> ObjectServer
+    ObjectServer { conn: conn, root: Mutex.new (Node.new ("/".try_into.expect "zvariant bug")) }
+
+  pub def root self -> Mutex[Node]
+    self.root
+
+  ## Register a D-Bus [`Interface`] at a given path (see the example above).
+  ##
+  ## Typically you'd want your interfaces to be registered immediately after the associated
+  ## connection is established and therefore use [`zbus::connection::Builder::serve_at`] instead.
+  ## However, there are situations where you'd need to register interfaces dynamically and that's
+  ## where this method becomes useful.
+  ##
+  ## If the interface already exists at this path, returns false.
+  pub def at[P, I] self path:P iface:I -> Result[bool, String] where I: Interface
+    self.add_arc_interface path I.name (ArcInterface.new iface)
+
+  pub def add_arc_interface[P] self path:P name:InterfaceName arc_iface:ArcInterface -> Result[bool, String]
+    mut path = (path.try_into.map_err (fn (_e) = "$_e"))?
+    lock = self.root
+    mut root = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store root
+        lock.unlock
+    (node, manager_path) = root.get_child_mut path true
+    node_val = node.unwrap
+    mut added = node_val.add_arc_interface name arc_iface
+    if (added and true)
+      if name == ObjectManager.name
+        mut emitter = (SignalEmitter.new self.connection path)?
+        objects = (node_val.get_managed_objects self self.connection)?
+        for (mut path, mut owned_interfaces) in objects
+          call_res = owned_interfaces.map fn ((mut i, mut props))
+            mut props = props.map (fn ((a, b)) = Ok (a, (json.empty_obj b)?))
+            Ok (i, props?)
+          mut interfaces = call_res?
+          (ObjectManager.interfaces_added emitter path interfaces)?
+      elif let Some(mut manager_path) = manager_path
+        mut emitter = (SignalEmitter.new self.connection manager_path)?
+        mut interfaces = Dict {}
+        owned_props = (node_val.get_properties self self.connection name)?
+        mut props = (owned_props.map (fn ((a, b)) = Ok (a, (json.empty_obj b)?)))?
+        interfaces.insert name props
+        (ObjectManager.interfaces_added emitter path interfaces)?
+    Ok added
+
+  ## Unregister a D-Bus [`Interface`] at a given path.
+  ##
+  ## If there are no more interfaces left at that path, destroys the object as well.
+  ## Returns whether the object was destroyed.
+  pub def remove[I, P] self path:P -> Result[bool, String] where I: Interface
+    mut path = (path.try_into.map_err (fn (_e) = "$_e"))?
+    lock = self.root
+    mut root = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store root
+        lock.unlock
+    (node, manager_path) = root.get_child_mut path false
+    node_val = (if (node.is_some) == true then Ok (node.unwrap) else Err Error.InterfaceNotFound)?
+    if not (node_val.remove_interface I.name)
+      return Err Error.InterfaceNotFound
+    if let Some(mut manager_path) = manager_path
+      mut ctxt = (SignalEmitter.new self.connection manager_path)?
+      (ObjectManager.interfaces_removed ctxt path [I.name])?
+    if node_val.is_empty
+      mut path_parts = (path.rsplit "/").filter (fn (i) = not i.is_empty)
+      mut last_part = path_parts.next.unwrap
+      mut acc = ""
+      for p in path_parts
+        mut a = acc
+        acc = "/$p$a"
+      mut ppath = ObjectPath.from_string_unchecked acc
+      (root.get_child_mut ppath false).0.unwrap.remove_node last_part
+      return Ok true
+    Ok false
+
+  ## Get the interface at the given path.
+  ##
+  ## # Errors
+  ##
+  ## If the interface is not registered at the given path, an `Error::InterfaceNotFound` error is
+  ## returned.
+  ##
+  ## # Examples
+  ##
+  ## The typical use of this is property changes outside of a dispatched handler:
+  ##
+  ## ```no_run
+  ## # use std::error::Error;
+  ## # use zbus::{Connection, interface};
+  ## # use async_io::block_on;
+  ## #
+  ## struct MyIface(u32);
+  ##
+  ## #[interface(name = "org.myiface.MyIface")]
+  ## impl MyIface {
+  ## #[zbus(property)]
+  ## async fn count(&self) -> u32 {
+  ## self.0
+  ## }
+  ## }
+  ##
+  ## # block_on(async {
+  ## # let connection = Connection::session().await?;
+  ## #
+  ## # let path = "/org/zbus/path";
+  ## # connection.object_server().at(path, MyIface(0)).await?;
+  ## let iface_ref = connection
+  ## .object_server()
+  ## .interface::<_, MyIface>(path).await?;
+  ## let mut iface = iface_ref.get_mut().await;
+  ## iface.0 = 42;
+  ## iface.count_changed(iface_ref.signal_emitter()).await?;
+  ## # Ok::<_, Box<dyn Error + Send + Sync>>(())
+  ## # })?;
+  ## #
+  ## # Ok::<_, Box<dyn Error + Send + Sync>>(())
+  ## ```
+  pub def interface[P, I] self path:P -> Result[InterfaceRef[I], String] where I: Interface
+    mut path = ((InterfaceRef[I].try_from path).map_err (fn (_e) = "$_e"))?
+    lock_2 = self.root
+    mut root = lock_2.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_2.raw_store root
+        lock_2.unlock
+    let Some(node) = root.get_child path else
+      return Err Error.InterfaceNotFound
+    opt_val = node.interface_lock I.name
+    lock = ((if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err Error.InterfaceNotFound)?).instance
+    opt_val_2 = lock.with_lock (fn (guard) = guard.downcast_ref)
+    (if (opt_val_2.is_some) == true then Ok (opt_val_2.unwrap) else Err Error.InterfaceNotFound)?
+    mut conn = self.connection
+    emitter = (SignalEmitter.new conn path).unwrap
+    Ok (InterfaceRef { emitter: emitter, lock: lock, phantom: () })
+
+  pub def dispatch_call_to_iface self iface:Mutex[dyn Interface] connection:Connection msg:Message hdr:Header -> Result[(), String]
+    let Some(member) = hdr.member else
+      return Err (fdo.Error.Failed "Missing member")
+    let Some(iface_name) = hdr.interface else
+      return Err (fdo.Error.Failed "Missing interface")
+    log.trace "acquiring read lock on interface `$iface_name`"
+    lock = iface
+    mut read_lock = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store read_lock
+        lock.unlock
+    log.trace "acquired read lock on interface `$iface_name`"
+    match read_lock.call self connection msg member
+      DispatchResult.NotFound ->
+        return Err (fdo.Error.UnknownMethod "Unknown method '$member'")
+      DispatchResult.Async(f) ->
+        call_res = f.map_err fn (e)
+          match e
+            Error.FDO(e) -> e
+            _ -> fdo.Error.Failed "$e"
+        return call_res
+      DispatchResult.RequiresMut ->
+        ()
+    if lock_held
+      lock.raw_store read_lock
+      lock.unlock
+      lock_held = false
+    log.trace "acquiring write lock on interface `$iface_name`"
+    lock_2 = iface
+    mut write_lock = lock_2.raw_lock
+    mut lock_held_2 = true
+    defer
+      if lock_held_2
+        lock_2.raw_store write_lock
+        lock_2.unlock
+    log.trace "acquired write lock on interface `$iface_name`"
+    match write_lock.call_mut self connection msg member
+      DispatchResult.NotFound ->
+        ()
+      DispatchResult.RequiresMut ->
+        ()
+      DispatchResult.Async(f) ->
+        call_res_2 = f.map_err fn (e)
+          match e
+            Error.FDO(e) -> e
+            _ -> fdo.Error.Failed "$e"
+        return call_res_2
+    if lock_held_2
+      lock_2.raw_store write_lock
+      lock_2.unlock
+      lock_held_2 = false
+    Err (fdo.Error.UnknownMethod "Unknown method '$member'")
+
+  pub def dispatch_method_call_try self connection:Connection msg:Message hdr:Header -> Result[(), String]
+    let Some(mut path) = hdr.path else
+      return Err (fdo.Error.Failed "Missing object path")
+    let Some(iface_name) = hdr.interface else
+      return Err (fdo.Error.Failed "Missing interface")
+    opt_val = hdr.member
+    (if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err (fdo.Error.Failed "Missing member"))?
+    block_val = do
+      lock = self.root
+      mut root = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store root
+          lock.unlock
+      mut path = if (iface_name == fdo.Peer.name) == true then (ObjectPath.from_static_str_unchecked "/") else path
+      let Some(node) = root.get_child path else
+        return Err (fdo.Error.UnknownObject "Unknown object '$path'")
+      helper = fn ()
+        fdo.Error.UnknownInterface "Unknown interface '$iface_name'"
+      let Some(mut iface) = node.interface_lock iface_name else
+        return Err (fdo.Error.UnknownInterface "Unknown interface '$iface_name'")
+      (iface.instance, iface.spawn_tasks_for_methods)
+    mut (iface, with_spawn) = block_val
+    if (with_spawn and true)
+      executor = connection.executor
+      mut task_name = "`$msg` method dispatcher"
+      block_val_2 = do
+        server = connection.object_server
+        mut hdr = msg.r_header
+        if let Err(mut e) = server.dispatch_call_to_iface iface connection msg hdr
+          log.debug "Returning error: $e"
+          if let Err(mut e) = connection.reply_dbus_error hdr e
+            log.debug "Error dispatching message. Message: $msg, error: $e"
+            ()
+          else
+            ()
+        else
+          ()
+      (executor.spawn (block_val_2.instrument (tracing.span "{}")) task_name).detach
+      Ok ()
+    else
+      self.dispatch_call_to_iface iface connection msg hdr
+
+  ## Dispatch an incoming message to a registered interface.
+  ##
+  ## The object server will handle the message by:
+  ##
+  ## - looking up the called object path & interface,
+  ##
+  ## - calling the associated method if one exists,
+  ##
+  ## - returning a message (responding to the caller with either a return or error message) to
+  ## the caller through the associated server connection.
+  ##
+  ## Returns an error if the message is malformed.
+  pub def dispatch_call self msg:Message hdr:Header -> Result[(), String]
+    mut conn = self.connection
+    if let Err(mut e) = self.dispatch_method_call_try conn msg hdr
+      log.debug "Returning error: $e"
+      (conn.reply_dbus_error hdr e)?
+    log.trace "Handled: $msg"
+    Ok ()
+
+  pub def connection self -> Connection
+    self.conn.upgrade.expect "ObjectServer can't exist w/o an associated Connection"
+
+
+impl From[ObjectServer] for ObjectServer
+  def r_from server:ObjectServer -> ObjectServer
+    server.into_inner

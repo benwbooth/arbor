@@ -1,0 +1,282 @@
+## Auto-ported from backend.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import env
+import net
+import reis.ei as ei
+import reis.eis as eis
+import reis.util as util
+import reis.wire as wire
+pub from rustix.io import Errno
+pub from rustix.io import IoSlice
+pub from net import UnixStream
+pub from reis.wire import Arg
+pub from reis.wire import ByteStream
+pub from reis.wire import Header
+pub from reis.wire import ParseError
+pub from lib import Object
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+pub const MAX_MSGLEN: u32 = 1024 * 1024
+@derive(Debug, Default)
+pub struct Buffer
+  pub buf: Array[u8]
+  pub fds: Array[OwnedFd]
+
+impl Buffer
+  pub def default -> Buffer
+    Buffer
+      buf: []
+      fds: []
+  pub def default_val -> Buffer = Buffer.default
+
+impl Buffer
+  pub def flush_write inout self socket:UnixStream -> Result[(), String]
+    while not self.buf.is_empty
+      mut (slice1, slice2) = self.buf.as_slices
+      mut iov = [IoSlice.new slice1, IoSlice.new slice2]
+      mut fds = self.fds.map (fn (x:OwnedFd) = x.as_fd)
+      written = (util.send_with_fds socket iov fds)?
+      ((self.buf.drain (0..written)).for_each) (fn (_) = ())
+      self.fds.clear
+    Ok ()
+
+
+@derive(Debug)
+pub struct BackendState
+  pub next_id: u64
+  pub next_peer_id: u64
+  pub objects: Dict[u64, Object]
+
+@derive(Debug)
+pub struct BackendInner
+  pub socket: UnixStream
+  pub client: bool
+  pub state: Mutex[BackendState]
+  pub read: Mutex[Buffer]
+  pub write: Mutex[Buffer]
+  pub debug: bool
+
+@derive(Debug)
+pub struct Backend
+  pub _0: BackendInner
+
+pub def Backend _0:BackendInner -> Backend
+  Backend { _0 }
+
+@derive(Debug)
+pub struct BackendWeak
+  pub _0: Weak[BackendInner]
+
+pub def BackendWeak _0:Weak[BackendInner] -> BackendWeak
+  BackendWeak { _0 }
+
+impl BackendWeak
+  pub def upgrade self -> Option[Backend]
+    self._0.upgrade.map Backend
+
+  pub def new_object self interface:String version:u32 -> Object
+    if let Some(backend) = self.upgrade
+      backend.new_object interface version
+    else
+      Object.for_new_id self 0xffffffffffffffff false interface version
+
+  pub def remove_id self id:u64 -> ()
+    if let Some(backend) = self.upgrade
+      backend.remove_id id
+
+
+impl AsFd for Backend
+  def as_fd self -> BorrowedFd
+    self._0.socket.as_fd
+
+## Pending message result.
+@derive(Debug)
+pub enum PendingRequestResult[T]
+  ## The message. Either an event or a request.
+  Request(T)
+  ## Wire format parse error.
+  ParseError(ParseError)
+  ## Invalid object ID.
+  InvalidObject(u64)
+
+impl Backend
+  ## Creates a [`Backend`] based on the given `socket`, and whether this is the `client`
+  ## side or not.
+  ##
+  ## # Errors
+  ##
+  ## Will return `Err` if setting the socket to non-blocking mode fails.
+  pub def new socket:UnixStream client:bool -> Result[Backend, String]
+    (socket.set_nonblocking true)?
+    next_id = if (client) == true then 1 else 0xff00000000000000
+    next_peer_id = if (client) == true then 0xff00000000000000 else 1
+    mut backend = Backend (BackendInner { socket: socket, client: client, state: Mutex.new (BackendState { next_id: next_id, next_peer_id: next_peer_id, objects: Dict {} }), read: Mutex.new Buffer.default_val, write: Mutex.new Buffer.default_val, debug: is_reis_debug })
+    mut handshake = Object.for_new_id backend.downgrade 0 client "ei_handshake" 1
+    backend.0.state.get.objects.insert 0 handshake
+    Ok backend
+
+  pub def downgrade self -> BackendWeak
+    BackendWeak (Arc.downgrade self._0)
+
+  ## Reads any pending data on the socket into the backend's internal buffer.
+  ##
+  ## Returns `UnexpectedEof` if end-of-file is reached.
+  pub def read self -> Result[i64, String]
+    lock = self._0.read
+    mut read = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store read
+        lock.unlock
+    mut buf = [0; 2048]
+    mut total_count = 0
+    while true
+      match util.recv_with_fds self._0.socket buf read.fds
+        Ok(0) if total_count == 0 -> return Err "unexpected EOF reading ei socket"
+        Ok(0) | Err(Errno.WOULDBLOCK | Errno.AGAIN) -> return Ok total_count
+        Ok(mut count) ->
+          read.buf.extend buf[0:count]
+          total_count += count
+        Err(err) -> return Err err
+    ()
+
+  ## Returns a message that is readily available.
+  pub def pending[T: MessageEnum] self parse:fn (Object, u32, inout ByteStream) -> Result[T, ParseError] -> Option[PendingRequestResult[T]]
+    lock = self._0.read
+    mut read = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store read
+        lock.unlock
+    if read.buf.length >= 16
+      mut header_bytes = util.array_from_iterator_unchecked read.buf
+      mut r_header = Header.parse header_bytes
+      if (r_header.length < 16) or (r_header.length > MAX_MSGLEN)
+        return Some (PendingRequestResult.ParseError (ParseError.HeaderLength r_header.length))
+      if read.buf.length < (trunc_i64 r_header.length)
+        return None
+      if let Some(mut object) = self.object_for_id r_header.object_id
+        read.buf.drain (0..16)
+        mut bytes = ByteStream { backend: self, bytes: read.buf.drain (0..((trunc_i64 r_header.length) - 16)), fds: read.fds }
+        mut request = match parse object r_header.opcode bytes
+          Ok(request) -> request
+          Err(mut err) ->
+            return Some (PendingRequestResult.ParseError err)
+        if bytes.bytes.length != 0
+          return Some (PendingRequestResult.ParseError (ParseError.MessageLength (r_header.length + (trunc_u32 bytes.bytes.length)) r_header.length))
+        if self._0.debug
+          self.print_msg r_header.object_id r_header.opcode request.args true
+        Some (PendingRequestResult.Request request)
+      else
+        read.buf.drain (0..(trunc_i64 r_header.length))
+        Some (PendingRequestResult.InvalidObject r_header.object_id)
+    else
+      None
+
+  pub def new_object self interface:String version:u32 -> Object
+    lock = self._0.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    mut id = state.next_id
+    state.next_id += 1
+    object = Object.for_new_id self.downgrade id self._0.client interface version
+    state.objects.insert id object
+    object
+
+  pub def new_peer_object self id:u64 interface:String version:u32 -> Result[Object, ParseError]
+    lock = self._0.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    if (id < state.next_peer_id) or ((not self._0.client) and (id >= 0xff00000000000000))
+      return Err (ParseError.InvalidId id)
+    state.next_peer_id = id + 1
+    mut object = Object.for_new_id self.downgrade id self._0.client interface version
+    state.objects.insert id object
+    Ok object
+
+  pub def new_peer_interface[T: Interface] self id:u64 version:u32 -> Result[T, ParseError]
+    Ok ((self.new_peer_object id T.NAME version)?).downcast_unchecked
+
+  pub def remove_id self id:u64 -> ()
+    _ = self._0.state.get.objects.remove id
+
+  pub def object_for_id self id:u64 -> Option[Object]
+    self._0.state.get.objects.get id
+
+  pub def has_object_for_id self id:u64 -> bool
+    self._0.state.get.objects.contains_key id
+
+  pub def print_msg self object_id:u64 opcode:u32 args:Array[Arg] incoming:bool -> ()
+    object = self.object_for_id object_id
+    mut interface = object.map_or "UNKNOWN" (fn (x) = x.interface)
+    op_name = (if (self._0.client == incoming) == true then (ei.Event.op_name interface opcode) else (eis.Request.op_name interface opcode)) ?? "UNKNOWN"
+    if (incoming and true)
+      eprint " -> "
+    eprint "$interface@${_ben_fmt_hex (object_id as i64) 0 false}.$op_name("
+    mut first = true
+    for arg in args
+      if not first
+        eprint ", "
+      first = false
+      eprint "$arg"
+    eprint ")"
+
+  pub def request self object_id:u64 opcode:u32 args:Array[Arg] -> ()
+    if self._0.debug
+      self.print_msg object_id opcode args false
+    lock = self._0.write
+    mut write = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store write
+        lock.unlock
+    start_len = write.buf.length
+    write.buf.extend [0; 16]
+    for _arg in args
+      mut arg = _arg
+      arg.write write.buf write.fds
+    r_header = Header { object_id: object_id, length: trunc_u32 (write.buf.length - start_len), opcode: opcode }
+    for (mut i, mut b) in r_header.as_bytes.enumerate
+      write.buf[start_len + i] = b
+
+  ## Sends buffered messages.
+  pub def flush self -> Result[(), String]
+    self._0.write.with_lock (fn (guard) = guard.flush_write self._0.socket)
+
+  ## Shutdown read end of socket, so all future reads will return EOF
+  pub def shutdown_read self -> ()
+    self._0.socket.shutdown Shutdown.Read
+
+
+pub def is_reis_debug -> bool
+  (env.var_os "REIS_DEBUG").is_some_and (fn (value) = not value.is_empty)

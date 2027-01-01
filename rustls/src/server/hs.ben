@@ -1,0 +1,351 @@
+## Auto-ported from hs.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import net
+import rustls.suites as suites
+pub from pki_types import DnsName
+pub from server.server_conn import ServerConnectionData
+import server.tls12 as tls12
+pub from rustls.common_state import KxState
+pub from rustls.common_state import Protocol
+pub from rustls.common_state import State
+pub from rustls.conn import ConnectionRandoms
+pub from rustls.app_crypto import SupportedKxGroup
+pub from rustls.enums import AlertDescription
+pub from rustls.enums import CertificateType
+pub from rustls.enums import CipherSuite
+pub from rustls.enums import HandshakeType
+pub from rustls.enums import ProtocolVersion
+pub from rustls.enums import SignatureAlgorithm
+pub from rustls.enums import SignatureScheme
+pub from rustls.app_error import Error
+pub from rustls.app_error import PeerIncompatible
+pub from rustls.app_error import PeerMisbehaved
+pub from rustls.hash_hs import HandshakeHash
+pub from rustls.hash_hs import HandshakeHashBuffer
+pub from rustls.app_log import debug
+pub from rustls.app_log import trace
+pub from rustls.msgs.enums import Compression
+pub from rustls.msgs.enums import ExtensionType
+pub from rustls.msgs.enums import NamedGroup
+pub from rustls.msgs.handshake import SessionId
+pub from rustls.msgs.handshake import ClientHelloPayload
+pub from rustls.msgs.handshake import HandshakePayload
+pub from rustls.msgs.handshake import KeyExchangeAlgorithm
+pub from rustls.msgs.handshake import ProtocolName
+pub from rustls.msgs.handshake import Random
+pub from rustls.msgs.handshake import ServerExtensions
+pub from rustls.msgs.handshake import ServerExtensionsInput
+pub from rustls.msgs.handshake import ServerNamePayload
+pub from rustls.msgs.handshake import SingleProtocolName
+pub from rustls.msgs.handshake import TransportParameters
+pub from rustls.msgs.message import Message
+pub from rustls.msgs.message import MessagePayload
+import rustls.msgs.persist as persist
+pub from rustls.server.common import ActiveCertifiedKey
+pub from rustls.server import ClientHello
+pub from rustls.server import ServerConfig
+import rustls.server.tls13 as tls13
+pub from rustls.app_sync import Arc
+pub from lib import SupportedCipherSuite
+pub from rustls.msgs.base import PayloadU8
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub type NextState = dyn State
+pub type NextStateOrError = Result[NextState, Error]
+pub type ServerContext = Context[ServerConnectionData]
+pub def can_resume suite:SupportedCipherSuite sni:Option[DnsName] using_ems:bool resumedata:persist.ServerSessionValue -> bool
+  ((resumedata.cipher_suite == suite.suite) and ((resumedata.extended_ms == using_ems) or (resumedata.extended_ms and (not using_ems)))) and (resumedata.sni == sni)
+
+@derive(Default)
+pub struct ExtensionProcessing
+  pub extensions: ServerExtensions
+  pub send_ticket: bool
+
+impl ExtensionProcessing
+  pub def default -> ExtensionProcessing
+    ExtensionProcessing
+      extensions: ServerExtensions.default_val
+      send_ticket: false
+  pub def default_val -> ExtensionProcessing = ExtensionProcessing.default
+
+impl ExtensionProcessing
+  pub def new extra_exts:ServerExtensionsInput -> ExtensionProcessing
+    unpacked = extra_exts
+    mut transport_parameters = unpacked.transport_parameters
+    mut extensions = ServerExtensions.default_val
+    match transport_parameters
+      Some(TransportParameters.Quic(mut v)) -> extensions.transport_parameters = Some v
+      Some(TransportParameters.QuicDraft(mut v)) -> extensions.transport_parameters_draft = Some v
+      None -> ()
+      _ -> ()
+    ExtensionProcessing { extensions: extensions, send_ticket: false }
+
+  pub def process_common inout self config:ServerConfig inout cx:ServerContext inout ocsp_response:Option[Array[u8]] hello:ClientHelloPayload resumedata:Option[persist.ServerSessionValue] -> Result[(), Error]
+    our_protocols = config.alpn_protocols
+    if let Some(their_protocols) = hello.protocols
+      call_res = our_protocols.find fn (ours)
+        their_protocols.any (fn (theirs) = theirs == ours.as_slice)
+      cx.common.alpn_protocol = call_res.map (fn (bytes) = ProtocolName.r_from bytes)
+      if let Some(selected_protocol) = cx.common.alpn_protocol
+        log.debug "Chosen ALPN protocol $selected_protocol"
+        self.extensions.selected_protocol = Some (SingleProtocolName.new selected_protocol)
+      elif not our_protocols.is_empty
+        return Err (cx.common.send_fatal_alert AlertDescription.NoApplicationProtocol Error.NoApplicationProtocol)
+    if cx.common.is_quic
+      if cx.common.alpn_protocol.is_none and ((not our_protocols.is_empty) or hello.protocols.is_some)
+        return Err (cx.common.send_fatal_alert AlertDescription.NoApplicationProtocol Error.NoApplicationProtocol)
+      transport_params = hello.transport_parameters.or_else (fn () = hello.transport_parameters_draft)
+      match transport_params
+        Some(params) ->
+          cx.common.quic.params = Some params.into_vec
+        None ->
+          return Err (cx.common.missing_extension PeerMisbehaved.MissingQuicTransportParameters)
+    for_resume = resumedata.is_some
+    if let (false, Some(ServerNamePayload.SingleDnsName(_))) = (for_resume, hello.server_name)
+      self.extensions.server_name_ack = Some ()
+    if (not for_resume) and hello.certificate_status_request.is_some
+      if ocsp_response.is_some and (not cx.common.is_tls13)
+        self.extensions.certificate_status_request_ack = Some ()
+    else
+      ocsp_response.take
+    (self.validate_server_cert_type_extension hello config cx)?
+    (self.validate_client_cert_type_extension hello config cx)?
+    Ok ()
+
+  pub def process_tls12 inout self config:ServerConfig hello:ClientHelloPayload using_ems:bool -> ()
+    secure_reneg_offered = hello.renegotiation_info.is_some or (hello.cipher_suites.contains CipherSuite.TLS_EMPTY_RENEGOTIATION_INFO_SCSV)
+    if (secure_reneg_offered and true)
+      self.extensions.renegotiation_info = Some (PayloadU8.new [])
+    if hello.session_ticket.is_some and config.ticketer.enabled
+      self.send_ticket = true
+      self.extensions.session_ticket_ack = Some ()
+    if (using_ems and true)
+      self.extensions.extended_master_secret_ack = Some ()
+
+  pub def validate_server_cert_type_extension inout self hello:ClientHelloPayload config:ServerConfig inout cx:ServerContext -> Result[(), Error]
+    mut client_supports = hello.server_certificate_types ?? ""
+    self.process_cert_type_extension client_supports config.cert_resolver.only_raw_public_keys ExtensionType.ServerCertificateType cx
+
+  pub def validate_client_cert_type_extension inout self hello:ClientHelloPayload config:ServerConfig inout cx:ServerContext -> Result[(), Error]
+    mut client_supports = hello.client_certificate_types ?? ""
+    self.process_cert_type_extension client_supports config.verifier.requires_raw_public_keys ExtensionType.ClientCertificateType cx
+
+  pub def process_cert_type_extension inout self client_supports:Array[CertificateType] requires_raw_keys:bool extension_type:ExtensionType inout cx:ServerContext -> Result[(), Error]
+    assert ((extension_type == ExtensionType.ClientCertificateType) or (extension_type == ExtensionType.ServerCertificateType))
+    raw_key_negotation_result = match (requires_raw_keys, client_supports.contains CertificateType.RawPublicKey, client_supports.contains CertificateType.X509)
+      (true, true, _) -> Ok (extension_type, CertificateType.RawPublicKey)
+      (false, _, true) -> Ok (extension_type, CertificateType.X509)
+      (false, true, false) | (true, false, _) -> Err (Error.PeerIncompatible PeerIncompatible.IncorrectCertificateTypeExtension)
+      (false, false, false) -> return Ok ()
+      _ -> panic "non-exhaustive match"
+    mut matched = false
+    if not matched
+      if ((raw_key_negotation_result.is_ok) and ((((raw_key_negotation_result.unwrap)).0 == ExtensionType.ClientCertificateType)))
+        mut cert_type = ((raw_key_negotation_result.unwrap)).1
+        matched = true
+        self.extensions.client_certificate_type = Some cert_type
+    if not matched
+      if ((raw_key_negotation_result.is_ok) and ((((raw_key_negotation_result.unwrap)).0 == ExtensionType.ServerCertificateType)))
+        mut cert_type = ((raw_key_negotation_result.unwrap)).1
+        matched = true
+        self.extensions.server_certificate_type = Some cert_type
+    if not matched
+      match raw_key_negotation_result
+        Err(inner) ->
+          mut err = inner
+          matched = true
+          return Err (cx.common.send_fatal_alert AlertDescription.HandshakeFailure err)
+        _ -> ()
+    if not matched
+      if (raw_key_negotation_result.is_ok)
+        matched = true
+        panic "unreachable"
+    Ok ()
+
+
+pub struct ExpectClientHello
+  pub config: ServerConfig
+  pub extra_exts: ServerExtensionsInput
+  pub transcript: HandshakeHashOrBuffer
+  pub session_id: SessionId
+  pub using_ems: bool
+  pub previous_hello: Option[PreviousClientHello]
+  pub send_tickets: i64
+
+impl ExpectClientHello
+  pub def new config:ServerConfig extra_exts:ServerExtensionsInput -> ExpectClientHello
+    mut transcript_buffer = HandshakeHashBuffer.new
+    if config.verifier.offer_client_auth
+      transcript_buffer.set_client_auth_enabled
+    ExpectClientHello { config: config, extra_exts: extra_exts, transcript: HandshakeHashOrBuffer.Buffer transcript_buffer, session_id: SessionId.empty, using_ems: false, previous_hello: None, send_tickets: 0 }
+
+  ## Continues handling of a `ClientHello` message once config and certificate are available.
+  pub def with_certified_key self sig_schemes_in:Array[SignatureScheme] client_hello:ClientHelloPayload m:Message inout cx:ServerContext -> NextStateOrError
+    mut sig_schemes = sig_schemes_in
+    mut tls13_enabled = self.config.supports_version ProtocolVersion.TLSv1_3 cx.common.r_protocol
+    tls12_enabled = (self.config.supports_version ProtocolVersion.TLSv1_2 cx.common.r_protocol) and (not self.previous_hello.is_some)
+    mut version = do
+      if let Some(versions) = client_hello.supported_versions
+        if versions.tls13 and tls13_enabled
+          ProtocolVersion.TLSv1_3
+        elif (not versions.tls12) or (not tls12_enabled)
+          return Err (cx.common.send_fatal_alert AlertDescription.ProtocolVersion PeerIncompatible.Tls12NotOfferedOrEnabled)
+          ()
+        elif cx.common.is_quic
+          return Err (cx.common.send_fatal_alert AlertDescription.ProtocolVersion PeerIncompatible.Tls13RequiredForQuic)
+          ()
+        else
+          ProtocolVersion.TLSv1_2
+      elif (u16.r_from client_hello.client_version) < (u16.r_from ProtocolVersion.TLSv1_2)
+        return Err (cx.common.send_fatal_alert AlertDescription.ProtocolVersion PeerIncompatible.Tls12NotOffered)
+        ()
+      elif cx.common.is_quic
+        return Err (cx.common.send_fatal_alert AlertDescription.ProtocolVersion PeerIncompatible.Tls13RequiredForQuic)
+        ()
+      elif (not tls12_enabled) and tls13_enabled
+        return Err (cx.common.send_fatal_alert AlertDescription.ProtocolVersion PeerIncompatible.SupportedVersionsExtensionRequired)
+        ()
+      else
+        ProtocolVersion.TLSv1_2
+    cx.common.negotiated_version = Some version
+    client_suites = self.config.provider.cipher_suites.filter fn (scs)
+      client_hello.cipher_suites.contains scs.suite
+    sig_schemes.retain fn (scheme_in)
+      mut scheme = scheme_in
+      suites.compatible_sigscheme_for_suites scheme client_suites
+    certificate_authorities = match version
+      ProtocolVersion.TLSv1_2 -> None
+      _ -> client_hello.certificate_authority_names
+    mut certkey = do
+      mut client_hello = ClientHello { server_name: cx.data.sni, signature_schemes: sig_schemes, alpn: client_hello.protocols, client_cert_types: client_hello.client_certificate_types, server_cert_types: client_hello.server_certificate_types, cipher_suites: client_hello.cipher_suites, certificate_authorities: certificate_authorities, named_groups: client_hello.named_groups }
+      log.trace "Resolving server certificate: $client_hello"
+      mut certkey = self.config.cert_resolver.resolve client_hello
+      helper = fn ()
+        cx.common.send_fatal_alert AlertDescription.AccessDenied (Error.General "no server certificate chain resolved")
+      (if (certkey.is_some) == true then Ok (certkey.unwrap) else Err (cx.common.send_fatal_alert AlertDescription.AccessDenied (Error.General "no server certificate chain resolved")))?
+    mut certkey = ActiveCertifiedKey.from_certified_key certkey
+    call_res = (self.choose_suite_and_kx_group version certkey.get_key.algorithm cx.common.r_protocol (client_hello.named_groups ?? "") client_hello.cipher_suites).map_err fn (incompat_in)
+      mut incompat = incompat_in
+      cx.common.send_fatal_alert AlertDescription.HandshakeFailure incompat
+    mut (suite, skxg) = call_res?
+    if let Some(entry) = self.previous_hello
+      mut before_retry = entry.suite
+      if before_retry != suite.suite
+        return Err (cx.common.send_fatal_alert AlertDescription.IllegalParameter PeerMisbehaved.CipherSuiteDifferedOnRetry)
+    log.debug "decided upon suite $suite"
+    cx.common.suite = Some suite
+    cx.common.kx_state = KxState.Start skxg
+    mut starting_hash = suite.hash_provider
+    transcript = match self.transcript
+      HandshakeHashOrBuffer.Buffer(inner) -> inner.start_hash starting_hash
+      HandshakeHashOrBuffer.Hash(inner) if inner.algorithm == starting_hash.algorithm -> inner
+      _ ->
+        return Err (cx.common.send_fatal_alert AlertDescription.IllegalParameter PeerMisbehaved.HandshakeHashVariedAfterRetry)
+        ()
+    randoms = ConnectionRandoms.new client_hello.random ((Random.new self.config.provider.secure_random)?)
+    match suite
+      SupportedCipherSuite.Tls13(suite) ->
+        (tls13.CompleteClientHelloHandling { config: self.config, transcript: transcript, suite: suite, randoms: randoms, previous_hello: self.previous_hello, send_tickets: self.send_tickets, extra_exts: self.extra_exts }).handle_client_hello cx certkey m client_hello skxg sig_schemes
+      SupportedCipherSuite.Tls12(suite) ->
+        (tls12.CompleteClientHelloHandling { config: self.config, transcript: transcript, session_id: self.session_id, suite: suite, using_ems: self.using_ems, randoms: randoms, send_ticket: self.send_tickets > 0, extra_exts: self.extra_exts }).handle_client_hello cx certkey m client_hello skxg sig_schemes tls13_enabled
+
+  pub def choose_suite_and_kx_group self selected_version:ProtocolVersion sig_key_algorithm:SignatureAlgorithm r_protocol:Protocol client_groups:Array[NamedGroup] client_suites:Array[CipherSuite] -> Result[(SupportedCipherSuite, dyn SupportedKxGroup), PeerIncompatible]
+    mut ecdhe_possible = false
+    mut ffdhe_possible = false
+    mut ffdhe_offered = false
+    mut supported_groups = []
+    for offered_group in client_groups
+      mut supported = self.config.provider.kx_groups.find fn (skxg)
+        (skxg.usable_for_version selected_version) and (skxg.name == offered_group)
+      match offered_group.key_exchange_algorithm
+        KeyExchangeAlgorithm.DHE ->
+          ffdhe_possible = (ffdhe_possible | supported.is_some)
+          ffdhe_offered = true
+        KeyExchangeAlgorithm.ECDHE ->
+          ecdhe_possible = (ecdhe_possible | supported.is_some)
+      supported_groups.push supported
+    first_supported_dhe_kxg = do
+      if selected_version == ProtocolVersion.TLSv1_2
+        first_supported_dhe_kxg = self.config.provider.kx_groups.find (fn (skxg) = skxg.name.key_exchange_algorithm == KeyExchangeAlgorithm.DHE)
+        ffdhe_possible = (ffdhe_possible | ((not ffdhe_offered) and first_supported_dhe_kxg.is_some))
+        first_supported_dhe_kxg
+      else
+        None
+    if (not ecdhe_possible) and (not ffdhe_possible)
+      return Err PeerIncompatible.NoKxGroupsInCommon
+    mut suitable_suites_iter = self.config.provider.cipher_suites.filter fn (suite)
+      (((suite.usable_for_signature_algorithm sig_key_algorithm) and (suite.version.version == selected_version)) and (suite.usable_for_protocol r_protocol)) and ((ecdhe_possible and (suite.usable_for_kx_algorithm KeyExchangeAlgorithm.ECDHE)) or (ffdhe_possible and (suite.usable_for_kx_algorithm KeyExchangeAlgorithm.DHE)))
+    branch_val = do
+      if self.config.ignore_client_order
+        suitable_suites_iter.find (fn (suite) = client_suites.contains suite.suite)
+      else
+        suitable_suites = suitable_suites_iter
+        client_suites.find_map fn (client_suite:CipherSuite)
+          suitable_suites.find (fn (x) = client_suite == x.suite)
+    suite = (if (branch_val.is_some) == true then Ok (branch_val.unwrap) else Err PeerIncompatible.NoCipherSuitesInCommon)?
+    maybe_skxg = supported_groups.find_map fn (maybe_skxg)
+      match maybe_skxg
+        Some(mut skxg) ->
+          if ((suite.usable_for_kx_algorithm skxg.name.key_exchange_algorithm)) == true then Some skxg else None
+        None -> None
+    if selected_version == ProtocolVersion.TLSv1_3
+      return Ok (suite, maybe_skxg.unwrap)
+    match maybe_skxg
+      Some(mut skxg) -> Ok (suite, skxg)
+      None if suite.usable_for_kx_algorithm KeyExchangeAlgorithm.DHE ->
+        if let Some(server_selected_ffdhe_skxg) = first_supported_dhe_kxg
+          Ok (suite, server_selected_ffdhe_skxg)
+        else
+          Err PeerIncompatible.NoKxGroupsInCommon
+      None -> Err PeerIncompatible.NoKxGroupsInCommon
+
+
+pub struct PreviousClientHello
+  pub offered_psk: bool
+  pub suite: CipherSuite
+
+impl State[ServerConnectionData] for ExpectClientHello
+  def handle self inout cx:ServerContext m:Message -> NextStateOrError
+    mut (client_hello, sig_schemes) = (process_client_hello m self.previous_hello.is_some cx)?
+    self.with_certified_key sig_schemes client_hello m cx
+  def into_owned self -> NextState
+    self
+
+## Configuration-independent validation of a `ClientHello` message.
+##
+## This represents the first part of the `ClientHello` handling, where we do all validation that
+## doesn't depend on a `ServerConfig` being available and extract everything needed to build a
+## [`ClientHello`] value for a [`ResolvesServerCert`].
+##
+## Note that this will modify `data.sni` even if config or certificate resolution fail.
+##
+## [`ResolvesServerCert`]: crate::server::ResolvesServerCert
+pub def process_client_hello m:Message done_retry:bool inout cx:ServerContext -> Result[(ClientHelloPayload, Array[SignatureScheme]), Error]
+  client_hello = (require_handshake_msg m HandshakeType.ClientHello HandshakePayload.ClientHello)?
+  log.trace "we got a clienthello $client_hello"
+  if not (client_hello.compression_methods.contains Compression.Null)
+    return Err (cx.common.send_fatal_alert AlertDescription.IllegalParameter PeerIncompatible.NullCompressionRequired)
+  cx.common.check_aligned_handshake?
+  sni = match client_hello.server_name
+    Some(ServerNamePayload.SingleDnsName(dns_name)) -> Some dns_name.to_lowercase_owned
+    Some(ServerNamePayload.IpAddress) -> None
+    Some(ServerNamePayload.Invalid) ->
+      return Err (cx.common.send_fatal_alert AlertDescription.IllegalParameter PeerMisbehaved.ServerNameMustContainOneHostName)
+      ()
+    None -> None
+    _ -> panic "non-exhaustive match"
+  if let (Some(mut sni), false) = (sni, done_retry)
+    assert cx.data.sni.is_none
+    cx.data.sni = Some sni
+  elif cx.data.sni != sni
+    return Err PeerMisbehaved.ServerNameDifferedOnRetry
+  helper = fn ()
+    cx.common.send_fatal_alert AlertDescription.HandshakeFailure PeerIncompatible.SignatureAlgorithmsExtensionRequired
+  let Some(sig_schemes) = client_hello.signature_schemes else
+    return Err (cx.common.send_fatal_alert AlertDescription.HandshakeFailure PeerIncompatible.SignatureAlgorithmsExtensionRequired)
+  Ok (client_hello, sig_schemes)
+
+pub enum HandshakeHashOrBuffer
+  Buffer(HandshakeHashBuffer)
+  Hash(HandshakeHash)

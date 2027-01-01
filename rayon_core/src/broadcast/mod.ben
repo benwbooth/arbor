@@ -1,0 +1,103 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import broadcast.app_test as test
+pub from rayon_core.job import ArcJob
+pub from rayon_core.job import StackJob
+pub from rayon_core.latch import CountLatch
+pub from rayon_core.latch import LatchRef
+pub from rayon_core.registry import Registry
+pub from rayon_core.registry import WorkerThread
+
+## Executes `op` within every thread in the current thread pool. If this is
+## called from a non-Rayon thread, it will execute in the global thread pool.
+## Any attempts to use `join`, `scope`, or parallel iterators will then operate
+## within that thread pool. When the call has completed on each thread, returns
+## a vector containing all of their return values.
+##
+## For more information, see the [`ThreadPool::broadcast()`] method.
+##
+## [`ThreadPool::broadcast()`]: crate::ThreadPool::broadcast()
+pub def broadcast[OP, R] op:OP -> Array[R]
+  broadcast_in op Registry.current
+
+## Spawns an asynchronous task on every thread in this thread pool. This task
+## will run in the implicit, global scope, which means that it may outlast the
+## current stack frame -- therefore, it cannot capture any references onto the
+## stack (you will likely need a `move` closure).
+##
+## For more information, see the [`ThreadPool::spawn_broadcast()`] method.
+##
+## [`ThreadPool::spawn_broadcast()`]: crate::ThreadPool::spawn_broadcast()
+pub def spawn_broadcast[OP] op:OP -> ()
+  spawn_broadcast_in op Registry.current
+
+## Provides context to a closure called by `broadcast`.
+pub struct BroadcastContext
+  pub worker: WorkerThread
+  ## Make sure to prevent auto-traits like `Send` and `Sync`.
+  pub _marker: ()
+
+impl BroadcastContext
+  pub def with[R] f:fn (BroadcastContext) -> R -> R
+    worker_thread = WorkerThread.current
+    assert (not (worker_thread == 0))
+    f (BroadcastContext { worker: worker_thread, _marker: () })
+
+  ## Our index amongst the broadcast threads (ranges from `0..self.num_threads()`).
+  pub def index self -> i64
+    self.worker.index
+
+  ## The number of threads receiving the broadcast in the thread pool.
+  ##
+  ## # Future compatibility note
+  ##
+  ## Future versions of Rayon might vary the number of threads over time, but
+  ## this method will always return the number of threads which are actually
+  ## receiving your particular `broadcast` call.
+  pub def num_threads self -> i64
+    self.worker.registry.num_threads
+
+
+impl fmt.Debug for BroadcastContext
+  def fmt self inout fmt:fmt.Formatter -> fmt.Result
+    ((((fmt.debug_struct "BroadcastContext").field "index" self.index).field "num_threads" self.num_threads).field "pool_id" self.worker.registry.id).finish
+
+## Execute `op` on every thread in the pool. It will be executed on each
+## thread when they have nothing else to do locally, before they try to
+## steal work from other threads. This function will not return until all
+## threads have completed the `op`.
+##
+## Unsafe because `registry` must not yet have terminated.
+pub def broadcast_in[OP, R] op:OP registry:Registry -> Array[R]
+  helper = fn (injected:bool)
+    assert injected
+    BroadcastContext.with op
+  f = helper
+  mut n_threads = registry.num_threads
+  mut current_thread = WorkerThread.current
+  latch = CountLatch.with_count n_threads current_thread
+  jobs = ((0..n_threads).map) (fn (_) = StackJob.new f (LatchRef.new latch))
+  mut job_refs = jobs.map (fn (job) = job.as_job_ref)
+  registry.inject_broadcast job_refs
+  latch.wait current_thread
+  jobs.map (fn (job) = job.into_result)
+
+## Execute `op` on every thread in the pool. It will be executed on each
+## thread when they have nothing else to do locally, before they try to
+## steal work from other threads. This function returns immediately after
+## injecting the jobs.
+##
+## Unsafe because `registry` must not yet have terminated.
+pub def spawn_broadcast_in[OP] op:OP registry:Registry -> ()
+  block_val = do
+    mut registry = Arc.clone registry
+    fn ()
+      registry.catch_unwind (fn () = BroadcastContext.with op)
+      registry.terminate
+      ()
+  job = ArcJob.new block_val
+  n_threads = registry.num_threads
+  mut job_refs = ((0..n_threads).map) fn (_)
+    registry.increment_terminate_count
+    ArcJob.as_static_job_ref job
+  registry.inject_broadcast job_refs

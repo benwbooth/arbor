@@ -1,0 +1,404 @@
+## Auto-ported from functions.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sqlite
+import rusqlite.util as util
+pub from lib import app_ffi
+pub from rusqlite.app_ffi import sqlite3_context
+pub from rusqlite.app_ffi import sqlite3_value
+pub from rusqlite.context import set_result
+pub from rusqlite.types import FromSql
+pub from rusqlite.types import ToSql
+pub from rusqlite.types import ToSqlOutput
+pub from rusqlite.types import ValueRef
+pub from rusqlite.types import Values
+pub from rusqlite.util import free_boxed_value
+pub from lib import Connection
+pub from lib import Error
+pub from lib import InnerConnection
+pub from lib import Name
+pub from lib import Result
+pub from lib import str_to_cstring
+
+pub def call_boxed_closure[F, T] ctx:i64 argc:i32 argv:i64 -> () where T: SqlFnOutput
+  mut r = catch_unwind fn ()
+    boxed_f: Ptr[F] = sqlite3_user_data ctx
+    assert (not (boxed_f == 0))
+    mut ctx = Context { ctx: ctx, args: Values.from_raw_parts argv argc }
+    boxed_f ctx
+  let Ok(mut r) = r else
+    report_error ctx Error.UnwindingPanic
+    return ()
+  sql_result ctx (util.from_raw_parts argv argc) r
+
+
+pub def report_error ctx:i64 err:Error -> ()
+  if let Error.SqliteFailure(mut err, s) = err
+    sqlite3_result_error_code ctx err.extended_code
+    target = s.map fn (s_in)
+      mut s = s_in
+      str_to_cstring s
+    if ((target.is_some) and ((target.unwrap).is_ok))
+      mut cstr = ((target.unwrap).unwrap)
+      sqlite3_result_error ctx cstr -1
+  else
+    sqlite3_result_error_code ctx SQLITE_CONSTRAINT_FUNCTION
+    if let Ok(cstr) = str_to_cstring "$err"
+      sqlite3_result_error ctx cstr -1
+## Context is a wrapper for the SQLite function
+## evaluation context.
+pub struct Context
+  pub ctx: i64
+  pub args: Values
+
+impl Deref for Context
+  type Target = Values
+  def deref self -> Self.Target
+    self.args
+
+impl DerefMut for Context
+  def deref_mut inout self -> Self.Target
+    self.args
+
+impl Context
+  ## Returns the number of arguments to the function.
+  pub def len self -> i64
+    self.args.length
+
+  ## Returns `true` when there is no argument.
+  pub def is_empty self -> bool
+    self.args.is_empty
+
+  ## Returns the `idx`th argument as a `T`.
+  ##
+  ## # Failure
+  ##
+  ## Will panic if `idx` is greater than or equal to
+  ## [`self.len()`](Context::len).
+  ##
+  ## Will return Err if the underlying SQLite type cannot be converted to a
+  ## `T`.
+  pub def get[T: FromSql] self idx:i64 -> Result[T, String]
+    self.args.get idx
+
+  ## Returns the `idx`th argument as a `ValueRef`.
+  ##
+  ## # Failure
+  ##
+  ## Will panic if `idx` is greater than or equal to
+  ## [`self.len()`](Context::len).
+  pub def get_raw self idx:i64 -> ValueRef
+    self.args[idx].get_raw
+
+  ## Returns the `idx`th argument as a `SqlFnArg`.
+  ## To be used when the SQL function result is one of its arguments.
+  pub def get_arg self idx:i64 -> SqlFnArg
+    assert (idx < self.length)
+    SqlFnArg { idx: idx }
+
+  ## Returns the subtype of `idx`th argument.
+  ##
+  ## # Failure
+  ##
+  ## Will panic if `idx` is greater than or equal to
+  ## [`self.len()`](Context::len).
+  pub def get_subtype self idx:i64 -> u32
+    self.args.get_subtype idx
+
+  ## Fetch or insert the auxiliary data associated with a particular
+  ## parameter. This is intended to be an easier-to-use way of fetching it
+  ## compared to calling [`get_aux`](Context::get_aux) and
+  ## [`set_aux`](Context::set_aux) separately.
+  ##
+  ## See `https://www.sqlite.org/c3ref/get_auxdata.html` for a discussion of
+  ## this feature, or the unit tests of this module for an example.
+  ##
+  ## # Failure
+  ##
+  ## Will panic if `arg` is greater than or equal to
+  ## [`self.len()`](Context::len).
+  pub def get_or_create_aux[T, E, F] self arg:i32 func:F -> Result[T, String]
+    if let Some(mut v) = (self.get_aux arg)?
+      Ok v
+    else
+      mut vr = self.get_raw (trunc_i64 arg)
+      self.set_aux arg (((func vr).map_err (fn (e) = Error.UserFunctionError e))?)
+
+  ## Sets the auxiliary data associated with a particular parameter. See
+  ## `https://www.sqlite.org/c3ref/get_auxdata.html` for a discussion of
+  ## this feature, or the unit tests of this module for an example.
+  ##
+  ## # Failure
+  ##
+  ## Will panic if `arg` is greater than or equal to
+  ## [`self.len()`](Context::len).
+  pub def set_aux[T] self arg:i32 value:T -> Result[T, String]
+    assert (arg < (trunc_i32 self.length))
+    mut orig: T = value
+    mut inner: AuxInner = orig
+    mut outer = inner
+    raw: Ptr[AuxInner] = 0
+    sqlite3_set_auxdata self.ctx arg raw (Some free_boxed_value)
+    Ok orig
+
+  ## Gets the auxiliary data that was associated with a given parameter via
+  ## [`set_aux`](Context::set_aux). Returns `Ok(None)` if no data has been
+  ## associated, and Ok(Some(v)) if it has. Returns an error if the
+  ## requested type does not match.
+  ##
+  ## # Failure
+  ##
+  ## Will panic if `arg` is greater than or equal to
+  ## [`self.len()`](Context::len).
+  pub def get_aux[T] self arg:i32 -> Result[Option[T], String]
+    assert (arg < (trunc_i32 self.length))
+    p = (sqlite3_get_auxdata self.ctx arg) as Ptr[AuxInner]
+    if p == 0
+      Ok None
+    else
+      v: AuxInner = AuxInner.clone p
+      (v.downcast.map Some).map_err (fn (_) = Error.GetAuxWrongType)
+
+  ## Get the db connection handle via [sqlite3_context_db_handle](https://www.sqlite.org/c3ref/context_db_handle.html)
+  ##
+  ## # Safety
+  ##
+  ## This function is marked unsafe because there is a potential for other
+  ## references to the connection to be sent across threads, [see this comment](https://github.com/rusqlite/rusqlite/issues/643#issuecomment-640181213).
+  pub def get_connection self -> Result[ConnectionRef, String]
+    mut handle = sqlite3_context_db_handle self.ctx
+    Ok (ConnectionRef { conn: (Connection.from_handle handle)?, phantom: () })
+
+
+## A reference to a connection handle with a lifetime bound to something.
+pub struct ConnectionRef
+  pub conn: sqlite.Connection
+  pub phantom: ()
+
+impl Deref for ConnectionRef
+  type Target = sqlite.Connection
+  def deref self -> sqlite.Connection
+    self.conn
+
+pub type AuxInner = dyn Any
+## Subtype of an SQL function
+pub type SubType = Option[u32]
+## Result of an SQL function
+pub protocol SqlFnOutput
+  ## Converts Rust value to SQLite value with an optional subtype
+  def to_sql self -> Result[(ToSqlOutput, SubType), String]
+
+impl[T] SqlFnOutput for T
+  def to_sql self -> Result[(ToSqlOutput, SubType), String]
+    (ToSql.to_sql self).map (fn (o:(ToSqlOutput, SubType)) = (o, None))
+
+impl[T] SqlFnOutput for (T, SubType)
+  def to_sql self -> Result[(ToSqlOutput, SubType), String]
+    (ToSql.to_sql self.0).map (fn (o:(ToSqlOutput, SubType)) = (o, self.1))
+
+## n-th arg of an SQL scalar function
+pub struct SqlFnArg
+  pub idx: i64
+
+impl sqlite.SqliteValue for SqlFnArg
+  def to_sql self -> Result[ToSqlOutput, String]
+    Ok (ToSqlOutput.Arg self.idx)
+
+pub def sql_result[T: SqlFnOutput] ctx:i64 args:Array[i64] r:Result[T, String] -> ()
+  if let Err(mut err) = _sql_result ctx args r
+    report_error ctx err
+
+pub def _sql_result[T: SqlFnOutput] ctx:i64 args:Array[i64] r:Result[T, String] -> Result[(), String]
+  r_val = r?
+  mut (value, sub_type) = r_val.to_sql?
+  (set_result ctx args value)?
+  if let Some(mut sub_type) = sub_type
+    sqlite3_result_subtype ctx sub_type
+  Ok ()
+
+## Aggregate is the callback interface for user-defined
+## aggregate function.
+##
+## `A` is the type of the aggregation context and `T` is the type of the final
+## result. Implementations should be stateless.
+pub protocol Aggregate[A, T]
+  ## Initializes the aggregation context. Will be called prior to the first
+  ## call to [`step()`](Aggregate::step) to set up the context for an
+  ## invocation of the function. (Note: `init()` will not be called if
+  ## there are no rows.)
+  def init self inout ctx:Context -> Result[A, String]
+  ## "step" function called once for each row in an aggregate group. May be
+  ## called 0 times if there are no rows.
+  def step self inout ctx:Context inout acc:A -> Result[(), String]
+  ## Computes and returns the final result. Will be called exactly once for
+  ## each invocation of the function. If [`step()`](Aggregate::step) was
+  ## called at least once, will be given `Some(A)` (the same `A` as was
+  ## created by [`init`](Aggregate::init) and given to
+  ## [`step`](Aggregate::step)); if [`step()`](Aggregate::step) was not
+  ## called (because the function is running against 0 rows), will be
+  ## given `None`.
+  ##
+  ## The passed context will have no arguments.
+  def finalize self inout ctx:Context acc:Option[A] -> Result[T, String]
+
+pub newtype FunctionFlags = i32
+impl FunctionFlags
+  pub def default -> FunctionFlags
+    FunctionFlags.SQLITE_UTF8
+
+  pub def default_val -> FunctionFlags = FunctionFlags.default
+
+impl sqlite.Connection
+  ## Attach a user-defined scalar function to
+  ## this database connection.
+  ##
+  ## `fn_name` is the name the function will be accessible from SQL.
+  ## `n_arg` is the number of arguments to the function. Use `-1` for a
+  ## variable number. If the function always returns the same value
+  ## given the same input, `deterministic` should be `true`.
+  ##
+  ## The function will remain available until the connection is closed or
+  ## until it is explicitly removed via
+  ## [`remove_function`](Connection::remove_function).
+  ##
+  ## # Example
+  ##
+  ## ```rust
+  ## # use rusqlite::{Connection, Result};
+  ## # use rusqlite::functions::FunctionFlags;
+  ## fn scalar_function_example(db: Connection) -> Result<()> {
+  ## db.create_scalar_function(
+  ## "halve",
+  ## 1,
+  ## FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+  ## |ctx| {
+  ## let value = ctx.get::<f64>(0)?;
+  ## Ok(value / 2f64)
+  ## },
+  ## )?;
+  ##
+  ## let six_halved: f64 = db.query_row("SELECT halve(6)", [], |r| r.get(0))?;
+  ## assert_eq!(six_halved, 3f64);
+  ## Ok(())
+  ## }
+  ## ```
+  ##
+  ## # Failure
+  ##
+  ## Will return Err if the function could not be attached to the connection.
+  pub def create_scalar_function[F, N: Name, T] self fn_name:N n_arg:i32 flags:FunctionFlags x_func:F -> Result[(), String] where T: SqlFnOutput
+    self.db.create_scalar_function fn_name n_arg flags x_func
+
+  ## Attach a user-defined aggregate function to this
+  ## database connection.
+  ##
+  ## # Failure
+  ##
+  ## Will return Err if the function could not be attached to the connection.
+  pub def create_aggregate_function[A, D, N: Name, T] self fn_name:N n_arg:i32 flags:FunctionFlags aggr:D -> Result[(), String] where A: RefUnwindSafe + UnwindSafe, D: Aggregate, T: SqlFnOutput
+    self.db.create_aggregate_function fn_name n_arg flags aggr
+
+  ## Removes a user-defined function from this
+  ## database connection.
+  ##
+  ## `fn_name` and `n_arg` should match the name and number of arguments
+  ## given to [`create_scalar_function`](Connection::create_scalar_function)
+  ## or [`create_aggregate_function`](Connection::create_aggregate_function).
+  ##
+  ## # Failure
+  ##
+  ## Will return Err if the function could not be removed.
+  pub def remove_function[N: Name] self fn_name:N n_arg:i32 -> Result[(), String]
+    self.db.remove_function fn_name n_arg
+
+
+impl InnerConnection
+  ## ```compile_fail
+  ## use rusqlite::{functions::FunctionFlags, Connection, Result};
+  ## fn main() -> Result<()> {
+  ## let db = Connection::open_in_memory()?;
+  ## {
+  ## let mut called = std::sync::atomic::AtomicBool::new(false);
+  ## db.create_scalar_function(
+  ## "test",
+  ## 0,
+  ## FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+  ## |_| {
+  ## called.store(true, std::sync::atomic::Ordering::Relaxed);
+  ## Ok(true)
+  ## },
+  ## )?;
+  ## }
+  ## let result: Result<bool> = db.query_row("SELECT test()", [], |r| r.get(0));
+  ## assert!(result?);
+  ## Ok(())
+  ## }
+  ## ```
+  pub def create_scalar_function[F, N: Name, T] inout self fn_name:N n_arg:i32 flags:FunctionFlags x_func:F -> Result[(), String] where T: SqlFnOutput
+    c_name = fn_name.as_cstr?
+    boxed_f: Ptr[F] = 0
+    mut r = sqlite3_create_function_v2 self.db c_name n_arg flags boxed_f (Some call_boxed_closure) None None (Some free_boxed_value)
+    self.decode_result r
+
+  pub def create_aggregate_function[A, D, N: Name, T] inout self fn_name:N n_arg:i32 flags:FunctionFlags aggr:D -> Result[(), String] where A: RefUnwindSafe + UnwindSafe, D: Aggregate, T: SqlFnOutput
+    c_name = fn_name.as_cstr?
+    boxed_aggr: Ptr[D] = 0
+    mut r = sqlite3_create_function_v2 self.db c_name n_arg flags boxed_aggr None (Some call_boxed_step) (Some call_boxed_final) (Some free_boxed_value)
+    self.decode_result r
+
+  pub def remove_function[N: Name] inout self fn_name:N n_arg:i32 -> Result[(), String]
+    c_name = fn_name.as_cstr?
+    mut r = sqlite3_create_function_v2 self.db c_name n_arg SQLITE_UTF8 0 None None None None
+    self.decode_result r
+
+
+pub def aggregate_context[A] ctx:i64 bytes:i64 -> Option[Ptr[A]]
+  mut pac = sqlite3_aggregate_context ctx (trunc_i32 bytes)
+  if pac == 0
+    return None
+  Some pac
+
+pub def call_boxed_step[A, D, T] ctx:i64 argc:i32 argv:i64 -> () where A: RefUnwindSafe + UnwindSafe, D: Aggregate, T: SqlFnOutput
+  let Some(mut pac) = aggregate_context[A] ctx (sizeof Ptr[A]) else
+    sqlite3_result_error_nomem ctx
+    return ()
+  r = catch_unwind fn ()
+    boxed_aggr: Ptr[D] = sqlite3_user_data ctx
+    assert (not (boxed_aggr == 0))
+    mut ctx = Context { ctx: ctx, args: Values.from_raw_parts argv argc }
+    if pac == 0
+      pac = 0
+    boxed_aggr.step ctx pac
+  let Ok(mut r) = r else
+    report_error ctx Error.UnwindingPanic
+    return ()
+  mut matched = false
+  if not matched
+    if ((r.is_ok) and ((r.unwrap) == ()))
+      matched = true
+      ()
+  if not matched
+    match r
+      Err(inner) ->
+        mut err = inner
+        matched = true
+        report_error ctx err
+      _ -> ()
+
+pub def call_boxed_final[A, D, T] ctx:i64 -> () where A: RefUnwindSafe + UnwindSafe, D: Aggregate, T: SqlFnOutput
+  mut a: Option[A] = match aggregate_context[A] ctx 0
+    Some(mut pac) ->
+      if pac == 0
+        None
+      else
+        mut a = Box.from_raw pac
+        Some a
+    None -> None
+  mut r = catch_unwind fn ()
+    boxed_aggr: Ptr[D] = sqlite3_user_data ctx
+    assert (not (boxed_aggr == 0))
+    mut ctx = Context { ctx: ctx, args: Values.empty }
+    boxed_aggr.finalize ctx a
+  let Ok(mut r) = r else
+    report_error ctx Error.UnwindingPanic
+    return ()
+  sql_result ctx [] r

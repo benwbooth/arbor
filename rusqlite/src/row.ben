@@ -1,0 +1,476 @@
+## Auto-ported from row.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from fallible_iterator import FallibleIterator
+pub from fallible_streaming_iterator import FallibleStreamingIterator
+pub from lib import Error
+pub from lib import Result
+pub from lib import Statement
+pub from rusqlite.types import FromSql
+pub from rusqlite.types import FromSqlError
+pub from rusqlite.types import ValueRef
+
+## A handle (lazy fallible streaming iterator) for the resulting rows of a query.
+pub struct Rows
+  pub stmt: Option[Statement]
+  pub row: Option[Row]
+
+impl Rows
+  pub def reset inout self -> Result[(), String]
+    if let Some(stmt) = self.stmt.take
+      stmt.reset
+    else
+      Ok ()
+
+  ## Attempt to get the next row from the query. Returns `Ok(Some(Row))` if
+  ## there is another row, `Err(...)` if there was an error
+  ## getting the next row, and `Ok(None)` if all rows have been retrieved.
+  ##
+  ## ## Note
+  ##
+  ## This interface is not compatible with Rust's `Iterator` trait, because
+  ## the lifetime of the returned row is tied to the lifetime of `self`.
+  ## This is a fallible "streaming iterator". For a more natural interface,
+  ## consider using [`query_map`](Statement::query_map) or
+  ## [`query_and_then`](Statement::query_and_then) instead, which
+  ## return types that implement `Iterator`.
+  pub def next inout self -> Result[Option[Row], String]
+    self.advance?
+    Ok self.get
+
+  ## Map over this `Rows`, converting it to a [`Map`], which
+  ## implements `FallibleIterator`.
+  ## ```rust,no_run
+  ## use fallible_iterator::FallibleIterator;
+  ## # use rusqlite::{Result, Statement};
+  ## fn query(stmt: &mut Statement) -> Result<Vec<i64>> {
+  ## let rows = stmt.query([])?;
+  ## rows.map(|r| r.get(0)).collect()
+  ## }
+  ## ```
+  pub def map[F, B] self f:F -> Map[F]
+    Map { rows: self, f: f }
+
+  ## Map over this `Rows`, converting it to a [`MappedRows`], which
+  ## implements `Iterator`.
+  pub def mapped[F, B] self f:F -> MappedRows[F]
+    MappedRows { rows: self, map: f }
+
+  ## Map over this `Rows` with a fallible function, converting it to a
+  ## [`AndThenRows`], which implements `Iterator` (instead of
+  ## `FallibleStreamingIterator`).
+  pub def and_then[F, T, E] self f:F -> AndThenRows[F]
+    AndThenRows { rows: self, map: f }
+
+  ## Give access to the underlying statement
+  pub def as_ref self -> Option[Statement]
+    self.stmt
+
+
+impl Rows
+  pub def new stmt:Statement -> Rows
+    Rows { stmt: Some stmt, row: None }
+
+  pub def get_expected_row inout self -> Result[Row, String]
+    match self.next?
+      Some(mut row) ->
+        Ok row
+      None ->
+        Err Error.QueryReturnedNoRows
+
+
+impl Rows
+  pub def drop inout self -> ()
+    self.reset
+
+## `F` is used to transform the _streaming_ iterator into a _fallible_
+## iterator.
+pub struct Map[F]
+  pub rows: Rows
+  pub f: F
+
+impl[F, B] FallibleIterator for Map[F]
+  type Error = Error
+  type Item = B
+  def next inout self -> Result[Option[B], String]
+    match self.rows.next?
+      Some(mut v) ->
+        Ok (Some ((self.f v)?))
+      None ->
+        Ok None
+
+## An iterator over the mapped resulting rows of a query.
+##
+## `F` is used to transform the _streaming_ iterator into a _standard_
+## iterator.
+pub struct MappedRows[F]
+  pub rows: Rows
+  pub map: F
+
+impl[T, F] Iterator for MappedRows[F]
+  type Item = Result[T, String]
+  def next inout self -> Option[Result[T, String]]
+    map = self.map
+    (rs_compat.transpose_opt_result self.rows.next).map (fn (row_result) = row_result.and_then map)
+
+## An iterator over the mapped resulting rows of a query, with an Error type
+## unifying with Error.
+pub struct AndThenRows[F]
+  pub rows: Rows
+  pub map: F
+
+impl[T, E, F] Iterator for AndThenRows[F]
+  type Item = Result[T, E]
+  def next inout self -> Option[Self.Item]
+    map = self.map
+    (rs_compat.transpose_opt_result self.rows.next).map (fn (row_result) = (row_result.map_err E.r_from).and_then map)
+
+## `FallibleStreamingIterator` differs from the standard library's `Iterator`
+## in two ways:
+## * each call to `next` (`sqlite3_step`) can fail.
+## * returned `Row` is valid until `next` is called again or `Statement` is
+## reset or finalized.
+##
+## While these iterators cannot be used with Rust `for` loops, `while let`
+## loops offer a similar level of ergonomics:
+## ```rust,no_run
+## # use rusqlite::{Result, Statement};
+## fn query(stmt: &mut Statement) -> Result<()> {
+## let mut rows = stmt.query([])?;
+## while let Some(row) = rows.next()? {
+## // scan columns value
+## }
+## Ok(())
+## }
+## ```
+impl FallibleStreamingIterator for Rows
+  type Error = Error
+  type Item = Row
+  def advance inout self -> Result[(), String]
+    if let Some(stmt) = self.stmt
+      match stmt.step
+        Ok(true) ->
+          self.row = Some (Row { stmt: stmt })
+          Ok ()
+        Ok(false) ->
+          r = self.reset
+          self.row = None
+          r
+        Err(mut e) ->
+          self.reset
+          self.row = None
+          Err e
+    else
+      self.row = None
+      Ok ()
+  def get self -> Option[Row]
+    self.row
+
+## A single result row of a query.
+pub struct Row
+  pub stmt: Statement
+
+impl Row
+  ## Get the value of a particular column of the result row.
+  ##
+  ## # Panics
+  ##
+  ## Panics if calling [`row.get(idx)`](Row::get) would return an error,
+  ## including:
+  ##
+  ## * If the underlying SQLite column type is not a valid type as a source
+  ## for `T`
+  ## * If the underlying SQLite integral value is outside the range
+  ## representable by `T`
+  ## * If `idx` is outside the range of columns in the returned query
+  pub def get_unwrap[I: RowIndex, T: FromSql] self idx:I -> T
+    (self.get_int idx).unwrap
+
+  ## Get the value of a particular column of the result row.
+  ##
+  ## ## Failure
+  ##
+  ## Returns an `Error::InvalidColumnType` if the underlying SQLite column
+  ## type is not a valid type as a source for `T`.
+  ##
+  ## Returns an `Error::InvalidColumnIndex` if `idx` is outside the valid
+  ## column range for this row.
+  ##
+  ## Returns an `Error::InvalidColumnName` if `idx` is not a valid column
+  ## name for this row.
+  ##
+  ## If the result type is i128 (which requires the `i128_blob` feature to be
+  ## enabled), and the underlying SQLite column is a blob whose size is not
+  ## 16 bytes, `Error::InvalidColumnType` will also be returned.
+  pub def get[I: RowIndex, T: FromSql] self idx:I -> Result[T, String]
+    mut idx = (idx.idx self.stmt)?
+    mut value = self.stmt.value_ref idx
+    (FromSql.column_result value).map_err fn (err_in)
+      mut err = err_in
+      match err
+        FromSqlError.InvalidType -> Error.InvalidColumnType idx (self.stmt.column_name_unwrap idx) value.data_type
+        FromSqlError.OutOfRange(mut i) -> Error.IntegralValueOutOfRange idx i
+        FromSqlError.Utf8Error(mut err) -> Error.Utf8Error idx err
+        FromSqlError.Other(mut err) | FromSqlError.InvalidBlobSize(_, _) -> Error.FromSqlConversionFailure idx value.data_type err
+        _ -> panic "non-exhaustive match"
+
+  ## Get the value of a particular column of the result row as a `ValueRef`,
+  ## allowing data to be read out of a row without copying.
+  ##
+  ## This `ValueRef` is valid only as long as this Row, which is enforced by
+  ## its lifetime. This means that while this method is completely safe,
+  ## it can be somewhat difficult to use, and most callers will be better
+  ## served by [`get`](Row::get) or [`get_unwrap`](Row::get_unwrap).
+  ##
+  ## ## Failure
+  ##
+  ## Returns an `Error::InvalidColumnIndex` if `idx` is outside the valid
+  ## column range for this row.
+  ##
+  ## Returns an `Error::InvalidColumnName` if `idx` is not a valid column
+  ## name for this row.
+  pub def get_ref[I: RowIndex] self idx:I -> Result[ValueRef, String]
+    mut idx = (idx.idx self.stmt)?
+    mut val_ref = self.stmt.value_ref idx
+    Ok val_ref
+
+  ## Get the value of a particular column of the result row as a `ValueRef`,
+  ## allowing data to be read out of a row without copying.
+  ##
+  ## This `ValueRef` is valid only as long as this Row, which is enforced by
+  ## its lifetime. This means that while this method is completely safe,
+  ## it can be difficult to use, and most callers will be better served by
+  ## [`get`](Row::get) or [`get_unwrap`](Row::get_unwrap).
+  ##
+  ## # Panics
+  ##
+  ## Panics if calling [`row.get_ref(idx)`](Row::get_ref) would return an
+  ## error, including:
+  ##
+  ## * If `idx` is outside the range of columns in the returned query.
+  ## * If `idx` is not a valid column name for this row.
+  pub def get_ref_unwrap[I: RowIndex] self idx:I -> ValueRef
+    (self.get_ref idx).unwrap
+
+
+impl AsRef[Statement] for Row
+  def as_ref self -> Statement
+    self.stmt
+
+## Debug `Row` like an ordered `Map<Result<&str>, Result<(Type, ValueRef)>>`
+## with column name as key except that for `Type::Blob` only its size is
+## printed (not its content).
+impl Debug for Row
+  def fmt self inout f:Formatter -> Result
+    mut dm = f.debug_map
+    for _c in 0..self.stmt.column_count
+      mut c = _c
+      mut name = (self.stmt.column_name c).expect "valid column index"
+      dm.key name
+      mut value = self.get_ref c
+      match value
+        Ok(value) ->
+          dt = value.data_type
+          match value
+            ValueRef.Null ->
+              dm.value (dt, ())
+            ValueRef.Integer(i) ->
+              dm.value (dt, i)
+            ValueRef.Real(f) ->
+              dm.value (dt, f)
+            ValueRef.Text(mut s) ->
+              dm.value (dt, s)
+            ValueRef.Blob(b) ->
+              dm.value (dt, b.length)
+        Err(_err) ->
+          dm.value value
+    dm.finish
+
+## A trait implemented by types that can index into columns of a row.
+##
+## It is only implemented for `usize` and `&str`.
+## Supertraits: Sealed
+pub protocol RowIndex
+  ## Returns the index of the appropriate column, or `Error` if no such
+  ## column exists.
+  def idx self stmt:Statement -> Result[i64, String]
+
+impl RowIndex for i64
+  def idx self stmt:Statement -> Result[i64, String]
+    if self >= stmt.column_count
+      Err (Error.InvalidColumnIndex self)
+    else
+      Ok self
+
+impl RowIndex for String
+  def idx self stmt:Statement -> Result[i64, String]
+    stmt.column_index self
+
+impl[A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P] TryFrom[Row] for (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P) where A: FromSql, B: FromSql, C: FromSql, D: FromSql, E: FromSql, F: FromSql, G: FromSql, H: FromSql, I: FromSql, J: FromSql, K: FromSql, L: FromSql, M: FromSql, N: FromSql, O: FromSql, P: FromSql
+  type Error = Error
+  def try_from row:Row -> Result[Self, String]
+    mut index = 0
+    unpacked = (row.get_int index)?
+    index += 1
+    unpacked_2 = (row.get_int index)?
+    index += 1
+    unpacked_3 = (row.get_int index)?
+    index += 1
+    unpacked_4 = (row.get_int index)?
+    index += 1
+    unpacked_5 = (row.get_int index)?
+    index += 1
+    unpacked_6 = (row.get_int index)?
+    index += 1
+    unpacked_7 = (row.get_int index)?
+    index += 1
+    unpacked_8 = (row.get_int index)?
+    index += 1
+    unpacked_9 = (row.get_int index)?
+    index += 1
+    unpacked_10 = (row.get_int index)?
+    index += 1
+    unpacked_11 = (row.get_int index)?
+    index += 1
+    unpacked_12 = (row.get_int index)?
+    index += 1
+    unpacked_13 = (row.get_int index)?
+    index += 1
+    unpacked_14 = (row.get_int index)?
+    index += 1
+    unpacked_15 = (row.get_int index)?
+    index += 1
+    unpacked_16 = (row.get_int index)?
+    index += 1
+    Ok (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P)
+
+impl[B, C, D, E, F, G, H, I, J, K, L, M, N, O, P] TryFrom[Row] for (B, C, D, E, F, G, H, I, J, K, L, M, N, O, P) where B: FromSql, C: FromSql, D: FromSql, E: FromSql, F: FromSql, G: FromSql, H: FromSql, I: FromSql, J: FromSql, K: FromSql, L: FromSql, M: FromSql, N: FromSql, O: FromSql, P: FromSql
+  type Error = Error
+  def try_from row:Row -> Result[Self, String]
+    mut index = 0
+    unpacked = (row.get_int index)?
+    index += 1
+    unpacked_2 = (row.get_int index)?
+    index += 1
+    unpacked_3 = (row.get_int index)?
+    index += 1
+    unpacked_4 = (row.get_int index)?
+    index += 1
+    unpacked_5 = (row.get_int index)?
+    index += 1
+    unpacked_6 = (row.get_int index)?
+    index += 1
+    unpacked_7 = (row.get_int index)?
+    index += 1
+    unpacked_8 = (row.get_int index)?
+    index += 1
+    unpacked_9 = (row.get_int index)?
+    index += 1
+    unpacked_10 = (row.get_int index)?
+    index += 1
+    unpacked_11 = (row.get_int index)?
+    index += 1
+    unpacked_12 = (row.get_int index)?
+    index += 1
+    unpacked_13 = (row.get_int index)?
+    index += 1
+    unpacked_14 = (row.get_int index)?
+    index += 1
+    unpacked_15 = (row.get_int index)?
+    index += 1
+    Ok (B, C, D, E, F, G, H, I, J, K, L, M, N, O, P)
+
+impl[C, D, E, F, G, H, I, J, K, L, M, N, O, P] TryFrom[Row] for (C, D, E, F, G, H, I, J, K, L, M, N, O, P) where C: FromSql, D: FromSql, E: FromSql, F: FromSql, G: FromSql, H: FromSql, I: FromSql, J: FromSql, K: FromSql, L: FromSql, M: FromSql, N: FromSql, O: FromSql, P: FromSql
+  type Error = Error
+  def try_from row:Row -> Result[Self, String]
+    mut index = 0
+    unpacked = (row.get_int index)?
+    index += 1
+    unpacked_2 = (row.get_int index)?
+    index += 1
+    unpacked_3 = (row.get_int index)?
+    index += 1
+    unpacked_4 = (row.get_int index)?
+    index += 1
+    unpacked_5 = (row.get_int index)?
+    index += 1
+    unpacked_6 = (row.get_int index)?
+    index += 1
+    unpacked_7 = (row.get_int index)?
+    index += 1
+    unpacked_8 = (row.get_int index)?
+    index += 1
+    unpacked_9 = (row.get_int index)?
+    index += 1
+    unpacked_10 = (row.get_int index)?
+    index += 1
+    unpacked_11 = (row.get_int index)?
+    index += 1
+    unpacked_12 = (row.get_int index)?
+    index += 1
+    unpacked_13 = (row.get_int index)?
+    index += 1
+    unpacked_14 = (row.get_int index)?
+    index += 1
+    Ok (C, D, E, F, G, H, I, J, K, L, M, N, O, P)
+
+impl[D, E, F, G, H, I, J, K, L, M, N, O, P] TryFrom[Row] for (D, E, F, G, H, I, J, K, L, M, N, O, P) where D: FromSql, E: FromSql, F: FromSql, G: FromSql, H: FromSql, I: FromSql, J: FromSql, K: FromSql, L: FromSql, M: FromSql, N: FromSql, O: FromSql, P: FromSql
+  type Error = Error
+  def try_from row:Row -> Result[Self, String]
+    mut index = 0
+    unpacked = (row.get_int index)?
+    index += 1
+    unpacked_2 = (row.get_int index)?
+    index += 1
+    unpacked_3 = (row.get_int index)?
+    index += 1
+    unpacked_4 = (row.get_int index)?
+    index += 1
+    unpacked_5 = (row.get_int index)?
+    index += 1
+    unpacked_6 = (row.get_int index)?
+    index += 1
+    unpacked_7 = (row.get_int index)?
+    index += 1
+    unpacked_8 = (row.get_int index)?
+    index += 1
+    unpacked_9 = (row.get_int index)?
+    index += 1
+    unpacked_10 = (row.get_int index)?
+    index += 1
+    unpacked_11 = (row.get_int index)?
+    index += 1
+    unpacked_12 = (row.get_int index)?
+    index += 1
+    unpacked_13 = (row.get_int index)?
+    index += 1
+    Ok (D, E, F, G, H, I, J, K, L, M, N, O, P)
+
+impl[E, F, G, H, I, J, K, L, M, N, O, P] TryFrom[Row] for (E, F, G, H, I, J, K, L, M, N, O, P) where E: FromSql, F: FromSql, G: FromSql, H: FromSql, I: FromSql, J: FromSql, K: FromSql, L: FromSql, M: FromSql, N: FromSql, O: FromSql, P: FromSql
+  type Error = Error
+  def try_from row:Row -> Result[Self, String]
+    mut index = 0
+    unpacked = (row.get_int index)?
+    index += 1
+    unpacked_2 = (row.get_int index)?
+    index += 1
+    unpacked_3 = (row.get_int index)?
+    index += 1
+    unpacked_4 = (row.get_int index)?
+    index += 1
+    unpacked_5 = (row.get_int index)?
+    index += 1
+    unpacked_6 = (row.get_int index)?
+    index += 1
+    unpacked_7 = (row.get_int index)?
+    index += 1
+    unpacked_8 = (row.get_int index)?
+    index += 1
+    unpacked_9 = (row.get_int index)?
+    index += 1
+    unpacked_10 = (row.get_int index)?
+    index += 1
+    unpacked_11 = (row.get_int index)?
+    index += 1
+    unpacked_12 = (row.get_int index)?
+    index += 1
+    Ok (E, F, G, H, I, J, K, L, M, N, O, P)

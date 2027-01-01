@@ -1,0 +1,1046 @@
+## Auto-ported from layout.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import log
+import tiny_skia_path
+import kurbo
+import unicode_vo
+import unicode_bidi
+import harfrust
+pub from fontdb import ID
+pub from harfrust import ShapeOptions
+pub from kurbo import ParamCurve
+pub from kurbo import ParamCurveArclen
+pub from kurbo import ParamCurveDeriv
+pub from strict_num import NonZeroPositiveF32
+pub from tiny_skia_path import NonZeroRect
+pub from tiny_skia_path import Transform
+pub from unicode_script import UnicodeScript
+pub from text.cache import FontCache
+pub from text.cache import FontInstance
+pub from text.cache import with_optical_sizing
+pub from usvg.tree import BBox
+pub from usvg.tree import IsValidLength
+pub from lib import AlignmentBaseline
+pub from lib import ApproxZeroUlps
+pub from lib import BaselineShift
+pub from lib import DominantBaseline
+pub from lib import Fill
+pub from lib import FillRule
+pub from lib import Font
+pub from lib import FontResolver
+pub from lib import GlyphId
+pub from lib import LengthAdjust
+pub from lib import PaintOrder
+pub from lib import Path
+pub from lib import ShapeRendering
+pub from lib import Stroke
+pub from lib import Text
+pub from lib import TextAnchor
+pub from lib import TextChunk
+pub from lib import TextDecorationStyle
+pub from lib import TextFlow
+pub from lib import TextPath
+pub from lib import TextSpan
+pub from lib import WritingMode
+pub from lib import BBox
+pub from lib import IsValidLength
+pub from lib import NonZeroPositiveF32
+pub from lib import NonZeroRect
+pub from lib import Transform
+pub from lib import Tree
+pub from tiny_skia_path import PathBuilder
+pub from kurbo import Line
+pub from kurbo import Point
+pub from kurbo import Vec2
+pub from harfrust import Buffer
+pub from harfrust import Feature
+pub from harfrust import ShapePlan
+pub from harfrust import ShapePlanKey
+pub from harfrust import ShaperFont
+pub from harfrust import Tag
+pub from unicode_bidi import Level
+pub from harfrust import Direction
+pub from unicode_script import Script
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub def create_curve_from_line px:f32 py:f32 x:f32 y:f32 -> kurbo.CubicBez
+  line = Line.new (Point.new (px as f64) (py as f64)) (Point.new (x as f64) (y as f64))
+  p1 = line.eval 0.33
+  p2 = line.eval 0.66
+  kurbo.CubicBez { p0: line.p0, p1: p1, p2: p2, p3: line.p1 }
+
+
+## A glyph that has already been positioned correctly.
+##
+## Note that the transform already takes the font size into consideration, so applying the
+## transform to the outline of the glyphs is all that is necessary to display it correctly.
+@derive(Debug)
+pub struct PositionedGlyph
+  ## Returns the transform of the glyph itself within the cluster. For example,
+  ## for zalgo text, it contains the transform to position the glyphs above/below
+  ## the main glyph.
+  pub glyph_ts: Transform
+  ## Returns the transform of the whole cluster that the glyph is part of.
+  pub cluster_ts: Transform
+  ## Returns the transform of the span that the glyph is a part of.
+  pub span_ts: Transform
+  ## The units per em of the font the glyph belongs to.
+  pub units_per_em: u16
+  ## The font size the glyph should be scaled to.
+  pub font_size: f32
+  ## The ID of the glyph.
+  pub id: GlyphId
+  ## The text from the original string that corresponds to that glyph.
+  pub text: String
+  ## The ID of the font the glyph should be taken from. Can be used with the
+  ## [font database of the tree](crate::Tree::fontdb) this glyph is part of.
+  pub font: ID
+
+impl PositionedGlyph
+  ## Returns the font size for this glyph.
+  pub def font_size self -> f32
+    self.font_size
+
+  ## Returns the transform of glyph.
+  pub def transform self -> Transform
+    mut sx = self.font_size / ((trunc_i64 self.units_per_em) as f32)
+    ((self.span_ts.pre_concat self.cluster_ts).pre_concat (Transform.from_scale sx sx)).pre_concat self.glyph_ts
+
+  ## Returns the transform of glyph, assuming that an outline
+  ## glyph is being used (i.e. from the `glyf` or `CFF/CFF2` table).
+  pub def outline_transform self -> Transform
+    self.transform.pre_concat (Transform.from_scale 1.0 -1.0)
+
+  ## Returns the transform for the glyph, assuming that a CBTD-based raster glyph
+  ## is being used.
+  pub def cbdt_transform self x:f32 y:f32 pixels_per_em:f32 -> Transform
+    (self.transform.pre_concat (Transform.from_scale (((trunc_i64 self.units_per_em) as f32) / pixels_per_em) (((trunc_i64 self.units_per_em) as f32) / pixels_per_em))).pre_translate x (-y)
+
+  ## Returns the transform for the glyph, assuming that a sbix-based raster glyph
+  ## is being used.
+  pub def sbix_transform self x:f32 y:f32 bearing_x:f32 bearing_y:f32 pixels_per_em:f32 height:f32 -> Transform
+    ((self.transform.pre_translate bearing_x (-bearing_y)).pre_concat (Transform.from_scale (((trunc_i64 self.units_per_em) as f32) / pixels_per_em) (((trunc_i64 self.units_per_em) as f32) / pixels_per_em))).pre_translate x ((-height) - y)
+
+  ## Returns the transform for the glyph, assuming that an SVG glyph is
+  ## being used.
+  pub def svg_transform self -> Transform
+    self.transform
+
+  ## Returns the transform for the glyph, assuming that a COLR glyph is
+  ## being used.
+  pub def colr_transform self -> Transform
+    self.outline_transform
+
+
+## A span contains a number of layouted glyphs that share the same fill, stroke, paint order and
+## visibility.
+@derive(Debug)
+pub struct Span
+  ## The fill of the span.
+  pub fill: Option[Fill]
+  ## The stroke of the span.
+  pub stroke: Option[Stroke]
+  ## The paint order of the span.
+  pub paint_order: PaintOrder
+  ## The font size of the span.
+  pub font_size: NonZeroPositiveF32
+  ## Font variation settings for variable fonts.
+  pub variations: Array[FontVariation]
+  ## Font optical sizing mode.
+  pub font_optical_sizing: FontOpticalSizing
+  ## The visibility of the span.
+  pub visible: bool
+  ## The glyphs that make up the span.
+  pub positioned_glyphs: Array[PositionedGlyph]
+  ## An underline text decoration of the span.
+  ## Needs to be rendered before all glyphs.
+  pub underline: Option[Path]
+  ## An overline text decoration of the span.
+  ## Needs to be rendered before all glyphs.
+  pub overline: Option[Path]
+  ## A line-through text decoration of the span.
+  ## Needs to be rendered after all glyphs.
+  pub line_through: Option[Path]
+
+@derive(Debug)
+pub struct GlyphCluster
+  pub byte_idx: ByteIndex
+  pub codepoint: String
+  pub width: f32
+  pub advance: f32
+  pub text_length_spacing: f32
+  pub ascent: f32
+  pub descent: f32
+  pub has_relative_shift: bool
+  pub glyphs: Array[PositionedGlyph]
+  pub transform: Transform
+  pub path_transform: Transform
+  pub visible: bool
+
+impl GlyphCluster
+  pub def height self -> f32
+    self.ascent - self.descent
+
+  pub def transform self -> Transform
+    self.path_transform.post_concat self.transform
+
+
+pub def layout_text text_node:Text resolver:FontResolver inout fonts:FontCache -> Option[(Array[Span], NonZeroRect)]
+  for chunk in text_node.chunks
+    for _span in chunk.spans
+      mut span = _span
+      if not (fonts.resolved.contains_key span.font)
+        call_res = (resolver.select_font span.font fonts.fontdb).and_then fn (id_in)
+          mut id = id_in
+          resolve_font id span.font.variations fonts
+        if let Some(mut font) = call_res
+          fonts.resolved.insert span.font font
+  mut spans: Array[Span] = []
+  mut char_offset = 0
+  mut last_x = 0.0
+  mut last_y = 0.0
+  mut bbox = BBox.default_val
+  for _chunk in text_node.chunks
+    mut chunk = _chunk
+    match_val = match chunk.text_flow
+      TextFlow.Linear -> (chunk.x ?? last_x, chunk.y ?? last_y)
+      TextFlow.Path(_) -> (0.0, 0.0)
+    mut (x, y) = match_val
+    mut clusters = process_chunk chunk resolver fonts
+    if clusters.is_empty
+      char_offset += (_ben_utf8_chars chunk.text).length
+      continue
+    apply_writing_mode text_node.writing_mode clusters
+    apply_letter_spacing chunk clusters
+    apply_word_spacing chunk clusters
+    apply_length_adjust chunk clusters
+    mut curr_pos = resolve_clusters_positions text_node chunk char_offset text_node.writing_mode fonts.resolved clusters
+    mut text_ts = Transform.default_val
+    if text_node.writing_mode == WritingMode.TopToBottom
+      if let TextFlow.Linear = chunk.text_flow
+        text_ts = text_ts.pre_rotate_at 90.0 x y
+    for _span in chunk.spans
+      mut span = _span
+      mut font = match fonts.resolved.get span.font
+        Some(v) -> v
+        None -> continue
+      mut decoration_spans = collect_decoration_spans span clusters
+      mut span_ts = text_ts
+      span_ts = span_ts.pre_translate x y
+      if let TextFlow.Linear = chunk.text_flow
+        mut shift = resolve_baseline span font text_node.writing_mode
+        span_ts = span_ts.pre_translate 0.0 shift
+      mut underline = None
+      mut overline = None
+      mut line_through = None
+      if let Some(mut decoration) = span.decoration.underline
+        mut offset = match text_node.writing_mode
+          WritingMode.LeftToRight -> -(font.underline_position span.font_size.get)
+          WritingMode.TopToBottom -> (font.height span.font_size.get) / 2.0
+        if let Some(mut path) = convert_decoration offset span font decoration decoration_spans span_ts
+          bbox = bbox.expand path.data.bounds
+          underline = Some path
+      if let Some(mut decoration) = span.decoration.overline
+        mut offset = match text_node.writing_mode
+          WritingMode.LeftToRight -> -(font.ascent span.font_size.get)
+          WritingMode.TopToBottom -> (-(font.height span.font_size.get)) / 2.0
+        if let Some(mut path) = convert_decoration offset span font decoration decoration_spans span_ts
+          bbox = bbox.expand path.data.bounds
+          overline = Some path
+      if let Some(mut decoration) = span.decoration.line_through
+        mut offset = match text_node.writing_mode
+          WritingMode.LeftToRight -> -(font.line_through_position span.font_size.get)
+          WritingMode.TopToBottom -> 0.0
+        if let Some(mut path) = convert_decoration offset span font decoration decoration_spans span_ts
+          bbox = bbox.expand path.data.bounds
+          line_through = Some path
+      mut fill = span.fill
+      if let Some(mut fill) = fill
+        fill.rule = FillRule.NonZero
+      if let Some((mut span_fragments, mut span_bbox)) = convert_span span clusters span_ts
+        bbox = bbox.expand span_bbox
+        positioned_glyphs = span_fragments.flat_map fn (gc_in:GlyphCluster)
+          mut gc = gc_in
+          cluster_ts = gc.transform
+          gc.glyphs.for_each fn (pg_in:PositionedGlyph)
+            mut pg = pg_in
+            pg.cluster_ts = cluster_ts
+            pg.span_ts = span_ts
+            ()
+          gc.glyphs
+        spans.push (Span { fill: fill, stroke: span.stroke, paint_order: span.paint_order, font_size: span.font_size, variations: span.font.variations, font_optical_sizing: span.font_optical_sizing, visible: span.visible, positioned_glyphs: positioned_glyphs, underline: underline, overline: overline, line_through: line_through })
+    char_offset += (_ben_utf8_chars chunk.text).length
+    if text_node.writing_mode == WritingMode.TopToBottom
+      if let TextFlow.Linear = chunk.text_flow
+        msw_val = curr_pos.0
+        curr_pos.0 = curr_pos.1
+        curr_pos.1 = msw_val
+    last_x = x + curr_pos.0
+    last_y = y + curr_pos.1
+  mut bbox = bbox.to_non_zero_rect?
+  Some (spans, bbox)
+
+pub def convert_span span:TextSpan clusters:Array[GlyphCluster] text_ts:Transform -> Option[(Array[GlyphCluster], NonZeroRect)]
+  mut span_clusters = []
+  mut bboxes_builder = tiny_skia_path.PathBuilder.new
+  for _cluster in clusters
+    mut cluster = _cluster
+    if not cluster.visible
+      continue
+    if span_contains span cluster.byte_idx
+      span_clusters.push cluster
+    mut advance = cluster.advance
+    if advance <= 0.0
+      advance = 1.0
+    if let Some(r) = NonZeroRect.from_xywh 0.0 (-cluster.ascent) advance cluster.height
+      if let Some(mut r) = r.transform cluster.transform
+        bboxes_builder.push_rect r.to_rect
+  mut bboxes = bboxes_builder.finish?
+  bboxes = (bboxes.transform text_ts)?
+  bbox = (bboxes.compute_tight_bounds?).to_non_zero_rect?
+  Some (span_clusters, bbox)
+
+pub def collect_decoration_spans span:TextSpan clusters:Array[GlyphCluster] -> Array[DecorationSpan]
+  mut spans: Array[DecorationSpan] = []
+  mut started = false
+  mut width = 0.0
+  mut transform = Transform.default_val
+  for _cluster in clusters
+    mut cluster = _cluster
+    if span_contains span cluster.byte_idx
+      if started and cluster.has_relative_shift
+        started = false
+        spans.push (DecorationSpan { width: width, transform: transform })
+      if not started
+        width = cluster.advance
+        started = true
+        transform = cluster.transform
+      else
+        width += cluster.advance
+    elif (started and true)
+      spans.push (DecorationSpan { width: width, transform: transform })
+      started = false
+  if (started and true)
+    spans.push (DecorationSpan { width: width, transform: transform })
+  spans
+
+pub def convert_decoration dy:f32 span:TextSpan font:ResolvedFont decoration_in:TextDecorationStyle decoration_spans:Array[DecorationSpan] transform:Transform -> Option[Path]
+  mut decoration = decoration_in
+  assert (not decoration_spans.is_empty)
+  mut thickness = font.underline_thickness span.font_size.get
+  mut builder = PathBuilder.new
+  for _dec_span in decoration_spans
+    mut dec_span = _dec_span
+    rect = match NonZeroRect.from_xywh 0.0 ((-thickness) / 2.0) dec_span.width thickness
+      Some(v) -> v
+      None ->
+        log.warn "a decoration span has a malformed bbox"
+        continue
+        ()
+    mut ts = dec_span.transform.pre_translate 0.0 dy
+    mut path = PathBuilder.from_rect rect.to_rect
+    path = match path.transform ts
+      Some(v) -> v
+      None -> continue
+    builder.push_path path
+  mut path_data = builder.finish?
+  path_data = (path_data.transform transform)?
+  Some (Path Box.default_val span.visible decoration.fill.take decoration.stroke.take PaintOrder.default_val ShapeRendering.default_val path_data Transform.default_val)
+
+## A text decoration span.
+##
+## Basically a horizontal line, that will be used for underline, overline and line-through.
+## It doesn't have a height, since it depends on the Font metrics.
+pub struct DecorationSpan
+  pub width: f32
+  pub transform: Transform
+
+## Resolves clusters positions.
+##
+## Mainly sets the `transform` property.
+##
+## Returns the last text position. The next text chunk should start from that position.
+pub def resolve_clusters_positions text:Text chunk:TextChunk char_offset:i64 writing_mode:WritingMode fonts_cache:FontsCache inout clusters:Array[GlyphCluster] -> (f32, f32)
+  match chunk.text_flow
+    TextFlow.Linear ->
+      resolve_clusters_positions_horizontal text chunk char_offset writing_mode clusters
+    TextFlow.Path(mut path) ->
+      resolve_clusters_positions_path text chunk char_offset path writing_mode fonts_cache clusters
+
+pub def clusters_length clusters:Array[GlyphCluster] -> f32
+  mut acc = 0.0
+  for cluster in clusters
+    mut w = acc
+    acc = w + cluster.advance
+  acc
+
+pub def resolve_relative_shifts text:Text chunk:TextChunk offset:i64 clusters:Array[GlyphCluster] -> (Array[(f32, f32)], Array[i64])
+  mut logical_order: Array[i64] = 0..clusters.length
+  logical_order.sort_by_key (fn (i) = clusters[i].byte_idx.value)
+  mut shifts = [(0.0, 0.0); clusters.length]
+  mut (shift_x, shift_y) = (0.0, 0.0)
+  for i in logical_order
+    mut cp = offset + (clusters[i].byte_idx.code_point_at chunk.text)
+    shift_x += (text.dx.get cp) ?? 0.0
+    shift_y += (text.dy.get cp) ?? 0.0
+    shifts[i] = (shift_x, shift_y)
+  (shifts, logical_order)
+
+pub def resolve_clusters_positions_horizontal text:Text chunk:TextChunk offset:i64 writing_mode:WritingMode inout clusters:Array[GlyphCluster] -> (f32, f32)
+  mut (shifts, logical_order) = resolve_relative_shifts text chunk offset clusters
+  first = logical_order[0]
+  last = logical_order[logical_order.length - 1]
+  if writing_mode == WritingMode.TopToBottom
+    for _shift in shifts
+      mut shift = _shift
+      shift = (shift.1, -shift.0)
+  for i in 1..clusters.length
+    if shifts[i] != shifts[i - 1]
+      clusters[i].has_relative_shift = true
+  mut left = 1.0 / 0.0
+  mut right = -1.0 / 0.0
+  mut advance = 0.0
+  for entry in clusters.zip shifts
+    mut cluster = entry.0
+    mut shift_x = (entry.1).0
+    mut start = advance + shift_x
+    mut r_end = (start + cluster.advance) - cluster.text_length_spacing
+    min_val = if (left < start) == true then left else start
+    left = if (min_val < r_end) == true then min_val else r_end
+    max_val = if (right > start) == true then right else start
+    right = if (max_val > r_end) == true then max_val else r_end
+    advance += cluster.advance
+  mut x = (shifts[first].0 - left) + (process_anchor chunk.anchor (right - left))
+  for entry_2 in clusters.zip shifts
+    mut cluster = entry_2.0
+    mut shift_x = (entry_2.1).0
+    mut shift_y = (entry_2.1).1
+    mut cp = offset + (cluster.byte_idx.code_point_at chunk.text)
+    cluster.transform = cluster.transform.pre_translate (x + shift_x) shift_y
+    if let Some(mut angle) = text.rotate.get cp
+      if not (angle.approx_zero_ulps 4)
+        cluster.transform = cluster.transform.pre_rotate angle
+        cluster.has_relative_shift = true
+    x += cluster.advance
+  (x + shifts[last].0, shifts[last].1)
+
+pub def resolve_baseline span:TextSpan font:ResolvedFont writing_mode:WritingMode -> f32
+  mut shift = -(resolve_baseline_shift span.baseline_shift font span.font_size.get)
+  if writing_mode == WritingMode.LeftToRight
+    if (span.alignment_baseline == AlignmentBaseline.Auto) or (span.alignment_baseline == AlignmentBaseline.Baseline)
+      shift += font.dominant_baseline_shift span.dominant_baseline span.font_size.get
+    else
+      shift += font.alignment_baseline_shift span.alignment_baseline span.font_size.get
+  shift
+
+pub def resolve_baseline_shift baselines:Array[BaselineShift] font:ResolvedFont font_size:f32 -> f32
+  mut shift = 0.0
+  for baseline in baselines.rev
+    match baseline
+      BaselineShift.Baseline ->
+        ()
+      BaselineShift.Subscript ->
+        shift -= font.subscript_offset font_size
+      BaselineShift.Superscript ->
+        shift += font.superscript_offset font_size
+      BaselineShift.Number(n) ->
+        shift += n
+  shift
+
+pub def resolve_clusters_positions_path text:Text chunk:TextChunk char_offset:i64 path:TextPath writing_mode:WritingMode fonts_cache:FontsCache inout clusters:Array[GlyphCluster] -> (f32, f32)
+  mut last_x = 0.0
+  mut last_y = 0.0
+  mut (shifts, _) = resolve_relative_shifts text chunk char_offset clusters
+  chunk_offset = match writing_mode
+    WritingMode.LeftToRight -> chunk.x ?? 0.0
+    WritingMode.TopToBottom -> chunk.y ?? 0.0
+  mut start_offset = (chunk_offset + path.start_offset) + (process_anchor chunk.anchor (clusters_length clusters))
+  mut normals = collect_normals text clusters shifts path.path start_offset
+  for entry in (clusters.zip normals).zip shifts
+    mut cluster = (entry.0).0
+    mut normal = (entry.0).1
+    mut dy = (entry.1).1
+    match_val = match normal
+      Some(normal) -> (normal.x, normal.y, normal.angle)
+      None ->
+        cluster.visible = false
+        continue
+        ()
+    mut (x, y, angle) = match_val
+    cluster.has_relative_shift = true
+    mut orig_ts = cluster.transform
+    mut half_width = cluster.width / 2.0
+    cluster.transform = Transform.default_val
+    cluster.transform = cluster.transform.pre_translate (x - half_width) y
+    cluster.transform = cluster.transform.pre_rotate_at angle half_width 0.0
+    mut cp = char_offset + (cluster.byte_idx.code_point_at chunk.text)
+    call_res = (chunk_span_at chunk cluster.byte_idx).map fn (span_in:TextSpan)
+      mut span = span_in
+      font = match fonts_cache.get span.font
+        Some(v) -> v
+        None -> return 0.0
+      -(resolve_baseline span font writing_mode)
+    baseline_shift = call_res ?? 0.0
+    if (not (dy.approx_zero_ulps 4)) or (not (baseline_shift.approx_zero_ulps 4))
+      shift = kurbo.Vec2.new 0.0 ((dy - baseline_shift) as f64)
+      cluster.transform = cluster.transform.pre_translate ((trunc_i64 shift.x) as f32) ((trunc_i64 shift.y) as f32)
+    if let Some(mut angle) = text.rotate.get cp
+      if not (angle.approx_zero_ulps 4)
+        cluster.transform = cluster.transform.pre_rotate angle
+    cluster.transform = cluster.transform.pre_concat orig_ts
+    last_x = x + cluster.advance
+    last_y = y
+  (last_x, last_y)
+
+pub def process_anchor a:TextAnchor text_width:f32 -> f32
+  match a
+    TextAnchor.Start ->
+      0.0
+    TextAnchor.Middle ->
+      (-text_width) / 2.0
+    TextAnchor.End ->
+      -text_width
+
+pub struct PathNormal
+  pub x: f32
+  pub y: f32
+  pub angle: f32
+
+pub def collect_normals text:Text clusters:Array[GlyphCluster] shifts:Array[(f32, f32)] path:tiny_skia_path.Path offset:f32 -> Array[Option[PathNormal]]
+  mut offsets: Array[f64] = []
+  mut normals: Array[Option[PathNormal]] = []
+  mut advance = offset
+  for entry in clusters.zip shifts
+    mut cluster = entry.0
+    mut shift_x = (entry.1).0
+    half_width = cluster.width / 2.0
+    mut offset = (advance + shift_x) + half_width
+    if offset < 0.0
+      normals.push None
+    offsets.push (offset as f64)
+    advance += cluster.advance
+  mut prev_mx = path.points[0].x
+  mut prev_my = path.points[0].y
+  mut prev_x = prev_mx
+  mut prev_y = prev_my
+  mut length: f64 = 0.0
+  for seg in path.segments
+    curve = match seg
+      tiny_skia_path.PathSegment.MoveTo(p) ->
+        prev_mx = p.x
+        prev_my = p.y
+        prev_x = p.x
+        prev_y = p.y
+        continue
+        ()
+      tiny_skia_path.PathSegment.LineTo(mut p) ->
+        create_curve_from_line prev_x prev_y p.x p.y
+      tiny_skia_path.PathSegment.QuadTo(p1, p) -> (kurbo.QuadBez { p0: Point.new ((trunc_i64 prev_x) as f64) ((trunc_i64 prev_y) as f64), p1: Point.new ((trunc_i64 p1.x) as f64) ((trunc_i64 p1.y) as f64), p2: Point.new ((trunc_i64 p.x) as f64) ((trunc_i64 p.y) as f64) }).raise
+      tiny_skia_path.PathSegment.CubicTo(p1, p2, p) -> kurbo.CubicBez { p0: Point.new ((trunc_i64 prev_x) as f64) ((trunc_i64 prev_y) as f64), p1: Point.new ((trunc_i64 p1.x) as f64) ((trunc_i64 p1.y) as f64), p2: Point.new ((trunc_i64 p2.x) as f64) ((trunc_i64 p2.y) as f64), p3: Point.new ((trunc_i64 p.x) as f64) ((trunc_i64 p.y) as f64) }
+      tiny_skia_path.PathSegment.Close ->
+        create_curve_from_line prev_x prev_y prev_mx prev_my
+    arclen_accuracy = do
+      base_arclen_accuracy = 0.5
+      (sx, sy) = text.abs_transform.get_scale
+      max_val = math_sqrt (sx * sy)
+      max_val_2 = 1.0
+      base_arclen_accuracy / (if (max_val > max_val_2) == true then max_val else max_val_2)
+    curve_len = curve.arclen (arclen_accuracy as f64)
+    for _offset in offsets[normals.length:]
+      mut offset = _offset
+      if (offset >= length) and (offset <= (length + curve_len))
+        mut offset = curve.inv_arclen (offset - length) (arclen_accuracy as f64)
+        assert ((offset >= -1.0e-3) and (offset <= (1.0 + 1.0e-3)))
+        offset = if (offset < 0.0) == true then 0.0 else (if (offset > 1.0) == true then 1.0 else offset)
+        pos = curve.eval offset
+        mut d = curve.deriv.eval offset
+        mut d = Vec2.new (-d.y) d.x
+        angle = d.atan2.to_degrees - 90.0
+        normals.push (Some (PathNormal { x: (trunc_i64 pos.x) as f32, y: (trunc_i64 pos.y) as f32, angle: angle as f32 }))
+        if normals.length == offsets.length
+          break
+    length += curve_len
+    prev_x = (trunc_i64 curve.p3.x) as f32
+    prev_y = (trunc_i64 curve.p3.y) as f32
+  for _ in 0..(offsets.length - normals.length)
+    normals.push None
+  normals
+
+## Converts a text chunk into a list of outlined clusters.
+##
+## This function will do the BIDI reordering, text shaping and glyphs outlining,
+## but not the text layouting. So all clusters are in the 0x0 position.
+pub def process_chunk chunk:TextChunk resolver:FontResolver inout fonts:FontCache -> Array[GlyphCluster]
+  mut positions = Set {}
+  mut glyphs = []
+  for _span in chunk.spans
+    mut span = _span
+    mut font = match fonts.resolved.get span.font
+      Some(v) -> v
+      None -> continue
+    tmp_glyphs = shape_text chunk.text font span.small_caps span.apply_kerning span.font.variations span.font_size.get span.font_optical_sizing resolver fonts
+    if glyphs.is_empty
+      glyphs = tmp_glyphs
+      continue
+    positions.clear
+    mut iter = tmp_glyphs
+    while let Some(new_glyph) = iter.next
+      if not (span_contains span new_glyph.byte_idx)
+        continue
+      call_res = (glyphs.position (fn (g) = g.byte_idx == new_glyph.byte_idx)).filter fn (pos_in)
+        mut pos = pos_in
+        not (positions.contains pos)
+      let Some(mut idx) = call_res else
+        continue
+      positions.insert idx
+      prev_cluster_len = glyphs[idx].cluster_len
+      if prev_cluster_len < new_glyph.cluster_len
+        for _ in 1..new_glyph.cluster_len
+          glyphs.remove (idx + 1)
+      elif prev_cluster_len > new_glyph.cluster_len
+        for j in 1..prev_cluster_len
+          if let Some(mut g) = iter.next
+            glyphs.insert (idx + j) g
+      glyphs[idx] = new_glyph
+  mut clusters: Array[GlyphCluster] = []
+  for (mut range, mut byte_idx) in GlyphClusters.new glyphs
+    if let Some(span) = chunk_span_at chunk byte_idx
+      clusters.push (form_glyph_clusters glyphs[range] chunk.text span.font_size.get)
+  clusters
+
+pub def apply_length_adjust chunk:TextChunk inout clusters:Array[GlyphCluster] -> ()
+  is_horizontal = chunk.text_flow is TextFlow.Linear
+  for span in chunk.spans
+    target_width = match span.text_length
+      Some(v) -> v
+      None -> continue
+    mut width = 0.0
+    mut cluster_indexes = []
+    for i in span.start..span.r_end
+      if let Some(mut index) = clusters.position (fn (c) = c.byte_idx.value == i)
+        cluster_indexes.push index
+    cluster_indexes.sort
+    cluster_indexes.dedup
+    for i in cluster_indexes
+      width += clusters[i].width
+    if cluster_indexes.is_empty
+      continue
+    if span.length_adjust == LengthAdjust.Spacing
+      mut factor = if (cluster_indexes.length > 1) == true then ((target_width - width) / ((trunc_i64 (cluster_indexes.length - 1)) as f32)) else 0.0
+      for i in cluster_indexes
+        clusters[i].advance = clusters[i].width + factor
+        clusters[i].text_length_spacing = factor
+    else
+      mut factor = target_width / width
+      if factor < 0.001
+        continue
+      for i in cluster_indexes
+        clusters[i].transform = clusters[i].transform.pre_scale factor 1.0
+        if not is_horizontal
+          clusters[i].advance *= factor
+          clusters[i].width *= factor
+
+## Rotates clusters according to
+## [Unicode Vertical_Orientation Property](https://www.unicode.org/reports/tr50/tr50-19.html).
+pub def apply_writing_mode writing_mode:WritingMode inout clusters:Array[GlyphCluster] -> ()
+  if writing_mode != WritingMode.TopToBottom
+    return ()
+  for _cluster in clusters
+    mut cluster = _cluster
+    orientation = unicode_vo.char_orientation cluster.codepoint
+    if orientation == unicode_vo.Orientation.Upright
+      mut ts = Transform.default_val
+      ts = ts.pre_translate 0.0 ((cluster.ascent + cluster.descent) / 2.0)
+      ts = ts.pre_rotate_at -90.0 (cluster.width / 2.0) ((-(cluster.ascent + cluster.descent)) / 2.0)
+      cluster.path_transform = ts
+      cluster.ascent = cluster.width / 2.0
+      cluster.descent = (-cluster.width) / 2.0
+    else
+      cluster.transform = cluster.transform.pre_translate 0.0 ((cluster.ascent + cluster.descent) / 2.0)
+
+## Applies the `letter-spacing` property to a text chunk clusters.
+##
+## [In the CSS spec](https://www.w3.org/TR/css-text-3/#letter-spacing-property).
+pub def apply_letter_spacing chunk:TextChunk inout clusters:Array[GlyphCluster] -> ()
+  if not (chunk.spans.any (fn (span) = not (span.letter_spacing.approx_zero_ulps 4)))
+    return ()
+  num_clusters = clusters.length
+  for (mut i, mut cluster) in clusters.enumerate
+    mut script = cluster.codepoint.script
+    if script_supports_letter_spacing script
+      if let Some(span) = chunk_span_at chunk cluster.byte_idx
+        if i != (num_clusters - 1)
+          cluster.advance += span.letter_spacing
+        if not cluster.advance.is_valid_length
+          cluster.width = 0.0
+          cluster.advance = 0.0
+          cluster.glyphs = []
+
+## Applies the `word-spacing` property to a text chunk clusters.
+##
+## [In the CSS spec](https://www.w3.org/TR/css-text-3/#propdef-word-spacing).
+pub def apply_word_spacing chunk:TextChunk inout clusters:Array[GlyphCluster] -> ()
+  if not (chunk.spans.any (fn (span) = not (span.word_spacing.approx_zero_ulps 4)))
+    return ()
+  for _cluster in clusters
+    mut cluster = _cluster
+    if is_word_separator_characters cluster.codepoint
+      if let Some(span) = chunk_span_at chunk cluster.byte_idx
+        cluster.advance += span.word_spacing
+
+pub def form_glyph_clusters glyphs:Array[Glyph] text:String font_size:f32 -> GlyphCluster
+  assert (not glyphs.is_empty)
+  mut x = 0.0
+  mut width = 0.0
+  mut advance = 0.0
+  mut positioned_glyphs: Array[PositionedGlyph] = []
+  for glyph in glyphs
+    sx = glyph.font.scale font_size
+    ts = Transform.from_translate (x + ((trunc_i64 glyph.dx) as f32)) (-((trunc_i64 glyph.dy) as f32))
+    positioned_glyphs.push (PositionedGlyph { glyph_ts: ts, cluster_ts: Transform.default_val, span_ts: Transform.default_val, units_per_em: glyph.font.units_per_em, font_size: font_size, font: glyph.font.id, text: glyph.text, id: glyph.id })
+    x += (trunc_i64 glyph.width) as f32
+    glyph_width = ((trunc_i64 glyph.width) as f32) * sx
+    advance += glyph_width
+    if glyph_width > width
+      width = glyph_width
+  byte_idx = glyphs[0].byte_idx
+  font = glyphs[0].font
+  GlyphCluster { byte_idx: byte_idx, codepoint: byte_idx.char_from text, width: width, advance: advance, text_length_spacing: 0.0, ascent: font.ascent font_size, descent: font.descent font_size, has_relative_shift: false, transform: Transform.default_val, path_transform: Transform.default_val, glyphs: positioned_glyphs, visible: true }
+
+pub def resolve_font id:ID variations:Array[FontVariation] inout fonts:FontCache -> Option[ResolvedFont]
+  font = (((fonts.load id)?).instance variations).font
+  mut metrics = font.metrics
+  if not ((metrics.raw_units_per_em >= 16) and (metrics.raw_units_per_em <= 16384))
+    return None
+  units_per_em = (if (metrics.raw_units_per_em) != 0 then Some (metrics.raw_units_per_em) else None)?
+  line = metrics.h_line ?? ""
+  ascent = line.ascender.to_f32
+  descent = line.descender.to_f32
+  x_height = (((metrics.x_height.map (fn (x) = x.to_f32)).filter (fn (x) = x > 0.0)).and_then (fn (x) = (u16.try_from (trunc_i32 (math_round x))).ok)).and_then NonZeroU16.new
+  _x_height65 = match x_height
+    Some(height) -> height
+    None ->
+      ((u16.try_from (trunc_i32 (math_round ((ascent - descent) * 0.45)))).ok.and_then NonZeroU16.new)?
+  style_metrics = font.style_metrics
+  line_through_position = match style_metrics.strike_through
+    Some(metrics) -> trunc_i16 (math_round metrics.position.to_f32)
+    None -> (trunc_i16 _x_height65.get) / 2
+  match_val = match style_metrics.underline
+    Some(metrics) ->
+      thickness = ((u16.try_from (trunc_i32 (math_round metrics.thickness.to_f32))).ok.and_then NonZeroU16.new) ?? (if ((units_per_em.get / 12)) != 0 then Some ((units_per_em.get / 12)) else None).unwrap
+      (trunc_i16 (math_round metrics.position.to_f32), thickness)
+    None -> ((-(trunc_i16 units_per_em.get)) / 9, (if ((units_per_em.get / 12)) != 0 then Some ((units_per_em.get / 12)) else None).unwrap)
+  (underline_position, underline_thickness) = match_val
+  subscript_offset = match style_metrics.subscript
+    Some(metrics) -> trunc_i16 (math_round metrics.y_offset.to_f32)
+    None -> trunc_i16 (math_round (((trunc_i64 units_per_em.get) as f32) / 0.2))
+  superscript_offset = match style_metrics.superscript
+    Some(metrics) -> trunc_i16 (math_round metrics.y_offset.to_f32)
+    None -> trunc_i16 (math_round (((trunc_i64 units_per_em.get) as f32) / 0.4))
+  Some (ResolvedFont { id: id, units_per_em: units_per_em, ascent: trunc_i16 (math_round ascent), descent: trunc_i16 (math_round descent), x_height: _x_height65, underline_position: underline_position, underline_thickness: underline_thickness, line_through_position: line_through_position, subscript_offset: subscript_offset, superscript_offset: superscript_offset })
+
+## Text shaping with font fallback.
+pub def shape_text text:String font:ResolvedFont small_caps:bool apply_kerning:bool variations:Array[FontVariation] font_size:f32 font_optical_sizing:FontOpticalSizing resolver:FontResolver inout fonts:FontCache -> Array[Glyph]
+  shaping_variations = with_optical_sizing variations font_optical_sizing font_size
+  mut glyphs = (shape_text_with_font text font small_caps apply_kerning shaping_variations fonts) ?? []
+  mut used_fonts = [font.id]
+  while true
+    mut missing = None
+    for glyph in glyphs
+      if glyph.is_missing
+        missing = Some (glyph.byte_idx.char_from text)
+        break
+    if let Some(mut c) = missing
+      mut fallback_font = do
+        call_res = (resolver.select_fallback c used_fonts fonts.fontdb).and_then fn (id_in)
+          mut id = id_in
+          resolve_font id variations fonts
+        match call_res
+          Some(mut v) ->
+            v
+          None -> break
+      fallback_glyphs = (shape_text_with_font text fallback_font small_caps apply_kerning shaping_variations fonts) ?? []
+      all_matched = fallback_glyphs.all (fn (g:Glyph) = not g.is_missing)
+      if (all_matched and true)
+        glyphs = fallback_glyphs
+        break
+      if glyphs.length != fallback_glyphs.length
+        break
+      for i in 0..glyphs.length
+        if glyphs[i].is_missing and (not fallback_glyphs[i].is_missing)
+          glyphs[i] = fallback_glyphs[i]
+      used_fonts.push fallback_font.id
+    else
+      break
+  for glyph in glyphs
+    if glyph.is_missing
+      mut c = glyph.byte_idx.char_from text
+      log.warn "No fonts with a {}/U+{:X} character were found." c (trunc_u32 c)
+  glyphs
+
+## Converts a text into a list of glyph IDs.
+##
+## This function will do the BIDI reordering and text shaping.
+pub def shape_text_with_font text:String font:ResolvedFont small_caps:bool apply_kerning:bool variations:IntoIterator inout fonts:FontCache -> Option[Array[Glyph]]
+  unpacked = ((fonts.load font.id)?).instance variations
+  mut hr_font = unpacked.font
+  mut plans = unpacked.plans
+  bidi_info = unicode_bidi.BidiInfo.new text (Some Level.ltr)
+  mut paragraph = bidi_info.paragraphs[0]
+  mut line = paragraph.range
+  mut glyphs: Array[Glyph] = []
+  mut shaper = ShaperFont.new hr_font
+  mut features: Array[GlyphClusters] = []
+  if (small_caps and true)
+    features.push (Feature.new (Tag.new [115, 109, 99, 112]) 1 (0..9223372036854775807))
+  if not apply_kerning
+    features.push (Feature.new (Tag.new [107, 101, 114, 110]) 0 (0..9223372036854775807))
+  (levels, runs) = bidi_info.visual_runs paragraph line
+  for run in runs
+    mut sub_text = text[run]
+    if sub_text.is_empty
+      continue
+    ltr = levels[run.start].is_ltr
+    mut direction = if (ltr) == true then harfrust.Direction.LeftToRight else Direction.RightToLeft
+    mut buffer = Buffer.new
+    buffer += sub_text
+    buffer.set_direction direction
+    buffer.guess_segment_properties
+    key = ((ShapePlanKey.new hr_font buffer.script direction).language buffer.language).features features
+    mut plan = do
+      helper = fn (plan_in)
+        mut plan = plan_in
+        key.matches plan
+      call_res = plans.position fn (plan_in)
+        mut plan = plan_in
+        key.matches plan
+      match call_res
+        Some(index) -> plans[index]
+        None ->
+          plans.push (ShapePlan.new hr_font direction buffer.script buffer.language features)
+          plans.last?
+    (harfrust.shape shaper buffer ((ShapeOptions.new.features features).plan (Some plan))).ok?
+    positions = buffer.glyph_positions
+    infos = buffer.glyph_infos
+    for i in 0..buffer.length
+      pos = positions[i]
+      mut info = infos[i]
+      mut idx = run.start + (trunc_i64 info.cluster)
+      mut start = trunc_i64 info.cluster
+      call_res_2 = (if (ltr) == true then (i.checked_add 1) else (i.checked_sub 1)).and_then fn (last_in)
+        mut last = last_in
+        infos.get last
+      r_end = call_res_2.map_or sub_text.length (fn (info) = trunc_i64 info.cluster)
+      glyphs.push (Glyph { byte_idx: ByteIndex.new idx, cluster_len: (r_end.checked_sub start) ?? 0, text: "${sub_text[start:r_end]}", id: GlyphId info.glyph_id, dx: pos.x_offset, dy: pos.y_offset, width: pos.x_advance, font: font })
+  Some glyphs
+
+## An iterator over glyph clusters.
+##
+## Input:  0 2 2 2 3 4 4 5 5
+## Result: 0 1     4 5   7
+pub struct GlyphClusters
+  pub data: Array[Glyph]
+  pub idx: i64
+
+impl GlyphClusters
+  pub def new data:Array[Glyph] -> GlyphClusters
+    GlyphClusters { data: data, idx: 0 }
+
+
+impl Iterator for GlyphClusters
+  type Item = (Range[i64], ByteIndex)
+  def next inout self -> Option[Self.Item]
+    if self.idx == self.data.length
+      return None
+    start = self.idx
+    cluster = self.data[self.idx].byte_idx
+    for g in self.data[self.idx:]
+      if g.byte_idx != cluster
+        break
+      self.idx += 1
+    Some (start..self.idx, cluster)
+
+## Checks that selected script supports letter spacing.
+##
+## [In the CSS spec](https://www.w3.org/TR/css-text-3/#cursive-tracking).
+##
+## The list itself is from: https://github.com/harfbuzz/harfbuzz/issues/64
+pub def script_supports_letter_spacing script:unicode_script.Script -> bool
+  not ((script == Script.Arabic) or (script == Script.Syriac) or (script == Script.Nko) or (script == Script.Manichaean) or (script == Script.Psalter_Pahlavi) or (script == Script.Mandaic) or (script == Script.Mongolian) or (script == Script.Phags_Pa) or (script == Script.Devanagari) or (script == Script.Bengali) or (script == Script.Gurmukhi) or (script == Script.Modi) or (script == Script.Sharada) or (script == Script.Syloti_Nagri) or (script == Script.Tirhuta) or (script == Script.Ogham))
+
+## A glyph.
+##
+## Basically, a glyph ID and it's metrics.
+pub struct Glyph
+  ## The glyph ID in the font.
+  pub id: GlyphId
+  ## Position in bytes in the original string.
+  ##
+  ## We use it to match a glyph with a character in the text chunk and therefore with the style.
+  pub byte_idx: ByteIndex
+  pub cluster_len: i64
+  ## The text from the original string that corresponds to that glyph.
+  pub text: String
+  ## The glyph offset in font units.
+  pub dx: i32
+  ## The glyph offset in font units.
+  pub dy: i32
+  ## The glyph width / X-advance in font units.
+  pub width: i32
+  ## Reference to the source font.
+  ##
+  ## Each glyph can have it's own source font.
+  pub font: ResolvedFont
+
+impl Glyph
+  pub def is_missing self -> bool
+    self.id.0 == 0
+
+
+@derive(Debug)
+pub struct ResolvedFont
+  pub id: ID
+  pub units_per_em: i64
+  pub ascent: i16
+  pub descent: i16
+  pub x_height: i64
+  pub underline_position: i16
+  pub underline_thickness: i64
+  pub line_through_position: i16
+  pub subscript_offset: i16
+  pub superscript_offset: i16
+
+pub def chunk_span_at chunk:TextChunk byte_offset:ByteIndex -> Option[TextSpan]
+  chunk.spans.find fn (span_in)
+    mut span = span_in
+    span_contains span byte_offset
+
+pub def span_contains span:TextSpan byte_offset:ByteIndex -> bool
+  (byte_offset.value >= span.start) and (byte_offset.value < span.r_end)
+
+## Checks that the selected character is a word separator.
+##
+## According to: https://www.w3.org/TR/css-text-3/#word-separator
+pub def is_word_separator_characters c:String -> bool
+  scrutinee = trunc_u32 c
+  (scrutinee == 0x0020) or (scrutinee == 0x00A0) or (scrutinee == 0x1361) or (scrutinee == 0x010100) or (scrutinee == 0x010101) or (scrutinee == 0x01039F) or (scrutinee == 0x01091F)
+
+impl ResolvedFont
+  pub def scale self font_size:f32 -> f32
+    font_size / ((trunc_i64 self.units_per_em) as f32)
+
+  pub def ascent self font_size:f32 -> f32
+    ((trunc_i64 self.ascent) as f32) * (self.scale font_size)
+
+  pub def descent self font_size:f32 -> f32
+    ((trunc_i64 self.descent) as f32) * (self.scale font_size)
+
+  pub def height self font_size:f32 -> f32
+    (self.ascent font_size) - (self.descent font_size)
+
+  pub def x_height self font_size:f32 -> f32
+    ((trunc_i64 self.x_height) as f32) * (self.scale font_size)
+
+  pub def underline_position self font_size:f32 -> f32
+    ((trunc_i64 self.underline_position) as f32) * (self.scale font_size)
+
+  pub def underline_thickness self font_size:f32 -> f32
+    ((trunc_i64 self.underline_thickness) as f32) * (self.scale font_size)
+
+  pub def line_through_position self font_size:f32 -> f32
+    ((trunc_i64 self.line_through_position) as f32) * (self.scale font_size)
+
+  pub def subscript_offset self font_size:f32 -> f32
+    ((trunc_i64 self.subscript_offset) as f32) * (self.scale font_size)
+
+  pub def superscript_offset self font_size:f32 -> f32
+    ((trunc_i64 self.superscript_offset) as f32) * (self.scale font_size)
+
+  pub def dominant_baseline_shift self baseline:DominantBaseline font_size:f32 -> f32
+    mut alignment = match baseline
+      DominantBaseline.Auto -> AlignmentBaseline.Auto
+      DominantBaseline.UseScript -> AlignmentBaseline.Auto
+      DominantBaseline.NoChange -> AlignmentBaseline.Auto
+      DominantBaseline.ResetSize -> AlignmentBaseline.Auto
+      DominantBaseline.Ideographic -> AlignmentBaseline.Ideographic
+      DominantBaseline.Alphabetic -> AlignmentBaseline.Alphabetic
+      DominantBaseline.Hanging -> AlignmentBaseline.Hanging
+      DominantBaseline.Mathematical -> AlignmentBaseline.Mathematical
+      DominantBaseline.Central -> AlignmentBaseline.Central
+      DominantBaseline.Middle -> AlignmentBaseline.Middle
+      DominantBaseline.TextAfterEdge -> AlignmentBaseline.TextAfterEdge
+      DominantBaseline.TextBeforeEdge -> AlignmentBaseline.TextBeforeEdge
+    self.alignment_baseline_shift alignment font_size
+
+  pub def alignment_baseline_shift self alignment:AlignmentBaseline font_size:f32 -> f32
+    match alignment
+      AlignmentBaseline.Auto ->
+        0.0
+      AlignmentBaseline.Baseline ->
+        0.0
+      AlignmentBaseline.BeforeEdge ->
+        self.ascent font_size
+      AlignmentBaseline.TextBeforeEdge ->
+        self.ascent font_size
+      AlignmentBaseline.Middle ->
+        (self.x_height font_size) * 0.5
+      AlignmentBaseline.Central ->
+        (self.ascent font_size) - ((self.height font_size) * 0.5)
+      AlignmentBaseline.AfterEdge ->
+        self.descent font_size
+      AlignmentBaseline.TextAfterEdge ->
+        self.descent font_size
+      AlignmentBaseline.Ideographic ->
+        self.descent font_size
+      AlignmentBaseline.Alphabetic ->
+        0.0
+      AlignmentBaseline.Hanging ->
+        (self.ascent font_size) * 0.8
+      AlignmentBaseline.Mathematical ->
+        (self.ascent font_size) * 0.5
+
+
+pub type FontsCache = Dict[Font, ResolvedFont]
+## A read-only text index in bytes.
+##
+## Guarantee to be on a char boundary and in text bounds.
+@derive(Eq, Debug)
+pub struct ByteIndex
+  pub _0: i64
+
+pub def ByteIndex _0:i64 -> ByteIndex
+  ByteIndex { _0 }
+
+impl ByteIndex
+  pub def new i:i64 -> ByteIndex
+    ByteIndex i
+
+  pub def value self -> i64
+    self._0
+
+  ## Converts byte position into a code point position.
+  pub def code_point_at self text:String -> i64
+    (text.char_indices.take_while (fn (pair) = pair.0 != self._0)).length
+
+  ## Converts byte position into a character.
+  pub def char_from self text:String -> String
+    (_ben_utf8_chars text[self._0:]).next.unwrap

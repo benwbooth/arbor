@@ -1,0 +1,407 @@
+## Auto-ported from error.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from eyreish.ptr import Mut
+pub from eyreish.ptr import Own
+pub from eyreish.ptr import Ref
+pub from eyreish import Report
+pub from eyreish import ReportHandler
+pub from miette.chain import Chain
+pub from miette.eyreish.wrapper import WithSourceCode
+pub from lib import Diagnostic
+pub from lib import SourceCode
+pub from eyreish.wrapper import MessageError
+pub from eyreish.wrapper import BoxedError
+
+impl Report
+  ## Create a new error object from any error type.
+  ##
+  ## The error type must be thread safe and `'static`, so that the `Report`
+  ## will be as well.
+  ##
+  ## If the error type does not provide a backtrace, a backtrace will be
+  ## created here to ensure that a backtrace exists.
+  pub def new[E] error:E -> Report where E: Diagnostic
+    Report.from_std error
+
+  ## Create a new error object from a printable error message.
+  ##
+  ## If the argument implements std::error::Error, prefer `Report::new`
+  ## instead which preserves the underlying error's cause chain and
+  ## backtrace. If the argument may or may not implement std::error::Error
+  ## now or in the future, use `miette!(err)` which handles either way
+  ## correctly.
+  ##
+  ## `Report::msg("...")` is equivalent to `miette!("...")` but occasionally
+  ## convenient in places where a function is preferable over a macro, such
+  ## as iterator or stream combinators:
+  ##
+  ## ```
+  ## # mod ffi {
+  ## #     pub struct Input;
+  ## #     pub struct Output;
+  ## #     pub async fn do_some_work(_: Input) -> Result<Output, &'static str> {
+  ## #         unimplemented!()
+  ## #     }
+  ## # }
+  ## #
+  ## # use ffi::{Input, Output};
+  ## #
+  ## use futures::stream::{Stream, StreamExt, TryStreamExt};
+  ## use miette::{Report, Result};
+  ##
+  ## async fn demo<S>(stream: S) -> Result<Vec<Output>>
+  ## where
+  ## S: Stream<Item = Input>,
+  ## {
+  ## stream
+  ## .then(ffi::do_some_work) // returns Result<Output, &str>
+  ## .map_err(Report::msg)
+  ## .try_collect()
+  ## .await
+  ## }
+  ## ```
+  pub def msg[M] message:M -> Report
+    Report.from_adhoc message
+
+  ## Create a new error object from a boxed [`Diagnostic`].
+  ##
+  ## The boxed type must be thread safe and 'static, so that the `Report`
+  ## will be as well.
+  ##
+  ## Boxed `Diagnostic`s don't implement `Diagnostic` themselves due to trait coherence issues.
+  ## This method allows you to create a `Report` from a boxed `Diagnostic`.
+  pub def new_boxed error:dyn Diagnostic -> Report
+    Report.from_boxed error
+
+  pub def from_std[E] error:E -> Report where E: Diagnostic
+    mut vtable = ErrorVTable { object_drop: object_drop, object_ref: object_ref, object_ref_stderr: object_ref_stderr, object_boxed: object_boxed, object_boxed_stderr: object_boxed_stderr, object_downcast: object_downcast, object_drop_rest: object_drop_front }
+    mut handler = Some (capture_handler error)
+    Report.construct error vtable handler
+
+  pub def from_adhoc[M] message:M -> Report
+    mut error: MessageError[M] = MessageError message
+    mut vtable = ErrorVTable { object_drop: object_drop, object_ref: object_ref, object_ref_stderr: object_ref_stderr, object_boxed: object_boxed, object_boxed_stderr: object_boxed_stderr, object_downcast: object_downcast, object_drop_rest: object_drop_front }
+    mut handler = Some (capture_handler error)
+    Report.construct error vtable handler
+
+  pub def from_msg[D, E] msg:D error:E -> Report where E: Diagnostic
+    mut error: ContextError[D, E] = ContextError { msg: msg, error: error }
+    mut vtable = ErrorVTable { object_drop: object_drop, object_ref: object_ref, object_ref_stderr: object_ref_stderr, object_boxed: object_boxed, object_boxed_stderr: object_boxed_stderr, object_downcast: context_downcast, object_drop_rest: context_drop_rest }
+    mut handler = Some (capture_handler error)
+    Report.construct error vtable handler
+
+  pub def from_boxed error:dyn Diagnostic -> Report
+    mut error = BoxedError error
+    mut handler = Some (capture_handler error)
+    mut vtable = ErrorVTable { object_drop: object_drop, object_ref: object_ref, object_ref_stderr: object_ref_stderr, object_boxed: object_boxed, object_boxed_stderr: object_boxed_stderr, object_downcast: object_downcast, object_drop_rest: object_drop_front }
+    Report.construct error vtable handler
+
+  pub def construct[E] error:E vtable:ErrorVTable handler:Option[dyn ReportHandler] -> Report where E: Diagnostic
+    mut inner = ErrorImpl { vtable: vtable, handler: handler, _object: error }
+    mut inner = Own.new inner
+    Report { inner: inner }
+
+  ## Create a new error from an error message to wrap the existing error.
+  ##
+  ## For attaching a higher level error message to a `Result` as it is
+  ## propagated, the [crate::WrapErr] extension trait may be more
+  ## convenient than this function.
+  ##
+  ## The primary reason to use `error.wrap_err(...)` instead of
+  ## `result.wrap_err(...)` via the `WrapErr` trait would be if the
+  ## message needs to depend on some data held by the underlying error:
+  pub def wrap_err[D] self msg:D -> Report
+    mut handler = self.inner.by_mut.handler.take
+    mut error: ContextError[D, Report] = ContextError { msg: msg, error: self }
+    mut vtable = ErrorVTable { object_drop: object_drop, object_ref: object_ref, object_ref_stderr: object_ref_stderr, object_boxed: object_boxed, object_boxed_stderr: object_boxed_stderr, object_downcast: context_chain_downcast, object_drop_rest: context_chain_drop_rest }
+    Report.construct error vtable handler
+
+  ## Compatibility re-export of wrap_err for interop with `anyhow`
+  pub def context[D] self msg:D -> Report
+    self.wrap_err msg
+
+  ## An iterator of the chain of source errors contained by this Report.
+  ##
+  ## This iterator will visit every error in the cause chain of this error
+  ## object, beginning with the error that this error object was created
+  ## from.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use miette::Report;
+  ## use std::io;
+  ##
+  ## pub fn underlying_io_error_kind(error: &Report) -> Option<io::ErrorKind> {
+  ## for cause in error.chain() {
+  ## if let Some(io_error) = cause.downcast_ref::<io::Error>() {
+  ## return Some(io_error.kind());
+  ## }
+  ## }
+  ## None
+  ## }
+  ## ```
+  pub def chain self -> Chain
+    ErrorImpl.chain self.inner.by_ref
+
+  ## The lowest level cause of this error &mdash; this error's cause's
+  ## cause's cause etc.
+  ##
+  ## The root cause is the last error in the iterator produced by
+  ## [`chain()`](Report::chain).
+  pub def root_cause self -> dyn StdError
+    self.chain.last.unwrap
+
+  ## Returns true if `E` is the type held by this error object.
+  ##
+  ## For errors constructed from messages, this method returns true if `E`
+  ## matches the type of the message `D` **or** the type of the error on
+  ## which the message has been attached. For details about the
+  ## interaction between message and downcasting, [see here].
+  ##
+  ## [see here]: trait.WrapErr.html#effect-on-downcasting
+  pub def is[E] self -> bool
+    self.downcast_ref.is_some
+
+  ## Attempt to downcast the error object to a concrete type.
+  pub def downcast[E] self -> Result[E, Report]
+    mut target = TypeId__of[E]
+    mut inner = self.inner.by_mut
+    addr = match (vtable inner.ptr).object_downcast inner.by_ref target
+      Some(addr) -> addr.by_mut.extend
+      None -> return Err self
+    mut outer = ManuallyDrop.new self
+    lock = addr
+    mut error = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store error
+        lock.unlock
+    (vtable outer.inner.ptr).object_drop_rest outer.inner target
+    Ok error
+
+  ## Downcast this error object by reference.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## # use miette::{Report, miette};
+  ## # use std::fmt::{self, Display};
+  ## # use std::task::Poll;
+  ## #
+  ## # #[derive(Debug)]
+  ## # enum DataStoreError {
+  ## #     Censored(()),
+  ## # }
+  ## #
+  ## # impl Display for DataStoreError {
+  ## #     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+  ## #         unimplemented!()
+  ## #     }
+  ## # }
+  ## #
+  ## # impl std::error::Error for DataStoreError {}
+  ## #
+  ## # const REDACTED_CONTENT: () = ();
+  ## #
+  ## # let error: Report = miette!("...");
+  ## # let root_cause = &error;
+  ## #
+  ## # let ret =
+  ## // If the error was caused by redaction, then return a tombstone instead
+  ## // of the content.
+  ## match root_cause.downcast_ref::<DataStoreError>() {
+  ## Some(DataStoreError::Censored(_)) => Ok(Poll::Ready(REDACTED_CONTENT)),
+  ## None => Err(error),
+  ## }
+  ## # ;
+  ## ```
+  pub def downcast_ref[E] self -> Option[E]
+    mut target = TypeId__of[E]
+    addr = ((vtable self.inner.ptr).object_downcast self.inner.by_ref target)?
+    Some addr
+
+  ## Downcast this error object by mutable reference.
+  pub def downcast_mut[E] inout self -> Option[E]
+    mut target = TypeId__of[E]
+    addr = (((vtable self.inner.ptr).object_downcast self.inner.by_ref target)?).by_mut
+    Some addr
+
+  ## Get a reference to the Handler for this Report.
+  pub def handler self -> dyn ReportHandler
+    self.inner.by_ref.handler.unwrap
+
+  ## Get a mutable reference to the Handler for this Report.
+  pub def handler_mut inout self -> dyn ReportHandler
+    self.inner.by_mut.handler.unwrap
+
+  ## Provide source code for this error
+  pub def with_source_code self source_code:SourceCode -> Report
+    WithSourceCode { source_code: source_code, error: self }
+
+
+impl[E] From[E] for Report where E: Diagnostic
+  def r_from error:E -> Report
+    Report.from_std error
+
+impl Deref for Report
+  type Target = dyn Diagnostic
+  def deref self -> Self.Target
+    ErrorImpl.diagnostic self.inner.by_ref
+
+impl DerefMut for Report
+  def deref_mut inout self -> Self.Target
+    ErrorImpl.diagnostic_mut self.inner.by_mut
+
+impl Display for Report
+  def fmt self inout formatter:fmt.Formatter -> fmt.Result
+    ErrorImpl.display self.inner.by_ref formatter
+
+impl Debug for Report
+  def fmt self inout formatter:fmt.Formatter -> fmt.Result
+    ErrorImpl.debug self.inner.by_ref formatter
+
+impl Report
+  pub def drop inout self -> ()
+    (vtable self.inner.ptr).object_drop self.inner
+
+pub struct ErrorVTable
+  pub object_drop: fn (Own[ErasedErrorImpl]) -> ()
+  pub object_ref: fn (Ref[ErasedErrorImpl]) -> Ref[dyn Diagnostic]
+  pub object_ref_stderr: fn (Ref[ErasedErrorImpl]) -> Ref[dyn StdError]
+  pub object_boxed: fn (Own[ErasedErrorImpl]) -> dyn Diagnostic
+  pub object_boxed_stderr: fn (Own[ErasedErrorImpl]) -> dyn StdError
+  pub object_downcast: fn (Ref[ErasedErrorImpl], TypeId) -> Option[Ref[()]]
+  pub object_drop_rest: fn (Own[ErasedErrorImpl], TypeId) -> ()
+
+pub def object_drop[E] e:Own[ErasedErrorImpl] -> ()
+  mut unerased = e.boxed
+
+pub def object_drop_front[E] e:Own[ErasedErrorImpl] target:TypeId -> ()
+  target
+  mut unerased = e.boxed
+
+pub def object_ref[E] e:Ref[ErasedErrorImpl] -> Ref[dyn Diagnostic] where E: Diagnostic
+  unerased = e
+  Ref.from_raw ((ffi.addr_of unerased._object) as Ptr[E])
+
+pub def object_ref_stderr[E] e:Ref[ErasedErrorImpl] -> Ref[dyn StdError] where E: StdError
+  unerased = e
+  Ref.from_raw ((ffi.addr_of unerased._object) as Ptr[E])
+
+pub def object_boxed[E] e:Own[ErasedErrorImpl] -> dyn Diagnostic where E: Diagnostic
+  e.boxed
+
+pub def object_boxed_stderr[E] e:Own[ErasedErrorImpl] -> dyn StdError where E: StdError
+  e.boxed
+
+pub def object_downcast[E] e:Ref[ErasedErrorImpl] target:TypeId -> Option[Ref[()]]
+  if TypeId__of[E] == target
+    unerased = e
+    Some (Ref.from_raw ((ffi.addr_of unerased._object) as Ptr[E]))
+  else
+    None
+
+pub def context_downcast[D, E] e:Ref[ErasedErrorImpl] target:TypeId -> Option[Ref[()]]
+  if TypeId__of[D] == target
+    mut unerased = e
+    Some (Ref.new unerased._object.msg)
+  elif TypeId__of[E] == target
+    mut unerased = e
+    Some (Ref.new unerased._object.error)
+  else
+    None
+
+pub def context_drop_rest[D, E] e:Own[ErasedErrorImpl] target:TypeId -> ()
+  if TypeId__of[D] == target
+    mut unerased = e.boxed
+  else
+    mut unerased = e.boxed
+
+pub def context_chain_downcast[D] e:Ref[ErasedErrorImpl] target:TypeId -> Option[Ref[()]]
+  mut unerased = e
+  if TypeId__of[D] == target
+    Some (Ref.new unerased._object.msg)
+  else
+    mut source = unerased._object.error
+    (vtable source.inner.ptr).object_downcast source.inner.by_ref target
+
+pub def context_chain_drop_rest[D] e:Own[ErasedErrorImpl] target:TypeId -> ()
+  if TypeId__of[D] == target
+    mut unerased = e.boxed
+  else
+    mut unerased = e.boxed
+    mut inner = unerased._object.error.inner
+    vtable = vtable inner.ptr
+    vtable.object_drop_rest inner target
+
+@repr(C)
+pub struct ErrorImpl[E]
+  pub vtable: ErrorVTable
+  pub handler: Option[dyn ReportHandler]
+  pub _object: E
+
+@repr(C)
+pub struct ContextError[D, E]
+  pub msg: D
+  pub error: E
+
+pub type ErasedErrorImpl = ErrorImpl[()]
+pub def vtable p:i64 -> ErrorVTable
+  (ffi.addr_of p).get
+
+impl[E] ErrorImpl[E]
+  pub def erase self -> Ref[ErasedErrorImpl]
+    Ref.new self
+
+
+impl ErasedErrorImpl
+  pub def error this:Ref[ErasedErrorImpl] -> dyn StdError
+    (vtable this.ptr).object_ref_stderr this
+
+  pub def diagnostic this:Ref[ErasedErrorImpl] -> dyn Diagnostic
+    (vtable this.ptr).object_ref this
+
+  pub def diagnostic_mut this:Mut[ErasedErrorImpl] -> dyn Diagnostic
+    ((vtable this.ptr).object_ref this.by_ref).by_mut
+
+  pub def chain this:Ref[ErasedErrorImpl] -> Chain
+    Chain.new (ErasedErrorImpl.error this)
+
+
+impl[E] StdError for ErrorImpl[E] where E: StdError
+  def source self -> Option[String]
+    (ErrorImpl.diagnostic self.erase).source
+
+impl[E] Diagnostic for ErrorImpl[E] where E: Diagnostic
+
+impl[E] Debug for ErrorImpl[E]
+  def fmt self inout formatter:fmt.Formatter -> fmt.Result
+    ErrorImpl.debug self.erase formatter
+
+impl[E] Display for ErrorImpl[E]
+  def fmt self inout formatter:fmt.Formatter -> fmt.Result
+    Display.fmt (ErrorImpl.diagnostic self.erase) formatter
+
+impl From[Report] for dyn Diagnostic
+  def r_from error:Report -> dyn Diagnostic
+    mut outer = ManuallyDrop.new error
+    (vtable outer.inner.ptr).object_boxed outer.inner
+
+impl From[Report] for dyn StdError
+  def r_from error:Report -> dyn StdError
+    mut outer = ManuallyDrop.new error
+    (vtable outer.inner.ptr).object_boxed_stderr outer.inner
+
+impl AsRef[dyn Diagnostic] for Report
+  def as_ref self -> dyn Diagnostic
+    self
+
+impl AsRef[dyn StdError] for Report
+  def as_ref self -> dyn StdError
+    ErrorImpl.error self.inner.by_ref
+
+impl Borrow[dyn Diagnostic] for Report
+  def borrow self -> dyn Diagnostic
+    self

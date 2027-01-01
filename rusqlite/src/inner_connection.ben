@@ -1,0 +1,242 @@
+## Auto-ported from inner_connection.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sqlite
+import rusqlite.unlock_notify as unlock_notify
+import app_error
+import transaction
+import util
+pub from lib import app_ffi
+pub from lib import Connection
+pub from lib import InterruptHandle
+pub from lib import Name
+pub from lib import OpenFlags
+pub from lib import PrepFlags
+pub from lib import Result
+pub from rusqlite.app_error import Error
+pub from rusqlite.app_error import decode_result_raw
+pub from rusqlite.app_error import error_from_handle
+pub from rusqlite.app_error import error_with_offset
+pub from rusqlite.raw_statement import RawStatement
+pub from rusqlite.statement import Statement
+pub from lib import version_number
+pub from transaction import TransactionState
+
+pub struct InnerConnection
+  pub db: i64
+  pub interrupt_lock: Mutex[i64]
+  pub owned: bool
+
+impl Send for InnerConnection
+
+impl InnerConnection
+  pub def new db:i64 owned:bool -> InnerConnection
+    InnerConnection { db: db, interrupt_lock: Mutex.new (if (owned) == true then db else 0), owned: owned }
+
+  pub def open_with_flags c_path:String flags_in:OpenFlags vfs:Option[String] -> Result[InnerConnection, String]
+    mut flags = flags_in
+    ensure_safe_sqlite_threading_mode?
+    mut z_vfs = match vfs
+      Some(c_vfs) -> c_vfs
+      None -> 0
+    exrescode = do
+      if version_number >= 3037000
+        flags = (flags | 33554432)
+        true
+      else
+        false
+    mut db: i64 = 0
+    mut r = sqlite3_open_v2 c_path db flags z_vfs
+    if r != SQLITE_OK
+      mut e = do
+        if db == 0
+          err r "{}" c_path
+        else
+          mut e = error_from_handle db r
+          target = e
+          mut matched = false
+          if not matched
+            match target
+              Error.SqliteFailure(inner, inner_2) ->
+                if (inner.code == ffi.ErrorCode.CannotOpen)
+                  if (inner_2.is_some)
+                    mut msg = (inner_2.unwrap)
+                    matched = true
+                    e = err r "{msg}: {}" c_path
+              _ -> ()
+          sqlite3_close db
+          e
+      return Err e
+    if not exrescode
+      sqlite3_extended_result_codes db 1
+    mut r = sqlite3_busy_timeout db 5000
+    if r != SQLITE_OK
+      mut e = error_from_handle db r
+      sqlite3_close db
+      return Err e
+    Ok (InnerConnection.new db true)
+
+  pub def db self -> i64
+    self.db
+
+  pub def decode_result self code:i32 -> Result[(), String]
+    decode_result_raw self.db code
+
+  pub def close inout self -> Result[(), String]
+    if self.db == 0
+      return Ok ()
+    lock = self.interrupt_lock
+    mut shared_handle = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store shared_handle
+        lock.unlock
+    assert ((not self.owned) or (not (shared_handle == 0)))
+    if not self.owned
+      self.db = 0
+      return Ok ()
+    mut r = sqlite3_close self.db
+    mut r = decode_result_raw self.db r
+    if r.is_ok
+      shared_handle = 0
+      self.db = 0
+    r
+
+  pub def get_interrupt_handle self -> InterruptHandle
+    InterruptHandle { db_lock: Arc.clone self.interrupt_lock }
+
+  pub def last_insert_rowid self -> i64
+    sqlite3_last_insert_rowid self.db
+
+  pub def prepare inout self conn:sqlite.Connection sql:String flags:PrepFlags -> Result[(Option[Statement], i64), String]
+    mut c_stmt: i64 = 0
+    let Ok(mut len) = c_int.try_from sql.length else
+      return Err (err SQLITE_TOOBIG)
+    mut c_sql = ffi.addr_of sql.bytes
+    mut c_tail: i64 = 0
+    r = cfg_select (feature = "unlock_notify")
+    mut rc = 0
+    while true
+      rc = sqlite3_prepare_v3 self.db c_sql len flags c_stmt c_tail
+      if not (unlock_notify.is_locked self.db rc)
+        break
+      rc = unlock_notify.wait_for_unlock_notify self.db
+      if rc != SQLITE_OK
+        break
+    rc
+    _
+    sqlite3_prepare_v3 self.db c_sql len flags c_stmt c_tail
+
+
+pub def changes self -> u64
+  trunc_u64 (sqlite3_changes64 self.db)
+
+pub def total_changes self -> u64
+  trunc_u64 (sqlite3_total_changes64 self.db)
+
+pub def is_autocommit self -> bool
+  get_autocommit self.db
+
+pub def is_busy self -> bool
+  mut db = self.db
+  mut stmt = sqlite3_next_stmt db 0
+  while not (stmt == 0)
+    if (sqlite3_stmt_busy stmt) != 0
+      return true
+    stmt = sqlite3_next_stmt db stmt
+  false
+
+pub def cache_flush inout self -> Result[(), String]
+  app_error.check (sqlite3_db_cacheflush self.db)
+
+pub def db_readonly[N: Name] self db_name:N -> Result[bool, String]
+  name = db_name.as_cstr?
+  r = sqlite3_db_readonly self.db name
+  match r
+    0 ->
+      Ok false
+    1 ->
+      Ok true
+    -1 ->
+      Err (err SQLITE_MISUSE "{db_name:?} is not the name of a database")
+    _ ->
+      Err (err r "Unexpected result")
+
+pub def txn_state[N: Name] self db_name:Option[N] -> Result[TransactionState, String]
+  cs = (rs_compat.transpose_opt_result (db_name.map N.as_cstr))?
+  mut name = cs.map_or 0 (fn (s) = s)
+  r = sqlite3_txn_state self.db name
+  match r
+    0 ->
+      Ok TransactionState.None
+    1 ->
+      Ok TransactionState.Read
+    2 ->
+      Ok TransactionState.Write
+    -1 ->
+      Err (err SQLITE_MISUSE "{db_name:?} is not the name of a valid schema")
+    _ ->
+      Err (err r "Unexpected result")
+
+pub def release_memory self -> Result[(), String]
+  self.decode_result (sqlite3_db_release_memory self.db)
+
+pub def is_interrupted self -> bool
+  (sqlite3_is_interrupted self.db) == 1
+
+pub def file_control[N: Name] self db_name:Option[N] op:i32 arg:i64 -> Result[(), String]
+  cs = (rs_compat.transpose_opt_result (db_name.map N.as_cstr))?
+  mut cn = cs.map_or 0 (fn (s) = s)
+  app_error.check (sqlite3_file_control self.db cn op arg)
+
+pub def set_clientdata[T, N: Name, F] inout self name:N data:Option[T] preset:F -> Result[Ptr[T], String]
+  name_val = name.as_cstr?
+  mut ptr = data.map_or 0 fn (d_in)
+    mut d = d_in
+    0
+  res = self.decode_result (preset self.db ptr)
+  if res.is_err
+    if not (ptr == 0)
+      util.free_boxed_value[T] ptr
+    res?
+  res_val = self.decode_result (sqlite3_set_clientdata self.db name_val ptr (if (ptr == 0) == true then None else (Some util.free_boxed_value)))
+  if res_val.is_err
+    preset self.db 0
+    res_val?
+  Ok ptr
+
+pub def get_clientdata[T, N: Name] self name:N -> Result[Ptr[T], String]
+  name_val = name.as_cstr?
+  Ok (sqlite3_get_clientdata self.db name_val)
+
+pub def get_autocommit ptr:i64 -> bool
+  (sqlite3_get_autocommit ptr) != 0
+
+pub def db_filename[N: Name] unused:() ptr:i64 db_name:N -> Option[String]
+  _db_name14 = db_name.as_cstr.unwrap
+  mut db_filename = sqlite3_db_filename ptr _db_name14
+  if db_filename == 0
+    None
+  else
+    c_str = do
+      unsafe
+        ffi.read_cstr db_filename
+    c_str.to_str.ok
+
+impl InnerConnection
+  pub def drop inout self -> ()
+    self.close
+
+pub def ensure_safe_sqlite_threading_mode -> Result[(), String]
+  if sqlite3_threadsafe == 0
+    return Err Error.SqliteSingleThreadedMode
+  SQLITE_SINGLETHREADED_MUTEX_MAGIC: i64 = 8
+  _is_singlethreaded17 = do
+    mut mutex_ptr = sqlite3_mutex_alloc 0
+    is_singlethreaded = (trunc_i64 mutex_ptr) == SQLITE_SINGLETHREADED_MUTEX_MAGIC
+    sqlite3_mutex_free mutex_ptr
+    is_singlethreaded
+  if (_is_singlethreaded17 and true)
+    Err Error.SqliteSingleThreadedMode
+  else
+    Ok ()

@@ -1,0 +1,134 @@
+## Auto-ported from freedesktop_screensaver.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import dbus
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from app_dbus import Start
+pub from dbus import serve_at, build, request_name_with_flags, RequestNameFlags, RequestNameReply
+
+pub struct ScreenSaver
+  pub is_inhibited: sync.AtomicBool
+  pub is_broken: sync.AtomicBool
+  pub inhibitors: Mutex[Dict[u32, OwnedUniqueName]]
+  pub counter: sync.AtomicUsize
+  pub monitor_task: Option[Task[()]]
+  ## Wakes the compositor loop so that a change reaches the idle notifier right away (an idle
+  ## session has no other events that would get it to look).
+  pub wake: Option[ping.Ping]
+
+impl ScreenSaver
+  pub def inhibit inout self hdr:Header application_name:String reason_for_inhibit:String -> Result[u32, String]
+    log.trace "fdo inhibit, app: `$application_name`, reason: `$reason_for_inhibit`, owner: ${hdr.sender}"
+    let Some(mut name) = hdr.sender else
+      return Err (fdo.Error.Failed "no sender")
+    mut name_2 = OwnedUniqueName.r_from name
+    lock_mtx = self.inhibitors
+    mut inhibitors = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store inhibitors
+        lock_mtx.unlock
+    mut cookie = None
+    for _ in 0..3
+      mut inhibitor_key = self.counter.fetch_add 1 0
+      if inhibitor_key == 0
+        inhibitor_key = self.counter.fetch_add 1 0
+      if let Entry.Vacant(mut entry) = inhibitors.entry inhibitor_key
+        entry.insert name_2
+        self.is_inhibited.store true 0
+        self.wake
+        cookie.insert inhibitor_key
+        break
+    match cookie
+      Some(val) -> Ok(val)
+      None -> Err(fdo.Error.Failed "no available cookie")
+
+  pub def un_inhibit inout self cookie:u32 -> Result[(), String]
+    log.trace "fdo uninhibit, cookie: $cookie"
+    lock_mtx = self.inhibitors
+    mut inhibitors = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store inhibitors
+        lock_mtx.unlock
+    _rmk0 = cookie
+    _rmv1 = inhibitors.get _rmk0
+    _ = inhibitors.remove _rmk0
+    if _rmv1.is_some
+      if inhibitors.is_empty
+        self.is_inhibited.store false 0
+        self.wake
+      Ok ()
+    else
+      Err (fdo.Error.Failed "invalid cookie")
+
+
+impl ScreenSaver
+  pub def wake self -> ()
+    if let Some(mut wake) = self.wake
+      wake.ping
+
+  pub def new is_inhibited:sync.AtomicBool wake:Option[ping.Ping] -> ScreenSaver
+    ScreenSaver { is_inhibited: is_inhibited, is_broken: sync.AtomicBool.new false, inhibitors: Mutex.new (Dict {}), counter: sync.AtomicUsize.new 1, monitor_task: None, wake: wake }
+
+
+pub def monitor_disappeared_clients conn:dbus.ZbusConn is_inhibited:sync.AtomicBool inhibitors:Mutex[Dict[u32, OwnedUniqueName]] wake:Option[ping.Ping] -> Result[(), String]
+  mut proxy = ((fdo.DBusProxy.new conn).context "error creating a DBusProxy")?
+  _ctx2 = (proxy.receive_name_owner_changed_with_args [(2, UniqueName.null_value)])
+  mut stream = (if (_ctx2.is_ok) == true then Ok (_ctx2.unwrap) else Err "error creating a NameOwnerChanged stream")?
+  while let Some(mut signal) = stream.next
+    _ctx3 = signal.args
+    mut args = (if (_ctx3.is_ok) == true then Ok (_ctx3.unwrap) else Err "error retrieving NameOwnerChanged args")?
+    let Some(name) = args.old_owner else
+      continue
+    if args.new_owner.is_none
+      log.trace "fdo ScreenSaver client disappeared: $name"
+      lock_mtx = inhibitors
+      mut inhibitors = lock_mtx.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock_mtx.raw_store inhibitors
+          lock_mtx.unlock
+      inhibitors.retain (fn (_, owner) = owner != name)
+      is_inhibited.store (not inhibitors.is_empty) 0
+      if let Some(mut wake) = wake
+        wake.ping
+    else
+      log.error "non-null new_owner should've been filtered out"
+  Ok ()
+
+impl Start for ScreenSaver
+  def start self -> Result[dbus.ZbusConn, String]
+    mut is_inhibited = self.is_inhibited
+    mut is_broken = self.is_broken
+    mut inhibitors = self.inhibitors
+    mut monitor_task = self.monitor_task
+    mut wake = self.wake
+    mut conn = dbus.zbus_session?
+    mut flags = (RequestNameFlags.AllowReplacement | RequestNameFlags.ReplaceExisting) | RequestNameFlags.DoNotQueue
+    org_fd_ss_registered = (conn.object_server.at "/org/freedesktop/ScreenSaver" self)?
+    ss_registered = (conn.object_server.at "/ScreenSaver" self)?
+    if (not org_fd_ss_registered) and (not ss_registered)
+      return (Err "failed to register any org.freedesktop.ScreenSaver interface")
+    (conn.request_name_with_flags "org.freedesktop.ScreenSaver" flags)?
+    mut async_conn = conn.inner
+    mut block_val = do
+      mut conn_2 = async_conn
+      if let Err(err) = monitor_disappeared_clients conn_2 is_inhibited inhibitors wake
+        log.warn "error monitoring org.freedesktop.ScreenSaver clients: $err"
+        is_broken.store true 0
+        is_inhibited.store false 0
+        inhibitors.with_lock (fn (_mg4) = _mg4.clear)
+        ()
+      else
+        ()
+    mut future = block_val
+    mut task = async_conn.executor.spawn future "monitor disappearing clients"
+    monitor_task = Some task
+    (Ok ()).unwrap
+    Ok conn

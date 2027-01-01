@@ -1,0 +1,231 @@
+## Auto-ported from unix_term.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import libc
+pub import console.common_term
+pub from console.kb import Key
+pub from console.term import Term
+
+pub def _ben_trim_end_matches s:String pat:String -> String
+  if pat.is_empty
+    return s
+  mut cur = s
+  while cur.ends_with pat
+    cur = cur[0:(cur.length - pat.length)]
+  cur
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub const DEFAULT_WIDTH: u16 = 80
+pub def is_a_terminal out:AsRawFd -> bool
+  (libc.isatty 0) != 0
+
+pub def is_a_color_terminal out:Term -> bool
+  if not (is_a_terminal out)
+    return false
+  if (env.var "NO_COLOR").is_ok
+    return false
+  match env.var "TERM"
+    Ok(term) ->
+      term != "dumb"
+    Err(_) ->
+      false
+
+pub def is_a_true_color_terminal out:Term -> bool
+  if not (is_a_color_terminal out)
+    return false
+  (env.var "COLORTERM").is_ok_and (fn (term) = (term == "truecolor") or (term == "24bit"))
+
+pub def c_result[F] f:F -> Result[(), String]
+  res = f ()
+  if res != 0
+    Err (libc.strerror libc.errno)
+  else
+    Ok ()
+
+pub def terminal_size out:Term -> Option[(u16, u16)]
+  if not (is_a_terminal out)
+    return None
+  mut winsize = do
+    mut winsize: libc.winsize = libc.winsize {}
+    libc.ioctl 0 libc.TIOCGWINSZ winsize
+    winsize
+  if (winsize.ws_row > 0) and (winsize.ws_col > 0)
+    Some (winsize.ws_row, winsize.ws_col)
+  else
+    None
+
+pub enum Input[T]
+  Stdin(io.Stdin)
+  File(T)
+
+impl Input[fs.File]
+  pub def buffered -> Result[Input[fs.File], String]
+    match_val = match Input.unbuffered?
+      Input.Stdin(mut s) ->
+        Input.Stdin s
+      Input.File(mut f) ->
+        Input.File f
+    Ok match_val
+
+
+impl Input[fs.File]
+  pub def unbuffered -> Result[Input[fs.File], String]
+    mut stdin = fs.stdin
+    if is_a_terminal stdin
+      Ok (Input.Stdin stdin)
+    else
+      mut f = (((app_fs.OpenOptions.new.read true).write true).open "/dev/tty")?
+      Ok (Input.File f)
+
+
+impl[T] Input[T]
+  pub def read_line inout self inout buf:String -> Result[i64, String]
+    match self
+      Input.Stdin(mut s) ->
+        s.read_line buf
+      Input.File(mut f) ->
+        f.read_line buf
+
+
+impl AsRawFd for Input[fs.File]
+  def as_raw_fd self -> RawFd
+    match self
+      Input.Stdin(s) ->
+        0
+      Input.File(f) ->
+        0
+
+pub def read_secure -> Result[String, String]
+  mut input = Input.buffered?
+  mut termios = panic "MaybeUninit without type"
+  call_res = c_result fn ()
+    libc.tcgetattr 0 0
+  call_res?
+  mut termios = termios
+  original = termios
+  termios.c_lflag = (termios.c_lflag & (not libc.ECHO))
+  call_res_2 = c_result fn ()
+    libc.tcsetattr 0 libc.TCSAFLUSH termios
+  call_res_2?
+  mut rv = ""
+  read_rv = input.read_line rv
+  call_res_3 = c_result fn ()
+    libc.tcsetattr 0 libc.TCSAFLUSH original
+  call_res_3?
+  read_rv.map fn (_)
+    len = (_ben_trim_end_matches rv ["\r", "\n"][:]).length
+    rv.truncate len
+    rv
+
+pub def poll_fd fd:RawFd timeout:i32 -> Result[bool, String]
+  mut pollfd = libc.pollfd { fd: fd, events: libc.POLLIN, revents: 0 }
+  ret = libc.poll 0 1 timeout
+  if ret < 0
+    Err (libc.strerror libc.errno)
+  else
+    Ok ((pollfd.revents & libc.POLLIN) != 0)
+
+pub def select_or_poll_term_fd fd:RawFd timeout:i32 -> Result[bool, String]
+  poll_fd fd timeout
+
+pub def read_single_char fd:RawFd -> Result[Option[String], String]
+  is_ready = (select_or_poll_term_fd fd 0)?
+  if (is_ready and true)
+    mut buf: Array[u8] = [0]
+    (read_bytes fd buf 1)?
+    Ok (Some (buf[0] as String))
+  else
+    Ok None
+
+pub def read_bytes fd:RawFd inout buf:Array[u8] count:u8 -> Result[u8, String]
+  read = libc.read fd (trunc_i64 0) (trunc_i64 count)
+  if read < 0
+    Err (libc.strerror libc.errno)
+  elif read == 0
+    Err "Reached end of file"
+  elif buf[0] == 3
+    Err "read interrupted"
+  else
+    Ok (trunc_u8 read)
+
+pub def read_single_key_impl fd:RawFd -> Result[Key, String]
+  while true
+    match (read_single_char fd)?
+      Some("\x1b") -> break
+      Some(mut c) ->
+        byte = trunc_u8 c
+        mut buf: Array[u8] = [byte, 0, 0, 0]
+        break
+      None ->
+        match select_or_poll_term_fd fd -1
+          Ok(_) ->
+            continue
+          Err(_) ->
+            break
+  ()
+
+pub def read_single_key ctrlc_key:bool -> Result[Key, String]
+  input = Input.unbuffered?
+  mut termios = panic "MaybeUninit without type"
+  call_res = c_result fn ()
+    libc.tcgetattr 0 0
+  call_res?
+  mut termios = termios
+  original = termios
+  make_raw termios
+  termios.c_oflag = original.c_oflag
+  call_res_2 = c_result fn ()
+    libc.tcsetattr 0 libc.TCSADRAIN termios
+  call_res_2?
+  rv = read_single_key_impl 0
+  call_res_3 = c_result fn ()
+    libc.tcsetattr 0 libc.TCSADRAIN original
+  call_res_3?
+  if let Err(err) = rv
+    if err.kind == "Interrupted"
+      if not ctrlc_key
+        libc.raise libc.SIGINT
+      else
+        return Ok Key.CtrlC
+  rv
+
+pub def key_from_utf8 buf:Array[u8] -> Key
+  if let Ok(s) = Ok buf
+    if let Some(mut c) = (_ben_utf8_chars s).next
+      return Key.Char c
+  Key.Unknown
+
+pub def wants_emoji -> bool
+  IS_LANG_UTF8: Option[bool] = None
+  helper = fn ()
+    match env.var "LANG"
+      Ok(lang) -> lang.to_upper.ends_with "UTF-8"
+      _ -> false
+  match_val = match env.var "LANG"
+    Ok(lang) -> lang.to_upper.ends_with "UTF-8"
+    _ -> false
+  IS_LANG_UTF8 ?? match_val
+
+pub def set_title[T] title:T -> ()
+  print "\x1b]0;$title\x07"
+
+pub def make_raw inout termios:libc.termios -> ()
+  libc.cfmakeraw termios

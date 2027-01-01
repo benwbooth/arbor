@@ -1,0 +1,1469 @@
+## Auto-ported from deque.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import sync
+import pty
+import crossbeam_epoch as epoch
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from crossbeam_epoch import Atomic
+pub from crossbeam_epoch import Owned
+pub from crossbeam_utils import Backoff
+pub from crossbeam_utils import CachePadded
+
+pub const MIN_CAP: i64 = 64
+pub const MAX_BATCH: i64 = 32
+pub const FLUSH_THRESHOLD_BYTES: i64 = 1 << 10
+## A buffer that holds tasks in a worker queue.
+##
+## This is just a pointer to the buffer and its length - dropping an instance of this struct will
+## *not* deallocate the buffer.
+pub struct Buffer[T]
+  ## Pointer to the allocated memory.
+  pub ptr: Ptr[T]
+  ## Capacity of the buffer. Always a power of two.
+  pub cap: i64
+
+impl[T] Send for Buffer[T]
+
+impl[T] Buffer[T]
+  ## Allocates a new buffer with the specified capacity.
+  pub def alloc cap:i64 -> Buffer[T]
+    assert_eq cap cap.next_power_of_two
+    ptr = 0
+    Buffer { ptr: ptr, cap: cap }
+
+  ## Deallocates the buffer.
+  pub def dealloc self -> ()
+
+  ## Returns a pointer to the task at the specified `index`.
+  pub def at self index:i64 -> Ptr[T]
+    self.ptr.offset (index & (trunc_i64 (self.cap - 1)))
+
+  ## Writes `task` into the specified `index`.
+  ##
+  ## This method might be concurrently called with another `read` at the same index, which is
+  ## technically speaking a data race and therefore UB. We should use an atomic store here, but
+  ## that would be more expensive and difficult to implement generically for all types `T`.
+  ## Hence, as a hack, we use a volatile write instead.
+  pub def write self index:i64 task:T -> ()
+    ptr.write_volatile (self.at index) task
+
+  ## Reads a task from the specified `index`.
+  ##
+  ## This method might be concurrently called with another `write` at the same index, which is
+  ## technically speaking a data race and therefore UB. We should use an atomic load here, but
+  ## that would be more expensive and difficult to implement generically for all types `T`.
+  ## Hence, as a hack, we use a volatile load instead.
+  pub def read self index:i64 -> T
+    ptr.read_volatile (self.at index)
+
+
+impl[T] Buffer[T]
+  pub def clone self -> Buffer[T]
+    self
+
+impl[T] Copy for Buffer[T]
+
+## Internal queue data shared between the worker and stealers.
+##
+## The implementation is based on the following work:
+##
+## 1. [Chase and Lev. Dynamic circular work-stealing deque. SPAA 2005.][chase-lev]
+## 2. [Le, Pop, Cohen, and Nardelli. Correct and efficient work-stealing for weak memory models.
+## PPoPP 2013.][weak-mem]
+## 3. [Norris and Demsky. CDSchecker: checking concurrent data structures written with C/C++
+## atomics. OOPSLA 2013.][checker]
+##
+## [chase-lev]: https://dl.acm.org/citation.cfm?id=1073974
+## [weak-mem]: https://dl.acm.org/citation.cfm?id=2442524
+## [checker]: https://dl.acm.org/citation.cfm?id=2509514
+pub struct Inner[T]
+  ## The front index.
+  pub front: sync.AtomicUsize
+  ## The back index.
+  pub back: sync.AtomicUsize
+  ## The underlying buffer.
+  pub buffer: CachePadded[Atomic[Buffer[T]]]
+
+impl[T] Inner[T]
+  pub def drop inout self -> ()
+    b = self.back.get_mut
+    f = self.front.get_mut
+    buffer = self.buffer.load 0 epoch.unprotected
+    mut i = f
+    while i != b
+      (buffer.at i).drop_in_place
+      i = i + 1
+    buffer.into_box.dealloc
+
+## Worker queue flavor: FIFO or LIFO.
+@derive(Debug, Eq)
+pub enum Flavor
+  ## The first-in first-out flavor.
+  Fifo
+  ## The last-in first-out flavor.
+  Lifo
+
+## A worker queue.
+##
+## This is a FIFO or LIFO queue that is owned by a single thread, but other threads may steal
+## tasks from it. Task schedulers typically create a single worker queue per thread.
+##
+## # Examples
+##
+## A FIFO worker:
+##
+## ```
+## use crossbeam_deque::{Steal, Worker};
+##
+## let w = Worker::new_fifo();
+## let s = w.stealer();
+##
+## w.push(1);
+## w.push(2);
+## w.push(3);
+##
+## assert_eq!(s.steal(), Steal::Success(1));
+## assert_eq!(w.pop(), Some(2));
+## assert_eq!(w.pop(), Some(3));
+## ```
+##
+## A LIFO worker:
+##
+## ```
+## use crossbeam_deque::{Steal, Worker};
+##
+## let w = Worker::new_lifo();
+## let s = w.stealer();
+##
+## w.push(1);
+## w.push(2);
+## w.push(3);
+##
+## assert_eq!(s.steal(), Steal::Success(1));
+## assert_eq!(w.pop(), Some(3));
+## assert_eq!(w.pop(), Some(2));
+## ```
+pub struct Worker[T]
+  ## A reference to the inner representation of the queue.
+  pub inner: CachePadded[Inner[T]]
+  ## A copy of `inner.buffer` for quick access.
+  pub buffer: Mutex[Buffer[T]]
+  ## The flavor of the queue.
+  pub flavor: Flavor
+  ## Indicates that the worker cannot be shared among threads.
+  pub _marker: ()
+
+impl[T] Send for Worker[T]
+
+impl[T] Worker[T]
+  ## Creates a FIFO worker queue.
+  ##
+  ## Tasks are pushed and popped from opposite ends.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w = Worker::<i32>::new_fifo();
+  ## ```
+  pub def new_fifo -> Worker[T]
+    mut buffer = Buffer.alloc MIN_CAP
+    inner = CachePadded.new (Inner { front: sync.AtomicUsize.new 0, back: sync.AtomicUsize.new 0, buffer: CachePadded.new (Atomic.new buffer) })
+    Worker { inner: inner, buffer: Mutex.new buffer, flavor: Flavor.Fifo, _marker: () }
+
+  ## Creates a LIFO worker queue.
+  ##
+  ## Tasks are pushed and popped from the same end.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w = Worker::<i32>::new_lifo();
+  ## ```
+  pub def new_lifo -> Worker[T]
+    mut buffer = Buffer.alloc MIN_CAP
+    inner = CachePadded.new (Inner { front: sync.AtomicUsize.new 0, back: sync.AtomicUsize.new 0, buffer: CachePadded.new (Atomic.new buffer) })
+    Worker { inner: inner, buffer: Mutex.new buffer, flavor: Flavor.Lifo, _marker: () }
+
+  ## Creates a stealer for this queue.
+  ##
+  ## The returned stealer can be shared among threads and cloned.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w = Worker::<i32>::new_lifo();
+  ## let s = w.stealer();
+  ## ```
+  pub def stealer self -> Stealer[T]
+    Stealer { inner: self.inner, flavor: self.flavor }
+
+  ## Resizes the internal buffer to the new capacity of `new_cap`.
+  pub def resize self new_cap:i64 -> ()
+    b = self.inner.back.load 0
+    f = self.inner.front.load 0
+    buffer = self.buffer.get
+    mut new = Buffer.alloc new_cap
+    mut i = f
+    while i != b
+      ptr.copy_nonoverlapping (buffer.at i) (new.at i) 1
+      i = i + 1
+    mut guard = epoch.pin
+    prev_val = self.buffer
+    self.buffer = new
+    prev_val
+    old = self.inner.buffer.swap ((Owned.new new).into_shared guard) 0 guard
+    guard.defer_unchecked (fn () = old.into_box.dealloc)
+    if ((sizeof T) * new_cap) >= FLUSH_THRESHOLD_BYTES
+      guard.flush
+
+  ## Reserves enough capacity so that `reserve_cap` tasks can be pushed without growing the
+  ## buffer.
+  pub def reserve self reserve_cap:i64 -> ()
+    if reserve_cap > 0
+      b = self.inner.back.load 0
+      mut f = self.inner.front.load 0
+      len = trunc_i64 (b - f)
+      cap = self.buffer.get.cap
+      if (cap - len) < reserve_cap
+        mut new_cap = cap * 2
+        while (new_cap - len) < reserve_cap
+          new_cap *= 2
+        self.resize new_cap
+
+  ## Returns `true` if the queue is empty.
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w = Worker::new_lifo();
+  ##
+  ## assert!(w.is_empty());
+  ## w.push(1);
+  ## assert!(!w.is_empty());
+  ## ```
+  pub def is_empty self -> bool
+    b = self.inner.back.load 0
+    mut f = self.inner.front.load 0
+    (b - f) <= 0
+
+  ## Returns the number of tasks in the deque.
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w = Worker::new_lifo();
+  ##
+  ## assert_eq!(w.len(), 0);
+  ## w.push(1);
+  ## assert_eq!(w.len(), 1);
+  ## w.push(1);
+  ## assert_eq!(w.len(), 2);
+  ## ```
+  pub def len self -> i64
+    b = self.inner.back.load 0
+    mut f = self.inner.front.load 0
+    max_val = b - f
+    max_val_2 = 0
+    trunc_i64 (if (max_val > max_val_2) == true then max_val else max_val_2)
+
+  ## Pushes a task into the queue.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w = Worker::new_lifo();
+  ## w.push(1);
+  ## w.push(2);
+  ## ```
+  pub def push self task:T -> ()
+    mut b = self.inner.back.load 0
+    mut f = self.inner.front.load 0
+    mut buffer = self.buffer.get
+    len = b - f
+    if len >= (trunc_i64 buffer.cap)
+      self.resize (2 * buffer.cap)
+      buffer = self.buffer.get
+    buffer.write b task
+    atomic.fence 0
+    self.inner.back.store (b + 1) 0
+
+  ## Pops a task from the queue.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w = Worker::new_fifo();
+  ## w.push(1);
+  ## w.push(2);
+  ##
+  ## assert_eq!(w.pop(), Some(1));
+  ## assert_eq!(w.pop(), Some(2));
+  ## assert_eq!(w.pop(), None);
+  ## ```
+  pub def pop self -> Option[T]
+    mut b = self.inner.back.load 0
+    mut f = self.inner.front.load 0
+    len = b - f
+    if len <= 0
+      return None
+    match self.flavor
+      Flavor.Fifo ->
+        mut f = self.inner.front.fetch_add 1 0
+        mut new_f = f + 1
+        if (b - new_f) < 0
+          self.inner.front.store f 0
+          return None
+        buffer = self.buffer.get
+        mut task = buffer.read f
+        if (buffer.cap > MIN_CAP) and (len <= ((trunc_i64 buffer.cap) / 4))
+          self.resize (buffer.cap / 2)
+        Some task
+      Flavor.Lifo ->
+        mut b = b - 1
+        self.inner.back.store b 0
+        atomic.fence 0
+        mut f = self.inner.front.load 0
+        len_val = b - f
+        if len_val < 0
+          self.inner.back.store (b + 1) 0
+          None
+        else
+          buffer = self.buffer.get
+          mut task = Some (buffer.read b)
+          if len_val == 0
+            if (self.inner.front.compare_exchange f (f + 1) 0 0).is_err
+              task.take
+            self.inner.back.store (b + 1) 0
+          elif (buffer.cap > MIN_CAP) and (len_val < ((trunc_i64 buffer.cap) / 4))
+            self.resize (buffer.cap / 2)
+          task.map fn (t)
+            t
+
+
+impl[T] fmt.Debug for Worker[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f.pad ("Worker { .. }")
+
+## A stealer handle of a worker queue.
+##
+## Stealers can be shared among threads.
+##
+## Task schedulers typically have a single worker queue per worker thread.
+##
+## # Examples
+##
+## ```
+## use crossbeam_deque::{Steal, Worker};
+##
+## let w = Worker::new_lifo();
+## w.push(1);
+## w.push(2);
+##
+## let s = w.stealer();
+## assert_eq!(s.steal(), Steal::Success(1));
+## assert_eq!(s.steal(), Steal::Success(2));
+## assert_eq!(s.steal(), Steal::Empty);
+## ```
+pub struct Stealer[T]
+  ## A reference to the inner representation of the queue.
+  pub inner: CachePadded[Inner[T]]
+  ## The flavor of the queue.
+  pub flavor: Flavor
+
+impl[T] Send for Stealer[T]
+
+impl[T] Sync for Stealer[T]
+
+impl[T] Stealer[T]
+  ## Returns `true` if the queue is empty.
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w = Worker::new_lifo();
+  ## let s = w.stealer();
+  ##
+  ## assert!(s.is_empty());
+  ## w.push(1);
+  ## assert!(!s.is_empty());
+  ## ```
+  pub def is_empty self -> bool
+    mut f = self.inner.front.load 0
+    atomic.fence 0
+    b = self.inner.back.load 0
+    (b - f) <= 0
+
+  ## Returns the number of tasks in the deque.
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w = Worker::new_lifo();
+  ## let s = w.stealer();
+  ##
+  ## assert_eq!(s.len(), 0);
+  ## w.push(1);
+  ## assert_eq!(s.len(), 1);
+  ## w.push(2);
+  ## assert_eq!(s.len(), 2);
+  ## ```
+  pub def len self -> i64
+    mut f = self.inner.front.load 0
+    atomic.fence 0
+    b = self.inner.back.load 0
+    max_val = b - f
+    max_val_2 = 0
+    trunc_i64 (if (max_val > max_val_2) == true then max_val else max_val_2)
+
+  ## Steals a task from the queue.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::{Steal, Worker};
+  ##
+  ## let w = Worker::new_lifo();
+  ## w.push(1);
+  ## w.push(2);
+  ##
+  ## let s = w.stealer();
+  ## assert_eq!(s.steal(), Steal::Success(1));
+  ## assert_eq!(s.steal(), Steal::Success(2));
+  ## ```
+  pub def steal self -> Steal[T]
+    mut f = self.inner.front.load 0
+    if epoch.is_pinned
+      atomic.fence 0
+    mut guard = epoch.pin
+    b = self.inner.back.load 0
+    if (b - f) <= 0
+      return Steal.Empty
+    buffer = self.inner.buffer.load 0 guard
+    task = buffer.read f
+    if ((self.inner.buffer.load 0 guard) != buffer) or (self.inner.front.compare_exchange f (f + 1) 0 0).is_err
+      return Steal.Retry
+    Steal.Success task
+
+  ## Steals a batch of tasks and pushes them into another worker.
+  ##
+  ## How many tasks exactly will be stolen is not specified. That said, this method will try to
+  ## steal around half of the tasks in the queue, but also not more than some constant limit.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w1 = Worker::new_fifo();
+  ## w1.push(1);
+  ## w1.push(2);
+  ## w1.push(3);
+  ## w1.push(4);
+  ##
+  ## let s = w1.stealer();
+  ## let w2 = Worker::new_fifo();
+  ##
+  ## let _ = s.steal_batch(&w2);
+  ## assert_eq!(w2.pop(), Some(1));
+  ## assert_eq!(w2.pop(), Some(2));
+  ## ```
+  pub def steal_batch self dest:Worker[T] -> Steal[()]
+    self.steal_batch_with_limit dest MAX_BATCH
+
+  ## Steals no more than `limit` of tasks and pushes them into another worker.
+  ##
+  ## How many tasks exactly will be stolen is not specified. That said, this method will try to
+  ## steal around half of the tasks in the queue, but also not more than the given limit.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Worker;
+  ##
+  ## let w1 = Worker::new_fifo();
+  ## w1.push(1);
+  ## w1.push(2);
+  ## w1.push(3);
+  ## w1.push(4);
+  ## w1.push(5);
+  ## w1.push(6);
+  ##
+  ## let s = w1.stealer();
+  ## let w2 = Worker::new_fifo();
+  ##
+  ## let _ = s.steal_batch_with_limit(&w2, 2);
+  ## assert_eq!(w2.pop(), Some(1));
+  ## assert_eq!(w2.pop(), Some(2));
+  ## assert_eq!(w2.pop(), None);
+  ##
+  ## w1.push(7);
+  ## w1.push(8);
+  ## // Setting a large limit does not guarantee that all elements will be popped. In this case,
+  ## // half of the elements are currently popped, but the number of popped elements is considered
+  ## // an implementation detail that may be changed in the future.
+  ## let _ = s.steal_batch_with_limit(&w2, std::usize::MAX);
+  ## assert_eq!(w2.len(), 3);
+  ## ```
+  pub def steal_batch_with_limit self dest:Worker[T] limit:i64 -> Steal[()]
+    assert (limit > 0)
+    if Arc.ptr_eq self.inner dest.inner
+      if dest.is_empty
+        return Steal.Empty
+      else
+        return Steal.Success ()
+    mut f = self.inner.front.load 0
+    if epoch.is_pinned
+      atomic.fence 0
+    mut guard = epoch.pin
+    b = self.inner.back.load 0
+    len = b - f
+    if len <= 0
+      return Steal.Empty
+    mut batch_size = cmp.min ((0 + 1) / 2) limit
+    dest.reserve batch_size
+    mut batch_size = trunc_i64 batch_size
+    mut dest_buffer = dest.buffer.get
+    mut dest_b = dest.inner.back.load 0
+    buffer = self.inner.buffer.load 0 guard
+    match self.flavor
+      Flavor.Fifo ->
+        match dest.flavor
+          Flavor.Fifo ->
+            for _i in 0..batch_size
+              mut i = _i
+              mut task = buffer.read (f + i)
+              dest_buffer.write (dest_b + i) task
+          Flavor.Lifo ->
+            for _i in 0..batch_size
+              mut i = _i
+              mut task = buffer.read (f + i)
+              dest_buffer.write (dest_b + ((batch_size - 1) - i)) task
+        if ((self.inner.buffer.load 0 guard) != buffer) or (self.inner.front.compare_exchange f (f + batch_size) 0 0).is_err
+          return Steal.Retry
+        dest_b = dest_b + batch_size
+      Flavor.Lifo ->
+        original_batch_size = batch_size
+        for i in 0..original_batch_size
+          if i > 0
+            atomic.fence 0
+            b_val = self.inner.back.load 0
+            if (b_val - f) <= 0
+              batch_size = i
+              break
+          mut task = buffer.read f
+          if ((self.inner.buffer.load 0 guard) != buffer) or (self.inner.front.compare_exchange f (f + 1) 0 0).is_err
+            batch_size = i
+            break
+          dest_buffer.write dest_b task
+          f = f + 1
+          dest_b = dest_b + 1
+        if batch_size == 0
+          return Steal.Retry
+        if dest.flavor == Flavor.Fifo
+          for i in 0..(batch_size / 2)
+            mut i1 = dest_b - (batch_size - i)
+            mut i2 = dest_b - (i + 1)
+            mut t1 = dest_buffer.read i1
+            mut t2 = dest_buffer.read i2
+            dest_buffer.write i1 t2
+            dest_buffer.write i2 t1
+    atomic.fence 0
+    dest.inner.back.store dest_b 0
+    Steal.Success ()
+
+  ## Steals a batch of tasks, pushes them into another worker, and pops a task from that worker.
+  ##
+  ## How many tasks exactly will be stolen is not specified. That said, this method will try to
+  ## steal around half of the tasks in the queue, but also not more than some constant limit.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::{Steal, Worker};
+  ##
+  ## let w1 = Worker::new_fifo();
+  ## w1.push(1);
+  ## w1.push(2);
+  ## w1.push(3);
+  ## w1.push(4);
+  ##
+  ## let s = w1.stealer();
+  ## let w2 = Worker::new_fifo();
+  ##
+  ## assert_eq!(s.steal_batch_and_pop(&w2), Steal::Success(1));
+  ## assert_eq!(w2.pop(), Some(2));
+  ## ```
+  pub def steal_batch_and_pop self dest:Worker[T] -> Steal[T]
+    self.steal_batch_with_limit_and_pop dest MAX_BATCH
+
+  ## Steals no more than `limit` of tasks, pushes them into another worker, and pops a task from
+  ## that worker.
+  ##
+  ## How many tasks exactly will be stolen is not specified. That said, this method will try to
+  ## steal around half of the tasks in the queue, but also not more than the given limit.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::{Steal, Worker};
+  ##
+  ## let w1 = Worker::new_fifo();
+  ## w1.push(1);
+  ## w1.push(2);
+  ## w1.push(3);
+  ## w1.push(4);
+  ## w1.push(5);
+  ## w1.push(6);
+  ##
+  ## let s = w1.stealer();
+  ## let w2 = Worker::new_fifo();
+  ##
+  ## assert_eq!(s.steal_batch_with_limit_and_pop(&w2, 2), Steal::Success(1));
+  ## assert_eq!(w2.pop(), Some(2));
+  ## assert_eq!(w2.pop(), None);
+  ##
+  ## w1.push(7);
+  ## w1.push(8);
+  ## // Setting a large limit does not guarantee that all elements will be popped. In this case,
+  ## // half of the elements are currently popped, but the number of popped elements is considered
+  ## // an implementation detail that may be changed in the future.
+  ## assert_eq!(s.steal_batch_with_limit_and_pop(&w2, std::usize::MAX), Steal::Success(3));
+  ## assert_eq!(w2.pop(), Some(4));
+  ## assert_eq!(w2.pop(), Some(5));
+  ## assert_eq!(w2.pop(), None);
+  ## ```
+  pub def steal_batch_with_limit_and_pop self dest:Worker[T] limit:i64 -> Steal[T]
+    assert (limit > 0)
+    if Arc.ptr_eq self.inner dest.inner
+      match dest.pop
+        None ->
+          return Steal.Empty
+        Some(mut task) ->
+          return Steal.Success task
+    mut f = self.inner.front.load 0
+    if epoch.is_pinned
+      atomic.fence 0
+    mut guard = epoch.pin
+    b = self.inner.back.load 0
+    len = b - f
+    if len <= 0
+      return Steal.Empty
+    mut batch_size = cmp.min ((0 - 1) / 2) (limit - 1)
+    dest.reserve batch_size
+    mut batch_size = trunc_i64 batch_size
+    mut dest_buffer = dest.buffer.get
+    mut dest_b = dest.inner.back.load 0
+    buffer = self.inner.buffer.load 0 guard
+    mut task = buffer.read f
+    match self.flavor
+      Flavor.Fifo ->
+        match dest.flavor
+          Flavor.Fifo ->
+            for _i in 0..batch_size
+              mut i = _i
+              mut task = buffer.read (f + (i + 1))
+              dest_buffer.write (dest_b + i) task
+          Flavor.Lifo ->
+            for i in 0..batch_size
+              mut task = buffer.read (f + (i + 1))
+              dest_buffer.write (dest_b + ((batch_size - 1) - i)) task
+        if ((self.inner.buffer.load 0 guard) != buffer) or (self.inner.front.compare_exchange f (f + (batch_size + 1)) 0 0).is_err
+          return Steal.Retry
+        dest_b = dest_b + batch_size
+      Flavor.Lifo ->
+        if (self.inner.front.compare_exchange f (f + 1) 0 0).is_err
+          return Steal.Retry
+        f = f + 1
+        original_batch_size = batch_size
+        for i in 0..original_batch_size
+          atomic.fence 0
+          b_val = self.inner.back.load 0
+          if (b_val - f) <= 0
+            batch_size = i
+            break
+          mut tmp = buffer.read f
+          if ((self.inner.buffer.load 0 guard) != buffer) or (self.inner.front.compare_exchange f (f + 1) 0 0).is_err
+            batch_size = i
+            break
+          mrp_val = task
+          task = tmp
+          dest_buffer.write dest_b mrp_val
+          f = f + 1
+          dest_b = dest_b + 1
+        if dest.flavor == Flavor.Fifo
+          for i in 0..(batch_size / 2)
+            mut i1 = dest_b - (batch_size - i)
+            mut i2 = dest_b - (i + 1)
+            mut t1 = dest_buffer.read i1
+            mut t2 = dest_buffer.read i2
+            dest_buffer.write i1 t2
+            dest_buffer.write i2 t1
+    atomic.fence 0
+    dest.inner.back.store dest_b 0
+    Steal.Success task
+
+
+impl[T] Stealer[T]
+  pub def clone self -> Stealer[T]
+    Stealer { inner: self.inner, flavor: self.flavor }
+
+impl[T] fmt.Debug for Stealer[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f.pad ("Stealer { .. }")
+
+pub const WRITE: i64 = 1
+pub const READ: i64 = 2
+pub const DESTROY: i64 = 4
+pub const LAP: i64 = 64
+pub const BLOCK_CAP: i64 = LAP - 1
+pub const SHIFT: i64 = 1
+pub const HAS_NEXT: i64 = 1
+## A slot in a block.
+pub struct Slot[T]
+  ## The task.
+  pub task: T
+  ## The state of the slot.
+  pub state: sync.AtomicUsize
+
+impl[T] Slot[T]
+  ## Waits until a task is written into the slot.
+  pub def wait_write self -> ()
+    backoff = Backoff.new
+    while ((self.state.load 0) & WRITE) == 0
+      backoff.snooze
+
+
+## A block in a linked list.
+##
+## Each block in the list can hold up to `BLOCK_CAP` values.
+pub struct Block[T]
+  ## The next block in the linked list.
+  pub next: AtomicPtr[Block[T]]
+  ## Slots for values.
+  pub slots: Array[Slot[T]]
+
+impl[T] Block[T]
+  pub def LAYOUT -> Layout
+    return do
+      layout = Layout__new[Block[T]]
+      assert (layout.size != 0)
+      layout
+  ## Creates an empty block.
+  pub def new -> Block[T]
+    ptr = alloc_zeroed Block.LAYOUT
+    if ptr == 0
+      handle_alloc_error Block.LAYOUT
+    Box.from_raw ptr
+
+  ## Waits until the next pointer is set.
+  pub def wait_next self -> Ptr[Block[T]]
+    backoff = Backoff.new
+    while true
+      next = self.next.load 0
+      if not (next == 0)
+        return next
+      backoff.snooze
+    ()
+
+  ## Sets the `DESTROY` bit in slots starting from `start` and destroys the block.
+  pub def destroy this:Ptr[Block[T]] count:i64 -> ()
+    for _i in (0..count).rev
+      mut i = _i
+      slot = this.slots.get_unchecked i
+      if (((slot.state.load 0) & READ) == 0) and (((slot.state.fetch_or DESTROY 0) & READ) == 0)
+        return ()
+
+
+## A position in a queue.
+pub struct Position[T]
+  ## The index in the queue.
+  pub index: sync.AtomicUsize
+  ## The block in the linked list.
+  pub block: AtomicPtr[Block[T]]
+
+## An injector queue.
+##
+## This is a FIFO queue that can be shared among multiple threads. Task schedulers typically have
+## a single injector queue, which is the entry point for new tasks.
+##
+## # Examples
+##
+## ```
+## use crossbeam_deque::{Injector, Steal};
+##
+## let q = Injector::new();
+## q.push(1);
+## q.push(2);
+##
+## assert_eq!(q.steal(), Steal::Success(1));
+## assert_eq!(q.steal(), Steal::Success(2));
+## assert_eq!(q.steal(), Steal::Empty);
+## ```
+pub struct Injector[T]
+  ## The head of the queue.
+  pub head: CachePadded[Position[T]]
+  ## The tail of the queue.
+  pub tail: CachePadded[Position[T]]
+  ## Indicates that dropping a `Injector<T>` may drop values of type `T`.
+  pub _marker: ()
+
+impl[T] Send for Injector[T]
+
+impl[T] Sync for Injector[T]
+
+impl[T] Injector
+  pub def default -> Injector[T]
+    mut block = 0
+    Injector { head: CachePadded.new (Position { block: AtomicPtr { inner: atomic_new (__ben_syscall_arg block) }, index: sync.AtomicUsize.new 0 }), tail: CachePadded.new (Position { block: AtomicPtr { inner: atomic_new (__ben_syscall_arg block) }, index: sync.AtomicUsize.new 0 }), _marker: () }
+
+
+impl[T] Injector[T]
+  ## Creates a new injector queue.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Injector;
+  ##
+  ## let q = Injector::<i32>::new();
+  ## ```
+  pub def new -> Injector[T]
+    Injector.default_val
+
+  ## Pushes a task into the queue.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Injector;
+  ##
+  ## let w = Injector::new();
+  ## w.push(1);
+  ## w.push(2);
+  ## ```
+  pub def push self task:T -> ()
+    backoff = Backoff.new
+    mut tail = self.tail.index.load 0
+    mut block = self.tail.block.load 0
+    mut next_block = None
+    while true
+      mut offset = (tail >> SHIFT) % LAP
+      if offset == BLOCK_CAP
+        backoff.snooze
+        tail = self.tail.index.load 0
+        block = self.tail.block.load 0
+        continue
+      if ((offset + 1) == BLOCK_CAP) and next_block.is_none
+        next_block = Some Block__new[T]
+      mut new_tail = tail + (1 << SHIFT)
+      match self.tail.index.compare_exchange_weak tail new_tail 0 0
+        Ok(_) ->
+          if (offset + 1) == BLOCK_CAP
+            mut next_block = 0
+            mut next_index = new_tail + (1 << SHIFT)
+            self.tail.block.store next_block 0
+            self.tail.index.store next_index 0
+            block.next.store next_block 0
+          slot = block.slots.get_unchecked offset
+          slot.task.get.write task
+          slot.state.fetch_or WRITE 0
+          return ()
+        Err(t) ->
+          tail = t
+          block = self.tail.block.load 0
+          backoff.spin
+
+  ## Steals a task from the queue.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::{Injector, Steal};
+  ##
+  ## let q = Injector::new();
+  ## q.push(1);
+  ## q.push(2);
+  ##
+  ## assert_eq!(q.steal(), Steal::Success(1));
+  ## assert_eq!(q.steal(), Steal::Success(2));
+  ## assert_eq!(q.steal(), Steal::Empty);
+  ## ```
+  pub def steal self -> Steal[T]
+    mut head = 0
+    mut block = 0
+    mut offset = 0
+    backoff = Backoff.new
+    while true
+      head = self.head.index.load 0
+      block = self.head.block.load 0
+      offset = (head >> SHIFT) % LAP
+      if offset == BLOCK_CAP
+        backoff.snooze
+      else
+        break
+    mut new_head = head + (1 << SHIFT)
+    if (new_head & HAS_NEXT) == 0
+      atomic.fence 0
+      tail = self.tail.index.load 0
+      if (head >> SHIFT) == (tail >> SHIFT)
+        return Steal.Empty
+      if ((head >> SHIFT) / LAP) != ((tail >> SHIFT) / LAP)
+        new_head = (new_head | HAS_NEXT)
+    if (self.head.index.compare_exchange_weak head new_head 0 0).is_err
+      return Steal.Retry
+    if (offset + 1) == BLOCK_CAP
+      mut next = block.wait_next
+      mut next_index = (new_head & (not HAS_NEXT)) + (1 << SHIFT)
+      if not ((next.next.load 0) == 0)
+        next_index = (next_index | HAS_NEXT)
+      self.head.block.store next 0
+      self.head.index.store next_index 0
+    slot = block.slots.get_unchecked offset
+    slot.wait_write
+    mut task = slot.task.get.get
+    if ((offset + 1) == BLOCK_CAP) or (((slot.state.fetch_or READ 0) & DESTROY) != 0)
+      Block.destroy block offset
+    Steal.Success task
+
+  ## Steals a batch of tasks and pushes them into a worker.
+  ##
+  ## How many tasks exactly will be stolen is not specified. That said, this method will try to
+  ## steal around half of the tasks in the queue, but also not more than some constant limit.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::{Injector, Worker};
+  ##
+  ## let q = Injector::new();
+  ## q.push(1);
+  ## q.push(2);
+  ## q.push(3);
+  ## q.push(4);
+  ##
+  ## let w = Worker::new_fifo();
+  ## let _ = q.steal_batch(&w);
+  ## assert_eq!(w.pop(), Some(1));
+  ## assert_eq!(w.pop(), Some(2));
+  ## ```
+  pub def steal_batch self dest:Worker[T] -> Steal[()]
+    self.steal_batch_with_limit dest MAX_BATCH
+
+  ## Steals no more than of tasks and pushes them into a worker.
+  ##
+  ## How many tasks exactly will be stolen is not specified. That said, this method will try to
+  ## steal around half of the tasks in the queue, but also not more than some constant limit.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::{Injector, Worker};
+  ##
+  ## let q = Injector::new();
+  ## q.push(1);
+  ## q.push(2);
+  ## q.push(3);
+  ## q.push(4);
+  ## q.push(5);
+  ## q.push(6);
+  ##
+  ## let w = Worker::new_fifo();
+  ## let _ = q.steal_batch_with_limit(&w, 2);
+  ## assert_eq!(w.pop(), Some(1));
+  ## assert_eq!(w.pop(), Some(2));
+  ## assert_eq!(w.pop(), None);
+  ##
+  ## q.push(7);
+  ## q.push(8);
+  ## // Setting a large limit does not guarantee that all elements will be popped. In this case,
+  ## // half of the elements are currently popped, but the number of popped elements is considered
+  ## // an implementation detail that may be changed in the future.
+  ## let _ = q.steal_batch_with_limit(&w, std::usize::MAX);
+  ## assert_eq!(w.len(), 3);
+  ## ```
+  pub def steal_batch_with_limit self dest:Worker[T] limit:i64 -> Steal[()]
+    assert (limit > 0)
+    mut head = 0
+    mut block = 0
+    mut offset = 0
+    backoff = Backoff.new
+    while true
+      head = self.head.index.load 0
+      block = self.head.block.load 0
+      offset = (head >> SHIFT) % LAP
+      if offset == BLOCK_CAP
+        backoff.snooze
+      else
+        break
+    mut new_head = head
+    mut advance = 0
+    if (new_head & HAS_NEXT) == 0
+      atomic.fence 0
+      tail = self.tail.index.load 0
+      if (head >> SHIFT) == (tail >> SHIFT)
+        return Steal.Empty
+      if ((head >> SHIFT) / LAP) != ((tail >> SHIFT) / LAP)
+        new_head = (new_head | HAS_NEXT)
+        min_val = BLOCK_CAP - offset
+        advance = if (min_val < limit) == true then min_val else limit
+      else
+        len = (tail - head) >> SHIFT
+        min_val_2 = (len + 1) / 2
+        advance = if (min_val_2 < limit) == true then min_val_2 else limit
+    else
+      min_val_3 = BLOCK_CAP - offset
+      advance = if (min_val_3 < limit) == true then min_val_3 else limit
+    new_head += advance << SHIFT
+    new_offset = offset + advance
+    if (self.head.index.compare_exchange_weak head new_head 0 0).is_err
+      return Steal.Retry
+    mut batch_size = new_offset - offset
+    dest.reserve batch_size
+    mut dest_buffer = dest.buffer.get
+    dest_b = dest.inner.back.load 0
+    if new_offset == BLOCK_CAP
+      mut next = block.wait_next
+      mut next_index = (new_head & (not HAS_NEXT)) + (1 << SHIFT)
+      if not ((next.next.load 0) == 0)
+        next_index = (next_index | HAS_NEXT)
+      self.head.block.store next 0
+      self.head.index.store next_index 0
+    match dest.flavor
+      Flavor.Fifo ->
+        for i in 0..batch_size
+          slot = block.slots.get_unchecked (offset + i)
+          slot.wait_write
+          lock = slot.task.get
+          mut task = lock.raw_lock
+          mut lock_held = true
+          defer
+            if lock_held
+              lock.raw_store task
+              lock.unlock
+          dest_buffer.write (dest_b + (trunc_i64 i)) task
+      Flavor.Lifo ->
+        for i in 0..batch_size
+          slot = block.slots.get_unchecked (offset + i)
+          slot.wait_write
+          lock_2 = slot.task.get
+          mut task = lock_2.raw_lock
+          mut lock_held_2 = true
+          defer
+            if lock_held_2
+              lock_2.raw_store task
+              lock_2.unlock
+          dest_buffer.write (dest_b + (trunc_i64 ((batch_size - 1) - i))) task
+    atomic.fence 0
+    dest.inner.back.store (dest_b + (trunc_i64 batch_size)) 0
+    if new_offset == BLOCK_CAP
+      Block.destroy block offset
+    else
+      for _i in offset..new_offset
+        mut i = _i
+        slot = block.slots.get_unchecked i
+        if ((slot.state.fetch_or READ 0) & DESTROY) != 0
+          Block.destroy block offset
+          break
+    Steal.Success ()
+
+  ## Steals a batch of tasks, pushes them into a worker, and pops a task from that worker.
+  ##
+  ## How many tasks exactly will be stolen is not specified. That said, this method will try to
+  ## steal around half of the tasks in the queue, but also not more than some constant limit.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::{Injector, Steal, Worker};
+  ##
+  ## let q = Injector::new();
+  ## q.push(1);
+  ## q.push(2);
+  ## q.push(3);
+  ## q.push(4);
+  ##
+  ## let w = Worker::new_fifo();
+  ## assert_eq!(q.steal_batch_and_pop(&w), Steal::Success(1));
+  ## assert_eq!(w.pop(), Some(2));
+  ## ```
+  pub def steal_batch_and_pop self dest:Worker[T] -> Steal[T]
+    self.steal_batch_with_limit_and_pop dest (MAX_BATCH + 1)
+
+  ## Steals no more than `limit` of tasks, pushes them into a worker, and pops a task from that worker.
+  ##
+  ## How many tasks exactly will be stolen is not specified. That said, this method will try to
+  ## steal around half of the tasks in the queue, but also not more than the given limit.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::{Injector, Steal, Worker};
+  ##
+  ## let q = Injector::new();
+  ## q.push(1);
+  ## q.push(2);
+  ## q.push(3);
+  ## q.push(4);
+  ## q.push(5);
+  ## q.push(6);
+  ##
+  ## let w = Worker::new_fifo();
+  ## assert_eq!(q.steal_batch_with_limit_and_pop(&w, 2), Steal::Success(1));
+  ## assert_eq!(w.pop(), Some(2));
+  ## assert_eq!(w.pop(), None);
+  ##
+  ## q.push(7);
+  ## // Setting a large limit does not guarantee that all elements will be popped. In this case,
+  ## // half of the elements are currently popped, but the number of popped elements is considered
+  ## // an implementation detail that may be changed in the future.
+  ## assert_eq!(q.steal_batch_with_limit_and_pop(&w, std::usize::MAX), Steal::Success(3));
+  ## assert_eq!(w.pop(), Some(4));
+  ## assert_eq!(w.pop(), Some(5));
+  ## assert_eq!(w.pop(), None);
+  ## ```
+  pub def steal_batch_with_limit_and_pop self dest:Worker[T] limit:i64 -> Steal[T]
+    assert (limit > 0)
+    mut head = 0
+    mut block = 0
+    mut offset = 0
+    backoff = Backoff.new
+    while true
+      head = self.head.index.load 0
+      block = self.head.block.load 0
+      offset = (head >> SHIFT) % LAP
+      if offset == BLOCK_CAP
+        backoff.snooze
+      else
+        break
+    mut new_head = head
+    mut advance = 0
+    if (new_head & HAS_NEXT) == 0
+      atomic.fence 0
+      tail = self.tail.index.load 0
+      if (head >> SHIFT) == (tail >> SHIFT)
+        return Steal.Empty
+      if ((head >> SHIFT) / LAP) != ((tail >> SHIFT) / LAP)
+        new_head = (new_head | HAS_NEXT)
+        min_val = BLOCK_CAP - offset
+        advance = if (min_val < limit) == true then min_val else limit
+      else
+        len = (tail - head) >> SHIFT
+        min_val_2 = (len + 1) / 2
+        advance = if (min_val_2 < limit) == true then min_val_2 else limit
+    else
+      min_val_3 = BLOCK_CAP - offset
+      advance = if (min_val_3 < limit) == true then min_val_3 else limit
+    new_head += advance << SHIFT
+    new_offset = offset + advance
+    if (self.head.index.compare_exchange_weak head new_head 0 0).is_err
+      return Steal.Retry
+    mut batch_size = (new_offset - offset) - 1
+    dest.reserve batch_size
+    mut dest_buffer = dest.buffer.get
+    dest_b = dest.inner.back.load 0
+    if new_offset == BLOCK_CAP
+      mut next = block.wait_next
+      mut next_index = (new_head & (not HAS_NEXT)) + (1 << SHIFT)
+      if not ((next.next.load 0) == 0)
+        next_index = (next_index | HAS_NEXT)
+      self.head.block.store next 0
+      self.head.index.store next_index 0
+    slot = block.slots.get_unchecked offset
+    slot.wait_write
+    lock = slot.task.get
+    mut task = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store task
+        lock.unlock
+    match dest.flavor
+      Flavor.Fifo ->
+        for i in 0..batch_size
+          slot_val = block.slots.get_unchecked ((offset + i) + 1)
+          slot_val.wait_write
+          lock_2 = slot_val.task.get
+          mut task = lock_2.raw_lock
+          mut lock_held_2 = true
+          defer
+            if lock_held_2
+              lock_2.raw_store task
+              lock_2.unlock
+          dest_buffer.write (dest_b + (trunc_i64 i)) task
+      Flavor.Lifo ->
+        for i in 0..batch_size
+          slot_val_2 = block.slots.get_unchecked ((offset + i) + 1)
+          slot_val_2.wait_write
+          lock_3 = slot_val_2.task.get
+          mut task = lock_3.raw_lock
+          mut lock_held_3 = true
+          defer
+            if lock_held_3
+              lock_3.raw_store task
+              lock_3.unlock
+          dest_buffer.write (dest_b + (trunc_i64 ((batch_size - 1) - i))) task
+    atomic.fence 0
+    dest.inner.back.store (dest_b + (trunc_i64 batch_size)) 0
+    if new_offset == BLOCK_CAP
+      Block.destroy block offset
+    else
+      for _i in offset..new_offset
+        mut i = _i
+        slot_val_3 = block.slots.get_unchecked i
+        if ((slot_val_3.state.fetch_or READ 0) & DESTROY) != 0
+          Block.destroy block offset
+          break
+    Steal.Success task
+
+  ## Returns `true` if the queue is empty.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Injector;
+  ##
+  ## let q = Injector::new();
+  ##
+  ## assert!(q.is_empty());
+  ## q.push(1);
+  ## assert!(!q.is_empty());
+  ## ```
+  pub def is_empty self -> bool
+    head = self.head.index.load 0
+    tail = self.tail.index.load 0
+    (head >> SHIFT) == (tail >> SHIFT)
+
+  ## Returns the number of tasks in the queue.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Injector;
+  ##
+  ## let q = Injector::new();
+  ##
+  ## assert_eq!(q.len(), 0);
+  ## q.push(1);
+  ## assert_eq!(q.len(), 1);
+  ## q.push(1);
+  ## assert_eq!(q.len(), 2);
+  ## ```
+  pub def len self -> i64
+    while true
+      mut tail = self.tail.index.load 0
+      mut head = self.head.index.load 0
+      if (self.tail.index.load 0) == tail
+        tail = (tail & (~((1 << SHIFT) - 1)))
+        head = (head & (~((1 << SHIFT) - 1)))
+        if ((tail >> SHIFT) & (LAP - 1)) == (LAP - 1)
+          tail = tail + (1 << SHIFT)
+        if ((head >> SHIFT) & (LAP - 1)) == (LAP - 1)
+          head = head + (1 << SHIFT)
+        lap = (head >> SHIFT) / LAP
+        tail = tail - ((lap * LAP) << SHIFT)
+        head = head - ((lap * LAP) << SHIFT)
+        tail = (tail >> SHIFT)
+        head = (head >> SHIFT)
+        return (tail - head) - (tail / LAP)
+    ()
+
+
+impl[T] Injector[T]
+  pub def drop inout self -> ()
+    mut head = self.head.index.get_mut
+    mut tail = self.tail.index.get_mut
+    mut block = self.head.block.get_mut
+    head = (head & (~((1 << SHIFT) - 1)))
+    tail = (tail & (~((1 << SHIFT) - 1)))
+    while head != tail
+      mut offset = (head >> SHIFT) % LAP
+      if offset < BLOCK_CAP
+        slot = block.slots.get_unchecked offset
+      else
+        next = block.next.get_mut
+        block = next
+      head = head + (1 << SHIFT)
+
+impl[T] fmt.Debug for Injector[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f.pad ("Worker { .. }")
+
+## Possible outcomes of a steal operation.
+##
+## # Examples
+##
+## There are lots of ways to chain results of steal operations together:
+##
+## ```
+## use crossbeam_deque::Steal::{self, Empty, Retry, Success};
+##
+## let collect = |v: Vec<Steal<i32>>| v.into_iter().collect::<Steal<i32>>();
+##
+## assert_eq!(collect(vec![Empty, Empty, Empty]), Empty);
+## assert_eq!(collect(vec![Empty, Retry, Empty]), Retry);
+## assert_eq!(collect(vec![Retry, Success(1), Empty]), Success(1));
+##
+## assert_eq!(collect(vec![Empty, Empty]).or_else(|| Retry), Retry);
+## assert_eq!(collect(vec![Retry, Empty]).or_else(|| Success(1)), Success(1));
+## ```
+@derive(Eq)
+pub enum Steal[T]
+  ## The queue was empty at the time of stealing.
+  Empty
+  ## At least one task was successfully stolen.
+  Success(T)
+  ## The steal operation needs to be retried.
+  Retry
+
+impl[T] Steal[T]
+  ## Returns `true` if the queue was empty at the time of stealing.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Steal::{Empty, Retry, Success};
+  ##
+  ## assert!(!Success(7).is_empty());
+  ## assert!(!Retry::<i32>.is_empty());
+  ##
+  ## assert!(Empty::<i32>.is_empty());
+  ## ```
+  pub def is_empty self -> bool
+    match self
+      Steal.Empty ->
+        true
+      _ ->
+        false
+
+  ## Returns `true` if at least one task was stolen.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Steal::{Empty, Retry, Success};
+  ##
+  ## assert!(!Empty::<i32>.is_success());
+  ## assert!(!Retry::<i32>.is_success());
+  ##
+  ## assert!(Success(7).is_success());
+  ## ```
+  pub def is_success self -> bool
+    match self
+      Steal.Success(_) ->
+        true
+      _ ->
+        false
+
+  ## Returns `true` if the steal operation needs to be retried.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Steal::{Empty, Retry, Success};
+  ##
+  ## assert!(!Empty::<i32>.is_retry());
+  ## assert!(!Success(7).is_retry());
+  ##
+  ## assert!(Retry::<i32>.is_retry());
+  ## ```
+  pub def is_retry self -> bool
+    match self
+      Steal.Retry ->
+        true
+      _ ->
+        false
+
+  ## Returns the result of the operation, if successful.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Steal::{Empty, Retry, Success};
+  ##
+  ## assert_eq!(Empty::<i32>.success(), None);
+  ## assert_eq!(Retry::<i32>.success(), None);
+  ##
+  ## assert_eq!(Success(7).success(), Some(7));
+  ## ```
+  pub def success self -> Option[T]
+    match self
+      Steal.Success(mut res) ->
+        Some res
+      _ ->
+        None
+
+  ## If no task was stolen, attempts another steal operation.
+  ##
+  ## Returns this steal result if it is `Success`. Otherwise, closure `f` is invoked and then:
+  ##
+  ## * If the second steal resulted in `Success`, it is returned.
+  ## * If both steals were unsuccessful but any resulted in `Retry`, then `Retry` is returned.
+  ## * If both resulted in `None`, then `None` is returned.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use crossbeam_deque::Steal::{Empty, Retry, Success};
+  ##
+  ## assert_eq!(Success(1).or_else(|| Success(2)), Success(1));
+  ## assert_eq!(Retry.or_else(|| Success(2)), Success(2));
+  ##
+  ## assert_eq!(Retry.or_else(|| Empty), Retry::<i32>);
+  ## assert_eq!(Empty.or_else(|| Retry), Retry::<i32>);
+  ##
+  ## assert_eq!(Empty.or_else(|| Empty), Empty::<i32>);
+  ## ```
+  pub def or_else[F] self f:F -> Steal[T]
+    match self
+      Steal.Empty ->
+        f ()
+      Steal.Success(_) ->
+        self
+      Steal.Retry ->
+        if let Steal.Success(mut res) = f ()
+          Steal.Success res
+        else
+          Steal.Retry
+
+
+impl[T] fmt.Debug for Steal[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      Steal.Empty ->
+        f.pad "Empty"
+      Steal.Success(_) ->
+        f.pad ("Success(..)")
+      Steal.Retry ->
+        f.pad "Retry"
+
+impl[T] FromIterator[Steal[T]] for Steal[T]
+  ## Consumes items until a `Success` is found and returns it.
+  ##
+  ## If no `Success` was found, but there was at least one `Retry`, then returns `Retry`.
+  ## Otherwise, `Empty` is returned.
+  def from_iter[I] iter:I -> Steal[T]
+    mut retry = false
+    for s in iter
+      match s
+        Steal.Empty ->
+          ()
+        Steal.Success(_) ->
+          return s
+        Steal.Retry ->
+          retry = true
+    if (retry and true)
+      Steal.Retry
+    else
+      Steal.Empty

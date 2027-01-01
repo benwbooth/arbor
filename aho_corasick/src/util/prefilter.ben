@@ -1,0 +1,662 @@
+## Auto-ported from prefilter.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import log
+import aho_corasick.packed as packed
+import memchr.memmem
+pub from aho_corasick.util.alphabet import ByteSet
+pub from aho_corasick.util.search import Match
+pub from aho_corasick.util.search import MatchKind
+pub from aho_corasick.util.search import Span
+pub from aho_corasick.util.primitives import PatternID
+pub from aho_corasick.util.byte_frequencies import BYTE_FREQUENCIES
+
+pub def imp builder:MemmemBuilder -> Option[Prefilter]
+  mut pattern = builder.one?
+  assert_eq 1 builder.count
+  finder = Memmem (memchr.memmem.Finder.new pattern)
+  memory_usage = pattern.length
+  Some (Prefilter { finder: finder, memory_usage: memory_usage })
+
+
+pub def imp builder:RareBytesBuilder -> Option[Prefilter]
+  if (not builder.available) or (builder.count > 3)
+    return None
+  mut (bytes, len) = ([0; 3], 0)
+  for _b in 0..=255
+    mut b = _b
+    if builder.rare_set.contains b
+      bytes[len] = b
+      len += 1
+  finder: dyn PrefilterI = match len
+    0 -> return None
+    1 -> RareBytesOne { byte1: bytes[0], offset: builder.byte_offsets.set[trunc_i64 bytes[0]] }
+    2 -> RareBytesTwo { offsets: builder.byte_offsets, byte1: bytes[0], byte2: bytes[1] }
+    3 -> RareBytesThree { offsets: builder.byte_offsets, byte1: bytes[0], byte2: bytes[1], byte3: bytes[2] }
+    _ -> panic "unreachable"
+  Some (Prefilter { finder: finder, memory_usage: 0 })
+
+
+pub def imp builder:StartBytesBuilder -> Option[Prefilter]
+  if builder.count > 3
+    return None
+  mut (bytes, len) = ([0; 3], 0)
+  for b in 0..256
+    if not builder.byteset[b]
+      continue
+    if b > 0x7F
+      return None
+    bytes[len] = trunc_u8 b
+    len += 1
+  finder: dyn PrefilterI = match len
+    0 -> return None
+    1 -> StartBytesOne { byte1: bytes[0] }
+    2 -> StartBytesTwo { byte1: bytes[0], byte2: bytes[1] }
+    3 -> StartBytesThree { byte1: bytes[0], byte2: bytes[1], byte3: bytes[2] }
+    _ -> panic "unreachable"
+  Some (Prefilter { finder: finder, memory_usage: 0 })
+
+
+## A prefilter for accelerating a search.
+##
+## This crate uses prefilters in the core search implementations to accelerate
+## common cases. They typically only apply to cases where there are a small
+## number of patterns (less than 100 or so), but when they do, thoughput can
+## be boosted considerably, perhaps by an order of magnitude. When a prefilter
+## is active, it is used whenever a search enters an automaton's start state.
+##
+## Currently, prefilters cannot be constructed by
+## callers. A `Prefilter` can only be accessed via the
+## [`Automaton::prefilter`](crate::automaton::Automaton::prefilter)
+## method and used to execute a search. In other words, a prefilter can be
+## used to optimize your own search implementation if necessary, but cannot do
+## much else. If you have a use case for more APIs, please submit an issue.
+@derive(Debug)
+pub struct Prefilter
+  pub finder: dyn PrefilterI
+  pub memory_usage: i64
+
+impl Prefilter
+  ## Execute a search in the haystack within the span given. If a match or
+  ## a possible match is returned, then it is guaranteed to occur within
+  ## the bounds of the span.
+  ##
+  ## If the span provided is invalid for the given haystack, then behavior
+  ## is unspecified.
+  pub def find_in self haystack:Array[u8] span:Span -> Candidate
+    self.finder.find_in haystack span
+
+  pub def memory_usage self -> i64
+    self.memory_usage
+
+
+## A candidate is the result of running a prefilter on a haystack at a
+## particular position.
+##
+## The result is either no match, a confirmed match or a possible match.
+##
+## When no match is returned, the prefilter is guaranteeing that no possible
+## match can be found in the haystack, and the caller may trust this. That is,
+## all correct prefilters must never report false negatives.
+##
+## In some cases, a prefilter can confirm a match very quickly, in which case,
+## the caller may use this to stop what it's doing and report the match. In
+## this case, prefilter implementations must never report a false positive.
+## In other cases, the prefilter can only report a potential match, in which
+## case the callers must attempt to confirm the match. In this case, prefilter
+## implementations are permitted to return false positives.
+@derive(Debug)
+pub enum Candidate
+  ## No match was found. Since false negatives are not possible, this means
+  ## the search can quit as it is guaranteed not to find another match.
+  None
+  ## A confirmed match was found. Callers do not need to confirm it.
+  Match(Match)
+  ## The start of a possible match was found. Callers must confirm it before
+  ## reporting it as a match.
+  PossibleStartOfMatch(i64)
+
+impl Candidate
+  ## Convert this candidate into an option. This is useful when callers
+  ## do not distinguish between true positives and false positives (i.e.,
+  ## the caller must always confirm the match).
+  pub def into_option self -> Option[i64]
+    match self
+      Candidate.None ->
+        None
+      Candidate.Match(m) ->
+        Some m.start
+      Candidate.PossibleStartOfMatch(mut start) ->
+        Some start
+
+
+## A prefilter describes the behavior of fast literal scanners for quickly
+## skipping past bytes in the haystack that we know cannot possibly
+## participate in a match.
+## Supertraits: RefUnwindSafe + UnwindSafe
+pub protocol PrefilterI
+  ## Returns the next possible match candidate. This may yield false
+  ## positives, so callers must confirm a match starting at the position
+  ## returned. This, however, must never produce false negatives. That is,
+  ## this must, at minimum, return the starting position of the next match
+  ## in the given haystack after or at the given position.
+  def find_in self haystack:Array[u8] span:Span -> Candidate
+
+impl[P: PrefilterI] PrefilterI for P
+  def find_in self haystack:Array[u8] span:Span -> Candidate
+    self.find_in haystack span
+
+## A builder for constructing the best possible prefilter. When constructed,
+## this builder will heuristically select the best prefilter it can build,
+## if any, and discard the rest.
+@derive(Debug)
+pub struct Builder
+  pub count: i64
+  pub ascii_case_insensitive: bool
+  pub start_bytes: StartBytesBuilder
+  pub rare_bytes: RareBytesBuilder
+  pub memmem: MemmemBuilder
+  pub packed: Option[packed.Builder]
+  pub enabled: bool
+
+impl Builder
+  ## Create a new builder for constructing the best possible prefilter.
+  pub def new kind:MatchKind -> Builder
+    pbuilder = kind.as_packed.map fn (kind_in)
+      mut kind = kind_in
+      (packed.Config.new.match_kind kind).builder
+    Builder { count: 0, ascii_case_insensitive: false, start_bytes: StartBytesBuilder.new, rare_bytes: RareBytesBuilder.new, memmem: MemmemBuilder.default_val, packed: pbuilder, enabled: true }
+
+  ## Enable ASCII case insensitivity. When set, byte strings added to this
+  ## builder will be interpreted without respect to ASCII case.
+  pub def ascii_case_insensitive self_in:Builder yes:bool -> Builder
+    mut self = self_in
+    self.ascii_case_insensitive = yes
+    self.start_bytes = self.start_bytes.ascii_case_insensitive yes
+    self.rare_bytes = self.rare_bytes.ascii_case_insensitive yes
+    self
+
+  ## Return a prefilter suitable for quickly finding potential matches.
+  ##
+  ## All patterns added to an Aho-Corasick automaton should be added to this
+  ## builder before attempting to construct the prefilter.
+  pub def build self -> Option[Prefilter]
+    if not self.enabled
+      log.debug "prefilter not enabled, skipping"
+      return None
+    if not self.ascii_case_insensitive
+      if let Some(mut pre) = self.memmem.build
+        log.debug "using memmem prefilter"
+        return Some pre
+    branch_val = do
+      if self.ascii_case_insensitive
+        (None, 9223372036854775807, 0)
+      else
+        patlen = self.packed.map_or 9223372036854775807 (fn (p) = p.length)
+        minlen = self.packed.map_or 0 (fn (p) = p.minimum_len)
+        packed = (self.packed.and_then (fn (b:packed.Builder) = b.build)).map fn (s_in)
+          mut s = s_in
+          memory_usage = s.memory_usage
+          log.debug "built packed prefilter (len: $patlen, minimum pattern len: $minlen, memory usage: $memory_usage) for consideration"
+          Prefilter { finder: Packed s, memory_usage: memory_usage }
+        (packed, patlen, minlen)
+    (packed, patlen, minlen) = branch_val
+    scrutinee = (self.start_bytes.build, self.rare_bytes.build)
+    mut matched = false
+    mut match_result: Option[Option[Prefilter]] = None
+    if not matched
+      if ((scrutinee.0.is_some) and (scrutinee.1.is_some))
+        mut prestart = scrutinee.0
+        mut prerare = scrutinee.1
+        matched = true
+        log.debug "both start (len=${self.start_bytes.count}, rank=${self.start_bytes.rank_sum}) and rare (len=${self.rare_bytes.count}, rank=${self.rare_bytes.rank_sum}) byte prefilters are available"
+        if (((patlen <= 16) and (minlen >= 2)) and (self.start_bytes.count >= 3)) and (self.rare_bytes.count >= 3)
+          log.debug "start and rare byte prefilters available, but they're probably slower than packed so using packed"
+          return packed
+        _has_fewer_bytes7 = self.start_bytes.count < self.rare_bytes.count
+        _has_rarer_bytes8 = self.start_bytes.rank_sum <= (self.rare_bytes.rank_sum + 50)
+        branch_val_2 = do
+          if (_has_fewer_bytes7 and true)
+            log.debug "using start byte prefilter because it has fewer\n                         bytes to search for than the rare byte prefilter"
+            prestart
+          elif (_has_rarer_bytes8 and true)
+            log.debug "using start byte prefilter because its byte frequency rank was determined to be \"good enough\" relative to the rare byte prefilter byte frequency rank"
+            prestart
+          else
+            log.debug "using rare byte prefilter"
+            prerare
+        match_result = Some (branch_val_2)
+    if not matched
+      if ((scrutinee.0.is_some) and (scrutinee.1.is_none))
+        mut prestart = scrutinee.0
+        matched = true
+        if ((patlen <= 16) and (minlen >= 2)) and (self.start_bytes.count >= 3)
+          log.debug "start byte prefilter available, but it's probably slower than packed so using packed"
+          return packed
+        log.debug "have start byte prefilter but not rare byte prefilter, so using start byte prefilter"
+        match_result = Some (prestart)
+    if not matched
+      if ((scrutinee.0.is_none) and (scrutinee.1.is_some))
+        mut prerare = scrutinee.1
+        matched = true
+        if ((patlen <= 16) and (minlen >= 2)) and (self.rare_bytes.count >= 3)
+          log.debug "rare byte prefilter available, but it's probably slower than packed so using packed"
+          return packed
+        log.debug "have rare byte prefilter but not start byte prefilter, so using rare byte prefilter"
+        match_result = Some (prerare)
+    if not matched
+      if ((scrutinee.0.is_none) and (scrutinee.1.is_none))
+        if (self.ascii_case_insensitive)
+          matched = true
+          log.debug "no start or rare byte prefilter and ASCII case insensitivity was enabled, so skipping prefilter"
+          match_result = Some (None)
+    if not matched
+      if ((scrutinee.0.is_none) and (scrutinee.1.is_none))
+        matched = true
+        if packed.is_some
+          log.debug "falling back to packed prefilter"
+        else
+          log.debug "no prefilter available"
+        match_result = Some (packed)
+    match_result.unwrap
+
+  ## Add a literal string to this prefilter builder.
+  pub def add inout self bytes:Array[u8] -> ()
+    if bytes.is_empty
+      self.enabled = false
+    if not self.enabled
+      return ()
+    self.count += 1
+    self.start_bytes.add bytes
+    self.rare_bytes.add bytes
+    self.memmem.add bytes
+    if let Some(mut pbuilder) = self.packed
+      pbuilder.add bytes
+
+
+## A type that wraps a packed searcher and implements the `Prefilter`
+## interface.
+@derive(Debug)
+pub struct Packed
+  pub _0: packed.Searcher
+
+pub def Packed _0:packed.Searcher -> Packed
+  Packed { _0 }
+
+impl PrefilterI for Packed
+  def find_in self haystack:Array[u8] span:Span -> Candidate
+    (self._0.find_in haystack span).map_or Candidate.None Candidate.Match
+
+## A builder for constructing a prefilter that uses memmem.
+@derive(Debug, Default)
+pub struct MemmemBuilder
+  ## The number of patterns that have been added.
+  pub count: i64
+  ## The singular pattern to search for. This is only set when count==1.
+  pub one: Option[Array[u8]]
+
+impl MemmemBuilder
+  pub def default -> MemmemBuilder
+    MemmemBuilder
+      count: 0
+      one: None
+  pub def default_val -> MemmemBuilder = MemmemBuilder.default
+
+impl MemmemBuilder
+  pub def build self -> Option[Prefilter]
+    imp self
+
+  pub def add inout self bytes:Array[u8] -> ()
+    self.count += 1
+    if self.count == 1
+      self.one = Some bytes.to_vec
+    else
+      self.one = None
+
+
+## A type that wraps a SIMD accelerated single substring search from the
+## `memchr` crate for use as a prefilter.
+##
+## Currently, this prefilter is only active for Aho-Corasick searchers with
+## a single pattern. In theory, this could be extended to support searchers
+## that have a common prefix of more than one byte (for one byte, we would use
+## memchr), but it's not clear if it's worth it or not.
+##
+## Also, unfortunately, this currently also requires the 'std' feature to
+## be enabled. That's because memchr doesn't have a no-std-but-with-alloc
+## mode, and so APIs like Finder::into_owned aren't available when 'std' is
+## disabled. But there should be an 'alloc' feature that brings in APIs like
+## Finder::into_owned but doesn't use std-only features like runtime CPU
+## feature detection.
+@derive(Debug)
+pub struct Memmem
+  pub _0: memmem.Finder
+
+pub def Memmem _0:memmem.Finder -> Memmem
+  Memmem { _0 }
+
+impl PrefilterI for Memmem
+  def find_in self haystack:Array[u8] span:Span -> Candidate
+    (self._0.find haystack[span]).map_or Candidate.None fn (i)
+      start = span.start + i
+      r_end = start + self._0.needle.length
+      Candidate.Match (Match.new PatternID.ZERO (start..r_end))
+
+## A builder for constructing a rare byte prefilter.
+##
+## A rare byte prefilter attempts to pick out a small set of rare bytes that
+## occurr in the patterns, and then quickly scan to matches of those rare
+## bytes.
+@derive(Debug)
+pub struct RareBytesBuilder
+  ## Whether this prefilter should account for ASCII case insensitivity or
+  ## not.
+  pub ascii_case_insensitive: bool
+  ## A set of rare bytes, indexed by byte value.
+  pub rare_set: ByteSet
+  ## A set of byte offsets associated with bytes in a pattern. An entry
+  ## corresponds to a particular bytes (its index) and is only non-zero if
+  ## the byte occurred at an offset greater than 0 in at least one pattern.
+  ##
+  ## If a byte's offset is not representable in 8 bits, then the rare bytes
+  ## prefilter becomes inert.
+  pub byte_offsets: RareByteOffsets
+  ## Whether this is available as a prefilter or not. This can be set to
+  ## false during construction if a condition is seen that invalidates the
+  ## use of the rare-byte prefilter.
+  pub available: bool
+  ## The number of bytes set to an active value in `byte_offsets`.
+  pub count: i64
+  ## The sum of frequency ranks for the rare bytes detected. This is
+  ## intended to give a heuristic notion of how rare the bytes are.
+  pub rank_sum: u16
+
+## A set of byte offsets, keyed by byte.
+pub struct RareByteOffsets
+  ## Each entry corresponds to the maximum offset of the corresponding
+  ## byte across all patterns seen.
+  pub set: Array[RareByteOffset]
+
+impl RareByteOffsets
+  ## Create a new empty set of rare byte offsets.
+  pub def empty -> RareByteOffsets
+    RareByteOffsets { set: [RareByteOffset.default_val; 256] }
+
+  ## Add the given offset for the given byte to this set. If the offset is
+  ## greater than the existing offset, then it overwrites the previous
+  ## value and returns false. If there is no previous value set, then this
+  ## sets it and returns true.
+  pub def set inout self byte:u8 off:RareByteOffset -> ()
+    self.set[trunc_i64 byte].max = cmp.max self.set[trunc_i64 byte].max off.max
+
+
+impl Debug for RareByteOffsets
+  def fmt self inout f:Formatter -> Result
+    mut offsets = []
+    for _off in self.set
+      mut off = _off
+      if off.max > 0
+        offsets.push off
+    ((f.debug_struct "RareByteOffsets").field "set" offsets).finish
+
+## Offsets associated with an occurrence of a "rare" byte in any of the
+## patterns used to construct a single Aho-Corasick automaton.
+@derive(Debug)
+pub struct RareByteOffset
+  ## The maximum offset at which a particular byte occurs from the start
+  ## of any pattern. This is used as a shift amount. That is, when an
+  ## occurrence of this byte is found, the candidate position reported by
+  ## the prefilter is `position_of_byte - max`, such that the automaton
+  ## will begin its search at a position that is guaranteed to observe a
+  ## match.
+  ##
+  ## To avoid accidentally quadratic behavior, a prefilter is considered
+  ## ineffective when it is asked to start scanning from a position that it
+  ## has already scanned past.
+  ##
+  ## Using a `u8` here means that if we ever see a pattern that's longer
+  ## than 255 bytes, then the entire rare byte prefilter is disabled.
+  pub max: u8
+
+impl RareByteOffset
+  pub def default -> RareByteOffset
+    RareByteOffset { max: 0 }
+
+  pub def default_val -> RareByteOffset = RareByteOffset.default
+
+impl RareByteOffset
+  ## Create a new rare byte offset. If the given offset is too big, then
+  ## None is returned. In that case, callers should render the rare bytes
+  ## prefilter inert.
+  pub def new max:i64 -> Option[RareByteOffset]
+    if max > (trunc_i64 255)
+      None
+    else
+      Some (RareByteOffset { max: trunc_u8 max })
+
+
+impl RareBytesBuilder
+  ## Create a new builder for constructing a rare byte prefilter.
+  pub def new -> RareBytesBuilder
+    RareBytesBuilder { ascii_case_insensitive: false, rare_set: ByteSet.empty, byte_offsets: RareByteOffsets.empty, available: true, count: 0, rank_sum: 0 }
+
+  ## Enable ASCII case insensitivity. When set, byte strings added to this
+  ## builder will be interpreted without respect to ASCII case.
+  pub def ascii_case_insensitive self_in:RareBytesBuilder yes:bool -> RareBytesBuilder
+    mut self = self_in
+    self.ascii_case_insensitive = yes
+    self
+
+  ## Build the rare bytes prefilter.
+  ##
+  ## If there are more than 3 distinct rare bytes found, or if heuristics
+  ## otherwise determine that this prefilter should not be used, then `None`
+  ## is returned.
+  pub def build self -> Option[Prefilter]
+    imp self
+
+  ## Add a byte string to this builder.
+  ##
+  ## All patterns added to an Aho-Corasick automaton should be added to this
+  ## builder before attempting to construct the prefilter.
+  pub def add inout self bytes:Array[u8] -> ()
+    if not self.available
+      return ()
+    if self.count > 3
+      self.available = false
+      return ()
+    if bytes.length >= 256
+      self.available = false
+      return ()
+    mut rarest = match bytes.first
+      None -> return ()
+      Some(mut b) ->
+        (b, freq_rank b)
+    mut found = false
+    for (mut pos, mut b) in bytes.enumerate
+      self.set_offset pos b
+      if (found and true)
+        continue
+      if self.rare_set.contains b
+        found = true
+        continue
+      rank = freq_rank b
+      if rank < rarest.1
+        rarest = (b, rank)
+    if not found
+      self.add_rare_byte rarest.0
+
+  pub def set_offset inout self pos:i64 byte:u8 -> ()
+    mut offset = (RareByteOffset.new pos).unwrap
+    self.byte_offsets.set byte offset
+    if self.ascii_case_insensitive
+      self.byte_offsets.set (opposite_ascii_case byte) offset
+
+  pub def add_rare_byte inout self byte:u8 -> ()
+    self.add_one_rare_byte byte
+    if self.ascii_case_insensitive
+      self.add_one_rare_byte (opposite_ascii_case byte)
+
+  pub def add_one_rare_byte inout self byte:u8 -> ()
+    if not (self.rare_set.contains byte)
+      self.rare_set.add byte
+      self.count += 1
+      self.rank_sum += trunc_u16 (freq_rank byte)
+
+
+## A prefilter for scanning for a single "rare" byte.
+@derive(Debug)
+pub struct RareBytesOne
+  pub byte1: u8
+  pub offset: RareByteOffset
+
+impl PrefilterI for RareBytesOne
+  def find_in self haystack:Array[u8] span:Span -> Candidate
+    call_res = (memchr.memchr self.byte1 haystack[span]).map fn (i)
+      pos = span.start + i
+      lhs_val = usize.r_from self.offset.max
+      cmp.max span.start (if (pos > lhs_val) == true then (pos - lhs_val) else 0)
+    call_res.map_or Candidate.None Candidate.PossibleStartOfMatch
+
+## A prefilter for scanning for two "rare" bytes.
+@derive(Debug)
+pub struct RareBytesTwo
+  pub offsets: RareByteOffsets
+  pub byte1: u8
+  pub byte2: u8
+
+impl PrefilterI for RareBytesTwo
+  def find_in self haystack:Array[u8] span:Span -> Candidate
+    call_res = (memchr.memchr2 self.byte1 self.byte2 haystack[span]).map fn (i)
+      pos = span.start + i
+      offset = self.offsets.set[usize.r_from haystack[pos]].max
+      lhs_val = usize.r_from offset
+      cmp.max span.start (if (pos > lhs_val) == true then (pos - lhs_val) else 0)
+    call_res.map_or Candidate.None Candidate.PossibleStartOfMatch
+
+## A prefilter for scanning for three "rare" bytes.
+@derive(Debug)
+pub struct RareBytesThree
+  pub offsets: RareByteOffsets
+  pub byte1: u8
+  pub byte2: u8
+  pub byte3: u8
+
+impl PrefilterI for RareBytesThree
+  def find_in self haystack:Array[u8] span:Span -> Candidate
+    call_res = (memchr.memchr3 self.byte1 self.byte2 self.byte3 haystack[span]).map fn (i)
+      pos = span.start + i
+      offset = self.offsets.set[usize.r_from haystack[pos]].max
+      lhs_val = usize.r_from offset
+      cmp.max span.start (if (pos > lhs_val) == true then (pos - lhs_val) else 0)
+    call_res.map_or Candidate.None Candidate.PossibleStartOfMatch
+
+## A builder for constructing a starting byte prefilter.
+##
+## A starting byte prefilter is a simplistic prefilter that looks for possible
+## matches by reporting all positions corresponding to a particular byte. This
+## generally only takes affect when there are at most 3 distinct possible
+## starting bytes. e.g., the patterns `foo`, `bar`, and `baz` have two
+## distinct starting bytes (`f` and `b`), and this prefilter returns all
+## occurrences of either `f` or `b`.
+##
+## In some cases, a heuristic frequency analysis may determine that it would
+## be better not to use this prefilter even when there are 3 or fewer distinct
+## starting bytes.
+@derive(Debug)
+pub struct StartBytesBuilder
+  ## Whether this prefilter should account for ASCII case insensitivity or
+  ## not.
+  pub ascii_case_insensitive: bool
+  ## The set of starting bytes observed.
+  pub byteset: Array[bool]
+  ## The number of bytes set to true in `byteset`.
+  pub count: i64
+  ## The sum of frequency ranks for the rare bytes detected. This is
+  ## intended to give a heuristic notion of how rare the bytes are.
+  pub rank_sum: u16
+
+impl StartBytesBuilder
+  ## Create a new builder for constructing a start byte prefilter.
+  pub def new -> StartBytesBuilder
+    StartBytesBuilder { ascii_case_insensitive: false, byteset: [false; 256], count: 0, rank_sum: 0 }
+
+  ## Enable ASCII case insensitivity. When set, byte strings added to this
+  ## builder will be interpreted without respect to ASCII case.
+  pub def ascii_case_insensitive self_in:StartBytesBuilder yes:bool -> StartBytesBuilder
+    mut self = self_in
+    self.ascii_case_insensitive = yes
+    self
+
+  ## Build the starting bytes prefilter.
+  ##
+  ## If there are more than 3 distinct starting bytes, or if heuristics
+  ## otherwise determine that this prefilter should not be used, then `None`
+  ## is returned.
+  pub def build self -> Option[Prefilter]
+    imp self
+
+  ## Add a byte string to this builder.
+  ##
+  ## All patterns added to an Aho-Corasick automaton should be added to this
+  ## builder before attempting to construct the prefilter.
+  pub def add inout self bytes:Array[u8] -> ()
+    if self.count > 3
+      return ()
+    if let Some(mut byte) = bytes.first
+      self.add_one_byte byte
+      if self.ascii_case_insensitive
+        self.add_one_byte (opposite_ascii_case byte)
+
+  pub def add_one_byte inout self byte:u8 -> ()
+    if not self.byteset[trunc_i64 byte]
+      self.byteset[trunc_i64 byte] = true
+      self.count += 1
+      self.rank_sum += trunc_u16 (freq_rank byte)
+
+
+## A prefilter for scanning for a single starting byte.
+@derive(Debug)
+pub struct StartBytesOne
+  pub byte1: u8
+
+impl PrefilterI for StartBytesOne
+  def find_in self haystack:Array[u8] span:Span -> Candidate
+    ((memchr.memchr self.byte1 haystack[span]).map (fn (i) = span.start + i)).map_or Candidate.None Candidate.PossibleStartOfMatch
+
+## A prefilter for scanning for two starting bytes.
+@derive(Debug)
+pub struct StartBytesTwo
+  pub byte1: u8
+  pub byte2: u8
+
+impl PrefilterI for StartBytesTwo
+  def find_in self haystack:Array[u8] span:Span -> Candidate
+    ((memchr.memchr2 self.byte1 self.byte2 haystack[span]).map (fn (i) = span.start + i)).map_or Candidate.None Candidate.PossibleStartOfMatch
+
+## A prefilter for scanning for three starting bytes.
+@derive(Debug)
+pub struct StartBytesThree
+  pub byte1: u8
+  pub byte2: u8
+  pub byte3: u8
+
+impl PrefilterI for StartBytesThree
+  def find_in self haystack:Array[u8] span:Span -> Candidate
+    ((memchr.memchr3 self.byte1 self.byte2 self.byte3 haystack[span]).map (fn (i) = span.start + i)).map_or Candidate.None Candidate.PossibleStartOfMatch
+
+## If the given byte is an ASCII letter, then return it in the opposite case.
+## e.g., Given `b'A'`, this returns `b'a'`, and given `b'a'`, this returns
+## `b'A'`. If a non-ASCII letter is given, then the given byte is returned.
+pub def opposite_ascii_case b:u8 -> u8
+  if (65 <= b) and (b <= 90)
+    b.to_lower
+  elif (97 <= b) and (b <= 122)
+    b.to_upper
+  else
+    b
+
+## Return the frequency rank of the given byte. The higher the rank, the more
+## common the byte (heuristically speaking).
+pub def freq_rank b:u8 -> u8
+  BYTE_FREQUENCIES[trunc_i64 b]

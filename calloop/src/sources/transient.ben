@@ -1,0 +1,309 @@
+## Auto-ported from transient.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+
+## Wrapper for a transient Calloop event source.
+##
+## If you have high level event source that you expect to remain in the event
+## loop indefinitely, and another event source nested inside that one that you
+## expect to require removal or disabling from time to time, this module can
+## handle it for you.
+## A [`TransientSource`] wraps a Calloop event source and manages its
+## registration. A user of this type only needs to perform the usual Calloop
+## calls (`process_events()` and `*register()`) and the return value of
+## [`process_events()`](crate::EventSource::process_events).
+##
+## Rather than needing to check for the full set of
+## [`PostAction`](crate::PostAction) values returned from `process_events()`,
+## you can just check for `Continue` or `Reregister` and pass that back out
+## through your own `process_events()` implementation. In your registration
+## functions, you then only need to call the same function on this type ie.
+## `register()` inside `register()` etc.
+##
+## For example, say you have a source that contains a channel along with some
+## other logic. If the channel's sending end has been dropped, it needs to be
+## removed from the loop. So to manage this, you use this in your struct:
+##
+## ```none,actually-rust-but-see-https://github.com/rust-lang/rust/issues/63193
+## struct CompositeSource {
+## // Event source for channel.
+## mpsc_receiver: TransientSource<calloop::channel::Channel<T>>,
+##
+## // Any other fields go here...
+## }
+## ```
+##
+## To create the transient source, you can simply use the `Into`
+## implementation:
+##
+## ```none,actually-rust-but-see-https://github.com/rust-lang/rust/issues/63193
+## let (sender, source) = channel();
+## let mpsc_receiver: TransientSource<Channel> = source.into();
+## ```
+##
+## (If you want to start off with an empty `TransientSource`, you can just use
+## `Default::default()` instead.)
+##
+## `TransientSource` implements [`EventSource`](crate::EventSource) and passes
+## through `process_events()` calls, so in the parent's `process_events()`
+## implementation you can just do this:
+##
+## ```none,actually-rust-but-see-https://github.com/rust-lang/rust/issues/63193
+## fn process_events<F>(
+## &mut self,
+## readiness: calloop::Readiness,
+## token: calloop::Token,
+## callback: F,
+## ) -> Result<calloop::PostAction, Self::Error>
+## where
+## F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+## {
+## let channel_return = self.mpsc_receiver.process_events(readiness, token, callback)?;
+##
+## // Perform other logic here...
+##
+## Ok(channel_return)
+## }
+## ```
+##
+## Note that:
+##
+## - You can call `process_events()` on the `TransientSource<Channel>` even
+## if the channel has been unregistered and dropped. All that will happen
+## is that you won't get any events from it.
+##
+## - The [`PostAction`](crate::PostAction) returned from `process_events()`
+## will only ever be `PostAction::Continue` or `PostAction::Reregister`.
+## You will still need to combine this with the result of any other sources
+## (transient or not).
+##
+## Once you return `channel_return` from your `process_events()` method (and
+## assuming it propagates all the way up to the event loop itself through any
+## other event sources), the event loop might call `reregister()` on your
+## source. All your source has to do is:
+##
+## ```none,actually-rust-but-see-https://github.com/rust-lang/rust/issues/63193
+## fn reregister(
+## &mut self,
+## poll: &mut calloop::Poll,
+## token_factory: &mut calloop::TokenFactory,
+## ) -> crate::Result<()> {
+## self.mpsc_receiver.reregister(poll, token_factory)?;
+##
+## // Other registration actions...
+##
+## Ok(())
+## }
+## ```
+##
+## The `TransientSource` will take care of updating the registration of the
+## inner source, even if it actually needs to be unregistered or initially
+## registered.
+##
+## ## Replacing or removing `TransientSource`s
+##
+## Not properly removing or replacing `TransientSource`s can cause spurious
+## wakeups of the event loop, and in some cases can leak file descriptors or
+## fail to free entries in Calloop's internal data structures. No unsoundness
+## or undefined behaviour will result, but leaking file descriptors can result
+## in errors or panics.
+##
+## If you want to remove a source before it returns `PostAction::Remove`, use
+## the [`TransientSource::remove()`] method. If you want to replace a source
+## with another one, use the [`TransientSource::replace()`] method. Either of
+## these may be called at any time during processing or from outside the event
+## loop. Both require either returning `PostAction::Reregister` from the
+## `process_event()` call that does this, or reregistering the event source
+## some other way eg. via the top-level loop handle.
+##
+## If, instead, you directly assign a new source to the variable holding the
+## `TransientSource`, the inner source will be dropped before it can be
+## unregistered. For example:
+##
+## ```none,actually-rust-but-see-https://github.com/rust-lang/rust/issues/63193
+## self.mpsc_receiver = Default::default();
+## self.mpsc_receiver = new_channel.into();
+## ```
+@derive(Debug, Default)
+pub struct TransientSource[T]
+  pub state: TransientSourceState[T]
+
+## This is the internal state of the [`TransientSource`], as a separate type so
+## it's not exposed.
+@derive(Debug)
+pub enum TransientSourceState[T]
+  ## The source should be kept in the loop.
+  Keep(T)
+  ## The source needs to be registered with the loop.
+  Register(T)
+  ## The source needs to be disabled but kept.
+  Disable(T)
+  ## The source needs to be removed from the loop.
+  Remove(T)
+  ## The source is being replaced by another. For most API purposes (eg.
+  ## `map()`), this will be treated as the `Register` state enclosing the new
+  ## source.
+  Replace(new: T, old: T)
+  ## The source has been removed from the loop and dropped (this might also
+  ## be observed if there is a panic while changing states).
+  None
+
+impl[T] TransientSourceState
+  pub def default -> TransientSourceState[T]
+    TransientSourceState.None
+
+
+impl[T] TransientSourceState[T]
+  ## If a caller needs to flag the contained source for removal or
+  ## registration, we need to replace the enum variant safely. This requires
+  ## having a `None` value in there temporarily while we do the swap.
+  ##
+  ## If the variant is `None` the value will not change and `replacer` will
+  ## not be called. If the variant is `Replace` then `replacer` will be
+  ## called **on the new source**, which may cause the old source to leak
+  ## registration in the event loop if it has not yet been unregistered.
+  ##
+  ## The `replacer` function here is expected to be one of the enum variant
+  ## constructors eg. `replace(TransientSource::Remove)`.
+  pub def replace_state[F] inout self replacer:F -> ()
+    match_val = match self
+      TransientSourceState.Keep(mut source) ->
+        replacer source
+      TransientSourceState.Register(mut source) ->
+        replacer source
+      TransientSourceState.Remove(mut source) ->
+        replacer source
+      TransientSourceState.Disable(mut source) ->
+        replacer source
+      TransientSourceState.Replace(mut source, _) ->
+        replacer source
+      TransientSourceState.None -> return ()
+    self = match_val
+
+
+impl[T] TransientSource[T]
+  ## Apply a function to the enclosed source, if it exists and is not about
+  ## to be removed.
+  pub def map[F, U] inout self f:F -> Option[U]
+    match self.state
+      TransientSourceState.Keep(mut source) ->
+        Some (f source)
+      TransientSourceState.Register(mut source) ->
+        Some (f source)
+      TransientSourceState.Disable(mut source) ->
+        Some (f source)
+      TransientSourceState.Replace(mut source, _) ->
+        Some (f source)
+      TransientSourceState.Remove(_) ->
+        None
+      TransientSourceState.None ->
+        None
+
+  ## Returns `true` if there is no wrapped event source.
+  pub def is_none self -> bool
+    self.state is TransientSourceState.None
+
+  ## Removes the wrapped event source from the event loop and this wrapper.
+  ##
+  ## If this is called from outside of the event loop, you will need to wake
+  ## up the event loop for any changes to take place. If it is called from
+  ## within the event loop, you must return `PostAction::Reregister` from
+  ## your own event source's `process_events()`, and the source will be
+  ## unregistered as needed after it exits.
+  pub def remove inout self -> ()
+    self.state.replace_state TransientSourceState.Remove
+
+  ## Replace the currently wrapped source with the given one.  No more events
+  ## will be generated from the old source after this point. The old source
+  ## will not be dropped immediately, it will be kept so that it can be
+  ## deregistered.
+  ##
+  ## If this is called from outside of the event loop, you will need to wake
+  ## up the event loop for any changes to take place. If it is called from
+  ## within the event loop, you must return `PostAction::Reregister` from
+  ## your own event source's `process_events()`, and the sources will be
+  ## registered and unregistered as needed after it exits.
+  pub def replace inout self new:T -> ()
+    self.state.replace_state (fn (old) = TransientSourceState.Replace new old)
+
+
+impl[T: EventSource] From[T] for TransientSource[T]
+  def r_from source:T -> TransientSource[T]
+    TransientSource { state: TransientSourceState.Register source }
+
+impl[T: EventSource] EventSource for TransientSource[T]
+  type Event = Event
+  type Metadata = Metadata
+  type Ret = Ret
+  type Error = Error
+  def process_events[F] inout self readiness:Readiness token:Token callback:F -> Result[PostAction, Self.Error]
+    reregister = do
+      if let TransientSourceState.Keep(source) = self.state
+        child_post_action = (source.process_events readiness token callback)?
+        match child_post_action
+          PostAction.Continue -> false
+          PostAction.Reregister -> true
+          PostAction.Disable ->
+            self.state.replace_state TransientSourceState.Disable
+            true
+          PostAction.Remove ->
+            self.state.replace_state TransientSourceState.Remove
+            true
+      else
+        false
+    mut post_action = if (reregister) == true then PostAction.Reregister else PostAction.Continue
+    Ok post_action
+  def register inout self inout poll:Poll inout token_factory:TokenFactory -> Result[(), String]
+    match self.state
+      TransientSourceState.Keep(source) ->
+        (source.register poll token_factory)?
+      TransientSourceState.Register(source) ->
+        (source.register poll token_factory)?
+        self.state.replace_state TransientSourceState.Keep
+      TransientSourceState.Disable(source) ->
+        (source.register poll token_factory)?
+        self.state.replace_state TransientSourceState.Keep
+      TransientSourceState.Replace(source, _) ->
+        (source.register poll token_factory)?
+        self.state.replace_state TransientSourceState.Keep
+      TransientSourceState.Remove(_source) ->
+        self.state.replace_state (fn (_) = TransientSourceState.None)
+      TransientSourceState.None ->
+        ()
+    Ok ()
+  def reregister inout self inout poll:Poll inout token_factory:TokenFactory -> Result[(), String]
+    match self.state
+      TransientSourceState.Keep(source) ->
+        (source.reregister poll token_factory)?
+      TransientSourceState.Register(source) ->
+        (source.register poll token_factory)?
+        self.state.replace_state TransientSourceState.Keep
+      TransientSourceState.Disable(source) ->
+        (source.unregister poll)?
+      TransientSourceState.Remove(source) ->
+        (source.unregister poll)?
+        self.state.replace_state (fn (_) = TransientSourceState.None)
+      TransientSourceState.Replace(new, old) ->
+        (old.unregister poll)?
+        (new.register poll token_factory)?
+        self.state.replace_state TransientSourceState.Keep
+      TransientSourceState.None ->
+        ()
+    Ok ()
+  def unregister inout self inout poll:Poll -> Result[(), String]
+    match self.state
+      TransientSourceState.Keep(source) ->
+        (source.unregister poll)?
+      TransientSourceState.Register(source) ->
+        (source.unregister poll)?
+      TransientSourceState.Disable(source) ->
+        (source.unregister poll)?
+      TransientSourceState.Remove(source) ->
+        (source.unregister poll)?
+        self.state.replace_state (fn (_) = TransientSourceState.None)
+      TransientSourceState.Replace(new, old) ->
+        (old.unregister poll)?
+        (new.unregister poll)?
+        self.state.replace_state TransientSourceState.Register
+      TransientSourceState.None ->
+        ()
+    Ok ()

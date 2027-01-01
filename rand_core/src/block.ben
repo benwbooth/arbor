@@ -1,0 +1,256 @@
+## Auto-ported from block.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import pty
+pub from rand_core.impls import fill_via_chunks
+pub from lib import CryptoRng
+pub from lib import RngCore
+pub from lib import SeedableRng
+pub from lib import TryRngCore
+
+## A trait for RNGs which do not generate random numbers individually, but in
+## blocks (typically `[u32; N]`). This technique is commonly used by
+## cryptographic RNGs to improve performance.
+##
+## See the [module][crate::block] documentation for details.
+pub protocol BlockRngCore
+  type Item
+  type Results
+  ## Generate a new block of results.
+  def generate inout self inout results:Self.Results -> ()
+
+## A marker trait used to indicate that an [`RngCore`] implementation is
+## supposed to be cryptographically secure.
+##
+## See [`CryptoRng`] docs for more information.
+## Supertraits: BlockRngCore
+pub protocol CryptoBlockRng
+
+## A wrapper type implementing [`RngCore`] for some type implementing
+## [`BlockRngCore`] with `u32` array buffer; i.e. this can be used to implement
+## a full RNG from just a `generate` function.
+##
+## The `core` field may be accessed directly but the results buffer may not.
+## PRNG implementations can simply use a type alias
+## (`pub type MyRng = BlockRng<MyRngCore>;`) but might prefer to use a
+## wrapper type (`pub struct MyRng(BlockRng<MyRngCore>);`); the latter must
+## re-implement `RngCore` but hides the implementation details and allows
+## extra functionality to be defined on the RNG
+## (e.g. `impl MyRng { fn set_stream(...){...} }`).
+##
+## `BlockRng` has heavily optimized implementations of the [`RngCore`] methods
+## reading values from the results buffer, as well as
+## calling [`BlockRngCore::generate`] directly on the output array when
+## [`fill_bytes`] is called on a large array. These methods also handle
+## the bookkeeping of when to generate a new batch of values.
+##
+## No whole generated `u32` values are thrown away and all values are consumed
+## in-order. [`next_u32`] simply takes the next available `u32` value.
+## [`next_u64`] is implemented by combining two `u32` values, least
+## significant first. [`fill_bytes`] consume a whole number of `u32` values,
+## converting each `u32` to a byte slice in little-endian order. If the requested byte
+## length is not a multiple of 4, some bytes will be discarded.
+##
+## See also [`BlockRng64`] which uses `u64` array buffers. Currently there is
+## no direct support for other buffer types.
+##
+## For easy initialization `BlockRng` also implements [`SeedableRng`].
+##
+## [`next_u32`]: RngCore::next_u32
+## [`next_u64`]: RngCore::next_u64
+## [`fill_bytes`]: RngCore::fill_bytes
+pub struct BlockRng[R: BlockRngCore]
+  pub results: Results
+  pub index: i64
+  ## The *core* part of the RNG, implementing the `generate` function.
+  pub core: R
+
+impl[R: BlockRngCore] fmt.Debug for BlockRng[R]
+  def fmt self inout fmt:fmt.Formatter -> fmt.Result
+    ((((fmt.debug_struct "BlockRng").field "core" self.core).field "result_len" self.results.length).field "index" self.index).finish
+
+impl[R: BlockRngCore] BlockRng[R]
+  ## Create a new `BlockRng` from an existing RNG implementing
+  ## `BlockRngCore`. Results will be generated on first use.
+  pub def new core:R -> BlockRng[R]
+    results_empty = R.Results.default_val
+    BlockRng { core: core, index: results_empty.length, results: results_empty }
+
+  ## Get the index into the result buffer.
+  ##
+  ## If this is equal to or larger than the size of the result buffer then
+  ## the buffer is "empty" and `generate()` must be called to produce new
+  ## results.
+  pub def index self -> i64
+    self.index
+
+  ## Reset the number of available results.
+  ## This will force a new set of results to be generated on next use.
+  pub def reset inout self -> ()
+    self.index = self.results.length
+
+  ## Generate a new set of results immediately, setting the index to the
+  ## given value.
+  pub def generate_and_set inout self index:i64 -> ()
+    assert (index < self.results.length)
+    self.core.generate self.results
+    self.index = index
+
+
+impl[R: BlockRngCore] RngCore for BlockRng[R]
+  def next_u32 inout self -> u32
+    if self.index >= self.results.length
+      self.generate_and_set 0
+    value = self.results[self.index]
+    self.index += 1
+    value
+  def next_u64 inout self -> u64
+    helper = fn (results:Array[u32], index)
+      data = results[index:((index + 1) + 1)]
+      ((u64.r_from data[1]) << 32) | (u64.r_from data[0])
+    len = self.results.length
+    mut index = self.index
+    if index < (len - 1)
+      self.index += 2
+      do
+        mut results: Array[u32] = self.results
+        mut index = index
+        data = results[index:((index + 1) + 1)]
+        ((u64.r_from data[1]) << 32) | (u64.r_from data[0])
+    elif index >= len
+      self.generate_and_set 2
+      do
+        mut results: Array[u32] = self.results
+        mut index = 0
+        data = results[index:((index + 1) + 1)]
+        ((u64.r_from data[1]) << 32) | (u64.r_from data[0])
+    else
+      x = u64.r_from self.results[len - 1]
+      self.generate_and_set 1
+      y = u64.r_from self.results[0]
+      (y << 32) | x
+  def fill_bytes inout self inout dest:Array[u8] -> ()
+    mut read_len = 0
+    while read_len < dest.length
+      if self.index >= self.results.length
+        self.generate_and_set 0
+      (consumed_u32, filled_u8) = fill_via_chunks self.results[self.index:] dest[read_len:]
+      self.index += consumed_u32
+      read_len += filled_u8
+
+impl[R: BlockRngCore + SeedableRng] SeedableRng for BlockRng[R]
+  type Seed = Seed
+  def from_seed seed:Self.Seed -> BlockRng[R]
+    BlockRng.new (R.from_seed seed)
+  def seed_from_u64 seed:u64 -> BlockRng[R]
+    BlockRng.new (R.seed_from_u64 seed)
+  def from_rng inout rng:RngCore -> BlockRng[R]
+    BlockRng.new (R.from_rng rng)
+  def try_from_rng[S: TryRngCore] inout rng:S -> Result[BlockRng[R], Error]
+    (R.try_from_rng rng).map BlockRng.new
+
+impl[R: CryptoBlockRng + BlockRngCore] CryptoRng for BlockRng[R]
+
+## A wrapper type implementing [`RngCore`] for some type implementing
+## [`BlockRngCore`] with `u64` array buffer; i.e. this can be used to implement
+## a full RNG from just a `generate` function.
+##
+## This is similar to [`BlockRng`], but specialized for algorithms that operate
+## on `u64` values.
+##
+## No whole generated `u64` values are thrown away and all values are consumed
+## in-order. [`next_u64`] simply takes the next available `u64` value.
+## [`next_u32`] is however a bit special: half of a `u64` is consumed, leaving
+## the other half in the buffer. If the next function called is [`next_u32`]
+## then the other half is then consumed, however both [`next_u64`] and
+## [`fill_bytes`] discard the rest of any half-consumed `u64`s when called.
+##
+## [`fill_bytes`] consumes a whole number of `u64` values. If the requested length
+## is not a multiple of 8, some bytes will be discarded.
+##
+## [`next_u32`]: RngCore::next_u32
+## [`next_u64`]: RngCore::next_u64
+## [`fill_bytes`]: RngCore::fill_bytes
+pub struct BlockRng64[R: BlockRngCore]
+  pub results: Results
+  pub index: i64
+  pub half_used: bool
+  ## The *core* part of the RNG, implementing the `generate` function.
+  pub core: R
+
+impl[R: BlockRngCore] fmt.Debug for BlockRng64[R]
+  def fmt self inout fmt:fmt.Formatter -> fmt.Result
+    (((((fmt.debug_struct "BlockRng64").field "core" self.core).field "result_len" self.results.length).field "index" self.index).field "half_used" self.half_used).finish
+
+impl[R: BlockRngCore] BlockRng64[R]
+  ## Create a new `BlockRng` from an existing RNG implementing
+  ## `BlockRngCore`. Results will be generated on first use.
+  pub def new core:R -> BlockRng64[R]
+    results_empty = R.Results.default_val
+    BlockRng64 { core: core, index: results_empty.length, half_used: false, results: results_empty }
+
+  ## Get the index into the result buffer.
+  ##
+  ## If this is equal to or larger than the size of the result buffer then
+  ## the buffer is "empty" and `generate()` must be called to produce new
+  ## results.
+  pub def index self -> i64
+    self.index
+
+  ## Reset the number of available results.
+  ## This will force a new set of results to be generated on next use.
+  pub def reset inout self -> ()
+    self.index = self.results.length
+    self.half_used = false
+
+  ## Generate a new set of results immediately, setting the index to the
+  ## given value.
+  pub def generate_and_set inout self index:i64 -> ()
+    assert (index < self.results.length)
+    self.core.generate self.results
+    self.index = index
+    self.half_used = false
+
+
+impl[R: BlockRngCore] RngCore for BlockRng64[R]
+  def next_u32 inout self -> u32
+    mut index = self.index - (trunc_i64 self.half_used)
+    if index >= self.results.length
+      self.core.generate self.results
+      self.index = 0
+      index = 0
+      self.half_used = false
+    shift = 32 * (trunc_i64 self.half_used)
+    self.half_used = not self.half_used
+    self.index += trunc_i64 self.half_used
+    trunc_u32 (self.results[index] >> shift)
+  def next_u64 inout self -> u64
+    if self.index >= self.results.length
+      self.core.generate self.results
+      self.index = 0
+    value = self.results[self.index]
+    self.index += 1
+    self.half_used = false
+    value
+  def fill_bytes inout self inout dest:Array[u8] -> ()
+    mut read_len = 0
+    self.half_used = false
+    while read_len < dest.length
+      if self.index >= self.results.length
+        self.core.generate self.results
+        self.index = 0
+      (consumed_u64, filled_u8) = fill_via_chunks self.results[self.index:] dest[read_len:]
+      self.index += consumed_u64
+      read_len += filled_u8
+
+impl[R: BlockRngCore + SeedableRng] SeedableRng for BlockRng64[R]
+  type Seed = Seed
+  def from_seed seed:Self.Seed -> BlockRng64[R]
+    BlockRng64.new (R.from_seed seed)
+  def seed_from_u64 seed:u64 -> BlockRng64[R]
+    BlockRng64.new (R.seed_from_u64 seed)
+  def from_rng inout rng:RngCore -> BlockRng64[R]
+    BlockRng64.new (R.from_rng rng)
+  def try_from_rng[S: TryRngCore] inout rng:S -> Result[BlockRng64[R], Error]
+    (R.try_from_rng rng).map BlockRng64.new
+
+impl[R: CryptoBlockRng + BlockRngCore] CryptoRng for BlockRng64[R]

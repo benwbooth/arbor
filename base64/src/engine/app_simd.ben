@@ -1,0 +1,232 @@
+## Auto-ported from simd.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import alphabet
+import app_simd.avx2 as avx2
+pub from base64.alphabet import Symbol
+pub from base64.engine.general_purpose.decode import decode_helper
+pub from base64.engine.general_purpose import encode_helper
+pub from base64.engine.general_purpose import GeneralPurpose
+pub from base64.engine.general_purpose import GeneralPurposeConfig
+pub from base64.engine.general_purpose import GeneralPurposeEstimate
+pub from base64.engine import DecodeMetadata
+pub from base64.engine import Engine
+pub from lib import DecodeSliceError
+
+## A base64 alphabet family the SIMD kernels can accelerate.
+##
+## Carries the per-alphabet lookup tables as associated constants. Private (hence sealed);
+## implemented only by [`Standard`] and [`UrlSafe`], selected at runtime by [`SimdKind`].
+pub protocol SimdAlphabet
+  ## pshufb encode table: maps a reduced 6-bit index to `ascii - index`.
+  const ENCODE_LUT: Array[i8] = []
+  ## pshufb decode table indexed by the high nibble; added to the byte to produce its 6-bit value.
+  const DECODE_SHIFT_LUT: Array[i8] = []
+  ## pshufb decode table indexed by the low nibble; bit `hi` marks `(hi, lo)` as a valid symbol.
+  const DECODE_MASK_LUT: Array[u8] = []
+  ## The high-`62`/`63` symbol whose shift needs the fixup below (`+`/`-`).
+  const DECODE_FIXUP_CHAR: i8 = 0
+  ## The shift applied to [`DECODE_FIXUP_CHAR`](Self::DECODE_FIXUP_CHAR).
+  const DECODE_FIXUP_SHIFT: i8 = 0
+
+## The STANDARD alphabet family (`+`/`/` at 62/63).
+pub enum Standard
+
+## The URL_SAFE alphabet family (`-`/`_` at 62/63).
+pub enum UrlSafe
+
+impl SimdAlphabet for Standard
+  pub def ENCODE_LUT -> Array[i8]
+    return [65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 0, 0]
+  pub def DECODE_SHIFT_LUT -> Array[i8]
+    return [0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0]
+  pub def DECODE_MASK_LUT -> Array[u8]
+    return [0xA8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF0, 0x54, 0x50, 0x50, 0x50, 0x54]
+  pub def DECODE_FIXUP_CHAR -> i8
+    return 0x2F
+  pub def DECODE_FIXUP_SHIFT -> i8
+    return 16
+
+impl SimdAlphabet for UrlSafe
+  pub def ENCODE_LUT -> Array[i8]
+    return [65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -17, 32, 0, 0]
+  pub def DECODE_SHIFT_LUT -> Array[i8]
+    return [0, 0, 17, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0]
+  pub def DECODE_MASK_LUT -> Array[u8]
+    return [0xA8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF8, 0xF0, 0x50, 0x50, 0x54, 0x50, 0x70]
+  pub def DECODE_FIXUP_CHAR -> i8
+    return 0x5F
+  pub def DECODE_FIXUP_SHIFT -> i8
+    return -32
+
+## Which accelerated alphabet family an engine uses. Selects the kernel monomorphization at runtime.
+@derive(Debug, Eq)
+pub enum SimdKind
+  Standard
+  UrlSafe
+
+## Minimum input length before a SIMD path is used. Below these the setup cost outweighs the gain;
+## encode needs more data than decode to break even.
+pub const SIMD_MIN_INPUT_ENCODE: i64 = 128
+pub const SIMD_MIN_INPUT_DECODE: i64 = 64
+## pshufb decode validity table: maps a high nibble to a single set bit. Shared by both alphabets.
+pub const BITPOS_LUT: Array[u8] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+## Dispatch the AVX2 encode kernel to the right alphabet monomorphization.
+##
+## # Safety
+##
+## The running CPU must support AVX2 (the requirement is forwarded to [`avx2::encode_bulk`]).
+pub def avx2_encode kind:SimdKind input:Array[u8] inout output:Array[u8] -> (i64, i64)
+  match kind
+    SimdKind.Standard ->
+      avx2.encode_bulk[Standard] input output
+    SimdKind.UrlSafe ->
+      avx2.encode_bulk[UrlSafe] input output
+
+## Dispatch the AVX2 decode kernel to the right alphabet monomorphization.
+##
+## # Safety
+##
+## The running CPU must support AVX2 (the requirement is forwarded to [`avx2::decode_bulk`]).
+pub def avx2_decode kind:SimdKind input:Array[u8] quads_end:i64 inout output:Array[u8] -> (i64, i64)
+  match kind
+    SimdKind.Standard ->
+      avx2.decode_bulk[Standard] input quads_end output
+    SimdKind.UrlSafe ->
+      avx2.decode_bulk[UrlSafe] input quads_end output
+
+## Which instruction set an engine dispatches to.
+@derive(Debug)
+pub enum Backend
+  Scalar
+  Avx2
+
+## A base64 engine that uses the best SIMD instruction set detected at runtime, falling back to the
+## scalar [`GeneralPurpose`] engine.
+##
+## Requires the `std` feature (for runtime CPU-feature detection) and an `x86_64` or `aarch64`
+## target. On other targets, use [`GeneralPurpose`] directly. Only the STANDARD and URL_SAFE
+## alphabets are accelerated, so it is constructed with [`Simd::standard`] / [`Simd::url_safe`].
+@derive(Debug)
+pub struct Simd
+  pub inner: GeneralPurpose
+  pub kind: SimdKind
+  pub backend: Backend
+
+impl Simd
+  ## Create a `Simd` engine for the STANDARD alphabet, detecting the instruction set once.
+  pub def standard config:GeneralPurposeConfig -> Simd
+    Simd.new SimdKind.Standard alphabet.STANDARD config
+
+  ## Create a `Simd` engine for the URL_SAFE alphabet, detecting the instruction set once.
+  pub def url_safe config:GeneralPurposeConfig -> Simd
+    Simd.new SimdKind.UrlSafe alphabet.URL_SAFE config
+
+  pub def new kind:SimdKind alphabet:Alphabet config:GeneralPurposeConfig -> Simd
+    backend = if (std.is_x86_feature_detected "avx2") == true then Backend.Avx2 else Backend.Scalar
+    Simd { inner: GeneralPurpose.new alphabet config, kind: kind, backend: backend }
+
+
+impl Engine for Simd
+  type Config = GeneralPurposeConfig
+  type DecodeEstimate = GeneralPurposeEstimate
+  def internal_encode self input:Array[u8] inout output:Array[u8] -> i64
+    kind = self.kind
+    match self.backend
+      Backend.Scalar ->
+        self.inner.internal_encode input output
+      Backend.Avx2 ->
+        encode_helper self.inner.encode_table input output fn (i_in, o_in)
+          mut i = i_in
+          mut o = o_in
+          avx2_encode kind i o
+  def internal_decoded_len_estimate self input_len:i64 -> Self.DecodeEstimate
+    self.inner.internal_decoded_len_estimate input_len
+  def internal_decode self input:Array[u8] inout output:Array[u8] estimate:Self.DecodeEstimate -> Result[DecodeMetadata, DecodeSliceError]
+    kind = self.kind
+    match self.backend
+      Backend.Scalar ->
+        self.inner.internal_decode input output estimate
+      Backend.Avx2 ->
+        decode_helper input estimate output self.inner.decode_table self.inner.config.decode_allow_trailing_bits self.inner.padding self.inner.config.decode_padding_mode fn (i_in, r_end_in, o_in)
+          mut i = i_in
+          mut r_end = r_end_in
+          mut o = o_in
+          avx2_decode kind i r_end o
+  def config self -> Self.Config
+    self.inner.config
+  def padding self -> Symbol
+    self.inner.padding
+
+## A base64 engine that unconditionally uses AVX2, without runtime detection.
+##
+## This works in `no_std` builds. Because it does not check for AVX2 support, it must only be used
+## on a CPU that has it. Only the STANDARD and URL_SAFE alphabets are accelerated, so it is
+## constructed with the [`Avx2::standard`] / [`Avx2::url_safe`] (checked) or
+## [`Avx2::standard_unchecked`] / [`Avx2::url_safe_unchecked`] constructors.
+@derive(Debug)
+pub struct Avx2
+  pub inner: GeneralPurpose
+  pub kind: SimdKind
+
+impl Avx2
+  ## Create an `Avx2` engine for the STANDARD alphabet if the running CPU supports AVX2, else
+  ## `None`.
+  ##
+  ## Requires the `std` feature for the detection; in `no_std` use [`Avx2::standard_unchecked`].
+  pub def standard config:GeneralPurposeConfig -> Option[Avx2]
+    if std.is_x86_feature_detected "avx2"
+      Some (Avx2.standard_unchecked config)
+    else
+      None
+
+  ## Create an `Avx2` engine for the URL_SAFE alphabet if the running CPU supports AVX2, else
+  ## `None`.
+  ##
+  ## Requires the `std` feature for the detection; in `no_std` use [`Avx2::url_safe_unchecked`].
+  pub def url_safe config:GeneralPurposeConfig -> Option[Avx2]
+    if std.is_x86_feature_detected "avx2"
+      Some (Avx2.url_safe_unchecked config)
+    else
+      None
+
+  ## Create an `Avx2` engine for the STANDARD alphabet without checking for AVX2 support.
+  ##
+  ## # Safety
+  ##
+  ## The CPU that will run encode/decode must support AVX2. Using the engine on a CPU without
+  ## AVX2 is undefined behavior.
+  pub def standard_unchecked config:GeneralPurposeConfig -> Avx2
+    Avx2
+
+  ## Create an `Avx2` engine for the URL_SAFE alphabet without checking for AVX2 support.
+  ##
+  ## # Safety
+  ##
+  ## The CPU that will run encode/decode must support AVX2. Using the engine on a CPU without
+  ## AVX2 is undefined behavior.
+  pub def url_safe_unchecked config:GeneralPurposeConfig -> Avx2
+    Avx2
+
+
+impl Engine for Avx2
+  type Config = GeneralPurposeConfig
+  type DecodeEstimate = GeneralPurposeEstimate
+  def internal_encode self input:Array[u8] inout output:Array[u8] -> i64
+    kind = self.kind
+    encode_helper self.inner.encode_table input output fn (i_in, o_in)
+      mut i = i_in
+      mut o = o_in
+      avx2_encode kind i o
+  def internal_decoded_len_estimate self input_len:i64 -> Self.DecodeEstimate
+    self.inner.internal_decoded_len_estimate input_len
+  def internal_decode self input:Array[u8] inout output:Array[u8] estimate:Self.DecodeEstimate -> Result[DecodeMetadata, DecodeSliceError]
+    kind = self.kind
+    decode_helper input estimate output self.inner.decode_table self.inner.config.decode_allow_trailing_bits self.inner.padding self.inner.config.decode_padding_mode fn (i_in, r_end_in, o_in)
+      mut i = i_in
+      mut r_end = r_end_in
+      mut o = o_in
+      avx2_decode kind i r_end o
+  def config self -> Self.Config
+    self.inner.config
+  def padding self -> Symbol
+    self.inner.padding

@@ -1,0 +1,277 @@
+## Auto-ported from pool.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import axum
+pub from lib import Error
+pub from ureq.config import Config
+pub from lib import app_http
+pub from ureq.proxy import Proxy
+pub from ureq.transport.app_time import Duration
+pub from ureq.transport.app_time import Instant
+pub from ureq.transport import Buffers
+pub from ureq.transport import ConnectionDetails
+pub from ureq.transport import Connector
+pub from ureq.transport import NextTimeout
+pub from ureq.transport import RegisterShutdown
+pub from ureq.transport import ShutdownHandle
+pub from ureq.transport import Transport
+pub from ureq.util import DebugAuthority
+
+pub struct ConnectionPool
+  pub connector: dyn Connector
+  pub pool: Mutex[Pool]
+
+impl ConnectionPool
+  pub def new connector:dyn Connector config:Config -> ConnectionPool
+    ConnectionPool { connector: connector, pool: Mutex.new (Pool.new config) }
+
+  pub def connect self details:ConnectionDetails max_idle_age:i64 use_pool:bool -> Result[Connection, Error]
+    mut key = details
+    lock = self.pool
+    mut pool = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store pool
+        lock.unlock
+    if pool.closed
+      e = "Agent is shut down"
+      return Err e
+    pool.purge details.now
+    if (use_pool and true)
+      if let Some(mut conn) = pool.get key max_idle_age details.now
+        log.debug "Use pooled: $key"
+        return Ok conn
+    if lock_held
+      lock.raw_store pool
+      lock.unlock
+      lock_held = false
+    transport = (self.run_connector details)?
+    mut conn = Connection { transport: transport, key: key, last_use: details.now, pool: if (use_pool) == true then (Arc.downgrade self.pool) else Weak.new, position_per_host: None }
+    Ok conn
+
+  pub def run_connector self details:ConnectionDetails -> Result[dyn Transport, Error]
+    let Some(mut transport) = (self.connector.connect details None)? else
+      return Err Error.ConnectionFailed
+    Ok transport
+
+  ## The [`RegisterShutdown`] for [`ConnectionDetails`], which tracks transports
+  ## in this pool until [`shutdown()`](Self::shutdown).
+  pub def make_register_shutdown self -> RegisterShutdown
+    pool = Arc.downgrade self.pool
+    fn (handle_in)
+      mut handle = handle_in
+      match pool.upgrade
+        Some(pool) -> pool.with_lock (fn (guard) = guard.register_shutdown handle)
+        None -> Ok ()
+
+  ## Close every connection, idle or in use, and refuse new ones.
+  ##
+  ## Connections in use are shut down through the handles their connectors
+  ## registered. That interrupts calls blocked on them in other threads.
+  pub def shutdown self -> ()
+    block_val = do
+      lock = self.pool
+      mut pool = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store pool
+          lock.unlock
+      pool.closed = true
+      (pool.lru, pool.shutdown_handles)
+    mut (idle, handles) = block_val
+    for handle in handles.filter_map Weak.upgrade
+      handle.shutdown
+
+
+pub struct Connection
+  pub transport: dyn Transport
+  pub key: PoolKey
+  pub last_use: i64
+  pub pool: Weak[Mutex[Pool]]
+  ## Used to prune max_idle_connections_by_host.
+  ##
+  ## # Example
+  ##
+  ## If we have a max idle per hosts set to 3, and we have the following LRU:
+  ##
+  ## ```text
+  ## [B, A, A, B, A, B, A]
+  ## ```
+  ##
+  ## This field is used to enumerate the elements per host reverse:
+  ##
+  ## ```text
+  ## [B2, A3, A2, B1, A1, B0, A0]
+  ## ```
+  ##
+  ## Once we have that enumeration, we can drop elements from the front where there
+  ## position_per_host >= idle_per_host.
+  pub position_per_host: Option[i64]
+
+impl Connection
+  pub def buffers inout self -> dyn Buffers
+    self.transport.buffers
+
+  pub def transmit_output inout self amount:i64 timeout:NextTimeout -> Result[(), Error]
+    if timeout.after.is_zero
+      return Err (Error.Timeout timeout.reason)
+    self.transport.transmit_output amount timeout
+
+  pub def maybe_await_input inout self timeout:NextTimeout -> Result[bool, Error]
+    if timeout.after.is_zero
+      return Err (Error.Timeout timeout.reason)
+    self.transport.maybe_await_input timeout
+
+  pub def consume_input inout self amount:i64 -> ()
+    self.transport.buffers.input_consume amount
+
+  pub def close self -> ()
+    log.debug "Close: ${self.key}"
+
+  pub def reuse self_in:Connection now:i64 -> ()
+    mut self = self_in
+    if not self.transport.buffers.input.is_empty
+      log.debug "Unconsumed input. Closing connection"
+      return ()
+    if not self.transport.is_open
+      return ()
+    self.last_use = now
+    let Some(mut arc) = self.pool.upgrade else
+      log.debug "Pool gone: ${self.key}"
+      return ()
+    log.debug "Return to pool: ${self.key}"
+    lock = arc
+    mut pool = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store pool
+        lock.unlock
+    if pool.closed
+      log.debug "Pool shut down: ${self.key}"
+      return ()
+    pool.add self
+    pool.purge now
+
+  pub def is_tls self -> bool
+    self.transport.is_tls
+
+  pub def age self now:i64 -> i64
+    Ok (now - self.last_use)
+
+  pub def is_open inout self -> bool
+    self.transport.is_open
+
+
+## The pool key is the Scheme, Authority from the uri and the Proxy setting
+##
+##
+## ```notrust
+## abc://username:password@example.com:123/path/data?key=value&key2=value2#fragid1
+## |-|   |-------------------------------||--------| |-------------------| |-----|
+## |                  |                       |               |              |
+## scheme          authority                 path            query         fragment
+## ```
+##
+## It's correct to include username/password since connections with differing such and
+## the same host/port must not be mixed up.
+##
+@derive(Eq)
+pub struct PoolKey
+  pub _0: PoolKeyInner
+
+pub def PoolKey _0:PoolKeyInner -> PoolKey
+  PoolKey { _0 }
+
+impl PoolKey
+  pub def new uri:Uri proxy:Option[Proxy] -> PoolKey
+    mut inner = PoolKeyInner (uri.scheme.expect "uri with scheme") (uri.authority.expect "uri with authority") proxy
+    PoolKey inner
+
+
+@derive(Eq)
+pub struct PoolKeyInner
+  pub _0: Scheme
+  pub _1: Authority
+  pub _2: Option[Proxy]
+
+pub def PoolKeyInner _0:Scheme _1:Authority _2:Option[Proxy] -> PoolKeyInner
+  PoolKeyInner { _0, _1, _2 }
+
+@derive(Debug)
+pub struct Pool
+  pub lru: Array[Connection]
+  pub max_idle_connections: i64
+  pub max_idle_connections_per_host: i64
+  pub max_idle_age: i64
+  ## Every transport the connectors created, idle or in use, until dropped.
+  ## Weak, so that dropping a transport closes it as before.
+  pub shutdown_handles: Array[Weak[dyn ShutdownHandle]]
+  ## Set by [`ConnectionPool::shutdown()`]. No connections are made after that.
+  pub closed: bool
+
+impl Pool
+  pub def new config:Config -> Pool
+    Pool { lru: [], max_idle_connections: config.max_idle_connections, max_idle_connections_per_host: config.max_idle_connections_per_host, max_idle_age: config.max_idle_age, shutdown_handles: [], closed: false }
+
+  pub def register_shutdown inout self handle:Weak[dyn ShutdownHandle] -> Result[(), Error]
+    if self.closed
+      e = "Agent is shut down"
+      return Err e
+    self.shutdown_handles.push handle
+    Ok ()
+
+  pub def purge inout self now:i64 -> ()
+    while (self.lru.length > self.max_idle_connections) or (self.front_is_too_old now)
+      self.lru.pop_front
+    self.update_position_per_host
+    max = self.max_idle_connections_per_host
+    self.lru.retain (fn (c) = c.position_per_host.unwrap < max)
+    self.shutdown_handles.retain (fn (h) = h.strong_count > 0)
+
+  pub def front_is_too_old self now:i64 -> bool
+    (self.lru.front.map (fn (c) = c.age now)) > (Some self.max_idle_age)
+
+  pub def update_position_per_host inout self -> ()
+    for _c in self.lru
+      mut c = _c
+      c.position_per_host = None
+    while true
+      maybe_uncounted = self.lru.rev.find (fn (c) = c.position_per_host.is_none)
+      let Some(mut uncounted) = maybe_uncounted else
+        break
+      key_to_count = uncounted.key
+      for (mut position, mut c) in (self.lru.rev.filter (fn (c) = c.key == key_to_count)).enumerate
+        c.position_per_host = Some position
+
+  pub def add inout self conn:Connection -> ()
+    self.lru.push_back conn
+
+  pub def get inout self key:PoolKey max_idle_age:i64 now:i64 -> Option[Connection]
+    while let Some(i) = self.lru.position (fn (c) = c.key == key)
+      mut conn = (self.lru.remove i).unwrap
+      if not conn.is_open
+        continue
+      if (conn.age now) >= max_idle_age
+        continue
+      return Some conn
+    None
+
+
+impl fmt.Debug for ConnectionPool
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_struct "ConnectionPool").field "connector" self.connector).finish
+
+impl fmt.Debug for Connection
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "Connection").field "key" self.key).field "conn" self.transport).finish
+
+impl fmt.Debug for PoolKey
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((((f.debug_struct "PoolKey").field "scheme" self._0._0).field "authority" (DebugAuthority self._0._1)).field "proxy" self._0._2).finish
+
+impl From[ConnectionDetails] for PoolKey
+  def r_from details:ConnectionDetails -> PoolKey
+    PoolKey.new details.uri details.config.proxy

@@ -1,0 +1,865 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import pty
+import fastrand
+import app_sync as sync
+pub from app_sync import atomic
+pub from app_sync.atomic import AtomicBool
+pub from app_sync.atomic import AtomicUsize
+pub from app_sync.atomic import Ordering
+pub from app_sync import Arc
+pub from atomic_waker import AtomicWaker
+pub from futures_io import AsyncBufRead
+pub from futures_io import AsyncRead
+pub from futures_io import AsyncWrite
+
+## Creates a bounded single-producer single-consumer pipe.
+##
+## A pipe is a ring buffer of `cap` bytes that can be asynchronously read from and written to.
+##
+## See the [crate-level documentation](index.html) for more details.
+##
+## # Panics
+##
+## This function panics if `cap` is 0 or if `cap * 2` overflows a `usize`.
+pub def pipe cap:i64 -> (Reader, Writer)
+  assert (cap > 0)
+  assert (cap.checked_mul 2).is_some
+  mut v = []
+  buffer = 0
+  inner = Pipe { head: sync.AtomicUsize.new 0, tail: sync.AtomicUsize.new 0, reader: AtomicWaker.new, writer: AtomicWaker.new, closed: sync.AtomicBool.new false, buffer: buffer, cap: cap }
+  mut rng = rng
+  r = Reader { inner: inner, head: 0, tail: 0, rng: rng.fork }
+  w = Writer { inner: inner, head: 0, tail: 0, zeroed_until: 0, rng: rng }
+  (r, w)
+
+## The reading side of a pipe.
+##
+## This type is created by the [`pipe`] function. See its documentation for more details.
+pub struct Reader
+  ## The inner ring buffer.
+  pub inner: Pipe
+  ## The head index, moved by the reader, in the range `0..2*cap`.
+  ##
+  ## This index always matches `inner.head`.
+  pub head: i64
+  ## The tail index, moved by the writer, in the range `0..2*cap`.
+  ##
+  ## This index is a snapshot of `index.tail` that might become stale at any point.
+  pub tail: i64
+  ## Random number generator.
+  pub rng: fastrand.Rng
+
+## The writing side of a pipe.
+##
+## This type is created by the [`pipe`] function. See its documentation for more details.
+pub struct Writer
+  ## The inner ring buffer.
+  pub inner: Pipe
+  ## The head index, moved by the reader, in the range `0..2*cap`.
+  ##
+  ## This index is a snapshot of `index.head` that might become stale at any point.
+  pub head: i64
+  ## The tail index, moved by the writer, in the range `0..2*cap`.
+  ##
+  ## This index always matches `inner.tail`.
+  pub tail: i64
+  ## How many bytes at the beginning of the buffer have been zeroed.
+  ##
+  ## The pipe allocates an uninitialized buffer, and we must be careful about passing
+  ## uninitialized data to user code. Zeroing the buffer right after allocation would be too
+  ## expensive, so we zero it in smaller chunks as the writer makes progress.
+  pub zeroed_until: i64
+  ## Random number generator.
+  pub rng: fastrand.Rng
+
+## The inner ring buffer.
+##
+## Head and tail indices are in the range `0..2*cap`, even though they really map onto the
+## `0..cap` range. The distance between head and tail indices is never more than `cap`.
+##
+## The reason why indices are not in the range `0..cap` is because we need to distinguish between
+## the pipe being empty and being full. If head and tail were in `0..cap`, then `head == tail`
+## could mean the pipe is either empty or full, but we don't know which!
+pub struct Pipe
+  ## The head index, moved by the reader, in the range `0..2*cap`.
+  pub head: sync.AtomicUsize
+  ## The tail index, moved by the writer, in the range `0..2*cap`.
+  pub tail: sync.AtomicUsize
+  ## A waker representing the blocked reader.
+  pub reader: AtomicWaker
+  ## A waker representing the blocked writer.
+  pub writer: AtomicWaker
+  ## Set to `true` if the reader or writer was dropped.
+  pub closed: sync.AtomicBool
+  ## The byte buffer.
+  pub buffer: i64
+  ## The buffer capacity.
+  pub cap: i64
+
+impl Sync for Pipe
+
+impl Send for Pipe
+
+impl Pipe
+  pub def drop inout self -> ()
+    Vec.from_raw_parts self.buffer 0 self.cap
+
+impl Reader
+  pub def drop inout self -> ()
+    self.inner.closed.store true 0
+    self.inner.writer.wake
+
+impl Writer
+  pub def drop inout self -> ()
+    self.inner.closed.store true 0
+    self.inner.reader.wake
+
+impl Pipe
+  ## Get the length of the data in the pipe.
+  pub def len self -> i64
+    head = self.head.load 0
+    tail = self.tail.load 0
+    if head <= tail
+      tail - head
+    else
+      (2 * self.cap) - (head - tail)
+
+  ## Given an index in `0..2*cap`, returns the real index in `0..cap`.
+  pub def real_index self i:i64 -> i64
+    if i < self.cap
+      i
+    else
+      i - self.cap
+
+
+impl Reader
+  ## Gets the total length of the data in the pipe.
+  ##
+  ## This method returns the number of bytes that have been written into the pipe but haven't been
+  ## read yet.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## let (mut reader, mut writer) = piper::pipe(10);
+  ## let _ = writer.try_fill(&[0u8; 5]);
+  ## assert_eq!(reader.len(), 5);
+  ## ```
+  pub def len self -> i64
+    self.inner.length
+
+  ## Tell whether or not the pipe is empty.
+  ##
+  ## This method returns `true` if the pipe is empty, and `false` otherwise.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## let (mut reader, mut writer) = piper::pipe(10);
+  ## assert!(reader.is_empty());
+  ## let _ = writer.try_fill(&[0u8; 5]);
+  ## assert!(!reader.is_empty());
+  ## ```
+  pub def is_empty self -> bool
+    self.inner.length == 0
+
+  ## Gets the total capacity of the pipe.
+  ##
+  ## This method returns the number of bytes that the pipe can hold at a time.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## let (reader, _) = piper::pipe(10);
+  ## assert_eq!(reader.capacity(), 10);
+  ## # });
+  ## ```
+  pub def capacity self -> i64
+    self.inner.cap
+
+  ## Tell whether or not the pipe is full.
+  ##
+  ## The pipe is full if the number of bytes written into it is equal to its capacity. At this point,
+  ## writes will block until some data is read from the pipe.
+  ##
+  ## This method returns `true` if the pipe is full, and `false` otherwise.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## let (mut reader, mut writer) = piper::pipe(10);
+  ## assert!(!reader.is_full());
+  ## let _ = writer.try_fill(&[0u8; 10]);
+  ## assert!(reader.is_full());
+  ## let _ = reader.try_drain(&mut [0u8; 5]);
+  ## assert!(!reader.is_full());
+  ## ```
+  pub def is_full self -> bool
+    self.inner.length == self.inner.cap
+
+  ## Tell whether or not the pipe is closed.
+  ##
+  ## The pipe is closed if either the reader or the writer has been dropped. At this point, attempting
+  ## to write into the pipe will return `Poll::Ready(Ok(0))` and attempting to read from the pipe after
+  ## any previously written bytes are read will return `Poll::Ready(Ok(0))`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## let (mut reader, mut writer) = piper::pipe(10);
+  ## assert!(!reader.is_closed());
+  ## drop(writer);
+  ## assert!(reader.is_closed());
+  ## # });
+  ## ```
+  pub def is_closed self -> bool
+    self.inner.closed.load 0
+
+  ## Reads bytes from this reader and writes into blocking `dest`.
+  ##
+  ## This method reads directly from the pipe's internal buffer into `dest`. This avoids an extra copy,
+  ## but it may block the thread if `dest` blocks.
+  ##
+  ## If the pipe is empty, this method returns `Poll::Pending`. If the pipe is closed, this method
+  ## returns `Poll::Ready(Ok(0))`. Errors in `dest` are bubbled up through `Poll::Ready(Err(e))`.
+  ## Otherwise, this method returns `Poll::Ready(Ok(n))` where `n` is the number of bytes written.
+  ##
+  ## This method is only available when the `std` feature is enabled. For `no_std` environments,
+  ## consider using [`poll_drain_bytes`] instead.
+  ##
+  ## [`poll_drain_bytes`]: #method.poll_drain_bytes
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use futures_lite::{future, prelude::*};
+  ## # future::block_on(async {
+  ##
+  ## let (mut r, mut w) = piper::pipe(1024);
+  ##
+  ## // Write some data to the pipe.
+  ## w.write_all(b"hello world").await.unwrap();
+  ##
+  ## // Try reading from the pipe.
+  ## let mut buf = [0; 1024];
+  ## let n = future::poll_fn(|cx| r.poll_drain(cx, &mut buf[..])).await.unwrap();
+  ##
+  ## // The data was written to the buffer.
+  ## assert_eq!(&buf[..n], b"hello world");
+  ## # });
+  ## ```
+  pub def poll_drain inout self inout cx:Context dest:String -> Poll[Result[i64, String]]
+    self.drain_inner (Some cx) dest
+
+  ## Reads bytes from this reader.
+  ##
+  ## Rather than taking a `Write` trait object, this method takes a slice of bytes to write into.
+  ## Because of this, it is infallible and can be used in `no_std` environments.
+  ##
+  ## The same conditions that apply to [`poll_drain`] apply to this method.
+  ##
+  ## [`poll_drain`]: #method.poll_drain
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use futures_lite::{future, prelude::*};
+  ## # future::block_on(async {
+  ## let (mut r, mut w) = piper::pipe(1024);
+  ##
+  ## // Write some data to the pipe.
+  ## w.write_all(b"hello world").await.unwrap();
+  ##
+  ## // Try reading from the pipe.
+  ## let mut buf = [0; 1024];
+  ## let n = future::poll_fn(|cx| r.poll_drain_bytes(cx, &mut buf[..])).await;
+  ##
+  ## // The data was written to the buffer.
+  ## assert_eq!(&buf[..n], b"hello world");
+  ## # });
+  ## ```
+  pub def poll_drain_bytes inout self inout cx:Context inout dest:Array[u8] -> Poll[i64]
+    match self.drain_inner (Some cx) (WriteBytes dest)
+      Poll.Ready(Ok(mut n)) -> Poll.Ready n
+      Poll.Ready(Err(e)) -> ()
+      Poll.Pending -> Poll.Pending
+      _ -> panic "non-exhaustive match"
+
+  ## Poll for data to become available in the pipe or the write side to be closed.
+  ##
+  ## Returns `Poll::Ready(true)` when data is ready. Call
+  ## [`peek_buf()`][Self::peek_buf] to access the data, and
+  ## [`consume()`][Self::consume] to advance the read position.
+  ##
+  ## A return value of `Poll::Ready(false)` indicates that the pipe is closed.
+  ##
+  ## If no data is available, this method will return `Poll::Pending` and register the waker
+  ## to receive a notification when data is written to the pipe or the write end is closed.
+  ##
+  ## Unlike `AsyncBufRead::poll_fill_buf` method, this method is infallible and does not
+  ## require the `std` feature. It separates the polling, buffer access, and consume steps
+  ## for compatibility with `poll_fn`'s lifetime requirements.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use futures_lite::{future, prelude::*};
+  ##
+  ## # future::block_on(async {
+  ## let (mut r, mut w) = piper::pipe(1024);
+  ##
+  ## // Write some data to the pipe.
+  ## w.write_all(b"hello world").await.unwrap();
+  ##
+  ## future::poll_fn(|cx| r.poll(cx)).await;
+  ## let buf = r.peek_buf();
+  ## assert_eq!(buf, &b"hello world"[..buf.len()]);
+  ##
+  ## // Consume one byte
+  ## r.consume(1);
+  ##
+  ## future::poll_fn(|cx| r.poll(cx)).await;
+  ## let buf = r.peek_buf();
+  ## assert_eq!(buf, &b"ello world"[..buf.len()]);
+  ##
+  ## r.consume(buf.len());
+  ## # });
+  ## ```
+  pub def poll inout self inout cx:Context -> Poll[bool]
+    self.poll_available (Some cx)
+
+  ## Return the contents of the internal buffer that are available immediately.
+  ##
+  ## Call [`Self::consume()`] to consume the bytes returned by this method. The buffer might
+  ## not re-fill until another call to [`Self::poll()`] returns `Poll::Ready`.
+  pub def peek_buf self -> Array[u8]
+    min_val = self.available_data
+    min_val_2 = self.inner.cap - (self.inner.real_index self.head)
+    mut n = if (min_val < min_val_2) == true then min_val else min_val_2
+    slice.from_raw_parts (self.inner.buffer.add (self.inner.real_index self.head)) n
+
+  ## Consume `amt` bytes from the pipe.
+  ##
+  ## Panics if `amt` is greater than the length of the buffer returned by [`Self::peek_buf()`].
+  pub def r_consume inout self amt:i64 -> ()
+    cap = self.inner.cap
+    assert ((amt <= self.available_data) and ((self.head + amt) <= (2 * cap)))
+    if (self.head + amt) < (2 * cap)
+      self.head += amt
+    else
+      self.head = 0
+    self.inner.head.store self.head 0
+    self.inner.writer.wake
+
+  ## Tries to read bytes from this reader.
+  ##
+  ## Returns the total number of bytes that were read from this reader.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## let (mut r, mut w) = piper::pipe(1024);
+  ##
+  ## // `try_drain()` returns 0 off the bat.
+  ## let mut buf = [0; 10];
+  ## assert_eq!(r.try_drain(&mut buf), 0);
+  ##
+  ## // After a write it returns the data.
+  ## w.try_fill(&[0, 1, 2, 3, 4]);
+  ## assert_eq!(r.try_drain(&mut buf), 5);
+  ## assert_eq!(&buf[..5], &[0, 1, 2, 3, 4]);
+  ## ```
+  pub def try_drain inout self inout dest:Array[u8] -> i64
+    match self.drain_inner None (WriteBytes dest)
+      Poll.Ready(Ok(mut n)) -> n
+      Poll.Ready(Err(e)) -> ()
+      Poll.Pending -> 0
+      _ -> panic "non-exhaustive match"
+
+  ## Get the number of bytes available to read without synchronization.
+  pub def available_data self -> i64
+    a = self.head
+    b = self.tail
+    if a <= b
+      b - a
+    else
+      (2 * self.inner.cap) - (a - b)
+
+  ## Poll for available data or end of stream.
+  ##
+  ## Returns `Poll::Ready(true)` if data is available, `Poll::Ready(false)` if the pipe is closed,
+  ## or `Poll::Pending` if the pipe is empty and the waker has been registered.
+  pub def poll_available inout self cx_in:Option[Context] -> Poll[bool]
+    mut cx = cx_in
+    if self.available_data == 0
+      self.tail = self.inner.tail.load 0
+      if self.available_data == 0
+        if let Some(mut cx) = cx
+          self.inner.reader.register cx.waker
+        atomic.fence 0
+        is_closed = self.inner.closed.load 0
+        self.tail = self.inner.tail.load 0
+        if self.available_data == 0
+          if (is_closed and true)
+            return Poll.Ready false
+          else
+            return Poll.Pending
+    self.inner.reader.take
+    Poll.Ready true
+
+  ## Reads bytes from this reader and writes into blocking `dest`.
+  pub def drain_inner[W: WriteLike] inout self cx_in:Option[Context] dest_in:W -> Poll[Result[i64, Error]]
+    mut cx = cx_in
+    mut dest = dest_in
+    match_val = match self.poll_available (cx.map (fn (c:Context) = c))
+      Poll.Ready(t) -> t
+      Poll.Pending -> return Poll.Pending
+    if not match_val
+      return Poll.Ready (Ok 0)
+    if let Some(mut cx) = cx
+      match maybe_yield self.rng cx
+        Poll.Ready(t) ->
+          t
+        Poll.Pending ->
+          return Poll.Pending
+    mut count = 0
+    while true
+      mut pipe_slice = self.peek_buf
+      min_val = pipe_slice.length
+      min_val_2 = 128 * 1024
+      mut pipe_slice = pipe_slice[:(if (min_val < min_val_2) == true then min_val else min_val_2)]
+      mut n = (dest.write pipe_slice)?
+      count += n
+      if n == 0
+        return Poll.Ready (Ok count)
+      self.r_consume n
+    ()
+
+
+impl AsyncRead for Reader
+  def poll_read inout self inout cx:Context inout buf:Array[u8] -> Poll[Result[i64, String]]
+    (self.poll_drain_bytes cx buf).map Ok
+
+impl AsyncBufRead for Reader
+  def poll_fill_buf inout self inout cx:Context -> Poll[Result[Array[u8], String]]
+    match self.poll cx
+      Poll.Ready(t) ->
+        t
+      Poll.Pending ->
+        return Poll.Pending
+    this = self.get_unchecked_mut
+    Poll.Ready (Ok this.peek_buf)
+  def r_consume inout self amt:i64 -> ()
+    self.r_consume amt
+
+impl Writer
+  ## Gets the total length of the data in the pipe.
+  ##
+  ## This method returns the number of bytes that have been written into the pipe but haven't been
+  ## read yet.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## let (_reader, mut writer) = piper::pipe(10);
+  ## let _ = writer.try_fill(&[0u8; 5]);
+  ## assert_eq!(writer.len(), 5);
+  ## ```
+  pub def len self -> i64
+    self.inner.length
+
+  ## Tell whether or not the pipe is empty.
+  ##
+  ## This method returns `true` if the pipe is empty, and `false` otherwise.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## let (_reader, mut writer) = piper::pipe(10);
+  ## assert!(writer.is_empty());
+  ## let _ = writer.try_fill(&[0u8; 5]);
+  ## assert!(!writer.is_empty());
+  ## ```
+  pub def is_empty self -> bool
+    self.inner.length == 0
+
+  ## Gets the total capacity of the pipe.
+  ##
+  ## This method returns the number of bytes that the pipe can hold at a time.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## let (_, writer) = piper::pipe(10);
+  ## assert_eq!(writer.capacity(), 10);
+  ## # });
+  ## ```
+  pub def capacity self -> i64
+    self.inner.cap
+
+  ## Tell whether or not the pipe is full.
+  ##
+  ## The pipe is full if the number of bytes written into it is equal to its capacity. At this point,
+  ## writes will block until some data is read from the pipe.
+  ##
+  ## This method returns `true` if the pipe is full, and `false` otherwise.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## let (mut reader, mut writer) = piper::pipe(10);
+  ## assert!(!writer.is_full());
+  ## let _ = writer.try_fill(&[0u8; 10]);
+  ## assert!(writer.is_full());
+  ## let _ = reader.try_drain(&mut [0u8; 5]);
+  ## assert!(!writer.is_full());
+  ## ```
+  pub def is_full self -> bool
+    self.inner.length == self.inner.cap
+
+  ## Tell whether or not the pipe is closed.
+  ##
+  ## The pipe is closed if either the reader or the writer has been dropped. At this point, attempting
+  ## to write into the pipe will return `Poll::Ready(Ok(0))` and attempting to read from the pipe after
+  ## any previously written bytes are read will return `Poll::Ready(Ok(0))`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## let (reader, writer) = piper::pipe(10);
+  ## assert!(!writer.is_closed());
+  ## drop(reader);
+  ## assert!(writer.is_closed());
+  ## # });
+  ## ```
+  pub def is_closed self -> bool
+    self.inner.closed.load 0
+
+  ## Reads bytes from blocking `src` and writes into this writer.
+  ##
+  ## This method writes directly from `src` into the pipe's internal buffer. This avoids an extra copy,
+  ## but it may block the thread if `src` blocks.
+  ##
+  ## If the pipe is full, this method returns `Poll::Pending`. If the pipe is closed, this method
+  ## returns `Poll::Ready(Ok(0))`. Errors in `src` are bubbled up through `Poll::Ready(Err(e))`.
+  ## Otherwise, this method returns `Poll::Ready(Ok(n))` where `n` is the number of bytes read.
+  ##
+  ## This method is only available when the `std` feature is enabled. For `no_std` environments,
+  ## consider using [`poll_fill_bytes`] instead.
+  ##
+  ## [`poll_fill_bytes`]: #method.poll_fill_bytes
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use futures_lite::{future, prelude::*};
+  ## # future::block_on(async {
+  ##
+  ## // Create a pipe.
+  ## let (mut reader, mut writer) = piper::pipe(1024);
+  ##
+  ## // Fill the pipe with some bytes.
+  ## let data = b"hello world";
+  ## let n = future::poll_fn(|cx| writer.poll_fill(cx, &data[..])).await.unwrap();
+  ## assert_eq!(n, data.len());
+  ##
+  ## // Read the bytes back.
+  ## let mut buf = [0; 1024];
+  ## reader.read_exact(&mut buf[..data.len()]).await.unwrap();
+  ## assert_eq!(&buf[..data.len()], data);
+  ## # });
+  ## ```
+  pub def poll_fill inout self inout cx:Context src:String -> Poll[Result[i64, String]]
+    self.fill_inner (Some cx) src
+
+  ## Writes bytes into this writer.
+  ##
+  ## Rather than taking a `Read` trait object, this method takes a slice of bytes to read from.
+  ## Because of this, it is infallible and can be used in `no_std` environments.
+  ##
+  ## The same conditions that apply to [`poll_fill`] apply to this method.
+  ##
+  ## [`poll_fill`]: #method.poll_fill
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use futures_lite::{future, prelude::*};
+  ## # future::block_on(async {
+  ##
+  ## // Create a pipe.
+  ## let (mut reader, mut writer) = piper::pipe(1024);
+  ##
+  ## // Fill the pipe with some bytes.
+  ## let data = b"hello world";
+  ## let n = future::poll_fn(|cx| writer.poll_fill_bytes(cx, &data[..])).await;
+  ## assert_eq!(n, data.len());
+  ##
+  ## // Read the bytes back.
+  ## let mut buf = [0; 1024];
+  ## reader.read_exact(&mut buf[..data.len()]).await.unwrap();
+  ## assert_eq!(&buf[..data.len()], data);
+  ## # });
+  ## ```
+  pub def poll_fill_bytes inout self inout cx:Context bytes:Array[u8] -> Poll[i64]
+    match self.fill_inner (Some cx) (ReadBytes bytes)
+      Poll.Ready(Ok(mut n)) -> Poll.Ready n
+      Poll.Ready(Err(e)) -> ()
+      Poll.Pending -> Poll.Pending
+      _ -> panic "non-exhaustive match"
+
+  ## Tries to write bytes to this writer.
+  ##
+  ## Returns the total number of bytes that were read from this reader.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## let (mut r, mut w) = piper::pipe(1024);
+  ##
+  ## let mut buf = [0; 10];
+  ## assert_eq!(w.try_fill(&[0, 1, 2, 3, 4]), 5);
+  ## assert_eq!(r.try_drain(&mut buf), 5);
+  ## assert_eq!(&buf[..5], &[0, 1, 2, 3, 4]);
+  ## ```
+  pub def try_fill inout self dest:Array[u8] -> i64
+    match self.fill_inner None (ReadBytes dest)
+      Poll.Ready(Ok(mut n)) -> n
+      Poll.Ready(Err(e)) -> ()
+      Poll.Pending -> 0
+      _ -> panic "non-exhaustive match"
+
+  ## Get the free space in bytes that can be written without synchronization.
+  pub def available_space self -> i64
+    a = self.head
+    b = self.tail
+    if a <= b
+      self.inner.cap - (b - a)
+    else
+      (a - b) - self.inner.cap
+
+  ## Wait for available space in the pipe or the read side to be closed.
+  ##
+  ## Returns `Poll::Ready(true)` when space is available, or `Poll::Ready(false)` if the pipe is closed.
+  pub def poll_inner inout self cx:Option[Context] -> Poll[bool]
+    if self.inner.closed.load 0
+      return Poll.Ready false
+    if self.available_space == 0
+      self.head = self.inner.head.load 0
+      if self.available_space == 0
+        if let Some(mut cx) = cx
+          self.inner.writer.register cx.waker
+        atomic.fence 0
+        self.head = self.inner.head.load 0
+        if self.available_space == 0
+          if self.inner.closed.load 0
+            return Poll.Ready false
+          else
+            return Poll.Pending
+    self.inner.writer.take
+    Poll.Ready true
+
+  ## Poll for available space in the pipe or the read side to be closed.
+  ##
+  ## Returns `Poll::Ready(true)` when space is available to write. Call
+  ## [`write_buf()`][Self::write_buf] to obtain a mutable slice of the buffer
+  ## to write into, then call [`produced(n)`][Self::produced] once the data
+  ## is written.
+  ##
+  ## A return value of `Poll::Ready(false)` indicates that the pipe is
+  ## closed.
+  ##
+  ## If no space is available, this method will return `Poll::Pending` and
+  ## register the waker to receive a notification when space becomes
+  ## available or the read end is closed.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use futures_lite::{future, prelude::*};
+  ##
+  ## # future::block_on(async {
+  ## let (mut r, mut w) = piper::pipe(1024);
+  ##
+  ## future::poll_fn(|cx| w.poll(cx)).await;
+  ## let data = b"hello world";
+  ## let mut remaining = &data[..];
+  ##
+  ## while !remaining.is_empty() {
+  ## let buf = w.write_buf(remaining.len());
+  ## let n = buf.len();
+  ## buf[..n].copy_from_slice(&remaining[..n]);
+  ## w.produced(n);
+  ## remaining = &remaining[n..];
+  ## }
+  ##
+  ## // Read the bytes back.
+  ## let mut buf = [0; 64];
+  ## r.read_exact(&mut buf[..data.len()]).await.unwrap();
+  ## assert_eq!(&buf[..data.len()], b"hello world");
+  ## # });
+  ## ```
+  pub def poll inout self inout cx:Context -> Poll[bool]
+    self.poll_inner (Some cx)
+
+  ## Reads bytes from blocking `src` and writes into this writer.
+  pub def fill_inner[R: ReadLike] inout self cx_in:Option[Context] src_in:R -> Poll[Result[i64, Error]]
+    mut cx = cx_in
+    mut src = src_in
+    match_val = match self.poll_inner (cx.map (fn (c:Context) = c))
+      Poll.Ready(t) -> t
+      Poll.Pending -> return Poll.Pending
+    if not match_val
+      return Poll.Ready (Ok 0)
+    if let Some(mut cx) = cx
+      match maybe_yield self.rng cx
+        Poll.Ready(t) ->
+          t
+        Poll.Pending ->
+          return Poll.Pending
+    mut count = 0
+    while true
+      mut pipe_slice_mut = self.write_buf (128 * 1024)
+      mut n = (src.read pipe_slice_mut)?
+      count += n
+      if (n == 0) or (self.inner.closed.load 0)
+        return Poll.Ready (Ok count)
+      self.produced n
+    ()
+
+  ## Get a mutable slice of the pipe's internal buffer that can be written to.
+  ##
+  ## The contents of the slice are initialized but unspecified and you should
+  ## not read from it or assume its contents are zeroed.
+  ##
+  ## The `max` parameter is an upper bound on the size of the slice returned,
+  ## limiting the number of bytes that will be initialized when using the
+  ## buffer for the first time.
+  ##
+  ## After writing to the buffer, you should call [`produced(n)`] to notify the
+  ## pipe that `n` bytes have been written to the buffer and make them available
+  ## to the reader.
+  pub def write_buf inout self max:i64 -> Array[u8]
+    min_val = (self.zeroed_until * 2) + 4096
+    min_val_2 = if (max < min_val) == true then max else min_val
+    min_val_3 = self.available_space
+    min_val_4 = if (min_val_2 < min_val_3) == true then min_val_2 else min_val_3
+    min_val_5 = self.inner.cap - (self.inner.real_index self.tail)
+    mut n = if (min_val_4 < min_val_5) == true then min_val_4 else min_val_5
+    mut r_from = self.inner.real_index self.tail
+    to = r_from + n
+    if self.zeroed_until < to
+      (self.inner.buffer.add self.zeroed_until).write_bytes 0 (to - self.zeroed_until)
+      self.zeroed_until = to
+    slice.from_raw_parts_mut (self.inner.buffer.add r_from) n
+
+  ## Notify the pipe that `n` bytes have been written to the buffer returned by `write_buf()`.
+  ##
+  ## ## Panics
+  ## * if `n` is greater than the size of the buffer returned by `write_buf()`.
+  pub def produced inout self n:i64 -> ()
+    assert (((n <= self.available_space) and ((self.zeroed_until == self.inner.cap) or ((self.tail + n) <= self.zeroed_until))) and ((self.tail + n) <= (2 * self.inner.cap)))
+    if (self.tail + n) < (2 * self.inner.cap)
+      self.tail += n
+    else
+      self.tail = 0
+    self.inner.tail.store self.tail 0
+    self.inner.reader.wake
+
+
+impl AsyncWrite for Writer
+  def poll_write inout self inout cx:Context buf:Array[u8] -> Poll[Result[i64, String]]
+    (self.poll_fill_bytes cx buf).map Ok
+  def poll_flush inout self inout _cx:Context -> Poll[Result[(), String]]
+    Poll.Ready (Ok ())
+  def poll_close inout self inout _cx:Context -> Poll[Result[(), String]]
+    self.inner.closed.store true 0
+    self.inner.reader.wake
+    self.inner.writer.wake
+    Poll.Ready (Ok ())
+
+## A trait for reading bytes into a pipe.
+pub protocol ReadLike
+  type Error
+  ## Reads bytes into the given buffer.
+  def read inout self inout buf:Array[u8] -> Result[i64, Self.Error]
+
+impl[R] ReadLike for R
+  type Error = String
+  def read inout self inout buf:Array[u8] -> Result[i64, Self.Error]
+    Read.read self buf
+
+## Implements `no_std` reading around a byte slice.
+pub struct ReadBytes
+  pub _0: Array[u8]
+
+pub def ReadBytes _0:Array[u8] -> ReadBytes
+  ReadBytes { _0 }
+
+impl ReadLike for ReadBytes
+  type Error = Infallible
+  def read inout self inout buf:Array[u8] -> Result[i64, Self.Error]
+    min_val = self._0.length
+    min_val_2 = buf.length
+    mut n = if (min_val < min_val_2) == true then min_val else min_val_2
+    buf[:n].copy_from_slice self._0[:n]
+    self._0 = self._0[n:]
+    Ok n
+
+## A trait for writing bytes from a pipe.
+pub protocol WriteLike
+  type Error
+  ## Writes bytes from the given buffer.
+  def write inout self buf:Array[u8] -> Result[i64, Self.Error]
+
+impl[W] WriteLike for W
+  type Error = String
+  def write inout self buf:Array[u8] -> Result[i64, Self.Error]
+    Write.write self buf
+
+## Implements `no_std` writing around a byte slice.
+pub struct WriteBytes
+  pub _0: Array[u8]
+
+pub def WriteBytes _0:Array[u8] -> WriteBytes
+  WriteBytes { _0 }
+
+impl WriteLike for WriteBytes
+  type Error = Infallible
+  def write inout self buf:Array[u8] -> Result[i64, Self.Error]
+    min_val = self._0.length
+    min_val_2 = buf.length
+    mut n = if (min_val < min_val_2) == true then min_val else min_val_2
+    self._0[:n].copy_from_slice buf[:n]
+    mrp_val = self._0
+    self._0 = []
+    slice = mrp_val
+    self._0 = slice[n:]
+    Ok n
+
+## Yield with some small probability.
+pub def maybe_yield inout rng:fastrand.Rng inout cx:Context -> Poll[()]
+  if (rng.usize (0..100)) == 0
+    cx.waker.wake_by_ref
+    Poll.Pending
+  else
+    Poll.Ready ()
+
+## Get a random number generator.
+pub def rng -> fastrand.Rng
+  fastrand.Rng.new
+
+## ```
+## use piper::{Reader, Writer};
+## fn _send_sync<T: Send + Sync>() {}
+## _send_sync::<Reader>();
+## _send_sync::<Writer>();
+## ```
+pub def _assert_send_sync -> ()
+  ()

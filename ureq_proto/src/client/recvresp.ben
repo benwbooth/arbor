@@ -1,0 +1,133 @@
+## Auto-ported from recvresp.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import axum
+import http
+pub from axum import HeaderValue
+pub from axum import Response
+pub from axum import StatusCode
+pub from lib import Error
+pub from ureq_proto.body import BodyReader
+pub from ureq_proto.ext import HeaderIterExt
+pub from ureq_proto.parser import try_parse_partial_response
+pub from ureq_proto.parser import try_parse_response
+pub from ureq_proto.util import log_data
+pub from client import MAX_RESPONSE_HEADERS
+pub from client.state import RecvResponse
+pub from client import Call
+pub from client import CloseReason
+pub from client import RecvResponseResult
+
+impl Call[RecvResponse]
+  ## Try reading a response from the input.
+  ##
+  ## * `allow_partial_redirect` - if `true`, we can accept to find the `Location` header
+  ## and proceed without reading the entire header. This is useful for broken servers that
+  ## don't send an entire \r\n at the end of the preamble.
+  ##
+  ## The `(usize, Option<Response()>)` is `(input amount consumed, response`).
+  ##
+  ## Notice that it's possible that we get an `input amount consumed` despite not returning
+  ## a `Some(Response)`. This can happen if the server returned a 100-continue, and due to
+  ## timing reasons we did not receive it while we were in the `Await100` call state. This
+  ## "spurios" 100 will be discarded before we parse the actual response.
+  pub def try_response inout self input:Array[u8] allow_partial_redirect:bool -> Result[(i64, Option[Response[()]]), Error]
+    maybe_response = (self.do_try_response input allow_partial_redirect)?
+    match_val = match maybe_response
+      Some(v) -> v
+      None -> return Ok (0, None)
+    mut (input_used, response) = match_val
+    status = response.status
+    if status == StatusCode.CONTINUE
+      self.inner.await_100_continue = false
+      return Ok (input_used, None)
+    elif status == StatusCode.SWITCHING_PROTOCOLS
+      self.inner.close_reason.push CloseReason.ProtocolSwitch
+    elif status.is_informational
+      return Ok (input_used, None)
+    self.inner.status = Some response.status
+    is_connect = self.inner.request.method == http.Method.CONNECT
+    if is_connect and status.is_success
+      self.inner.close_reason.push CloseReason.ConnectTunnel
+    self.inner.location = (response.headers.get_all "location").next_back
+    headers = response.headers
+    has_close = headers.has "connection" "close"
+    has_keep_alive = headers.has "connection" "keep-alive"
+    is_http10 = response.version == Version.HTTP_10
+    mut close_reasons = self.inner.close_reason
+    if (has_close and true)
+      close_reasons.push CloseReason.ServerConnectionClose
+    elif is_http10 and (not has_keep_alive)
+      close_reasons.push CloseReason.Http10DefaultClose
+    Ok (input_used, Some response)
+
+  ## Try reading response headers
+  ##
+  ## A response is only possible once the `input` holds all the HTTP response
+  ## headers. Before that this returns `None`. When the response is succesfully read,
+  ## the return value `(usize, Response<()>)` contains how many bytes were consumed
+  ## of the `input`.
+  pub def do_try_response inout self input:Array[u8] allow_partial_redirect:bool -> Result[Option[(i64, Response[()])], Error]
+    match_val = match (try_parse_response[MAX_RESPONSE_HEADERS] input)?
+      Some(v) -> v
+      None ->
+        if not allow_partial_redirect
+          return Ok None
+        let Some(mut r) = (try_parse_partial_response[MAX_RESPONSE_HEADERS] input)? else
+          return Ok None
+        is_complete_redirection = r.status.is_redirection and (r.headers.contains_key "location")
+        if not is_complete_redirection
+          return Ok None
+        log.debug "Partial redirection response, insert fake connection: close"
+        r.headers_mut.insert "connection" (HeaderValue.from_static "close")
+        self.inner.state.reader = Some BodyReader.NoBody
+        return Ok (Some (input.length, r))
+        ()
+    (input_used, response) = match_val
+    log_data input[:input_used]
+    mut http10 = response.version == Version.HTTP_10
+    mut status = response.status.as_u16
+    if status == StatusCode.CONTINUE
+      if not response.headers.is_empty
+        return Err Error.HeadersWith100
+      return Ok (Some (input_used, response))
+    mut force_recv = self.inner.force_recv_body
+    mut recv_body_mode = (BodyReader.for_response http10 self.inner.request.method status force_recv response.headers)?
+    self.inner.state.reader = Some recv_body_mode
+    Ok (Some (input_used, response))
+
+  ## Tell if we have finished receiving the response.
+  pub def can_proceed self -> bool
+    self.inner.state.reader.is_some
+
+  ## Tell if response body is closed delimited
+  ##
+  ## HTTP/1.0 does not have `content-length` to serialize many requests over the same
+  ## socket. Instead it uses socket close to determine the body is finished.
+  pub def is_close_delimited self -> bool
+    rbm = self.inner.state.reader.unwrap
+    rbm == BodyReader.CloseDelimited
+
+  ## Proceed to the next state.
+  ##
+  ## This returns `None` if we have not finished receiving the response. It is guaranteed that if
+  ## `can_proceed()` returns true, this will return `Some`.
+  pub def proceed self_in:Call -> Option[RecvResponseResult]
+    mut self = self_in
+    if not self.can_proceed
+      return None
+    has_response_body = self.inner.state.need_response_body
+    if (has_response_body and true)
+      if self.is_close_delimited
+        self.inner.close_reason.push CloseReason.CloseDelimitedBody
+      Some (RecvResponseResult.RecvBody (Call.wrap self.inner))
+    else
+      Some (if (self.inner.is_redirect) == true then (RecvResponseResult.Redirect (Call.wrap self.inner)) else (RecvResponseResult.Cleanup (Call.wrap self.inner)))
+
+  ## Convert the state to receive a body despite method.
+  ##
+  ## Methods like HEAD and CONNECT should not have attached bodies.
+  ## Some broken APIs use bodies anyway and this is an escape hatch to
+  ## interoperate with such services.
+  pub def force_recv_body inout self -> ()
+    self.inner.force_recv_body = true

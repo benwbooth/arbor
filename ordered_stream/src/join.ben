@@ -1,0 +1,257 @@
+## Auto-ported from join.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+
+## Join two streams while preserving the overall ordering of elements.
+##
+## You can think of this as implementing the "merge" step of a merge sort on the two streams,
+## producing a single stream that is sorted given two sorted streams.  If the streams return
+## [`PollResult::NoneBefore`] as intended, then the joined stream will be able to produce items
+## when only one of the sources has unblocked.
+pub def join[A, B] stream_a:A stream_b:B -> Join[A, B] where A: OrderedStream, B: OrderedStream
+  Join { stream_a: stream_a, stream_b: stream_b, state: JoinState.None }
+
+@derive(Debug)
+pub enum JoinState[A, B, T]
+  None
+  A(A, T)
+  B(B, T)
+  OnlyPollA
+  OnlyPollB
+  Terminated
+
+impl[A, B, T] JoinState[A, B, T]
+  pub def take_split inout self -> (PollState[A, T], PollState[B, T])
+    mrp_val = self
+    self = JoinState.None
+    match mrp_val
+      JoinState.None ->
+        (PollState.Pending, PollState.Pending)
+      JoinState.A(mut a, mut t) ->
+        (PollState.Item a t, PollState.Pending)
+      JoinState.B(mut b, mut t) ->
+        (PollState.Pending, PollState.Item b t)
+      JoinState.OnlyPollA ->
+        (PollState.Pending, PollState.Terminated)
+      JoinState.OnlyPollB ->
+        (PollState.Terminated, PollState.Pending)
+      JoinState.Terminated ->
+        (PollState.Terminated, PollState.Terminated)
+
+
+## A helper equivalent to Poll<PollResult<T, I>> but easier to match
+pub enum PollState[I, T]
+  Item(I, T)
+  Pending
+  NoneBefore
+  Terminated
+
+impl[I, T] PollState[I, T]
+  pub def ordering self -> Option[T]
+    match self
+      PollState.Item(_, mut t) ->
+        Some t
+      _ ->
+        None
+
+  pub def update inout self before:Option[T] other_token:Option[T] retry:bool run:fn (Option[T]) -> Poll[PollResult[T, I]] -> bool
+    match self
+      PollState.Item(_, _) | PollState.Terminated -> return false
+      PollState.NoneBefore if retry -> return false
+      _ -> ()
+    mut ordering = match (before, other_token)
+      (Some(mut u), Some(mut o)) ->
+        if u > o
+          Some o
+        elif (retry and true)
+          return false
+          ()
+        else
+          Some u
+      (Some(mut t), None) -> Some t
+      (None, Some(mut t)) -> Some t
+      (None, None) -> None
+      _ -> panic "non-exhaustive match"
+    self = run ordering
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match self
+        PollState.Item(_, _) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    match_result ?? false
+
+
+impl[I, T] From[PollState[I, T]] for Poll[PollResult[T, I]]
+  def r_from poll:PollState[I, T] -> Poll[PollResult[T, I]]
+    match poll
+      PollState.Item(data, ordering) ->
+        Poll.Ready (PollResult.Item { data: data, ordering: ordering })
+      PollState.Pending ->
+        Poll.Pending
+      PollState.NoneBefore ->
+        Poll.Ready PollResult.NoneBefore
+      PollState.Terminated ->
+        Poll.Ready PollResult.Terminated
+
+impl[I, T] From[Poll[PollResult[T, I]]] for PollState[I, T]
+  def r_from poll:Poll[PollResult[T, I]] -> PollState[I, T]
+    match poll
+      Poll.Ready(PollResult.Item(mut data, mut ordering)) -> PollState.Item data ordering
+      Poll.Ready(PollResult.NoneBefore) -> PollState.NoneBefore
+      Poll.Ready(PollResult.Terminated) -> PollState.Terminated
+      Poll.Pending -> PollState.Pending
+      _ -> panic "non-exhaustive match"
+
+impl[A, B] Join[A, B] where A: OrderedStream, B: OrderedStream
+  ## Split into the source streams.
+  ##
+  ## This method returns the source streams along with any buffered item and its
+  ## ordering.
+  pub def into_inner self -> (A, B, Option[(Data, Ordering)])
+    item = match self.state
+      JoinState.A(a, o) -> Some (a, o)
+      JoinState.B(b, o) -> Some (b, o)
+      _ -> None
+    (self.stream_a, self.stream_b, item)
+
+  ## Provide direct access to the underlying stream.
+  ##
+  ## This may be useful if the stream provides APIs beyond [OrderedStream].  Note that the join
+  ## itself may be buffering an item from this stream, so you should consult
+  ## [Self::peek_buffered] and, if needed, [Self::take_buffered] before polling it directly.
+  pub def stream_a inout self -> A
+    self.project.stream_a
+
+  ## Provide direct access to the underlying stream.
+  ##
+  ## This may be useful if the stream provides APIs beyond [OrderedStream].  Note that the join
+  ## itself may be buffering an item from this stream, so you should consult
+  ## [Self::peek_buffered] and, if needed, [Self::take_buffered] before polling it directly.
+  pub def stream_b inout self -> B
+    self.project.stream_b
+
+  ## Allow access to the buffered item, if any.
+  ##
+  ## At most one of the two sides will be `Some`.  The returned item is a candidate for being
+  ## the next item returned by the joined stream, but it could not be returned by the most
+  ## recent [`OrderedStream::poll_next_before`] call.
+  pub def peek_buffered inout self -> (Option[(Data, Ordering)], Option[(Data, Ordering)])
+    match self.project.state
+      JoinState.A(a, o) ->
+        (Some (a, o), None)
+      JoinState.B(b, o) ->
+        (None, Some (b, o))
+      _ ->
+        (None, None)
+
+  ## Remove the buffered item, if one is present.
+  ##
+  ## This does not poll either underlying stream.  See [Self::peek_buffered] for details on why
+  ## buffering exists.
+  pub def take_buffered inout self -> Option[(Data, Ordering)]
+    mut state = self.project.state
+    mrp_val = state
+    state = JoinState.None
+    match mrp_val
+      JoinState.A(a, o) ->
+        Some (a, o)
+      JoinState.B(b, o) ->
+        Some (b, o)
+      _ ->
+        other = mrp_val
+        state = other
+        None
+
+
+impl[A, B] OrderedStream for Join[A, B] where A: OrderedStream, B: OrderedStream
+  type Data = Data
+  type Ordering = Ordering
+  def poll_next_before inout self inout cx:Context before:Option[Self.Ordering] -> Poll[PollResult[Self.Ordering, Self.Data]]
+    mut this = self.project
+    mut (poll_a, poll_b) = this.state.take_split
+    poll_a.update before poll_b.ordering false fn (ordering_in)
+      mut ordering = ordering_in
+      this.stream_a.poll_next_before cx ordering
+    call_res = poll_b.update before poll_a.ordering false fn (ordering_in)
+      mut ordering = ordering_in
+      this.stream_b.poll_next_before cx ordering
+    if (call_res and true)
+      poll_a.update before poll_b.ordering true fn (ordering_in)
+        mut ordering = ordering_in
+        this.stream_a.poll_next_before cx ordering
+    match (poll_a, poll_b)
+      (PollState.Item(mut a, mut ta), PollState.Item(mut b, mut tb)) ->
+        if ta <= tb
+          this.state = JoinState.B b tb
+          Poll.Ready (PollResult.Item { data: a, ordering: ta })
+        else
+          this.state = JoinState.A a ta
+          Poll.Ready (PollResult.Item { data: b, ordering: tb })
+      (PollState.Terminated, PollState.Terminated) ->
+        this.state = JoinState.Terminated
+        Poll.Ready PollResult.Terminated
+      (mut a, PollState.Terminated) ->
+        this.state = JoinState.OnlyPollA
+        a
+      (PollState.Terminated, mut b) ->
+        this.state = JoinState.OnlyPollB
+        b
+      (PollState.Item(mut a, mut t), PollState.Pending) ->
+        this.state = JoinState.A a t
+        Poll.Pending
+      (PollState.Pending, PollState.Item(mut b, mut t)) ->
+        this.state = JoinState.B b t
+        Poll.Pending
+      (PollState.Pending, PollState.Pending) | (PollState.Pending, PollState.NoneBefore) | (PollState.NoneBefore, PollState.Pending) -> Poll.Pending
+      (PollState.NoneBefore, PollState.NoneBefore) -> Poll.Ready PollResult.NoneBefore
+      (PollState.Item(mut data, mut ordering), PollState.NoneBefore) ->
+        match before
+          Some(mut before) if ordering > before ->
+            this.state = JoinState.A data ordering
+            Poll.Ready PollResult.NoneBefore
+          _ -> Poll.Ready (PollResult.Item { data: data, ordering: ordering })
+      (PollState.NoneBefore, PollState.Item(mut data, mut ordering)) ->
+        match before
+          Some(mut before) if ordering > before ->
+            this.state = JoinState.B data ordering
+            Poll.Ready PollResult.NoneBefore
+          _ -> Poll.Ready (PollResult.Item { data: data, ordering: ordering })
+      _ -> panic "non-exhaustive match"
+  def position_hint self -> Option[MaybeBorrowed[Self.Ordering]]
+    match_val = match self.state
+      JoinState.None -> (self.stream_a.position_hint, self.stream_b.position_hint)
+      JoinState.A(_, mut t) ->
+        (Some (MaybeBorrowed.Borrowed t), self.stream_b.position_hint)
+      JoinState.B(_, mut t) ->
+        (self.stream_b.position_hint, Some (MaybeBorrowed.Borrowed t))
+      JoinState.OnlyPollA -> return self.stream_a.position_hint
+      JoinState.OnlyPollB -> return self.stream_b.position_hint
+      JoinState.Terminated -> return None
+    mut (a, b) = match_val
+    match (a, b)
+      (Some(mut a), Some(mut b)) if a <= b -> Some a
+      (Some(_), Some(mut b)) -> Some b
+      _ -> None
+  def size_hint self -> (i64, Option[i64])
+    mut extra = match self.state
+      JoinState.None -> 0
+      JoinState.A(_, _) -> 1
+      JoinState.B(_, _) -> 1
+      JoinState.OnlyPollA -> return self.stream_a.size_hint
+      JoinState.OnlyPollB -> return self.stream_b.size_hint
+      JoinState.Terminated -> return (0, Some 0)
+    (al, ah) = self.stream_a.size_hint
+    mut (bl, bh) = self.stream_b.size_hint
+    min = (al + bl) + extra
+    call_res = ah.and_then fn (a)
+      bh.and_then fn (b_in)
+        mut b = b_in
+        a.checked_add b
+    max = call_res.and_then (fn (h) = h.checked_add extra)
+    (min, max)
+
+impl[A, B] FusedOrderedStream for Join[A, B] where A: OrderedStream, B: OrderedStream
+  def is_terminated self -> bool
+    self.state is JoinState.Terminated

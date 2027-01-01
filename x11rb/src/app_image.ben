@@ -1,0 +1,566 @@
+## Auto-ported from image.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from x11rb.connection import Connection
+pub from x11rb.cookie import VoidCookie
+pub from x11rb.errors import ConnectionError
+pub from x11rb.errors import ParseError
+pub from x11rb.errors import ReplyError
+pub from x11rb.r_protocol.xproto import get_image
+pub from x11rb.r_protocol.xproto import put_image
+pub from x11rb.r_protocol.xproto import Drawable
+pub from x11rb.r_protocol.xproto import Format
+pub from x11rb.r_protocol.xproto import Gcontext
+pub from x11rb.r_protocol.xproto import GetImageReply
+pub from x11rb.r_protocol.xproto import ImageFormat
+pub from x11rb.r_protocol.xproto import ImageOrder as XprotoImageOrder
+pub from x11rb.r_protocol.xproto import Setup
+pub from x11rb.r_protocol.xproto import VisualClass
+pub from x11rb.r_protocol.xproto import Visualid
+pub from x11rb.r_protocol.xproto import Visualtype
+
+## The description of a single color component.
+##
+## For example, in an RGB image, pixels are often saved as `0xRRGGBB`, where each letter
+## represents the respective color component. In the example, green has a `width` of 8 (it takes
+## up 8 bits) and a `shift` of `16` (there are 16 less significant bits beyond it). This info is
+## represented as a `ColorComponent`.
+@derive(Debug, Eq)
+pub struct ColorComponent
+  ## Number of bits for the component
+  pub width: u8
+  ## Offset in an u32 of the component
+  pub shift: u8
+
+impl ColorComponent
+  ## Create a new color component with the given information.
+  ##
+  ## The following conditions must be satisfied:
+  ## - `width <= 16`: color components have at most 16 bits.
+  ## - `shift < 32`: pixel values have at most 32 bits.
+  ## - `shift + width <= 32`: pixel values have at most 32 bits.
+  pub def new width:u8 shift:u8 -> Result[ColorComponent, ParseError]
+    if ((width > 16) or (shift >= 32)) or ((shift + width) > 32)
+      Err ParseError.InvalidValue
+    else
+      Ok (ColorComponent { width: width, shift: shift })
+
+  ## Get the bit width of the color component.
+  pub def width self -> u8
+    self.width
+
+  ## Get the bit shift of the color component.
+  pub def shift self -> u8
+    self.shift
+
+  ## Get the pixel mask representing this color component.
+  ##
+  ## The mask can be used to mask off other colors in a pixel value. Only the bits that
+  ## correspond to this color component are set.
+  ## ```
+  ## # use x11rb::image::ColorComponent;
+  ## let red = ColorComponent::new(8, 16)?;
+  ## assert_eq!(red.mask(), 0xff0000);
+  ## # Ok::<(), x11rb::errors::ParseError>(())
+  ## ```
+  pub def mask self -> u32
+    mask = (1 << self.width) - 1
+    mask << self.shift
+
+  ## Create a new color component from a color mask.
+  ##
+  ## This turns a color mask into its individual components.
+  ## ```
+  ## # use x11rb::image::ColorComponent;
+  ## let red1 = ColorComponent::new(8, 16);
+  ## let red2 = ColorComponent::from_mask(0xff0000);
+  ## ```
+  ##
+  ## # Errors
+  ##
+  ## This function fails if the given value is not a well-formed mask. This means that at least
+  ## one bit must be set and the set bits must be consecutive.
+  pub def from_mask mask:u32 -> Result[ColorComponent, ParseError]
+    width = mask.count_ones
+    shift = mask.trailing_zeros
+    mut result = (ColorComponent.new (ColorComponent.try_from width).unwrap (ColorComponent.try_from shift).unwrap)?
+    if mask != result.mask
+      Err ParseError.InvalidValue
+    else
+      Ok result
+
+  ## Get this color component out of a pixel value.
+  ##
+  ## This function gets a single pixel value and returns this color component's value in that
+  ## pixel value, expanded to width 16.
+  ## ```
+  ## # use x11rb::image::ColorComponent;
+  ## let red = ColorComponent::new(8, 16)?;
+  ## assert_eq!(0xABAB, red.decode(0x78AB_4321));
+  ## # Ok::<(), x11rb::errors::ParseError>(())
+  ## ```
+  pub def decode self pixel:u32 -> u16
+    mut value = (pixel & self.mask) >> self.shift
+    mut width = self.width
+    mut value = value << (16 - width)
+    while width < 16
+      value = (value | (value >> width))
+      width = (width << 1)
+    (u16.try_from value).unwrap
+
+  ## Encode a color value according to this pixel format.
+  ##
+  ## ```
+  ## # use x11rb::image::ColorComponent;
+  ## let red = ColorComponent::new(8, 16)?;
+  ## assert_eq!(0xAB0000, red.encode(0xABCD));
+  ## # Ok::<(), x11rb::errors::ParseError>(())
+  ## ```
+  pub def encode self intensity:u16 -> u32
+    ((u32.r_from intensity) >> (16 - self.width)) << self.shift
+
+
+## A collection of color components describing the red, green, and blue components of a pixel.
+##
+## A [`ColorComponent`] describes a single color component in an image. This structure describes
+## the `red`, `green`, and `blue` color components by containing a [`ColorComponent`] for each of
+## them.
+@derive(Debug, Eq)
+pub struct PixelLayout
+  pub red: ColorComponent
+  pub green: ColorComponent
+  pub blue: ColorComponent
+
+impl PixelLayout
+  ## Create a new pixel layout from the description of each component
+  pub def new red:ColorComponent green:ColorComponent blue:ColorComponent -> PixelLayout
+    PixelLayout { red: red, green: green, blue: blue }
+
+  ## Create a new pixel layout
+  ##
+  ## This function errors if the visual has a different class than `TrueColor` or `DirectColor`,
+  ## because color pallets and grayscales are not supported. This function also errors if the
+  ## mask components of the visual are malformed.
+  pub def from_visual_type visual:Visualtype -> Result[PixelLayout, ParseError]
+    if (visual.r_class != VisualClass.TRUE_COLOR) and (visual.r_class != VisualClass.DIRECT_COLOR)
+      Err ParseError.InvalidValue
+    else
+      Ok (PixelLayout.new ((ColorComponent.from_mask visual.red_mask)?) ((ColorComponent.from_mask visual.green_mask)?) ((ColorComponent.from_mask visual.blue_mask)?))
+
+  ## Get the depth of this pixel layout.
+  ##
+  ## The depth is the number of significant bits of each pixel value.
+  pub def depth self -> u8
+    (self.red.width + self.green.width) + self.blue.width
+
+  ## Decode a pixel value into its red, green, and blue components.
+  ##
+  ## This function returns each component expanded to width 16.
+  ## ```
+  ## # use x11rb::image::{ColorComponent, PixelLayout};
+  ## let layout = PixelLayout::new(
+  ## ColorComponent::new(8, 16)?,
+  ## ColorComponent::new(8, 8)?,
+  ## ColorComponent::new(8, 0)?,
+  ## );
+  ## assert_eq!((0xABAB, 0x4343, 0x2121), layout.decode(0x78AB_4321));
+  ## # Ok::<(), x11rb::errors::ParseError>(())
+  ## ```
+  pub def decode self pixel:u32 -> (u16, u16, u16)
+    red = self.red.decode pixel
+    green = self.green.decode pixel
+    blue = self.blue.decode pixel
+    (red, green, blue)
+
+  ## Encode a color value according to this layout.
+  ##
+  ## ```
+  ## # use x11rb::image::{ColorComponent, PixelLayout};
+  ## let layout = PixelLayout::new(
+  ## ColorComponent::new(8, 16)?,
+  ## ColorComponent::new(8, 8)?,
+  ## ColorComponent::new(8, 0)?,
+  ## );
+  ## assert_eq!(0x00AB_4321, layout.encode((0xABAB, 0x4343, 0x2121)));
+  ## # Ok::<(), x11rb::errors::ParseError>(())
+  ## ```
+  pub def encode self arg:(u16, u16, u16) -> u32
+    mut red = arg.0
+    mut green = arg.1
+    mut blue = arg.2
+    mut red = self.red.encode red
+    mut green = self.green.encode green
+    mut blue = self.blue.encode blue
+    (red | green) | blue
+
+
+pub def compute_stride width:u16 bits_per_pixel:BitsPerPixel scanline_pad:ScanlinePad -> i64
+  mut value = (usize.r_from width) * (usize.r_from bits_per_pixel)
+  (scanline_pad.round_to_multiple value) / 8
+
+pub def find_format setup:Setup depth:u8 -> Result[Format, ParseError]
+  match setup.pixmap_formats.find (fn (f) = f.depth == depth)
+    Some(val) -> Ok val
+    None -> Err ParseError.InvalidValue
+
+impl ScanlinePad
+  pub def round_to_multiple self value:i64 -> i64
+    value_val = (value + (usize.r_from self)) - 1
+    value_val - (value_val % (usize.r_from self))
+
+
+## Order in which bytes are stored in memory.
+##
+## If the numberof bits per pixel is less than 8, then this is the
+## order in which bits are packed into bytes.
+@derive(Debug, Eq, Hash)
+pub enum ImageOrder
+  ## Least significant byte first
+  LsbFirst
+  ## Most significant byte first
+  MsbFirst
+
+impl TryFrom[XprotoImageOrder] for ImageOrder
+  type Error = ParseError
+  def try_from value:XprotoImageOrder -> Result[ImageOrder, ParseError]
+    match value
+      XprotoImageOrder.LSB_FIRST ->
+        Ok ImageOrder.LsbFirst
+      XprotoImageOrder.MSB_FIRST ->
+        Ok ImageOrder.MsbFirst
+      _ ->
+        Err ParseError.InvalidValue
+
+## The description of an image.
+@derive(Debug, Eq)
+pub struct Image
+  ## Width in pixels.
+  pub width: u16
+  ## Height in pixels.
+  pub height: u16
+  ## Right padding on each scanline.
+  pub scanline_pad: ScanlinePad
+  ## Color depth in bits.
+  pub depth: u8
+  ## Storage per pixel in bits. Must be >= depth.
+  pub bits_per_pixel: BitsPerPixel
+  ## Byte order of components.
+  ##
+  ## This is the nibble order when bits_per_pixel is 4.
+  pub byte_order: ImageOrder
+  ## The image data.
+  pub data: Array[u8]
+
+impl Image
+  ## The width in pixels.
+  pub def width self -> u16
+    self.width
+
+  ## The height in pixels.
+  pub def height self -> u16
+    self.height
+
+  ## The padding on the right side of each scanline.
+  ##
+  ## Each scanline is rounded up to some multiple of the `scanline_pad`.
+  pub def scanline_pad self -> ScanlinePad
+    self.scanline_pad
+
+  ## Color depth in bits.
+  pub def depth self -> u8
+    self.depth
+
+  ## Number of bits required to store one pixel.
+  ##
+  ## This is always `>= depth`.
+  pub def bits_per_pixel self -> BitsPerPixel
+    self.bits_per_pixel
+
+  ## Order in which bytes are stored in memory.
+  ##
+  ## If `bits_per_pixel()` is smaller than 8, then this is the order in which bits are packed
+  ## into bytes.
+  pub def byte_order self -> ImageOrder
+    self.byte_order
+
+  ## Raw pixel data.
+  pub def data self -> Array[u8]
+    self.data
+
+  ## Mutable access to the raw pixel data.
+  ##
+  ## If the `Image` was constructed with `Cow::Borrowed`-access to its pixel data, then a copy
+  ## is made when this method is called.
+  pub def data_mut inout self -> Array[u8]
+    self.data.to_mut
+
+  ## Construct a new image from existing data.
+  ##
+  ## This constructs a new `Image` from given `data` without copying this data around. The other
+  ## parameters describe the format that the image data is in.
+  ##
+  ## See [`Image::allocate`] for a variant that allocates memory for you and
+  ## [`Image::allocate_native`] for allocating an image that is in an X11 server's native
+  ## format.
+  ##
+  ## # Errors
+  ##
+  ## The only possible error is that `data.len()` is too short for an image as described by the
+  ## other parameters.
+  pub def new width:u16 height:u16 scanline_pad:ScanlinePad depth:u8 bits_per_pixel:BitsPerPixel byte_order:ImageOrder data:Array[u8] -> Result[Image, ParseError]
+    stride = compute_stride width bits_per_pixel scanline_pad
+    expected_size = (usize.r_from height) * stride
+    if data.length < expected_size
+      Err ParseError.InsufficientData
+    else
+      Ok (Image { width: width, height: height, scanline_pad: scanline_pad, depth: depth, bits_per_pixel: bits_per_pixel, byte_order: byte_order, data: data })
+
+  ## Construct a new, empty image.
+  ##
+  ## This function allocates memory for a new image in the format that is described by the
+  ## parameters.
+  ##
+  ## See [`Image::new`] for a variant that wraps an existing in-memory image in an `Image` and
+  ## [`Image::allocate_native`] for allocating an image that is in an X11 server's native
+  ## format.
+  pub def allocate width:u16 height:u16 scanline_pad:ScanlinePad depth:u8 bits_per_pixel:BitsPerPixel byte_order:ImageOrder -> Image
+    stride = compute_stride width bits_per_pixel scanline_pad
+    data = [0; (usize.r_from height) * stride]
+    Image { width: width, height: height, scanline_pad: scanline_pad, depth: depth, bits_per_pixel: bits_per_pixel, byte_order: byte_order, data: data }
+
+  ## Construct a new, empty image.
+  ##
+  ## This function allocates memory for a new image in the format that the X11 server expects.
+  ## The image will have size `width`x`height` and a depth of `depth`.
+  ##
+  ## See [`Image::new`] for a variant that wraps an existing in-memory image in an `Image` and
+  ## [`Image::allocate`] for allocating an image that is in a more general format, not
+  ## necessarily what the X11 server wants.
+  pub def allocate_native width:u16 height:u16 depth:u8 setup:Setup -> Result[Image, ParseError]
+    format = (find_format setup depth)?
+    Ok (Image.allocate width height ((Image.try_from format.scanline_pad)?) depth ((Image.try_from format.bits_per_pixel)?) ((Image.try_from setup.image_byte_order)?))
+
+  ## The stride is the number of bytes that each row of pixel data occupies in memory.
+  pub def stride self -> i64
+    compute_stride self.width self.bits_per_pixel self.scanline_pad
+
+  ## Get an image from the X11 server.
+  ##
+  ## This function sends a [`GetImage`](crate::protocol::xproto::GetImageRequest) request, waits
+  ## for its response and wraps it in a new `Image`. The image and the corresponding visual id
+  ## are returned.
+  ##
+  ## The returned image contains the rectangle with top left corner `(x, y)` and size `(width,
+  ## height)` of the given `drawable`.
+  pub def get conn:Connection drawable:Drawable x:i16 y:i16 width:u16 height:u16 -> Result[(Image, Visualid), ReplyError]
+    mut reply = ((get_image conn ImageFormat.Z_PIXMAP drawable x y width height (~0))?).reply?
+    visual = reply.visual
+    image = (Image.get_from_reply conn.setup width height reply)?
+    Ok (image, visual)
+
+  ## Construct an `Image` from a `GetImageReply`.
+  ##
+  ## This function takes a `GetImageReply` and wraps it in an `Image`. The given `width` and
+  ## `height` describe the corresponding values of the `GetImage` request that was used to get
+  ## the `GetImageReply`.
+  pub def get_from_reply setup:Setup width:u16 height:u16 reply:GetImageReply -> Result[Image, ParseError]
+    format = (find_format setup reply.depth)?
+    Image.new width height ((Image.try_from format.scanline_pad)?) reply.depth ((Image.try_from format.bits_per_pixel)?) ((Image.try_from setup.image_byte_order)?) reply.data
+
+  ## Put an image to the X11 server.
+  ##
+  ## This function sends a [`PutImage`](crate::protocol::xproto::PutImageRequest) request. This
+  ## will upload this image to the given `drawable` to position `(dst_x, dst_y)`.
+  ##
+  ## The server's maximum request size is honored. This means that a too large `PutImage`
+  ## request is automatically split up into smaller pieces. Thus, if this function returns an
+  ## error, the image could already be partially sent.
+  ##
+  ## Before uploading, the image is translated into the server's native format via
+  ## [`Image::native`]. This may convert the image to another format, which can be slow. If you
+  ## intend to upload the same image multiple times, it is likely more efficient to call
+  ## [`Image::native`] once initially so that the conversion is not repeated on each upload.
+  pub def put[Conn: Connection] self conn:Conn drawable:Drawable gc:Gcontext dst_x:i16 dst_y:i16 -> Result[Array[VoidCookie[Conn]], ConnectionError]
+    ((self.native conn.setup)?).put_impl conn drawable gc dst_x dst_y
+
+  pub def put_impl[Conn: Connection] self conn:Conn drawable:Drawable gc:Gcontext dst_x:i16 dst_y:i16 -> Result[Array[VoidCookie[Conn]], ConnectionError]
+    max_bytes = conn.maximum_request_bytes
+    put_image_header = 24
+    stride = self.stride
+    lines_per_request = (max_bytes - put_image_header) / stride
+    mut result = []
+    _lines_per_request3 = lines_per_request.try_into ?? 65535
+    assert (_lines_per_request3 > 0)
+    mut (y_offset, byte_offset) = (0, 0)
+    while y_offset < self.height
+      min_val = self.height - y_offset
+      mut next_lines = if (_lines_per_request3 < min_val) == true then _lines_per_request3 else min_val
+      next_byte_offset = byte_offset + ((usize.r_from next_lines) * stride)
+      mut data = self.data[byte_offset:next_byte_offset]
+      result.push ((put_image conn ImageFormat.Z_PIXMAP drawable gc self.width next_lines dst_x (dst_y + (i16.try_from y_offset).unwrap) 0 self.depth data)?)
+      y_offset += next_lines
+      byte_offset = next_byte_offset
+    Ok result
+
+  ## Convert this image into the format specified by the other parameters.
+  ##
+  ## This function may need to copy the image, hence returns a `Cow`.
+  pub def convert self scanline_pad:ScanlinePad bits_per_pixel:BitsPerPixel byte_order:ImageOrder -> Image
+    already_converted = ((scanline_pad == self.scanline_pad) and (bits_per_pixel == self.bits_per_pixel)) and (byte_order == self.byte_order)
+    if (already_converted and true)
+      self
+    else
+      mut copy = Image.allocate self.width self.height scanline_pad self.depth bits_per_pixel byte_order
+      for _y in 0..self.height
+        mut y = _y
+        for _x in 0..self.width
+          mut x = _x
+          copy.put_pixel x y (self.get_pixel x y)
+      copy
+
+  ## Convert this image into the native format of the X11 server.
+  ##
+  ## This function may need to copy the image, hence returns a `Cow`.
+  pub def native self setup:Setup -> Result[Image, ParseError]
+    format = (find_format setup self.depth)?
+    Ok (self.convert ((Image.try_from format.scanline_pad)?) ((Image.try_from format.bits_per_pixel)?) ((Image.try_from setup.image_byte_order)?))
+
+  ## Reencode this image to a different pixel layout / depth.
+  ##
+  ## Each pixel of this image is interpreted according to `own` and written to the resulting
+  ## image in the format described by `output`.
+  ##
+  ## The resulting image is always in the native format as described by `setup`.
+  pub def reencode self own:PixelLayout output:PixelLayout setup:Setup -> Result[Image, ParseError]
+    if own == output
+      self.native setup
+    else
+      mut (width, height) = (self.width, self.height)
+      mut result = (Image.allocate_native width height output.depth setup)?
+      for _y in 0..height
+        mut y = _y
+        for _x in 0..width
+          mut x = _x
+          mut pixel = self.get_pixel x y
+          mut pixel = output.encode (own.decode pixel)
+          result.put_pixel x y pixel
+      Ok result
+
+  ## Set a single pixel in this image.
+  ##
+  ## The pixel at position `(x, y)` will be set to the value `pixel`. `pixel` is truncated to
+  ## this image's [`Self::bits_per_pixel`].
+  ##
+  ## If the image was constructed from a `Cow::Borrowed` access to its pixel data, this causes
+  ## the whole pixel data to be copied. See [`Image::new`] and [`Image::data_mut`].
+  pub def put_pixel inout self x:u16 y:u16 pixel:u32 -> ()
+    assert (x < self.width)
+    assert (y < self.height)
+    row_start = (usize.r_from y) * self.stride
+    mut x = usize.r_from x
+    mut data = self.data.to_mut
+    match self.bits_per_pixel
+      BitsPerPixel.B1 ->
+        (byte, bit) = compute_depth_1_address x self.byte_order
+        mut pixel = trunc_u8 ((pixel & 0x01) << bit)
+        old = data[row_start + byte]
+        bit_cleared = old & (~(1 << bit))
+        data[row_start + byte] = bit_cleared | pixel
+      BitsPerPixel.B4 ->
+        mut pixel = pixel & 0x0f
+        odd_x = (x % 2) == 1
+        mask = do
+          if odd_x == (self.byte_order == ImageOrder.MsbFirst)
+            pixel = (pixel << 4)
+            0xf0
+          else
+            0x0f
+        data[row_start + (x / 2)] = (data[row_start + (x / 2)] & (~mask)) | (trunc_u8 pixel)
+      BitsPerPixel.B8 ->
+        data[row_start + x] = trunc_u8 pixel
+      BitsPerPixel.B16 ->
+        match_val = match self.byte_order
+          ImageOrder.LsbFirst -> (pixel, pixel >> 8)
+          ImageOrder.MsbFirst -> (pixel >> 8, pixel)
+        (p0, p1) = match_val
+        data[(row_start + (2 * x)) + 1] = trunc_u8 p1
+        data[row_start + (2 * x)] = trunc_u8 p0
+      BitsPerPixel.B24 ->
+        match_val_2 = match self.byte_order
+          ImageOrder.LsbFirst -> (pixel, pixel >> 8, pixel >> 16)
+          ImageOrder.MsbFirst -> (pixel >> 16, pixel >> 8, pixel)
+        (p0, p1, p2) = match_val_2
+        data[(row_start + (3 * x)) + 2] = trunc_u8 p2
+        data[(row_start + (3 * x)) + 1] = trunc_u8 p1
+        data[row_start + (3 * x)] = trunc_u8 p0
+      BitsPerPixel.B32 ->
+        match_val_3 = match self.byte_order
+          ImageOrder.LsbFirst -> (pixel, pixel >> 8, pixel >> 16, pixel >> 24)
+          ImageOrder.MsbFirst -> (pixel >> 24, pixel >> 16, pixel >> 8, pixel)
+        (p0, p1, p2, p3) = match_val_3
+        data[(row_start + (4 * x)) + 3] = trunc_u8 p3
+        data[(row_start + (4 * x)) + 2] = trunc_u8 p2
+        data[(row_start + (4 * x)) + 1] = trunc_u8 p1
+        data[row_start + (4 * x)] = trunc_u8 p0
+
+  ## Get the value of a single pixel.
+  ##
+  ## This function gets the value of the pixel at `(x, y)`.
+  pub def get_pixel self x:u16 y:u16 -> u32
+    assert (x < self.width)
+    assert (y < self.height)
+    row_start = (usize.r_from y) * self.stride
+    mut x = usize.r_from x
+    match self.bits_per_pixel
+      BitsPerPixel.B1 ->
+        (byte, bit) = compute_depth_1_address x self.byte_order
+        (self.data[row_start + byte] >> bit) & 1
+      BitsPerPixel.B4 ->
+        byte = u32.r_from self.data[row_start + (x / 2)]
+        odd_x = (x % 2) == 1
+        if odd_x == (self.byte_order == ImageOrder.MsbFirst)
+          byte >> 4
+        else
+          byte & 0x0f
+      BitsPerPixel.B8 ->
+        self.data[row_start + x]
+      BitsPerPixel.B16 ->
+        p1 = u32.r_from self.data[(row_start + (2 * x)) + 1]
+        p0 = u32.r_from self.data[row_start + (2 * x)]
+        match self.byte_order
+          ImageOrder.LsbFirst ->
+            p0 | (p1 << 8)
+          ImageOrder.MsbFirst ->
+            p1 | (p0 << 8)
+      BitsPerPixel.B24 ->
+        p2 = u32.r_from self.data[(row_start + (3 * x)) + 2]
+        p1 = u32.r_from self.data[(row_start + (3 * x)) + 1]
+        p0 = u32.r_from self.data[row_start + (3 * x)]
+        match self.byte_order
+          ImageOrder.LsbFirst ->
+            (p0 | (p1 << 8)) | (p2 << 16)
+          ImageOrder.MsbFirst ->
+            (p2 | (p1 << 8)) | (p0 << 16)
+      BitsPerPixel.B32 ->
+        p3 = u32.r_from self.data[(row_start + (4 * x)) + 3]
+        p2 = u32.r_from self.data[(row_start + (4 * x)) + 2]
+        p1 = u32.r_from self.data[(row_start + (4 * x)) + 1]
+        p0 = u32.r_from self.data[row_start + (4 * x)]
+        match self.byte_order
+          ImageOrder.LsbFirst ->
+            ((p0 | (p1 << 8)) | (p2 << 16)) | (p3 << 24)
+          ImageOrder.MsbFirst ->
+            ((p3 | (p2 << 8)) | (p1 << 16)) | (p0 << 24)
+
+  ## Get a version of this image with `'static` lifetime.
+  ##
+  ## If the image was constructed from a `Cow::Borrowed`, this clones the contained data.
+  ## Otherwise, this simply returns `self`.
+  pub def into_owned self -> Image
+    Image { width: self.width, height: self.height, scanline_pad: self.scanline_pad, depth: self.depth, bits_per_pixel: self.bits_per_pixel, byte_order: self.byte_order, data: self.data }
+
+
+pub def compute_depth_1_address x:i64 order:ImageOrder -> (i64, i64)
+  bit = match order
+    ImageOrder.MsbFirst -> 7 - (x % 8)
+    ImageOrder.LsbFirst -> x % 8
+  (x / 8, bit)

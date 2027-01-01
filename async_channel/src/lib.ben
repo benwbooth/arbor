@@ -1,0 +1,999 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import pty
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from concurrent_queue import ConcurrentQueue
+pub from concurrent_queue import ForcePushError
+pub from concurrent_queue import PopError
+pub from concurrent_queue import PushError
+pub from event_listener_strategy import easy_wrapper
+pub from event_listener_strategy.event_listener import Event
+pub from event_listener_strategy.event_listener import EventListener
+pub from event_listener_strategy import EventListenerFuture
+pub from event_listener_strategy import Strategy
+pub from futures_core import ready
+pub from futures_core.stream import Stream
+pub from pin_project_lite import pin_project
+
+pub struct Channel[T]
+  ## Inner message queue.
+  pub queue: ConcurrentQueue[T]
+  ## Send operations waiting while the channel is full.
+  pub send_ops: Event
+  ## Receive operations waiting while the channel is empty and not closed.
+  pub recv_ops: Event
+  ## Stream operations while the channel is empty and not closed.
+  pub stream_ops: Event
+  ## Closed operations while the channel is not closed.
+  pub closed_ops: Event
+  ## The number of currently active `Sender`s.
+  pub sender_count: sync.AtomicUsize
+  ## The number of currently active `Receivers`s.
+  pub receiver_count: sync.AtomicUsize
+
+impl[T] Channel[T]
+  ## Closes the channel and notifies all blocked operations.
+  ##
+  ## Returns `true` if this call has closed the channel and it was not closed already.
+  pub def close self -> bool
+    if self.queue.close
+      self.send_ops.notify 9223372036854775807
+      self.recv_ops.notify 9223372036854775807
+      self.stream_ops.notify 9223372036854775807
+      self.closed_ops.notify 9223372036854775807
+      true
+    else
+      false
+
+
+## Creates a bounded channel.
+##
+## The created channel has space to hold at most `cap` messages at a time.
+##
+## # Panics
+##
+## Capacity must be a positive number. If `cap` is zero, this function will panic.
+##
+## # Examples
+##
+## ```
+## # futures_lite::future::block_on(async {
+## use async_channel::{bounded, TryRecvError, TrySendError};
+##
+## let (s, r) = bounded(1);
+##
+## assert_eq!(s.send(10).await, Ok(()));
+## assert_eq!(s.try_send(20), Err(TrySendError::Full(20)));
+##
+## assert_eq!(r.recv().await, Ok(10));
+## assert_eq!(r.try_recv(), Err(TryRecvError::Empty));
+## # });
+## ```
+pub def bounded[T] cap:i64 -> (Channel[T], Channel[T])
+  assert (cap > 0)
+  channel = Channel { queue: ConcurrentQueue.bounded cap, send_ops: Event.new, recv_ops: Event.new, stream_ops: Event.new, closed_ops: Event.new, sender_count: sync.AtomicUsize.new 1, receiver_count: sync.AtomicUsize.new 1 }
+  s = Sender { channel: channel }
+  r = Receiver { listener: None, channel: channel, _pin: PhantomPinned }
+  (s, r)
+
+## Creates an unbounded channel.
+##
+## The created channel can hold an unlimited number of messages.
+##
+## # Examples
+##
+## ```
+## # futures_lite::future::block_on(async {
+## use async_channel::{unbounded, TryRecvError};
+##
+## let (s, r) = unbounded();
+##
+## assert_eq!(s.send(10).await, Ok(()));
+## assert_eq!(s.send(20).await, Ok(()));
+##
+## assert_eq!(r.recv().await, Ok(10));
+## assert_eq!(r.recv().await, Ok(20));
+## assert_eq!(r.try_recv(), Err(TryRecvError::Empty));
+## # });
+## ```
+pub def unbounded[T] -> (Channel[T], Channel[T])
+  channel = Channel { queue: ConcurrentQueue.unbounded, send_ops: Event.new, recv_ops: Event.new, stream_ops: Event.new, closed_ops: Event.new, sender_count: sync.AtomicUsize.new 1, receiver_count: sync.AtomicUsize.new 1 }
+  s = Sender { channel: channel }
+  r = Receiver { listener: None, channel: channel, _pin: PhantomPinned }
+  (s, r)
+
+## The sending side of a channel.
+##
+## Senders can be cloned and shared among threads. When all senders associated with a channel are
+## dropped, the channel becomes closed.
+##
+## The channel can also be closed manually by calling [`Sender::close()`].
+pub struct Sender[T]
+  ## Inner channel state.
+  pub channel: Channel[T]
+
+impl[T] Channel[T]
+  ## Attempts to send a message into the channel.
+  ##
+  ## If the channel is full or closed, this method returns an error.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_channel::{bounded, TrySendError};
+  ##
+  ## let (s, r) = bounded(1);
+  ##
+  ## assert_eq!(s.try_send(1), Ok(()));
+  ## assert_eq!(s.try_send(2), Err(TrySendError::Full(2)));
+  ##
+  ## drop(r);
+  ## assert_eq!(s.try_send(3), Err(TrySendError::Closed(3)));
+  ## ```
+  pub def try_send self msg:T -> Result[(), TrySendError[T]]
+    match self.channel.queue.push msg
+      Ok(()) ->
+        self.channel.recv_ops.notify_additional 1
+        self.channel.stream_ops.notify 9223372036854775807
+        Ok ()
+      Err(PushError.Full(mut msg)) -> Err (TrySendError.Full msg)
+      Err(PushError.Closed(mut msg)) -> Err (TrySendError.Closed msg)
+      _ -> panic "non-exhaustive match"
+
+  ## Sends a message into the channel.
+  ##
+  ## If the channel is full, this method waits until there is space for a message.
+  ##
+  ## If the channel is closed, this method returns an error.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::{unbounded, SendError};
+  ##
+  ## let (s, r) = unbounded();
+  ##
+  ## assert_eq!(s.send(1).await, Ok(()));
+  ## drop(r);
+  ## assert_eq!(s.send(2).await, Err(SendError(2)));
+  ## # });
+  ## ```
+  pub def send self msg:T -> Send[T]
+    Send._new (SendInner { sender: self, msg: Some msg, listener: None, _pin: PhantomPinned })
+
+  ## Completes when all receivers have dropped.
+  ##
+  ## This allows the producers to get notified when interest in the produced values is canceled and immediately stop doing work.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::{unbounded, SendError};
+  ##
+  ## let (s, r) = unbounded::<i32>();
+  ## drop(r);
+  ## s.closed().await;
+  ## # });
+  ## ```
+  pub def closed self -> Closed[T]
+    Closed._new (ClosedInner { sender: self, listener: None, _pin: PhantomPinned })
+
+  ## Sends a message into this channel using the blocking strategy.
+  ##
+  ## If the channel is full, this method will block until there is room.
+  ## If the channel is closed, this method returns an error.
+  ##
+  ## # Blocking
+  ##
+  ## Rather than using asynchronous waiting, like the [`send`](Self::send) method,
+  ## this method will block the current thread until the message is sent.
+  ##
+  ## This method should not be used in an asynchronous context. It is intended
+  ## to be used such that a channel can be used in both asynchronous and synchronous contexts.
+  ## Calling this method in an asynchronous context may result in deadlocks.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_channel::{unbounded, SendError};
+  ##
+  ## let (s, r) = unbounded();
+  ##
+  ## assert_eq!(s.send_blocking(1), Ok(()));
+  ## drop(r);
+  ## assert_eq!(s.send_blocking(2), Err(SendError(2)));
+  ## ```
+  pub def send_blocking self msg:T -> Result[(), SendError[T]]
+    (self.send msg).wait
+
+  ## Forcefully push a message into this channel.
+  ##
+  ## If the channel is full, this method will replace an existing message in the
+  ## channel and return it as `Ok(Some(value))`. If the channel is closed, this
+  ## method will return an error.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::{bounded, SendError};
+  ##
+  ## let (s, r) = bounded(3);
+  ##
+  ## assert_eq!(s.send(1).await, Ok(()));
+  ## assert_eq!(s.send(2).await, Ok(()));
+  ## assert_eq!(s.force_send(3), Ok(None));
+  ## assert_eq!(s.force_send(4), Ok(Some(1)));
+  ##
+  ## assert_eq!(r.recv().await, Ok(2));
+  ## assert_eq!(r.recv().await, Ok(3));
+  ## assert_eq!(r.recv().await, Ok(4));
+  ## # });
+  ## ```
+  pub def force_send self msg:T -> Result[Option[T], SendError[T]]
+    match self.channel.queue.force_push msg
+      Ok(mut backlog) ->
+        self.channel.recv_ops.notify_additional 1
+        self.channel.stream_ops.notify 9223372036854775807
+        Ok backlog
+      Err(ForcePushError(mut reject)) -> Err (SendError reject)
+      _ -> panic "non-exhaustive match"
+
+  ## Closes the channel.
+  ##
+  ## Returns `true` if this call has closed the channel and it was not closed already.
+  ##
+  ## The remaining messages can still be received.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::{unbounded, RecvError};
+  ##
+  ## let (s, r) = unbounded();
+  ## assert_eq!(s.send(1).await, Ok(()));
+  ## assert!(s.close());
+  ##
+  ## assert_eq!(r.recv().await, Ok(1));
+  ## assert_eq!(r.recv().await, Err(RecvError));
+  ## # });
+  ## ```
+  pub def close self -> bool
+    self.channel.close
+
+  ## Returns `true` if the channel is closed.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::{unbounded, RecvError};
+  ##
+  ## let (s, r) = unbounded::<()>();
+  ## assert!(!s.is_closed());
+  ##
+  ## drop(r);
+  ## assert!(s.is_closed());
+  ## # });
+  ## ```
+  pub def is_closed self -> bool
+    self.channel.queue.is_closed
+
+  ## Returns `true` if the channel is empty.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::unbounded;
+  ##
+  ## let (s, r) = unbounded();
+  ##
+  ## assert!(s.is_empty());
+  ## s.send(1).await;
+  ## assert!(!s.is_empty());
+  ## # });
+  ## ```
+  pub def is_empty self -> bool
+    self.channel.queue.is_empty
+
+  ## Returns `true` if the channel is full.
+  ##
+  ## Unbounded channels are never full.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::bounded;
+  ##
+  ## let (s, r) = bounded(1);
+  ##
+  ## assert!(!s.is_full());
+  ## s.send(1).await;
+  ## assert!(s.is_full());
+  ## # });
+  ## ```
+  pub def is_full self -> bool
+    self.channel.queue.is_full
+
+  ## Returns the number of messages in the channel.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::unbounded;
+  ##
+  ## let (s, r) = unbounded();
+  ## assert_eq!(s.len(), 0);
+  ##
+  ## s.send(1).await;
+  ## s.send(2).await;
+  ## assert_eq!(s.len(), 2);
+  ## # });
+  ## ```
+  pub def len self -> i64
+    self.channel.queue.length
+
+  ## Returns the channel capacity if it's bounded.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_channel::{bounded, unbounded};
+  ##
+  ## let (s, r) = bounded::<i32>(5);
+  ## assert_eq!(s.capacity(), Some(5));
+  ##
+  ## let (s, r) = unbounded::<i32>();
+  ## assert_eq!(s.capacity(), None);
+  ## ```
+  pub def capacity self -> Option[i64]
+    self.channel.queue.capacity
+
+  ## Returns the number of receivers for the channel.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::unbounded;
+  ##
+  ## let (s, r) = unbounded::<()>();
+  ## assert_eq!(s.receiver_count(), 1);
+  ##
+  ## let r2 = r.clone();
+  ## assert_eq!(s.receiver_count(), 2);
+  ## # });
+  ## ```
+  pub def receiver_count self -> i64
+    self.channel.receiver_count.load 0
+
+  ## Returns the number of senders for the channel.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::unbounded;
+  ##
+  ## let (s, r) = unbounded::<()>();
+  ## assert_eq!(s.sender_count(), 1);
+  ##
+  ## let s2 = s.clone();
+  ## assert_eq!(s.sender_count(), 2);
+  ## # });
+  ## ```
+  pub def sender_count self -> i64
+    self.channel.sender_count.load 0
+
+  ## Downgrade the sender to a weak reference.
+  pub def downgrade self -> WeakSender[T]
+    WeakSender { channel: self.channel }
+
+  ## Returns whether the senders belong to the same channel.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::unbounded;
+  ##
+  ## let (s, r) = unbounded::<()>();
+  ## let s2 = s.clone();
+  ##
+  ## assert!(s.same_channel(&s2));
+  ## # });
+  ## ```
+  pub def same_channel self other:Channel[T] -> bool
+    Arc.ptr_eq self.channel other.channel
+
+
+impl[T] Channel[T]
+  pub def drop inout self -> ()
+    if (self.channel.sender_count.fetch_sub 1 0) == 1
+      self.channel.close
+
+impl[T] fmt.Debug for Channel[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "Sender { .. }"
+
+impl[T] Channel[T]
+  pub def clone self -> Channel[T]
+    count = self.channel.sender_count.fetch_add 1 0
+    if count > (9223372036854775807 / 2)
+      abort
+    Sender { channel: self.channel }
+
+impl[T] Channel[T]
+  ## Attempts to receive a message from the channel.
+  ##
+  ## If the channel is empty, or empty and closed, this method returns an error.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::{unbounded, TryRecvError};
+  ##
+  ## let (s, r) = unbounded();
+  ## assert_eq!(s.send(1).await, Ok(()));
+  ##
+  ## assert_eq!(r.try_recv(), Ok(1));
+  ## assert_eq!(r.try_recv(), Err(TryRecvError::Empty));
+  ##
+  ## drop(s);
+  ## assert_eq!(r.try_recv(), Err(TryRecvError::Closed));
+  ## # });
+  ## ```
+  pub def try_recv self -> Result[T, TryRecvError]
+    match self.channel.queue.pop_opt
+      Ok(mut msg) ->
+        self.channel.send_ops.notify_additional 1
+        Ok msg
+      Err(PopError.Empty) -> Err TryRecvError.Empty
+      Err(PopError.Closed) -> Err "closed"
+      _ -> panic "non-exhaustive match"
+
+  ## Receives a message from the channel.
+  ##
+  ## If the channel is empty, this method waits until there is a message.
+  ##
+  ## If the channel is closed, this method receives a message or returns an error if there are
+  ## no more messages.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::{unbounded, RecvError};
+  ##
+  ## let (s, r) = unbounded();
+  ##
+  ## assert_eq!(s.send(1).await, Ok(()));
+  ## drop(s);
+  ##
+  ## assert_eq!(r.recv().await, Ok(1));
+  ## assert_eq!(r.recv().await, Err(RecvError));
+  ## # });
+  ## ```
+  pub def recv self -> Recv[T]
+    Recv._new (RecvInner { receiver: self, listener: None, _pin: PhantomPinned })
+
+  ## Receives a message from the channel using the blocking strategy.
+  ##
+  ## If the channel is empty, this method waits until there is a message.
+  ## If the channel is closed, this method receives a message or returns an error if there are
+  ## no more messages.
+  ##
+  ## # Blocking
+  ##
+  ## Rather than using asynchronous waiting, like the [`recv`](Self::recv) method,
+  ## this method will block the current thread until the message is received.
+  ##
+  ## This method should not be used in an asynchronous context. It is intended
+  ## to be used such that a channel can be used in both asynchronous and synchronous contexts.
+  ## Calling this method in an asynchronous context may result in deadlocks.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_channel::{unbounded, RecvError};
+  ##
+  ## let (s, r) = unbounded();
+  ##
+  ## assert_eq!(s.send_blocking(1), Ok(()));
+  ## drop(s);
+  ##
+  ## assert_eq!(r.recv_blocking(), Ok(1));
+  ## assert_eq!(r.recv_blocking(), Err(RecvError));
+  ## ```
+  pub def recv_blocking self -> Result[T, RecvError]
+    received = self.recv
+    (if (received.is_some) == true then Ok (received.unwrap) else Err "closed").wait
+
+  ## Closes the channel.
+  ##
+  ## Returns `true` if this call has closed the channel and it was not closed already.
+  ##
+  ## The remaining messages can still be received.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::{unbounded, RecvError};
+  ##
+  ## let (s, r) = unbounded();
+  ## assert_eq!(s.send(1).await, Ok(()));
+  ##
+  ## assert!(r.close());
+  ## assert_eq!(r.recv().await, Ok(1));
+  ## assert_eq!(r.recv().await, Err(RecvError));
+  ## # });
+  ## ```
+  pub def close self -> bool
+    self.channel.close
+
+  ## Returns `true` if the channel is closed.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::{unbounded, RecvError};
+  ##
+  ## let (s, r) = unbounded::<()>();
+  ## assert!(!r.is_closed());
+  ##
+  ## drop(s);
+  ## assert!(r.is_closed());
+  ## # });
+  ## ```
+  pub def is_closed self -> bool
+    self.channel.queue.is_closed
+
+  ## Returns `true` if the channel is empty.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::unbounded;
+  ##
+  ## let (s, r) = unbounded();
+  ##
+  ## assert!(s.is_empty());
+  ## s.send(1).await;
+  ## assert!(!s.is_empty());
+  ## # });
+  ## ```
+  pub def is_empty self -> bool
+    self.channel.queue.is_empty
+
+  ## Returns `true` if the channel is full.
+  ##
+  ## Unbounded channels are never full.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::bounded;
+  ##
+  ## let (s, r) = bounded(1);
+  ##
+  ## assert!(!r.is_full());
+  ## s.send(1).await;
+  ## assert!(r.is_full());
+  ## # });
+  ## ```
+  pub def is_full self -> bool
+    self.channel.queue.is_full
+
+  ## Returns the number of messages in the channel.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::unbounded;
+  ##
+  ## let (s, r) = unbounded();
+  ## assert_eq!(r.len(), 0);
+  ##
+  ## s.send(1).await;
+  ## s.send(2).await;
+  ## assert_eq!(r.len(), 2);
+  ## # });
+  ## ```
+  pub def len self -> i64
+    self.channel.queue.length
+
+  ## Returns the channel capacity if it's bounded.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_channel::{bounded, unbounded};
+  ##
+  ## let (s, r) = bounded::<i32>(5);
+  ## assert_eq!(r.capacity(), Some(5));
+  ##
+  ## let (s, r) = unbounded::<i32>();
+  ## assert_eq!(r.capacity(), None);
+  ## ```
+  pub def capacity self -> Option[i64]
+    self.channel.queue.capacity
+
+  ## Returns the number of receivers for the channel.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::unbounded;
+  ##
+  ## let (s, r) = unbounded::<()>();
+  ## assert_eq!(r.receiver_count(), 1);
+  ##
+  ## let r2 = r.clone();
+  ## assert_eq!(r.receiver_count(), 2);
+  ## # });
+  ## ```
+  pub def receiver_count self -> i64
+    self.channel.receiver_count.load 0
+
+  ## Returns the number of senders for the channel.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::unbounded;
+  ##
+  ## let (s, r) = unbounded::<()>();
+  ## assert_eq!(r.sender_count(), 1);
+  ##
+  ## let s2 = s.clone();
+  ## assert_eq!(r.sender_count(), 2);
+  ## # });
+  ## ```
+  pub def sender_count self -> i64
+    self.channel.sender_count.load 0
+
+  ## Downgrade the receiver to a weak reference.
+  pub def downgrade self -> WeakReceiver[T]
+    WeakReceiver { channel: self.channel }
+
+  ## Returns whether the receivers belong to the same channel.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # futures_lite::future::block_on(async {
+  ## use async_channel::unbounded;
+  ##
+  ## let (s, r) = unbounded::<()>();
+  ## let r2 = r.clone();
+  ##
+  ## assert!(r.same_channel(&r2));
+  ## # });
+  ## ```
+  pub def same_channel self other:Channel[T] -> bool
+    Arc.ptr_eq self.channel other.channel
+
+
+impl[T] Stream for Channel[T]
+  type Item = T
+  def poll_next inout self inout cx:Context -> Poll[Option[Self.Item]]
+    while true
+      mut this = self.project
+      if let Some(mut listener) = this.listener
+        rpoll_val = listener.poll cx
+        rval_val = match rpoll_val
+          Poll.Ready(rvp_val) -> rvp_val
+          Poll.Pending -> return Poll.Pending
+        rval_val
+        this.listener = None
+      while true
+        received = self.try_recv
+        scrutinee = if (received.is_some) == true then Ok (received.unwrap) else Err "empty"
+        mut matched = false
+        if not matched
+          if (scrutinee.is_ok)
+            mut msg = (scrutinee.unwrap)
+            matched = true
+            mut this = self.project
+            this.listener = None
+            return Poll.Ready (Some msg)
+        if not matched
+          match scrutinee
+            Err(inner) ->
+              matched = true
+              mut this = self.project
+              this.listener = None
+              return Poll.Ready None
+            _ -> ()
+        if not matched
+          match scrutinee
+            Err(inner_2) ->
+              if (inner_2 == TryRecvError.Empty)
+                matched = true
+                ()
+            _ -> ()
+        mut this = self.project
+        if this.listener.is_some
+          break
+        else
+          this.listener = Some this.channel.stream_ops.listen
+    ()
+
+impl[T] stream.FusedStream for Channel[T]
+  def is_terminated self -> bool
+    self.channel.queue.is_closed and self.channel.queue.is_empty
+
+## A [`Sender`] that does not prevent the channel from being closed.
+##
+## This is created through the [`Sender::downgrade`] method. In order to use it, it needs
+## to be upgraded into a [`Sender`] through the `upgrade` method.
+pub struct WeakSender[T]
+  pub channel: Channel[T]
+
+impl[T] WeakSender[T]
+  ## Upgrade the [`WeakSender`] into a [`Sender`].
+  pub def upgrade self -> Option[Channel[T]]
+    if self.channel.queue.is_closed
+      None
+    else
+      match self.channel.sender_count.fetch_update 0 0 (fn (count) = if (count == 0) == true then None else (Some (count + 1)))
+        Err(_) -> None
+        Ok(mut new_value) if new_value > (9223372036854775807 / 2) ->
+          abort
+          ()
+        Ok(_) -> Some (Sender { channel: self.channel })
+
+
+impl[T] WeakSender[T]
+  pub def clone self -> WeakSender[T]
+    WeakSender { channel: self.channel }
+
+impl[T] fmt.Debug for WeakSender[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "WeakSender { .. }"
+
+## A [`Receiver`] that does not prevent the channel from being closed.
+##
+## This is created through the [`Receiver::downgrade`] method. In order to use it, it needs
+## to be upgraded into a [`Receiver`] through the `upgrade` method.
+pub struct WeakReceiver[T]
+  pub channel: Channel[T]
+
+impl[T] WeakReceiver[T]
+  ## Upgrade the [`WeakReceiver`] into a [`Receiver`].
+  pub def upgrade self -> Option[Channel[T]]
+    if self.channel.queue.is_closed
+      None
+    else
+      match self.channel.receiver_count.fetch_update 0 0 (fn (count) = if (count == 0) == true then None else (Some (count + 1)))
+        Err(_) -> None
+        Ok(mut new_value) if new_value > (9223372036854775807 / 2) ->
+          abort
+          ()
+        Ok(_) -> Some (Receiver { channel: self.channel, listener: None, _pin: PhantomPinned })
+
+
+impl[T] WeakReceiver[T]
+  pub def clone self -> WeakReceiver[T]
+    WeakReceiver { channel: self.channel }
+
+impl[T] fmt.Debug for WeakReceiver[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "WeakReceiver { .. }"
+
+## An error returned from [`Sender::send()`].
+##
+## Received because the channel is closed.
+@derive(Eq)
+pub struct SendError[T]
+  pub _0: T
+
+pub def SendError[T] _0:T -> SendError[T]
+  SendError { _0 }
+
+impl[T] SendError[T]
+  ## Unwraps the message that couldn't be sent.
+  pub def into_inner self -> T
+    self._0
+
+
+impl[T] SendError[T]
+
+impl[T] fmt.Debug for SendError[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "SendError(..)"
+
+impl[T] fmt.Display for SendError[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "sending into a closed channel"
+
+## An error returned from [`Sender::try_send()`].
+@derive(Eq)
+pub enum TrySendError[T]
+  ## The channel is full but not closed.
+  Full(T)
+  ## The channel is closed.
+  Closed(T)
+
+impl[T] TrySendError[T]
+  ## Unwraps the message that couldn't be sent.
+  pub def into_inner self -> T
+    match self
+      TrySendError.Full(t) ->
+        t
+      TrySendError.Closed(t) ->
+        t
+
+  ## Returns `true` if the channel is full but not closed.
+  pub def is_full self -> bool
+    match self
+      TrySendError.Full(_) ->
+        true
+      TrySendError.Closed(_) ->
+        false
+
+  ## Returns `true` if the channel is closed.
+  pub def is_closed self -> bool
+    match self
+      TrySendError.Full(_) ->
+        false
+      TrySendError.Closed(_) ->
+        true
+
+
+impl[T] TrySendError[T]
+
+impl[T] fmt.Debug for TrySendError[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      TrySendError.Full ->
+        f += "Full(..)"
+      TrySendError.Closed ->
+        f += "Closed(..)"
+
+impl[T] fmt.Display for TrySendError[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      TrySendError.Full ->
+        f += "sending into a full channel"
+      TrySendError.Closed ->
+        f += "sending into a closed channel"
+
+## An error returned from [`Receiver::recv()`].
+##
+## Received because the channel is empty and closed.
+@derive(Eq, Debug)
+pub struct RecvError
+
+impl RecvError
+
+impl fmt.Display for RecvError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "receiving from an empty and closed channel"
+
+## An error returned from [`Receiver::try_recv()`].
+@derive(Eq, Debug)
+pub enum TryRecvError
+  ## The channel is empty but not closed.
+  Empty
+  ## The channel is empty and closed.
+  Closed
+
+impl TryRecvError
+  ## Returns `true` if the channel is empty but not closed.
+  pub def is_empty self -> bool
+    match self
+      TryRecvError.Empty -> true
+      _ -> false
+
+  ## Returns `true` if the channel is empty and closed.
+  pub def is_closed self -> bool
+    match self
+      TryRecvError.Empty -> false
+      _ -> true
+
+
+impl TryRecvError
+
+impl fmt.Display for TryRecvError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      TryRecvError.Empty ->
+        f += "receiving from an empty channel"
+        Ok ()
+      _ ->
+        f += "receiving from an empty and closed channel"
+        Ok ()
+
+impl[T] EventListenerFuture for SendInner[T]
+  type Output = Result[(), SendError[T]]
+  ## Run this future with the given `Strategy`.
+  def poll_with_strategy[S: Strategy] inout self inout strategy:S inout context:Context -> Poll[Result[(), SendError[T]]]
+    mut this = self.project
+    while true
+      mut msg = this.msg.take.unwrap
+      match this.sender.try_send msg
+        Ok(()) -> return Poll.Ready (Ok ())
+        Err(TrySendError.Closed(mut msg)) -> return Poll.Ready (Err (SendError msg))
+        Err(TrySendError.Full(mut m)) -> this.msg = Some m
+        _ -> ()
+      if this.listener.is_some
+        rpoll_val = S.poll strategy this.listener context
+        rval_val = match rpoll_val
+          Poll.Ready(rvp_val) -> rvp_val
+          Poll.Pending -> return Poll.Pending
+        rval_val
+      else
+        this.listener = Some this.sender.channel.send_ops.listen
+    ()
+
+impl[T] EventListenerFuture for RecvInner[T]
+  type Output = Result[T, RecvError]
+  ## Run this future with the given `Strategy`.
+  def poll_with_strategy[S: Strategy] inout self inout strategy:S inout cx:Context -> Poll[Result[T, RecvError]]
+    mut this = self.project
+    while true
+      received = this.receiver.try_recv
+      scrutinee = if (received.is_some) == true then Ok (received.unwrap) else Err "empty"
+      mut matched = false
+      if not matched
+        if (scrutinee.is_ok)
+          mut msg = (scrutinee.unwrap)
+          matched = true
+          return Poll.Ready (Ok msg)
+      if not matched
+        match scrutinee
+          Err(inner) ->
+            matched = true
+            return Poll.Ready (Err RecvError)
+          _ -> ()
+      if not matched
+        match scrutinee
+          Err(inner_2) ->
+            if (inner_2 == TryRecvError.Empty)
+              matched = true
+              ()
+          _ -> ()
+      if this.listener.is_some
+        rpoll_val = S.poll strategy this.listener cx
+        rval_val = match rpoll_val
+          Poll.Ready(rvp_val) -> rvp_val
+          Poll.Pending -> return Poll.Pending
+        rval_val
+      else
+        this.listener = Some this.receiver.channel.recv_ops.listen
+    ()
+
+impl[T] EventListenerFuture for ClosedInner[T]
+  type Output = ()
+  ## Run this future with the given `Strategy`.
+  def poll_with_strategy[S: Strategy] inout self inout strategy:S inout cx:Context -> Poll[()]
+    mut this = self.project
+    while true
+      if this.sender.is_closed
+        return Poll.Ready ()
+      if this.listener.is_some
+        rpoll_val = S.poll strategy this.listener cx
+        rval_val = match rpoll_val
+          Poll.Ready(rvp_val) -> rvp_val
+          Poll.Pending -> return Poll.Pending
+        rval_val
+      else
+        this.listener = Some this.sender.channel.closed_ops.listen
+    ()

@@ -1,0 +1,535 @@
+## Auto-ported from proxy.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import env
+import encoding
+import axum
+pub from ureq_proto.http.uri import PathAndQuery
+pub from ureq_proto.http.uri import Scheme
+pub from lib import Error
+pub from lib import app_http
+pub from ureq.util import AuthorityExt
+pub from ureq.util import DebugUri
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+## Proxy protocol
+@derive(Debug, Eq, Hash)
+pub enum ProxyProtocol
+  ## CONNECT proxy over HTTP
+  Http
+  ## CONNECT proxy over HTTPS
+  Https
+  ## A SOCKS4 proxy
+  Socks4
+  ## A SOCKS4a proxy (proxy can resolve domain name)
+  Socks4A
+  ## SOCKS5 proxy
+  Socks5
+  ## SOCKS5h proxy (proxy can resolve domain name)
+  Socks5h
+
+impl ProxyProtocol
+  pub def default_port self -> u16
+    match self
+      ProxyProtocol.Http ->
+        80
+      ProxyProtocol.Https ->
+        443
+      ProxyProtocol.Socks4 ->
+        1080
+      ProxyProtocol.Socks4A ->
+        1080
+      ProxyProtocol.Socks5 ->
+        1080
+      ProxyProtocol.Socks5h ->
+        1080
+
+  pub def is_socks self -> bool
+    (self == ProxyProtocol.Socks4) or (self == ProxyProtocol.Socks4A) or (self == ProxyProtocol.Socks5) or (self == ProxyProtocol.Socks5h)
+
+  pub def is_connect self -> bool
+    (self == ProxyProtocol.Http) or (self == ProxyProtocol.Https)
+
+  pub def default_resolve_target self -> bool
+    match self
+      ProxyProtocol.Http ->
+        false
+      ProxyProtocol.Https ->
+        false
+      ProxyProtocol.Socks4 ->
+        true
+      ProxyProtocol.Socks4A ->
+        false
+      ProxyProtocol.Socks5 ->
+        true
+      ProxyProtocol.Socks5h ->
+        false
+
+
+## Proxy server settings
+##
+## This struct represents a proxy server configuration that can be used to route HTTP/HTTPS
+## requests through a proxy server. It supports various proxy protocols including HTTP CONNECT,
+## HTTPS CONNECT, SOCKS4, SOCKS4A, and SOCKS5.
+##
+## # Protocol Support
+##
+## * `HTTP`: HTTP CONNECT proxy
+## * `HTTPS`: HTTPS CONNECT proxy (requires a TLS provider)
+## * `SOCKS4`: SOCKS4 proxy (requires **socks-proxy** feature)
+## * `SOCKS4A`: SOCKS4A proxy (requires **socks-proxy** feature)
+## * `SOCKS5`: SOCKS5 proxy (requires **socks-proxy** feature)
+##
+## # DNS Resolution
+##
+## The `resolve_target` setting controls where DNS resolution happens:
+##
+## * When `true`: DNS resolution happens locally before connecting to the proxy.
+## The resolved IP address is sent to the proxy.
+## * When `false`: The hostname is sent to the proxy, which performs DNS resolution.
+##
+## Default behavior:
+## * For SOCKS4: `true` (local resolution required)
+## * For all other protocols: `false` (proxy performs resolution)
+##
+## # Examples
+##
+## ```rust
+## use ureq::{Proxy, ProxyProtocol};
+##
+## // Create a proxy from a URI string
+## let proxy = Proxy::new("http://localhost:8080").unwrap();
+##
+## // Create a proxy using the builder pattern
+## let proxy = Proxy::builder(ProxyProtocol::Socks5)
+## .host("proxy.example.com")
+## .port(1080)
+## .username("user")
+## .password("pass")
+## .resolve_target(true)  // Force local DNS resolution
+## .build()
+## .unwrap();
+##
+## // Read proxy settings from environment variables
+## if let Some(proxy) = Proxy::try_from_env() {
+## // Use proxy from environment
+## }
+## ```
+@derive(Eq, Hash)
+pub struct Proxy
+  pub inner: ProxyInner
+
+@derive(Eq, Hash)
+pub struct ProxyInner
+  pub proto: ProxyProtocol
+  pub uri: Uri
+  pub username: Option[String]
+  pub password: Option[String]
+  pub from_env: bool
+  pub resolve_target: bool
+  pub no_proxy: Option[NoProxy]
+
+impl Proxy
+  ## Create a proxy from a uri.
+  ##
+  ## # Arguments:
+  ##
+  ## * `proxy` - a str of format `<protocol>://<user>:<password>@<host>:port` . All parts
+  ## except host are optional.
+  ##
+  ## Percent-encode the username and password in the URI. They are decoded exactly once,
+  ## and `+` is preserved as a literal plus sign. Use `%25` for a literal percent sign.
+  ## Credentials that decode to invalid UTF-8 return [`Error::InvalidProxyUrl`].
+  ##
+  ## ###  Protocols
+  ##
+  ## * `http`: HTTP CONNECT proxy
+  ## * `https`: HTTPS CONNECT proxy (requires a TLS provider)
+  ## * `socks4`: SOCKS4 (requires **socks-proxy** feature)
+  ## * `socks4a`: SOCKS4A (requires **socks-proxy** feature)
+  ## * `socks5` and `socks`: SOCKS5 (requires **socks-proxy** feature)
+  ##
+  ## # Examples proxy formats
+  ##
+  ## * `http://127.0.0.1:8080`
+  ## * `socks5://john:smith@socks.google.com`
+  ## * `john:smith@socks.google.com:8000`
+  ## * `localhost`
+  pub def new proxy:String -> Result[Proxy, Error]
+    Proxy.new_with_flag proxy None false None
+
+  ## Creates a proxy config using a builder.
+  pub def builder p:ProxyProtocol -> ProxyBuilder
+    ProxyBuilder { r_protocol: p, host: None, port: None, username: None, password: None, resolve_target: p.default_resolve_target, no_proxy: None }
+
+  pub def new_with_flag proxy:String no_proxy:Option[NoProxy] from_env:bool resolve_target:Option[bool] -> Result[Proxy, Error]
+    parsed = proxy.parse[Uri]
+    mut uri = ((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").or_else (fn () = (Err Error.InvalidProxyUrl)))?
+    let Some(authority) = uri.authority else
+      return Err Error.InvalidProxyUrl
+    username = (rs_compat.transpose_opt_result (authority.username.map decode_userinfo))?
+    password = (rs_compat.transpose_opt_result (authority.password.map decode_userinfo))?
+    scheme = match uri.scheme_str
+      Some(v) -> v
+      None ->
+        uri = insert_default_scheme uri
+        "http"
+    proto: ProxyProtocol = (ProxyProtocol.try_from scheme)?
+    _resolve_target4 = resolve_target ?? proto.default_resolve_target
+    mut inner = ProxyInner { proto: proto, uri: uri, username: username, password: password, from_env: from_env, resolve_target: _resolve_target4, no_proxy: no_proxy }
+    Ok (Proxy { inner: inner })
+
+  ## Read proxy settings from environment variables.
+  ##
+  ## The environment variable is expected to contain a proxy URI. The following
+  ## environment variables are attempted:
+  ##
+  ## * `ALL_PROXY`
+  ## * `HTTPS_PROXY`
+  ## * `HTTP_PROXY`
+  ##
+  ## Additionally, the `NO_PROXY` environment variable is automatically read to determine
+  ## which hosts should bypass the proxy. This supports various pattern types including
+  ## exact hostnames, wildcard suffixes, and dot suffixes.
+  ##
+  ## Returns `None` if no environment variable is set or the URI is invalid.
+  pub def try_from_env -> Option[Proxy]
+    TRY_ENV: Array[String] = ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+    no_proxy = NoProxy.try_from_env
+    for _attempt in TRY_ENV
+      mut attempt = _attempt
+      if let Ok(mut env) = env.var attempt
+        if let Ok(mut proxy) = Proxy.new_with_flag env no_proxy true None
+          return Some proxy
+    None
+
+  ## The configured protocol.
+  pub def r_protocol self -> ProxyProtocol
+    self.inner.proto
+
+  ## The proxy uri
+  pub def uri self -> Uri
+    self.inner.uri
+
+  ## The host part of the proxy uri
+  pub def host self -> String
+    (self.inner.uri.authority.map (fn (a) = a.host)).expect "constructor to ensure there is an authority"
+
+  ## The port of the proxy uri
+  pub def port self -> u16
+    (self.inner.uri.authority.and_then (fn (a) = a.port_u16)) ?? self.inner.proto.default_port
+
+  ## The decoded username of the proxy URI.
+  pub def username self -> Option[String]
+    self.inner.username
+
+  ## The decoded password of the proxy URI.
+  pub def password self -> Option[String]
+    self.inner.password
+
+  ## Whether this proxy setting was created manually or from
+  ## environment variables.
+  pub def is_from_env self -> bool
+    self.inner.from_env
+
+  ## Whether to resolve target locally before calling the proxy.
+  ##
+  ## * `true` - resolve the DNS before calling proxy.
+  ## * `false` - send the target host to the proxy and let it resolve.
+  ##
+  ## Defaults to `false` for all proxies protocols except `SOCKS4`. I.e. the normal
+  ## case is to let the proxy resolve the target host.
+  pub def resolve_target self -> bool
+    self.inner.resolve_target
+
+  ## Tells if this entry matches anything on the NO_PROXY list.
+  ##
+  ## This method is used by Proxy Connectors to decide if a connection to the given host
+  ## should be routed through the proxy or established directly.
+  ##
+  ## * `false` - The connection should be routed through the proxy connector
+  ## * `true` - The connection should bypass the proxy and connect directly to the host
+  pub def is_no_proxy self uri:Uri -> bool
+    if let (Some(mut no_proxy), Some(mut host)) = (self.inner.no_proxy, uri.host)
+      return no_proxy.is_no_proxy host
+    false
+
+
+pub def insert_default_scheme uri:Uri -> Uri
+  mut parts = uri.into_parts
+  parts.scheme = Some Scheme.HTTP
+  parts.path_and_query = parts.path_and_query.or_else (fn () = Some (PathAndQuery.from_static "/"))
+  (Uri.from_parts parts).unwrap
+
+## Builder for configuring a proxy.
+##
+## Obtained via [`Proxy::builder()`].
+pub struct ProxyBuilder
+  pub r_protocol: ProxyProtocol
+  pub host: Option[String]
+  pub port: Option[u16]
+  pub username: Option[String]
+  pub password: Option[String]
+  pub resolve_target: bool
+  pub no_proxy: Option[NoProxy]
+
+impl ProxyBuilder
+  ## Set the proxy hostname
+  ##
+  ## Defaults to `localhost`. Invalid hostnames surface in [`ProxyBuilder::build()`].
+  pub def host self_in:ProxyBuilder host:String -> ProxyBuilder
+    mut self = self_in
+    self.host = Some host
+    self
+
+  ## Set the proxy port
+  ##
+  ## Defaults to whatever is default for the chosen [`ProxyProtocol`].
+  pub def port self_in:ProxyBuilder port:u16 -> ProxyBuilder
+    mut self = self_in
+    self.port = Some port
+    self
+
+  ## Set the username
+  ##
+  ## The value is used verbatim and percent-encoded when constructing the proxy URI.
+  ##
+  ## Defaults to none. Invalid usernames surface in [`ProxyBuilder::build()`].
+  pub def username self_in:ProxyBuilder v:String -> ProxyBuilder
+    mut self = self_in
+    self.username = Some v
+    self
+
+  ## Set the password
+  ##
+  ## The value is used verbatim and percent-encoded when constructing the proxy URI.
+  ##
+  ## If you want to set only a password, no username, i.e. `https://secret@foo.com`,
+  ## you need to set it as [`ProxyBuilder::username()`].
+  ##
+  ## Defaults to none.  Invalid passwords surface in [`ProxyBuilder::build()`].
+  pub def password self_in:ProxyBuilder v:String -> ProxyBuilder
+    mut self = self_in
+    self.password = Some v
+    self
+
+  ## Whether to resolve the target host locally before calling the proxy.
+  ##
+  ## * `true` - resolve target host locally before calling proxy.
+  ## * `false` - let proxy resolve the host.
+  ##
+  ## For SOCKS4, this defaults to `true`, for all other protocols `false`. I.e.
+  ## in the "normal" case, we let the proxy itself resolve host names.
+  pub def resolve_target self_in:ProxyBuilder do_resolve:bool -> ProxyBuilder
+    mut self = self_in
+    self.resolve_target = do_resolve
+    self
+
+  ## Add a NO_PROXY expression to not route proxy through.
+  ##
+  ## Correct expressions are:
+  ##
+  ## * `example.com` -> Literally match `example.com`, but not `sub.example.com`
+  ## * `.example.com` -> Match `sub.example.com` and `foo.sub.example.com`, but not `example.com`.
+  ## * `*.example.com` -> Exactly like `.example.com`
+  ## * `*` -> Match everything
+  ##
+  ## Silently ignores expressions that are not on the above form.
+  pub def no_proxy self_in:ProxyBuilder expr:String -> ProxyBuilder
+    mut self = self_in
+    if let Some(mut entry) = NoProxyEntry.try_parse expr
+      if self.no_proxy.is_none
+        self.no_proxy = Some NoProxy.default_val
+      self.no_proxy.unwrap.inner.push entry
+    self
+
+  ## Construct the [`Proxy`]
+  pub def build self -> Result[Proxy, Error]
+    host = self.host ?? "localhost"
+    port = self.port ?? self.r_protocol.default_port
+    mut userpass = ""
+    if let Some(mut username) = self.username
+      userpass += "${percent_encoding.utf8_percent_encode username percent_encoding.NON_ALPHANUMERIC}"
+      if let Some(mut password) = self.password
+        userpass += ":"
+        userpass += "${percent_encoding.utf8_percent_encode password percent_encoding.NON_ALPHANUMERIC}"
+      userpass += "@"
+    mut proxy = "${self.r_protocol}://$userpass$host:$port"
+    Proxy.new_with_flag proxy self.no_proxy false (Some self.resolve_target)
+
+
+pub def decode_userinfo value:String -> Result[String, Error]
+  ((percent_encoding.percent_decode_str value).decode_utf8.map (fn (value) = value)).map_err (fn (_) = Error.InvalidProxyUrl)
+
+impl TryFrom[String] for ProxyProtocol
+  type Error = Error
+  def try_from scheme:String -> Result[ProxyProtocol, Self.Error]
+    match scheme.to_lower
+      "http" ->
+        Ok ProxyProtocol.Http
+      "https" ->
+        Ok ProxyProtocol.Https
+      "socks4" ->
+        Ok ProxyProtocol.Socks4
+      "socks4a" ->
+        Ok ProxyProtocol.Socks4A
+      "socks" ->
+        Ok ProxyProtocol.Socks5
+      "socks5" ->
+        Ok ProxyProtocol.Socks5
+      "socks5h" ->
+        Ok ProxyProtocol.Socks5h
+      _ ->
+        Err Error.InvalidProxyUrl
+
+impl fmt.Debug for Proxy
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((((f.debug_struct "Proxy").field "proto" self.inner.proto).field "uri" (DebugUri self.inner.uri)).field "from_env" self.inner.from_env).finish
+
+impl fmt.Display for ProxyProtocol
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      ProxyProtocol.Http ->
+        f += "HTTP"
+      ProxyProtocol.Https ->
+        f += "HTTPS"
+      ProxyProtocol.Socks4 ->
+        f += "SOCKS4"
+      ProxyProtocol.Socks4A ->
+        f += "SOCKS4a"
+      ProxyProtocol.Socks5 ->
+        f += "SOCKS5"
+      ProxyProtocol.Socks5h ->
+        f += "SOCKS5h"
+
+@derive(Debug, Eq, Hash)
+pub enum NoProxyEntry
+  ExactHost(String)
+  HostPrefix(String)
+  HostSuffix(String)
+  MatchAll
+
+@derive(Debug, Eq, Hash, Default)
+pub struct NoProxy
+  pub inner: Array[NoProxyEntry]
+
+impl NoProxy
+  pub def default -> NoProxy
+    NoProxy
+      inner: []
+  pub def default_val -> NoProxy = NoProxy.default
+
+impl NoProxy
+  ## Read no proxy settings from environment variables.
+  ##
+  ## The environment variable is expected to contain values separated by comma. The following
+  ## environment variables are attempted:
+  ##
+  ## * `NO_PROXY`
+  ## * `no_proxy`
+  ##
+  ## ## Supported Pattern Types
+  ##
+  ## * **Exact match**: `localhost`, `127.0.0.1` - matches the exact hostname (case-insensitive)
+  ## * **Wildcard suffix**: `*.example.com` - matches any subdomain of example.com
+  ## * **Dot suffix**: `.example.com` - matches any subdomain of example.com (but not example.com itself)
+  ## * **Match all**: `*` - bypasses proxy for all requests
+  ##
+  ## ## Examples
+  ##
+  ## ```bash
+  ## # Bypass proxy for localhost and internal domains
+  ## export NO_PROXY=localhost,127.0.0.1,*.internal.com
+  ##
+  ## # Bypass proxy for staging subdomains but not staging itself
+  ## export NO_PROXY=.staging
+  ##
+  ## # Bypass proxy for everything
+  ## export NO_PROXY=*
+  ## ```
+  ##
+  ## Returns `None` if no environment variable is set
+  pub def try_from_env -> Option[NoProxy]
+    TRY_ENV: Array[String] = ["NO_PROXY", "no_proxy"]
+    for _attempt in TRY_ENV
+      mut attempt = _attempt
+      if let Ok(env) = env.var attempt
+        inner = (env.split ",").filter_map NoProxyEntry.try_parse
+        return Some (NoProxy { inner: inner })
+    None
+
+  pub def is_no_proxy self host:String -> bool
+    self.inner.any (fn (entry:NoProxyEntry) = entry.matches host)
+
+
+impl NoProxyEntry
+  pub def try_parse u:String -> Option[NoProxyEntry]
+    mut entry = match u
+      "*" -> NoProxyEntry.MatchAll
+      mut u if u.starts_with "*" -> NoProxyEntry.HostSuffix (((_ben_utf8_chars u).skip 1).string.join "").to_lower
+      mut u if u.starts_with "." -> NoProxyEntry.HostSuffix u.to_lower
+      mut u if u.ends_with "*" ->
+        NoProxyEntry.HostPrefix ((_ben_arr_take_str (_ben_utf8_chars u) ((u.length - 1) as i64)).string.join "").to_lower
+      mut u if u.ends_with "." -> NoProxyEntry.HostPrefix u.to_lower
+      _ -> NoProxyEntry.ExactHost u.to_lower
+    Some entry
+
+  pub def matches self host:String -> bool
+    match self
+      NoProxyEntry.MatchAll ->
+        true
+      NoProxyEntry.ExactHost(pattern) ->
+        call_res = (_ben_utf8_chars host).all fn (c:String)
+          ch = c
+          not (((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 65) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 90))
+        if (call_res and true)
+          pattern == host
+        else
+          pattern == host.to_lower
+      NoProxyEntry.HostPrefix(prefix) ->
+        if host.length < prefix.length
+          return false
+        host_prefix = host[:prefix.length]
+        call_res_2 = (_ben_utf8_chars host_prefix).all fn (c:String)
+          ch_2 = c
+          not (((if (ch_2.is_empty) == true then -1 else (str_byte_at ch_2 0)) >= 65) and ((if (ch_2.is_empty) == true then -1 else (str_byte_at ch_2 0)) <= 90))
+        if (call_res_2 and true)
+          prefix == host_prefix
+        else
+          prefix == host_prefix.to_lower
+      NoProxyEntry.HostSuffix(suffix) ->
+        if host.length < suffix.length
+          return false
+        host_suffix = host[(host.length - suffix.length):]
+        call_res_3 = (_ben_utf8_chars host_suffix).all fn (c:String)
+          ch_3 = c
+          not (((if (ch_3.is_empty) == true then -1 else (str_byte_at ch_3 0)) >= 65) and ((if (ch_3.is_empty) == true then -1 else (str_byte_at ch_3 0)) <= 90))
+        if (call_res_3 and true)
+          suffix == host_suffix
+        else
+          suffix == host_suffix.to_lower

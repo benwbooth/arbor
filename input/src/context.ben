@@ -1,0 +1,338 @@
+## Auto-ported from context.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import log
+import udev
+pub from lib import app_ffi
+pub from lib import AsRaw
+pub from lib import Device
+pub from lib import Event
+pub from lib import FromRaw
+
+## libinput does not open file descriptors to devices directly,
+## instead `open_restricted` and `close_restricted` are called for
+## each path that must be opened.
+##
+## Implementations are of course permitted to just use `open` and
+## `close` respectively, but doing so would require root permissions
+## to open devices. This interface provides an api agnostic way to
+## use ConsoleKit or similar endpoints to open devices without
+## direct priviledge escalation.
+pub protocol LibinputInterface
+  ## Open the device at the given path with the flags provided and
+  ## return the fd.
+  ##
+  ## ## Paramater
+  ## - `path` - The device path to open
+  ## - `flags` Flags as defined by open(2)
+  ##
+  ## ## Returns
+  ## The file descriptor, or a negative errno on failure.
+  def open_restricted inout self path:Path flags:i32 -> Result[OwnedFd, i32]
+  ## Close the file descriptor.
+  ##
+  ## ## Parameter
+  ## `fd` - The file descriptor to close
+  def close_restricted inout self fd:OwnedFd -> ()
+
+pub def open_restricted[I: LibinputInterface] path:i64 flags:i32 user_data:i64 -> i32
+  if let Some(interface) = user_data as Ptr[I]
+    c_str = do
+      unsafe
+        ffi.read_cstr path
+    res: Result[OwnedFd, i32] = interface.open_restricted (Path c_str) flags
+    match res
+      Ok(fd) ->
+        fd.into_raw_fd
+      Err(errno) ->
+        if errno > 0
+          -errno
+        else
+          errno
+  else
+    -1
+
+pub def close_restricted[I: LibinputInterface] fd:i32 user_data:i64 -> ()
+  if let Some(interface) = user_data as Ptr[I]
+    interface.close_restricted (OwnedFd.from_raw_fd fd)
+
+## Libinput context
+##
+## Contexts can be used to track input devices and receive events from them.
+## You can use either `new_from_udev` to create a context tracking all devices on a specific seat,
+## or use `new_from_path` to track input devices manually.
+##
+## Either way you then have to use `dispatch()` and `next()` (provided by the `Iterator` trait) to
+## receive events.
+pub struct Libinput
+  pub ffi: i64
+  pub _interface: Option[dyn LibinputInterface]
+
+impl Debug for Libinput
+  def fmt self inout f:Formatter -> Result
+    f += "Libinput @${self.as_raw}"
+
+impl AsRaw[libinput] for Libinput
+  def as_raw self -> i64
+    trunc_i64 self.ffi
+
+impl Libinput
+  pub def clone self -> Libinput
+    Libinput { ffi: libinput_ref self.as_raw_mut, _interface: self._interface }
+
+impl Libinput
+  pub def drop inout self -> ()
+    libinput_unref self.ffi
+
+impl PartialEq for Libinput
+  def eq self other:Libinput -> bool
+    self.as_raw == other.as_raw
+
+impl Eq for Libinput
+
+impl Hash for Libinput
+  def hash[H] self inout state:H -> ()
+    self.as_raw.hash state
+
+impl Iterator for Libinput
+  type Item = Event
+  def next inout self -> Option[Self.Item]
+    while true
+      mut ptr = libinput_get_event self.as_raw_mut
+      if ptr == 0
+        return None
+      else
+        match Event.try_from_raw ptr self
+          Some(mut x) ->
+            return Some x
+          None ->
+            log.warn "Skipping unknown event: {}" (libinput_event_get_type ptr)
+            continue
+    ()
+
+impl Libinput
+  ## Create a new libinput context using a udev context.
+  ##
+  ## This context is inactive until `udev_assign_seat` is called.
+  ##
+  ## ## Arguments
+  ##
+  ## - interface - A `LibinputInterface` providing functions to open and close devices.
+  ## - userdata - Optionally some userdata attached to the newly created context (see [`Userdata`](./trait.Userdata.html))
+  ## - udev_context - Raw pointer to a valid udev context.
+  ##
+  ## # Safety
+  ##
+  ## This function is unsafe, because there is no way to verify that `udev_context` is indeed a valid udev context or even points to valid memory.
+  pub def new_with_udev[I: LibinputInterface] interface:I -> Libinput
+    mut boxed_userdata = interface
+    mut boxed_interface = libinput_interface { open_restricted: Some open_restricted, close_restricted: Some close_restricted }
+    mut udev = udev.udev_new
+    libinput = libinput_udev_create_context 0 (trunc_i64 (Rc.as_ptr boxed_userdata)) (trunc_i64 udev)
+    udev.udev_unref udev
+    Libinput { ffi: libinput, _interface: Some boxed_userdata }
+
+  ## Create a new libinput context that requires the caller to manually add or remove devices.
+  ##
+  ## The returned context is active, but will not yield any events
+  ## until at least one device is added.
+  ##
+  ## Devices can be added and removed by calling `path_add_device` and `path_remove_device` respectively.
+  ##
+  ## ## Arguments
+  ##
+  ## - interface - A `LibinputInterface` providing functions to open and close devices.
+  ## - userdata - Optionally some userdata attached to the newly created context (see [`Userdata`](./trait.Userdata.html))
+  ##
+  pub def new_from_path[I: LibinputInterface] interface:I -> Libinput
+    mut boxed_userdata = interface
+    mut boxed_interface = libinput_interface { open_restricted: Some open_restricted, close_restricted: Some close_restricted }
+    Libinput { ffi: libinput_path_create_context 0 (trunc_i64 (Rc.as_ptr boxed_userdata)), _interface: Some boxed_userdata }
+
+  ## Add a device to a libinput context initialized with
+  ## `new_from_context`.
+  ##
+  ## If successful, the device will be added to the internal list
+  ## and re-opened on `resume`. The device can be removed with
+  ## `path_remove_device()`.
+  ##
+  ## If the device was successfully initialized, it is returned.
+  ##
+  ## ## Warning
+  ##
+  ## It is an application bug to call this function on a context
+  ## initialized with `new_from_udev`.
+  pub def path_add_device inout self path:String -> Option[Device]
+    mut path = (Ok path).expect "Device Path contained a null-byte"
+    mut ptr = libinput_path_add_device self.as_raw_mut path
+    if ptr == 0
+      None
+    else
+      Some (Device.from_raw ptr self)
+
+  ## Remove a device from a libinput context initialized with
+  ## `new_from_path` and added to such a context with
+  ## `path_add_device`.
+  ##
+  ## Events already processed from this input device are kept in
+  ## the queue, the `DeviceRemovedEvent` event marks the end of
+  ## events for this device.
+  ##
+  ## ## Warning
+  ##
+  ## It is an application bug to call this function on a context
+  ## initialized with `new_from_udev`.
+  pub def path_remove_device inout self device:Device -> ()
+    libinput_path_remove_device device.as_raw_mut
+
+  ## Assign a seat to this libinput context.
+  ##
+  ## New devices or the removal of existing devices will appear as
+  ## events during `dispatch`.
+  ##
+  ## `udev_assign_seat` succeeds even if no input devices are
+  ## currently available on this seat, or if devices are available
+  ## but fail to open in `LibinputInterface::open_restricted`.
+  ##
+  ## Devices that do not have the minimum capabilities to be
+  ## recognized as pointer, keyboard or touch device are ignored. /// Such devices and those that failed to open ignored until the
+  ## next call to `resume`.
+  ##
+  ## ## Warning
+  ##
+  ## This function may only be called once per context.
+  pub def udev_assign_seat inout self seat_id:String -> Result[(), ()]
+    id = (Ok seat_id).expect "Seat Id contained a null-byte"
+    match libinput_udev_assign_seat self.as_raw_mut id
+      0 ->
+        Ok ()
+      -1 ->
+        Err ()
+      _ ->
+        panic "unreachable"
+
+  pub def suspend self -> ()
+    libinput_suspend self.as_raw_mut
+
+  ## Resume a suspended libinput context.
+  ##
+  ## This re-enables device monitoring and adds existing devices.
+  pub def resume inout self -> Result[(), ()]
+    match libinput_resume self.as_raw_mut
+      0 ->
+        Ok ()
+      -1 ->
+        Err ()
+      _ ->
+        panic "unreachable"
+
+  ## Main event dispatchment function.
+  ##
+  ## Reads events of the file descriptors and processes them
+  ## internally. Use `next` or any other function provided by the
+  ## `Iterator` trait to retrieve the events until `None` is
+  ## returned.
+  ##
+  ## Dispatching does not necessarily queue libinput events. This
+  ## function should be called immediately once data is available
+  ## on the file descriptor returned by `fd`. libinput has a number
+  ## of timing-sensitive features (e.g. tap-to-click), any delay in
+  ## calling `dispatch` may prevent these features from working
+  ## correctly.
+  pub def dispatch inout self -> IoResult[()]
+    match libinput_dispatch self.as_raw_mut
+      0 -> Ok ()
+      mut x if x < 0 -> Err (IoError.from_raw_os_error (-x))
+      _ -> panic "unreachable"
+
+  ## libinput keeps a single file descriptor for all events.
+  ##
+  ## Call into `dispatch` if any events become available on this fd.
+  ##
+  ## The most simple variant to check for available bytes is to use
+  ## `nix::poll`:
+  ##
+  ## ```
+  ## # extern crate libc;
+  ## # extern crate rustix;
+  ## #
+  ## # use std::fs::{File, OpenOptions};
+  ## # use std::os::unix::{fs::OpenOptionsExt, io::OwnedFd};
+  ## # use std::path::Path;
+  ## # use libc::{O_ACCMODE, O_RDONLY, O_RDWR, O_WRONLY};
+  ## #
+  ## use input::{Libinput, LibinputInterface};
+  ## use rustix::event::{poll, PollFlags, PollFd};
+  ##
+  ## # struct Interface;
+  ## #
+  ## # impl LibinputInterface for Interface {
+  ## #     fn open_restricted(&mut self, path: &Path, flags: i32) -> Result<OwnedFd, i32> {
+  ## #         OpenOptions::new()
+  ## #             .custom_flags(flags)
+  ## #             .read((flags & O_ACCMODE == O_RDONLY) | (flags & O_ACCMODE == O_RDWR))
+  ## #             .write((flags & O_ACCMODE == O_WRONLY) | (flags & O_ACCMODE == O_RDWR))
+  ## #             .open(path)
+  ## #             .map(|file| file.into())
+  ## #             .map_err(|err| err.raw_os_error().unwrap())
+  ## #     }
+  ## #     fn close_restricted(&mut self, fd: OwnedFd) {
+  ## #         unsafe {
+  ## #             File::from(fd);
+  ## #         }
+  ## #     }
+  ## # }
+  ## #
+  ## # // Preventing infinite execution (in particular on CI)
+  ## # std::thread::spawn(|| {
+  ## #     std::thread::sleep(std::time::Duration::from_secs(5));
+  ## #     std::process::exit(0);
+  ## # });
+  ## #
+  ## let mut input = Libinput::new_with_udev(Interface);
+  ## input.udev_assign_seat("seat0").unwrap();
+  ##
+  ## while poll(&mut [PollFd::new(&input, PollFlags::IN)], None).is_ok() {
+  ## input.dispatch().unwrap();
+  ## for event in &mut input {
+  ## // do some processing...
+  ## }
+  ## }
+  ## ```
+  ##
+  ## For more complex operations you may wish to use other approches
+  ## as event loops e.g. in the `wayland-server` or the `tokio`
+  ## crates to wait for data to become available on this file
+  ## descriptor.
+  ##
+  ## # Safety
+  ##
+  ## See [`AsRawFd`]
+  pub def fd self -> RawFd
+    libinput_get_fd self.as_raw_mut
+
+  ## Create a new instance of this type from a raw pointer.
+  ##
+  ## ## Warning
+  ##
+  ## If you make use of [`Userdata`](./trait.Userdata.html) make sure you use the correct types
+  ## to allow receiving the set userdata. When dealing with raw pointers initialized by other
+  ## libraries this must be done extra carefully to select a correct representation.
+  ##
+  ## If unsure using `()` is always a safe option..
+  ##
+  ## # Safety
+  ##
+  ## If the pointer is pointing to a different struct, invalid memory or `NULL` the returned
+  ## struct may panic on use or cause other undefined behavior.
+  pub def from_raw ffi:i64 -> Libinput
+    Libinput { ffi: libinput_ref ffi, _interface: None }
+
+
+impl AsRawFd for Libinput
+  def as_raw_fd self -> RawFd
+    libinput_get_fd self.as_raw_mut
+
+impl AsFd for Libinput
+  def as_fd self -> BorrowedFd
+    BorrowedFd.borrow_raw 0

@@ -1,0 +1,496 @@
+## Auto-ported from slab.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import slab.node as node
+import concurrent_queue
+pub from slab.node  import Node
+pub from slab.node  import NothingProducer
+pub from slab.node  import TaskWaiting
+pub from event_listener.notify import GenericNotify
+pub from event_listener.notify import Internal
+pub from event_listener.notify import Notification
+pub from event_listener.app_sync.atomic import AtomicBool
+pub from event_listener.app_sync.atomic import Ordering
+pub from event_listener.app_sync.cell import Cell
+pub from event_listener.app_sync.cell import ConstPtr
+pub from event_listener.app_sync.cell import UnsafeCell
+pub from event_listener.app_sync import Arc
+pub from lib import RegisterResult
+pub from lib import State
+pub from lib import Task
+pub from lib import TaskRef
+
+## Implementation of `event-listener` built exclusively on atomics.
+##
+## On `no_std`, we don't have access to `Mutex`, so we can't use intrusive linked lists like the `std`
+## implementation. Normally, we would use a concurrent atomic queue to store listeners, but benchmarks
+## show that using queues in this way is very slow, especially for the single threaded use-case.
+##
+## We've found that it's easier to assume that the `Event` won't be under high contention in most use
+## cases. Therefore, we use a spinlock that protects a linked list of listeners, and fall back to an
+## atomic queue if the lock is contended. Benchmarks show that this is about 20% slower than the std
+## implementation, but still much faster than using a queue.
+impl[T] Inner[T]
+  ## Locks the list.
+  pub def try_lock self -> Option[ListGuard[T]]
+    self.list.inner.try_lock.map fn (guard_in)
+      mut guard = guard_in
+      ListGuard { inner: self, guard: Some guard, tasks: [] }
+
+  ## Force a queue update.
+  pub def queue_update self -> ()
+
+  ## Add a new listener to the list.
+  ##
+  ## Does nothing if the list is already registered.
+  pub def insert self inout listener:Option[Listener[T]] -> ()
+    if listener.as_pin_ref.is_some
+      return ()
+    match self.try_lock
+      Some(mut lock) ->
+        mut key = lock.insert State.Created
+        listener = Some (Listener.HasNode key)
+      None ->
+        mut (node, task_waiting) = Node.listener
+        (self.list.queue.push node).unwrap
+        listener = Some (Listener.Queued task_waiting)
+        self.queue_update
+
+  ## Remove a listener from the list.
+  pub def remove self inout listener:Option[Listener[T]] propagate:bool -> Option[State[T]]
+    while true
+      state = match listener.take
+        Some(Listener.HasNode(mut key)) ->
+          match self.try_lock
+            Some(mut list) ->
+              list.remove key propagate
+            None ->
+              mut node = Node.RemoveListener { listener: key, propagate: propagate }
+              (self.list.queue.push node).unwrap
+              self.queue_update
+              None
+        Some(Listener.Queued(tw)) ->
+          if let Some(mut key) = tw.cancel
+            listener = Some (Listener.HasNode key)
+            continue
+          None
+        None -> None
+        _ -> panic "unreachable"
+      return state
+    ()
+
+  ## Notifies a number of entries.
+  pub def notify self notify:Notification -> i64
+    match self.try_lock
+      Some(mut guard) ->
+        guard.notify notify
+      None ->
+        mut node = Node.Notify (GenericNotify.new (notify.count Internal.new) (notify.is_additional Internal.new) NothingProducer.default_val)
+        (self.list.queue.push node).unwrap
+        self.queue_update
+        0
+
+  ## Register a task to be notified when the event is triggered.
+  ##
+  ## Returns `true` if the listener was already notified, and `false` otherwise. If the listener
+  ## isn't inserted, returns `None`.
+  pub def register self inout listener:Option[Listener[T]] task:TaskRef -> RegisterResult[T]
+    while true
+      match listener.take
+        Some(Listener.HasNode(mut key)) ->
+          listener = Some (Listener.HasNode key)
+          match self.try_lock
+            Some(mut guard) ->
+              return guard.register listener task
+            None ->
+              mut node = Node.Waiting task.into_task
+              (self.list.queue.push node).unwrap
+              self.queue_update
+              return RegisterResult.Registered
+        Some(Listener.Queued(mut task_waiting)) ->
+          self.queue_update
+          match task_waiting.status
+            Some(mut key) ->
+              assert (key.get != 9223372036854775807)
+              listener = Some (Listener.HasNode key)
+            None ->
+              task_waiting.register task.into_task
+              listener = Some (Listener.Queued task_waiting)
+              self.queue_update
+              return RegisterResult.Registered
+        None -> return RegisterResult.NeverInserted
+        _ -> panic "unreachable"
+    ()
+
+
+@derive(Debug)
+pub struct List[T]
+  ## The inner list.
+  pub inner: Mutex[ListenerSlab[T]]
+  ## The queue of pending operations.
+  pub queue: ConcurrentQueue[Node[T]]
+
+impl[T] List[T]
+  pub def new -> List[T]
+    List { inner: Mutex.new ListenerSlab.new, queue: concurrent_queue.ConcurrentQueue.unbounded }
+
+  ## Try to get the total number of listeners without blocking.
+  pub def try_total_listeners self -> Option[i64]
+    self.inner.try_lock.map (fn (lock) = lock.listeners.length)
+
+
+## The guard returned by [`Inner::lock`].
+pub struct ListGuard[T]
+  ## Reference to the inner state.
+  pub inner: Inner[T]
+  ## The locked list.
+  pub guard: Option[MutexGuard[ListenerSlab[T]]]
+  ## Tasks to wake up once this guard is dropped.
+  pub tasks: Array[Task]
+
+impl[T] ListGuard[T]
+  pub def process_nodes_slow inout self start_node:Node[T] -> ()
+    mut guard = self.guard.unwrap
+    self.tasks.extend (start_node.apply guard)
+    while let Ok(node) = self.inner.list.queue.pop_opt
+      self.tasks.extend (node.apply guard)
+
+  pub def process_nodes inout self -> ()
+    if let Ok(mut start_node) = self.inner.list.queue.pop_opt
+      self.process_nodes_slow start_node
+
+
+impl[T] ops.Deref for ListGuard[T]
+  type Target = ListenerSlab[T]
+  def deref self -> Self.Target
+    self.guard.unwrap
+
+impl[T] ops.DerefMut for ListGuard[T]
+  def deref_mut inout self -> Self.Target
+    self.guard.unwrap
+
+impl[T] ListGuard[T]
+  pub def drop inout self -> ()
+    while self.guard.is_some
+      self.process_nodes
+      mut list = self.guard.take.unwrap
+      mut notified = if (list.notified < list.len) == true then list.notified else 9223372036854775807
+      self.inner.notified.store notified 0
+      for task in self.tasks.drain (0..9223372036854775807)
+        task.wake
+      if not self.inner.list.queue.is_empty
+        self.guard = self.inner.list.inner.try_lock
+
+## An entry representing a registered listener.
+pub enum Entry[T]
+  ## Contains the listener state.
+  Listener(state: Mutex[State[T]], prev: Mutex[Option[i64]], next: Mutex[Option[i64]])
+  ## An empty slot that contains the index of the next empty slot.
+  Empty(i64)
+  ## Sentinel value.
+  Sentinel
+
+pub struct TakenState[T]
+  pub slot: Mutex[State[T]]
+  pub state: State[T]
+
+impl[T] TakenState[T]
+  pub def drop inout self -> ()
+    mrp_val = self.state
+    self.state = State.NotifiedTaken
+    self.slot.set mrp_val
+
+impl[T] fmt.Debug for TakenState[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    fmt.Debug.fmt self.state f
+
+impl[T] PartialEq for TakenState[T]
+  def eq self other:TakenState[T] -> bool
+    self.state == other.state
+
+impl[T] TakenState[T]
+  pub def new slot:Mutex[State[T]] -> TakenState[T]
+    prev_val = slot
+    slot = State.NotifiedTaken
+    state = prev_val
+    TakenState { slot: slot, state: state }
+
+
+impl[T] fmt.Debug for Entry[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      Entry.Listener(mut state, mut prev, mut next) ->
+        ((((f.debug_struct "Listener").field "state" (TakenState.new state)).field "prev" prev).field "next" next).finish
+      Entry.Empty(mut next) ->
+        ((f.debug_tuple "Empty").field next).finish
+      Entry.Sentinel ->
+        (f.debug_tuple "Sentinel").finish
+
+impl[T] PartialEq for Entry[T]
+  def eq self other:Entry[T] -> bool
+    match (self, other)
+      (Entry.Listener(mut state1, prev1, next1), Entry.Listener(mut state2, prev2, next2)) ->
+        if (TakenState.new state1) != (TakenState.new state2)
+          return false
+        (prev1.get == prev2.get) and (next1.get == next2.get)
+      (Entry.Empty(next1), Entry.Empty(next2)) -> next1 == next2
+      (Entry.Sentinel, Entry.Sentinel) -> true
+      _ -> false
+
+impl[T] Entry[T]
+  pub def state self -> Mutex[State[T]]
+    match self
+      Entry.Listener(state, _, _) ->
+        state
+      _ ->
+        panic "unreachable"
+
+  pub def prev self -> Mutex[Option[i64]]
+    match self
+      Entry.Listener(_, prev, _) ->
+        prev
+      _ ->
+        panic "unreachable"
+
+  pub def next self -> Mutex[Option[i64]]
+    match self
+      Entry.Listener(_, _, next) ->
+        next
+      _ ->
+        panic "unreachable"
+
+
+## A linked list of entries.
+pub struct ListenerSlab[T]
+  ## The raw list of entries.
+  pub listeners: Array[Entry[T]]
+  ## First entry in the list.
+  pub head: Option[i64]
+  ## Last entry in the list.
+  pub tail: Option[i64]
+  ## The first unnotified entry in the list.
+  pub start: Option[i64]
+  ## The number of notified entries in the list.
+  pub notified: i64
+  ## The total number of listeners.
+  pub len: i64
+  ## The index of the first `Empty` entry, or the length of the list plus one if there
+  ## are no empty entries.
+  pub first_empty: i64
+
+impl[T] fmt.Debug for ListenerSlab[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((((((((f.debug_struct "ListenerSlab").field "listeners" self.listeners).field "head" self.head).field "tail" self.tail).field "start" self.start).field "notified" self.notified).field "len" self.len).field "first_empty" self.first_empty).finish
+
+impl[T] ListenerSlab[T]
+  ## Create a new, empty list.
+  pub def new -> ListenerSlab[T]
+    ListenerSlab { listeners: [Entry.Sentinel], head: None, tail: None, start: None, notified: 0, len: 0, first_empty: 1 }
+
+  ## Inserts a new entry into the list.
+  pub def insert inout self state:State[T] -> i64
+    mut key = do
+      mut entry = Entry.Listener (Mutex.new state) (Mutex.new self.tail) (Mutex.new None)
+      mut key = self.first_empty
+      if self.first_empty == self.listeners.length
+        self.listeners.push entry
+        self.first_empty = self.listeners.length
+      else
+        mut slot = self.listeners[key]
+        next = do
+          mrp_val = slot
+          slot = entry
+          match mrp_val
+            Entry.Empty(next) -> next
+            _ -> panic "unreachable"
+        self.first_empty = next
+      key
+    mrp_val_2 = self.tail
+    self.tail = Some key
+    match mrp_val_2
+      None ->
+        self.head = Some key
+      Some(tail) ->
+        tail = self.listeners[tail.get]
+        tail.next.set (Some key)
+    if self.start.is_none
+      self.start = Some key
+    self.len += 1
+    key
+
+  ## Removes an entry from the list and returns its state.
+  pub def remove inout self key:i64 propagate:bool -> Option[State[T]]
+    entry = self.listeners[key]
+    mut prev = entry.prev.get
+    mut next = entry.next.get
+    match prev
+      None ->
+        self.head = next
+      Some(p) ->
+        self.listeners[p.get].next.set next
+    match next
+      None ->
+        self.tail = prev
+      Some(n) ->
+        self.listeners[n.get].prev.set prev
+    if self.start == (Some key)
+      self.start = next
+    mrp_val = self.listeners[key]
+    self.listeners[key] = Entry.Empty self.first_empty
+    entry_val = mrp_val
+    self.first_empty = key
+    mut state = match entry_val
+      Entry.Listener(state, _, _) -> state.into_inner
+      _ -> panic "unreachable"
+    if state.is_notified
+      lhs_val = self.notified
+      lhs_val_2 = 1
+      self.notified = if (lhs_val > lhs_val_2) == true then (lhs_val - lhs_val_2) else 0
+      if (propagate and true)
+        mrp_val_2 = state
+        state = State.NotifiedTaken
+        mut state = mrp_val_2
+        if let State.Notified(mut additional, mut tag) = state
+          mut tags = do
+            mut tag = Some tag
+            fn () = tag.take.expect "called more than once"
+          self.notify (GenericNotify.new 1 additional tags)
+    self.len -= 1
+    Some state
+
+  ## Notifies a number of listeners.
+  pub def notify inout self notify_in:Notification -> i64
+    mut notify = notify_in
+    mut n = notify.count Internal.new
+    is_additional = notify.is_additional Internal.new
+    if not is_additional
+      if n <= self.notified
+        return 0
+      n -= self.notified
+    original_count = n
+    while n > 0
+      n -= 1
+      match self.start
+        None ->
+          return (original_count - n) - 1
+        Some(e) ->
+          entry = self.listeners[e.get]
+          self.start = entry.next.get
+          tag = notify.next_tag Internal.new
+          prev_val = entry.state
+          entry.state = State.Notified { tag: tag, additional: is_additional }
+          if let State.Task(task) = prev_val
+            task.wake
+          self.notified += 1
+    original_count - n
+
+  ## Register a task to be notified when the event is triggered.
+  ##
+  ## Returns `true` if the listener was already notified, and `false` otherwise. If the listener
+  ## isn't inserted, returns `None`.
+  pub def register inout self inout listener:Option[Listener[T]] task:TaskRef -> RegisterResult[T]
+    mut key = match listener
+      Some(Listener.HasNode(key)) -> key
+      _ -> return RegisterResult.NeverInserted
+    entry = self.listeners[key.get]
+    prev_val = entry.state
+    entry.state = State.NotifiedTaken
+    match prev_val
+      State.Notified(_, mut tag) ->
+        self.remove key false
+        listener = None
+        RegisterResult.Notified tag
+      State.Task(mut other_task) ->
+        if task.will_wake other_task.as_task_ref
+          entry.state.set (State.Task other_task)
+        else
+          entry.state.set (State.Task task.into_task)
+        RegisterResult.Registered
+      _ ->
+        entry.state.set (State.Task task.into_task)
+        RegisterResult.Registered
+
+
+pub enum Listener[T]
+  ## The listener has a node inside of the linked list.
+  HasNode(i64)
+  ## The listener has an entry in the queue that may or may not have a task waiting.
+  Queued(TaskWaiting)
+  ## Eat the generic type for consistency.
+  _EatGenericType(())
+
+impl[T] fmt.Debug for Listener[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      Listener.HasNode(mut key) ->
+        ((f.debug_tuple "HasNode").field key).finish
+      Listener.Queued(mut tw) ->
+        ((f.debug_tuple "Queued").field tw).finish
+      Listener._EatGenericType(_) ->
+        panic "unreachable"
+
+impl[T] Unpin for Listener[T]
+
+impl[T] PartialEq for Listener[T]
+  def eq self other:Listener[T] -> bool
+    match (self, other)
+      (Listener.HasNode(a), Listener.HasNode(b)) -> a == b
+      (Listener.Queued(mut a), Listener.Queued(mut b)) -> Arc.ptr_eq a b
+      _ -> false
+
+## A simple mutex type that optimistically assumes that the lock is uncontended.
+pub struct Mutex[T]
+  ## The inner value.
+  pub value: T
+  ## Whether the mutex is locked.
+  pub locked: sync.AtomicBool
+
+impl[T] fmt.Debug for Mutex[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    if let Some(mut lock) = self.try_lock
+      ((f.debug_tuple "Mutex").field lock).finish
+    else
+      f.write_str "Mutex { <locked> }"
+
+impl[T] Mutex[T]
+  ## Create a new mutex.
+  pub def new value:T -> Mutex[T]
+    Mutex { value: UnsafeCell.new value, locked: sync.AtomicBool.new false }
+
+  ## Lock the mutex.
+  pub def try_lock self -> Option[MutexGuard[T]]
+    if (self.locked.compare_exchange false true 0 0).is_ok
+      Some (MutexGuard { mutex: self, guard: self.value.get })
+    else
+      self.try_lock_slow
+
+  pub def try_lock_slow self -> Option[MutexGuard[T]]
+    mut spins = 100
+    while true
+      if (self.locked.compare_exchange_weak false true 0 0).is_ok
+        return Some (MutexGuard { mutex: self, guard: self.value.get })
+      while self.locked.load 0
+        spins = (spins.checked_sub 1)?
+    ()
+
+
+pub struct MutexGuard[T]
+  pub mutex: Mutex[T]
+  pub guard: ConstPtr[T]
+
+impl[T] MutexGuard[T]
+  pub def drop inout self -> ()
+    self.mutex.locked.store false 0
+
+impl[T] ops.Deref for MutexGuard[T]
+  type Target = T
+  def deref self -> T
+    self.guard
+
+impl[T] ops.DerefMut for MutexGuard[T]
+  def deref_mut inout self -> T
+    self.guard
+
+impl[T] Send for Mutex[T]
+
+impl[T] Sync for Mutex[T]

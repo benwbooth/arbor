@@ -1,0 +1,155 @@
+## Auto-ported from transaction.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import tracing
+pub from sync import AtomicBool
+pub from atomic import Ordering
+pub from calloop.ping import make_ping
+pub from calloop.ping import Ping
+pub from calloop.timer import TimeoutAction
+pub from calloop.timer import Timer
+pub from calloop import LoopHandle
+pub from smithay.reexports.wayland_server import Client
+pub from smithay.app_wayland.compositor import Blocker
+pub from smithay.app_wayland.compositor import BlockerState
+
+## Default time limit, after which the transaction completes.
+##
+## Serves to avoid hanging when a client fails to respond to a configure promptly.
+pub const TIME_LIMIT: i64 = 300
+## Transaction between Wayland clients.
+##
+## How to use it:
+## 1. Create a transaction with [`Transaction::new()`].
+## 2. Clone it as many times as you need.
+## 3. Before adding the transaction as a commit blocker, remember to call
+## [`Transaction::add_notification()`] to receive a notification when the transaction completes.
+## 4. Before adding the transaction as a commit blocker, remember to call
+## [`Transaction::register_deadline_timer()`] to make sure the transaction completes when
+## reaching the deadline.
+## 5. In your surface pre-commit handler, if the transaction corresponding to that commit isn't
+## ready, get a blocker with [`Transaction::blocker()`] and add it to the surface.
+@derive(Debug)
+pub struct Transaction
+  pub inner: Inner
+  pub deadline: Deadline
+
+## Blocker for a [`Transaction`].
+@derive(Debug)
+pub struct TransactionBlocker
+  pub _0: Weak[Inner]
+
+pub def TransactionBlocker _0:Weak[Inner] -> TransactionBlocker
+  TransactionBlocker { _0 }
+
+@derive(Debug)
+pub enum Deadline
+  NotRegistered(i64)
+  Registered(remove: Ping)
+
+@derive(Debug)
+pub struct Inner
+  ## Whether the transaction is completed.
+  pub completed: sync.AtomicBool
+  ## Notifications to send out upon completing the transaction.
+  pub notifications: Mutex[Option[(Channel[Client], Array[Client])]]
+
+impl Transaction
+  ## Creates a new transaction.
+  pub def new -> Transaction
+    Transaction { inner: Inner.new, deadline: Deadline.NotRegistered (os_monotonic_ms + TIME_LIMIT) }
+
+  ## Gets a blocker for this transaction.
+  pub def blocker self -> TransactionBlocker
+    log.trace ("transaction=${(Arc.as_ptr self.inner)} " + "generating blocker")
+    TransactionBlocker (Arc.downgrade self.inner)
+
+  ## Adds a notification for when this transaction completes.
+  pub def add_notification self sender:Channel[Client] client:Client -> ()
+    if self.is_completed
+      log.error "tried to add notification to a completed transaction"
+      return ()
+    lock_mtx = self.inner.notifications
+    mut guard = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store guard
+        lock_mtx.unlock
+    (guard.get_or_insert (sender, [])).1.push client
+
+  ## Registers this transaction's deadline timer on an event loop.
+  pub def register_deadline_timer[T] self event_loop:LoopHandle[T] -> ()
+    mut cell = self.deadline
+    if let Deadline.NotRegistered(mut deadline) = cell
+      mut timer = Timer.from_deadline deadline
+      mut inner = Arc.downgrade self.inner
+      result = event_loop.insert_source timer fn (_, _, _)
+        _span = (tracing.span "deadline timer").entered
+        if let Some(mut inner) = inner.upgrade
+          log.trace "deadline reached, completing transaction"
+          inner.complete
+        else
+          log.trace "transaction completed without removing the timer"
+        TimeoutAction.Drop
+      mut token = result.unwrap
+      let (ping, mut source) = make_ping.unwrap
+      mut loop_handle = event_loop
+      result_2 = event_loop.insert_source source fn (_, _, _)
+        loop_handle.remove token
+        ()
+      result_2.unwrap
+      cell = Deadline.Registered ping
+
+  ## Returns whether this transaction has already completed.
+  pub def is_completed self -> bool
+    self.inner.is_completed
+
+  ## Returns whether this is the last instance of this transaction.
+  pub def is_last self -> bool
+    (Arc.strong_count self.inner) == 1
+
+
+impl Transaction
+  pub def drop inout self -> ()
+    _span = (tracing.span "drop").entered
+    if self.is_last
+      log.trace "last transaction dropped, completing"
+      self.inner.complete
+      if let Deadline.Registered { mut remove } = self.deadline
+        remove.ping
+
+impl TransactionBlocker
+  pub def completed -> TransactionBlocker
+    TransactionBlocker Weak.new
+
+
+impl Blocker for TransactionBlocker
+  def state self -> BlockerState
+    if self._0.upgrade.is_none_or (fn (mut x) = x.is_completed)
+      BlockerState.Released
+    else
+      BlockerState.Pending
+
+impl Inner
+  pub def new -> Inner
+    Inner { completed: sync.AtomicBool.new false, notifications: Mutex.new None }
+
+  pub def is_completed self -> bool
+    self.completed.load 0
+
+  pub def complete self -> ()
+    self.completed.store true 0
+    lock_mtx = self.notifications
+    mut guard = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store guard
+        lock_mtx.unlock
+    if let Some((mut sender, clients)) = guard.take
+      for client_item in clients
+        mut client = client_item
+        if let Err(err) = if (sender.send client) == true then Ok () else Err "closed"
+          log.warn "error sending blocker notification: $err"

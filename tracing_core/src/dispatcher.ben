@@ -1,0 +1,574 @@
+## Auto-ported from dispatcher.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import tracing_core.callsite as callsite
+import tracing_core.span as span
+import tracing_core.subscriber as subscriber
+pub from tracing_core.subscriber import NoSubscriber
+pub from tracing_core.subscriber import Subscriber
+pub from lib import Event
+pub from lib import LevelFilter
+pub from lib import Metadata
+pub from sync import AtomicBool
+pub from sync import AtomicUsize
+pub from sync import Ordering
+
+## `Dispatch` trace data to a [`Subscriber`].
+pub struct Dispatch
+  pub subscriber: Kind[dyn Subscriber]
+
+## `WeakDispatch` is a version of [`Dispatch`] that holds a non-owning reference
+## to a [`Subscriber`].
+##
+## The `Subscriber` may be accessed by calling [`WeakDispatch::upgrade`],
+## which returns an `Option<Dispatch>`. If all [`Dispatch`] clones that point
+## at the `Subscriber` have been dropped, [`WeakDispatch::upgrade`] will return
+## `None`. Otherwise, it will return `Some(Dispatch)`.
+##
+## A `WeakDispatch` may be created from a [`Dispatch`] by calling the
+## [`Dispatch::downgrade`] method. The primary use for creating a
+## [`WeakDispatch`] is to allow a Subscriber` to hold a cyclical reference to
+## itself without creating a memory leak. See [here] for details.
+##
+## This type is analogous to the [`std::sync::Weak`] type, but for a
+## [`Dispatch`] rather than an [`Arc`].
+##
+## [`Arc`]: std::sync::Arc
+## [here]: Subscriber#avoiding-memory-leaks
+pub struct WeakDispatch
+  pub subscriber: Kind[Weak[dyn Subscriber]]
+
+pub enum Kind[T]
+  Global(dyn Subscriber)
+  Scoped(T)
+
+pub static mut EXISTS: sync.AtomicBool = sync.AtomicBool.new false
+pub static mut GLOBAL_INIT: sync.AtomicUsize = sync.AtomicUsize.new UNINITIALIZED
+pub static mut SCOPED_COUNT: sync.AtomicUsize = sync.AtomicUsize.new 0
+pub const UNINITIALIZED: i64 = 0
+pub const INITIALIZING: i64 = 1
+pub const INITIALIZED: i64 = 2
+pub static mut GLOBAL_DISPATCH: Dispatch = Dispatch { subscriber: Kind.Global NO_SUBSCRIBER }
+pub static mut NONE: Dispatch = Dispatch { subscriber: Kind.Global NO_SUBSCRIBER }
+pub static mut NO_SUBSCRIBER: NoSubscriber = NoSubscriber.new
+## The dispatch state of a thread.
+pub struct State
+  ## This thread's current default dispatcher.
+  pub default: Option[Dispatch]
+  ## Whether or not we can currently begin dispatching a trace event.
+  ##
+  ## This is set to `false` when functions such as `enter`, `exit`, `event`,
+  ## and `new_span` are called on this thread's default dispatcher, to
+  ## prevent further trace events triggered inside those functions from
+  ## creating an infinite recursion. When we finish handling a dispatch, this
+  ## is set back to `true`.
+  pub can_enter: Mutex[bool]
+
+pub static mut CURRENT_STATE: State = State { default: None, can_enter: Mutex.new true }
+
+## While this guard is active, additional calls to subscriber functions on
+## the default dispatcher will not be able to access the dispatch context.
+## Dropping the guard will allow the dispatch context to be re-entered.
+pub struct Entered
+  pub _0: State
+
+pub def Entered _0:State -> Entered
+  Entered { _0 }
+
+## A guard that resets the current default dispatcher to the prior
+## default dispatcher when dropped.
+@derive(Debug)
+pub struct DefaultGuard
+  pub _0: Option[Dispatch]
+
+pub def DefaultGuard _0:Option[Dispatch] -> DefaultGuard
+  DefaultGuard { _0 }
+
+## Sets this dispatch as the default for the duration of a closure.
+##
+## The default dispatcher is used when creating a new [span] or
+## [`Event`].
+##
+## <pre class="ignore" style="white-space:normal;font:inherit;">
+## <strong>Note</strong>: This function required the Rust standard library.
+## <code>no_std</code> users should use <a href="fn.set_global_default.html">
+## <code>set_global_default</code></a> instead.
+## </pre>
+##
+## [span]: super::span
+## [`Subscriber`]: super::subscriber::Subscriber
+## [`Event`]: super::event::Event
+pub def with_default[T] dispatcher:Dispatch f:fn () -> T -> T
+  _guard = set_default dispatcher
+  f ()
+
+## Sets the dispatch as the default dispatch for the duration of the lifetime
+## of the returned DefaultGuard
+##
+## <pre class="ignore" style="white-space:normal;font:inherit;">
+## <strong>Note</strong>: This function required the Rust standard library.
+## <code>no_std</code> users should use <a href="fn.set_global_default.html">
+## <code>set_global_default</code></a> instead.
+## </pre>
+##
+## [`set_global_default`]: set_global_default
+pub def set_default dispatcher:Dispatch -> DefaultGuard
+  State.set_default dispatcher
+
+## Sets this dispatch as the global default for the duration of the entire program.
+## Will be used as a fallback if no thread-local dispatch has been set in a thread
+## (using `with_default`.)
+##
+## Can only be set once; subsequent attempts to set the global default will fail.
+## Returns `Err` if the global default has already been set.
+##
+## <div class="example-wrap" style="display:inline-block"><pre class="compile_fail" style="white-space:normal;font:inherit;">
+## <strong>Warning</strong>: In general, libraries should <em>not</em> call
+## <code>set_global_default()</code>! Doing so will cause conflicts when
+## executables that depend on the library try to set the default later.
+## </pre></div>
+##
+## [span]: super::span
+## [`Subscriber`]: super::subscriber::Subscriber
+## [`Event`]: super::event::Event
+pub def set_global_default dispatcher:Dispatch -> Result[(), SetGlobalDefaultError]
+  if (GLOBAL_INIT.compare_exchange UNINITIALIZED INITIALIZING 0 0).is_ok
+    mut subscriber = do
+      mut subscriber = match dispatcher.subscriber
+        Kind.Global(s) -> s
+        Kind.Scoped(mut s) ->
+          Arc.into_raw s
+      Kind.Global subscriber
+    GLOBAL_DISPATCH = Dispatch { subscriber: subscriber }
+    GLOBAL_INIT.store INITIALIZED 0
+    EXISTS.store true 0
+    Ok ()
+  else
+    Err (SetGlobalDefaultError { _no_construct: () })
+
+## Returns true if a `tracing` dispatcher has ever been set.
+##
+## This may be used to completely elide trace points if tracing is not in use
+## at all or has yet to be initialized.
+pub def has_been_set -> bool
+  EXISTS.load 0
+
+## Returned if setting the global dispatcher fails.
+pub struct SetGlobalDefaultError
+  pub _no_construct: ()
+
+impl fmt.Debug for SetGlobalDefaultError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_tuple "SetGlobalDefaultError").field SetGlobalDefaultError.MESSAGE).finish
+
+impl fmt.Display for SetGlobalDefaultError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f.pad SetGlobalDefaultError.MESSAGE
+
+impl error.Error for SetGlobalDefaultError
+
+impl SetGlobalDefaultError
+  pub def MESSAGE -> String
+    return "a global default trace dispatcher has already been set"
+
+## Executes a closure with a reference to this thread's current [dispatcher].
+##
+## Note that calls to `get_default` should not be nested; if this function is
+## called while inside of another `get_default`, that closure will be provided
+## with `Dispatch::none` rather than the previously set dispatcher.
+##
+## [dispatcher]: super::dispatcher::Dispatch
+pub def get_default[T, F] f_in:F -> T
+  mut f = f_in
+  if (SCOPED_COUNT.load 0) == 0
+    return f get_global
+  helper = fn (state:State)
+    if let Some(entered) = state.enter
+      return f entered.current
+    f NONE
+  call_res = CURRENT_STATE.try_with fn (state:State)
+    if let Some(entered) = state.enter
+      return f entered.current
+    f NONE
+  call_res ?? (f NONE)
+
+## Executes a closure with a reference to this thread's current [dispatcher].
+##
+## Note that calls to `get_default` should not be nested; if this function is
+## called while inside of another `get_default`, that closure will be provided
+## with `Dispatch::none` rather than the previously set dispatcher.
+##
+## [dispatcher]: super::dispatcher::Dispatch
+pub def get_current[T] f:fn (Dispatch) -> T -> Option[T]
+  if (SCOPED_COUNT.load 0) == 0
+    return Some (f get_global)
+  helper = fn (state:State)
+    entered = state.enter?
+    Some (f entered.current)
+  call_res = CURRENT_STATE.try_with fn (state:State)
+    entered = state.enter?
+    Some (f entered.current)
+  call_res.flatten
+
+pub def get_global -> Dispatch
+  if (GLOBAL_INIT.load 0) != INITIALIZED
+    return NONE
+  ffi.addr_of GLOBAL_DISPATCH
+
+pub struct Registrar
+  pub _0: Kind[Weak[dyn Subscriber]]
+
+pub def Registrar _0:Kind[Weak[dyn Subscriber]] -> Registrar
+  Registrar { _0 }
+
+impl Dispatch
+  ## Returns a new `Dispatch` that discards events and spans.
+  pub def none -> Dispatch
+    Dispatch { subscriber: Kind.Global NO_SUBSCRIBER }
+
+  ## Returns a `Dispatch` that forwards to the given [`Subscriber`].
+  ##
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  pub def new[S] subscriber:S -> Dispatch
+    mut me = Dispatch { subscriber: Kind.Scoped subscriber }
+    callsite.register_dispatch me
+    me
+
+  pub def registrar self -> Registrar
+    Registrar self.subscriber.downgrade
+
+  ## Creates a [`WeakDispatch`] from this `Dispatch`.
+  ##
+  ## A [`WeakDispatch`] is similar to a [`Dispatch`], but it does not prevent
+  ## the underlying [`Subscriber`] from being dropped. Instead, it only permits
+  ## access while other references to the `Subscriber` exist. This is equivalent
+  ## to the standard library's [`Arc::downgrade`] method, but for `Dispatch`
+  ## rather than `Arc`.
+  ##
+  ## The primary use for creating a [`WeakDispatch`] is to allow a `Subscriber`
+  ## to hold a cyclical reference to itself without creating a memory leak.
+  ## See [here] for details.
+  ##
+  ## [`Arc::downgrade`]: std::sync::Arc::downgrade
+  ## [here]: Subscriber#avoiding-memory-leaks
+  pub def downgrade self -> WeakDispatch
+    WeakDispatch { subscriber: self.subscriber.downgrade }
+
+  pub def subscriber self -> dyn Subscriber
+    match self.subscriber
+      Kind.Global(s) ->
+        s
+      Kind.Scoped(s) ->
+        s
+
+  ## Registers a new callsite with this subscriber, returning whether or not
+  ## the subscriber is interested in being notified about the callsite.
+  ##
+  ## This calls the [`register_callsite`] function on the [`Subscriber`]
+  ## that this `Dispatch` forwards to.
+  ##
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`register_callsite`]: super::subscriber::Subscriber::register_callsite
+  pub def register_callsite self metadata:Metadata -> subscriber.Interest
+    self.subscriber.register_callsite metadata
+
+  ## Returns the highest [verbosity level][level] that this [`Subscriber`] will
+  ## enable, or `None`, if the subscriber does not implement level-based
+  ## filtering or chooses not to implement this method.
+  ##
+  ## This calls the [`max_level_hint`] function on the [`Subscriber`]
+  ## that this `Dispatch` forwards to.
+  ##
+  ## [level]: super::Level
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`register_callsite`]: super::subscriber::Subscriber::max_level_hint
+  pub def max_level_hint self -> Option[LevelFilter]
+    self.subscriber.max_level_hint
+
+  ## Record the construction of a new span, returning a new [ID] for the
+  ## span being constructed.
+  ##
+  ## This calls the [`new_span`] function on the [`Subscriber`] that this
+  ## `Dispatch` forwards to.
+  ##
+  ## [ID]: super::span::Id
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`new_span`]: super::subscriber::Subscriber::new_span
+  pub def new_span self span:span.Attributes -> span.Id
+    self.subscriber.new_span span
+
+  ## Record a set of values on a span.
+  ##
+  ## This calls the [`record`] function on the [`Subscriber`] that this
+  ## `Dispatch` forwards to.
+  ##
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`record`]: super::subscriber::Subscriber::record
+  pub def record self span:span.Id values:span.Record -> ()
+    self.subscriber.record span values
+
+  ## Adds an indication that `span` follows from the span with the id
+  ## `follows`.
+  ##
+  ## This calls the [`record_follows_from`] function on the [`Subscriber`]
+  ## that this `Dispatch` forwards to.
+  ##
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`record_follows_from`]: super::subscriber::Subscriber::record_follows_from
+  pub def record_follows_from self span:span.Id follows:span.Id -> ()
+    self.subscriber.record_follows_from span follows
+
+  ## Returns true if a span with the specified [metadata] would be
+  ## recorded.
+  ##
+  ## This calls the [`enabled`] function on the [`Subscriber`] that this
+  ## `Dispatch` forwards to.
+  ##
+  ## [metadata]: super::metadata::Metadata
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`enabled`]: super::subscriber::Subscriber::enabled
+  pub def enabled self metadata:Metadata -> bool
+    self.subscriber.enabled metadata
+
+  ## Records that an [`Event`] has occurred.
+  ##
+  ## This calls the [`event`] function on the [`Subscriber`] that this
+  ## `Dispatch` forwards to.
+  ##
+  ## [`Event`]: super::event::Event
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`event`]: super::subscriber::Subscriber::event
+  pub def event self event:Event -> ()
+    subscriber = self.subscriber
+    if subscriber.event_enabled event
+      subscriber.event event
+
+  ## Records that a span has been can_enter.
+  ##
+  ## This calls the [`enter`] function on the [`Subscriber`] that this
+  ## `Dispatch` forwards to.
+  ##
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`enter`]: super::subscriber::Subscriber::enter
+  pub def enter self span:span.Id -> ()
+    self.subscriber.enter span
+
+  ## Records that a span has been exited.
+  ##
+  ## This calls the [`exit`] function on the [`Subscriber`] that this
+  ## `Dispatch` forwards to.
+  ##
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`exit`]: super::subscriber::Subscriber::exit
+  pub def exit self span:span.Id -> ()
+    self.subscriber.exit span
+
+  ## Notifies the subscriber that a [span ID] has been cloned.
+  ##
+  ## This function must only be called with span IDs that were returned by
+  ## this `Dispatch`'s [`new_span`] function. The `tracing` crate upholds
+  ## this guarantee and any other libraries implementing instrumentation APIs
+  ## must as well.
+  ##
+  ## This calls the [`clone_span`] function on the `Subscriber` that this
+  ## `Dispatch` forwards to.
+  ##
+  ## [span ID]: super::span::Id
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`clone_span`]: super::subscriber::Subscriber::clone_span
+  ## [`new_span`]: super::subscriber::Subscriber::new_span
+  pub def clone_span self id:span.Id -> span.Id
+    self.subscriber.clone_span id
+
+  ## Notifies the subscriber that a [span ID] has been dropped.
+  ##
+  ## This function must only be called with span IDs that were returned by
+  ## this `Dispatch`'s [`new_span`] function. The `tracing` crate upholds
+  ## this guarantee and any other libraries implementing instrumentation APIs
+  ## must as well.
+  ##
+  ## This calls the [`drop_span`] function on the [`Subscriber`] that this
+  ## `Dispatch` forwards to.
+  ##
+  ## <pre class="compile_fail" style="white-space:normal;font:inherit;">
+  ## <strong>Deprecated</strong>: The <a href="#method.try_close"><code>
+  ## try_close</code></a> method is functionally identical, but returns
+  ## <code>true</code> if the span is now closed. It should be used
+  ## instead of this method.
+  ## </pre>
+  ##
+  ## [span ID]: super::span::Id
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`drop_span`]: super::subscriber::Subscriber::drop_span
+  ## [`new_span`]: super::subscriber::Subscriber::new_span
+  ## [`try_close`]: Self::try_close()
+  pub def drop_span self id:span.Id -> ()
+    self.subscriber.drop_span id
+
+  ## Notifies the subscriber that a [span ID] has been dropped, and returns
+  ## `true` if there are now 0 IDs referring to that span.
+  ##
+  ## This function must only be called with span IDs that were returned by
+  ## this `Dispatch`'s [`new_span`] function. The `tracing` crate upholds
+  ## this guarantee and any other libraries implementing instrumentation APIs
+  ## must as well.
+  ##
+  ## This calls the [`try_close`] function on the [`Subscriber`] that this
+  ## `Dispatch` forwards to.
+  ##
+  ## [span ID]: super::span::Id
+  ## [`Subscriber`]: super::subscriber::Subscriber
+  ## [`try_close`]: super::subscriber::Subscriber::try_close
+  ## [`new_span`]: super::subscriber::Subscriber::new_span
+  pub def try_close self id:span.Id -> bool
+    self.subscriber.try_close id
+
+  ## Returns a type representing this subscriber's view of the current span.
+  ##
+  ## This calls the [`current`] function on the `Subscriber` that this
+  ## `Dispatch` forwards to.
+  ##
+  ## [`current`]: super::subscriber::Subscriber::current_span
+  pub def current_span self -> span.Current
+    self.subscriber.current_span
+
+  ## Returns `true` if this `Dispatch` forwards to a `Subscriber` of type
+  ## `T`.
+  pub def is[T] self -> bool
+    is[T] self.subscriber
+
+  ## Returns some reference to the `Subscriber` this `Dispatch` forwards to
+  ## if it is of type `T`, or `None` if it isn't.
+  pub def downcast_ref[T] self -> Option[T]
+    downcast_ref self.subscriber
+
+
+impl Dispatch
+  ## Returns the current default dispatcher
+  pub def default -> Dispatch
+    get_default (fn (default) = default)
+
+  pub def default_val -> Dispatch = Dispatch.default
+
+impl fmt.Debug for Dispatch
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self.subscriber
+      Kind.Scoped(s) ->
+        ((f.debug_tuple "Dispatch::Scoped").field "$s").finish
+      Kind.Global(s) ->
+        ((f.debug_tuple "Dispatch::Global").field "$s").finish
+
+impl[S] From[S] for Dispatch
+  def r_from subscriber:S -> Dispatch
+    Dispatch.new subscriber
+
+impl WeakDispatch
+  ## Attempts to upgrade this `WeakDispatch` to a [`Dispatch`].
+  ##
+  ## Returns `None` if the referenced `Dispatch` has already been dropped.
+  ##
+  ## ## Examples
+  ##
+  ## ```
+  ## # use tracing_core::subscriber::NoSubscriber;
+  ## # use tracing_core::dispatcher::Dispatch;
+  ## let strong = Dispatch::new(NoSubscriber::default());
+  ## let weak = strong.downgrade();
+  ##
+  ## // The strong here keeps it alive, so we can still access the object.
+  ## assert!(weak.upgrade().is_some());
+  ##
+  ## drop(strong); // But not any more.
+  ## assert!(weak.upgrade().is_none());
+  ## ```
+  pub def upgrade self -> Option[Dispatch]
+    self.subscriber.upgrade.map (fn (subscriber) = Dispatch { subscriber: subscriber })
+
+
+impl fmt.Debug for WeakDispatch
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self.subscriber
+      Kind.Scoped(s) ->
+        ((f.debug_tuple "WeakDispatch::Scoped").field "$s").finish
+      Kind.Global(s) ->
+        ((f.debug_tuple "WeakDispatch::Global").field "$s").finish
+
+impl Registrar
+  pub def upgrade self -> Option[Dispatch]
+    self._0.upgrade.map (fn (subscriber) = Dispatch { subscriber: subscriber })
+
+
+impl Kind[dyn Subscriber]
+  pub def downgrade self -> Kind[Weak[dyn Subscriber]]
+    match self
+      Kind.Global(mut s) ->
+        Kind.Global s
+      Kind.Scoped(mut s) ->
+        Kind.Scoped (Arc.downgrade s)
+
+
+impl Kind[Weak[dyn Subscriber]]
+  pub def upgrade self -> Option[Kind[dyn Subscriber]]
+    match self
+      Kind.Global(mut s) ->
+        Some (Kind.Global s)
+      Kind.Scoped(s) ->
+        Some (Kind.Scoped (s.upgrade?))
+
+
+impl State
+  pub def try_with[R] self f:fn (State) -> R -> Option[R]
+    Some (f self)
+
+  ## Replaces the current default dispatcher on this thread with the provided
+  ## dispatcher.Any
+  ##
+  ## Dropping the returned `ResetGuard` will reset the default dispatcher to
+  ## the previous value.
+  pub def set_default new_dispatch:Dispatch -> DefaultGuard
+    helper = fn (state:State)
+      state.can_enter.set true
+      prev_val = state.default
+      state.default = Some new_dispatch
+      prev_val
+    call_res = CURRENT_STATE.try_with fn (state:State)
+      state.can_enter.set true
+      prev_val = state.default
+      state.default = Some new_dispatch
+      prev_val
+    mut prior = call_res.flatten
+    EXISTS.store true 0
+    SCOPED_COUNT.fetch_add 1 0
+    DefaultGuard prior
+
+  pub def enter self -> Option[Entered]
+    prev_val = self.can_enter.get
+    self.can_enter.set false
+    if (prev_val and true)
+      Some (Entered self)
+    else
+      None
+
+
+impl Entered
+  pub def current self -> Dispatch
+    match self._0.default
+      Some(default) -> default
+      None -> get_global
+
+
+impl Entered
+  pub def drop inout self -> ()
+    self._0.can_enter.set true
+
+impl DefaultGuard
+  pub def drop inout self -> ()
+    helper = fn (state:State)
+      prev_val = state.default
+      state.default = self._0.take
+      prev_val
+    mut prev = CURRENT_STATE.try_with fn (state:State)
+      prev_val = state.default
+      state.default = self._0.take
+      prev_val
+    SCOPED_COUNT.fetch_sub 1 0

@@ -1,0 +1,417 @@
+## Auto-ported from replay.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import libc
+import log
+import tracing
+import wl_proxy
+pub from wayland_backend.r_protocol import AllowNull
+pub from wayland_backend.r_protocol import ArgumentType
+pub from wayland_backend.r_protocol import Interface
+pub from wl_proxy.model import request_by_name
+pub from wl_proxy.model import Creation
+pub from wl_proxy.model import Key
+pub from wl_proxy.model import Rec
+pub from wl_proxy.model import V
+pub from wl_proxy.wire import Msg
+pub from wl_proxy.wire import A
+pub from wl_proxy import interfaces
+pub from wl_proxy import poll
+pub from wl_proxy import recv_with_fds
+pub from wl_proxy import Connection
+pub from wl_proxy import ReplayState
+
+pub const TIMEOUT: i64 = 10 * 1000
+impl Connection
+  ## Queues a rebuilding request (logged at trace level).
+  pub def send_replay inout self msg:Msg iface:Interface -> ()
+    if tracing.enabled tracing.Level.TRACE
+      name = (iface.requests.get (trunc_i64 msg.opcode)).map_or "?" (fn (d) = d.name)
+      log.trace "wl-proxy: ${self.label}: replay ${iface.name}#${msg.object}.$name ${msg.args}"
+    self.to_server.push_msg msg
+
+  ## Sends what's queued for the compositor, waiting as needed.
+  pub def flush_server inout self -> Result[(), String]
+    deadline = os_monotonic_ms + TIMEOUT
+    while not self.to_server.is_empty
+      ((self.to_server.flush self.server.as_fd).map_err (fn (e) = "writing: $e"))?
+      if self.to_server.is_empty
+        break
+      if os_monotonic_ms > deadline
+        return Err "the compositor stopped reading"
+      ((poll [(self.server.as_fd, libc.POLLOUT)] 100).map_err (fn (e) = "poll: $e"))?
+    Ok ()
+
+  ## wl_display.sync, then handles events until its callback comes.
+  pub def roundtrip inout self inout rp:ReplayState -> Result[(), String]
+    mut cb = self.ids.alloc
+    self.ids.temps.insert cb (interfaces.by_name "wl_callback").unwrap
+    rp.done_cb = Some cb
+    rp.done = false
+    self.to_server.push_msg (Msg.new 1 0 [A.New cb])
+    mut deadline = os_monotonic_ms + TIMEOUT
+    mut buf = [0; 64 * 1024]
+    while not rp.done
+      self.flush_server?
+      mut left = if (deadline > os_monotonic_ms) == true then (deadline - os_monotonic_ms) else 0
+      if left.is_zero
+        return Err "the compositor didn't answer"
+      revents = ((poll [(self.server.as_fd, libc.POLLIN)] (trunc_i32 left)).map_err (fn (e) = "poll: $e"))?
+      if revents[0] == 0
+        continue
+      while true
+        mut fds = []
+        match recv_with_fds self.server.as_fd buf fds
+          Ok(0) -> return Err "the compositor went away"
+          Ok(n) -> self.from_server.push buf[:n] fds
+          Err(mut e) if e.kind == "WouldBlock" -> break
+          Err(e) -> return Err "reading: $e"
+      ((self.pump_server (Some rp)).map_err (fn (e) = e))?
+      if let Some(err) = self.model.error.take
+        return Err "protocol error: $err"
+    rp.done_cb = None
+    Ok ()
+
+  ## Whether object `key` can be rebuilt (memoized in `memo`).
+  pub def want self key:Key versions:Dict[u32, u32] inout memo:Dict[Key, bool] -> bool
+    if let Some(w) = memo.get key
+      return w
+    mut m = self.model
+    mut o = m.objs[key]
+    mut w = match o.creation
+      Creation.Display -> true
+      Creation.Request(mut rec) ->
+        bind_ok = match (o.parent.map (fn (p) = m.objs[p].iface.name), rec.args.first)
+          (Some("wl_registry"), Some(V.Uint(mut name))) -> ((self.ids.global_c2s name).and_then (fn (mut s) = versions.get s)).is_some_and (fn (v: u32) = o.version <= v)
+          _ -> true
+        mut _sc0 = (((bind_ok and (not (refs_handle m rec))) and (m.replayable_iface key)) and (m.role_ok key))
+        if _sc0
+          call_res = do
+            mut memo_2: Dict[Key, bool] = memo
+            o.parent.is_some_and (fn (mut p) = (m.objs.contains_key p) and (self.want p versions memo_2))
+          _sc0 = call_res
+        _sc0 and (required_refs_ok self rec o.parent versions memo)
+      Creation.Event ->
+        mut _sc1 = (o.iface.name == "wl_buffer")
+        if _sc1
+          call_res_2 = do
+            mut memo_3: Dict[Key, bool] = memo
+            o.parent.is_some_and (fn (mut p) = (m.objs.contains_key p) and (self.want p versions memo_3))
+          _sc1 = call_res_2
+        mut _sc2 = _sc1
+        if _sc2
+          result = o.parent.is_some_and fn (p)
+            p_2 = m.objs[p]
+            (p_2.iface.name == "zwp_linux_buffer_params_v1") and (p_2.sets.contains_key "create")
+          _sc2 = result
+        _sc2
+    memo.insert key w
+    w
+
+  ## The objects to rebuild, in creation order.
+  pub def plan self versions:Dict[u32, u32] -> Set[Key]
+    mut memo = Dict {}
+    mut wanted = Set {}
+    mut queue: Array[Key] = self.model.by_id.values
+    while let Some(mut k) = queue.pop_opt
+      if ((wanted.contains k) or (not (self.model.objs.contains_key k))) or (not (self.want k versions memo))
+        continue
+      wanted.insert k
+      mut o = self.model.objs[k]
+      queue.extend o.parent
+      queue.extend ((recs_of o).flat_map (fn (mut r) = r.refs))
+    wanted
+
+  ## Builds a recorded request for the compositor. `target_s`: the compositor id of the
+  ## object it goes to; new objects get ids and are paired. None if a required object is
+  ## missing.
+  pub def build inout self rec:Rec iface:Interface target_s:u32 inout ks:Dict[Key, u32] -> Option[Msg]
+    desc = (iface.requests.get (trunc_i64 rec.opcode))?
+    mut sig = desc.signature
+    mut args = []
+    is_bind = (iface.name == "wl_registry") and (desc.name == "bind")
+    for (i, v) in rec.args.enumerate
+      ty = sig.next?
+      matched = match v
+        V.Int(x) -> A.Int x
+        V.Uint(mut x) if is_bind and (i == 0) -> A.Uint ((self.ids.global_c2s x)?)
+        V.Uint(x) -> A.Uint x
+        V.Fixed(x) -> A.Fixed x
+        V.Str(s) -> A.Str s
+        V.Array(a) -> A.Array a
+        V.Fd(mut fd) ->
+          libc.lseek (AsRawFd.as_raw_fd fd) 0 libc.SEEK_SET
+          A.Fd (fd.try_clone.ok?)
+        V.Obj(None) -> A.Obj 0
+        V.Obj(Some(mut k)) ->
+          match ks.get k
+            Some(s) -> A.Obj s
+            None if ty is ArgumentType.Object(AllowNull.Yes) -> A.Obj 0
+            None -> return None
+        V.New(mut k) ->
+          mut s = self.ids.alloc
+          ks.insert k s
+          mut o = (self.model.objs.get_mut k).unwrap
+          o.rebuilt = true
+          if o.alive
+            self.ids.pair o.id s
+          else
+            self.ids.temps.insert s o.iface
+          A.New s
+      args.push matched
+    Some (Msg.new target_s rec.opcode args)
+
+  ## Rebuilds this app's objects in the (new) compositor connected as `self.server`. Returns
+  ## how many live objects came back.
+  pub def replay inout self -> Result[i64, String]
+    mut _su3 = ReplayState.default
+    _su3.pre_globals = self.model.globals.keys
+    mut rp = _su3
+    mut reg = self.ids.alloc
+    self.ids.temps.insert reg (interfaces.by_name "wl_registry").unwrap
+    self.to_server.push_msg (Msg.new 1 1 [A.New reg])
+    rp.collect = Some (reg, [])
+    (self.roundtrip rp)?
+    server_globals = rp.collect.take.unwrap.1
+    mut versions = Dict {}
+    mut used = Set {}
+    mut removed = []
+    for (mut c, (iface, _)) in self.model.globals
+      match server_globals.find (fn ((s, i, _)) = (not (used.contains s)) and (i == iface))
+        Some((mut s, _, mut v)) ->
+          used.insert s
+          versions.insert s v
+          self.ids.pair_global c s
+        None -> removed.push c
+    mut registries: Array[u32] = (self.model.objs.values.filter (fn (o) = o.alive and (o.iface.name == "wl_registry"))).map (fn (o) = o.id)
+    for c_item in removed
+      mut c = c_item
+      self.model.globals.remove c
+      rp.pre_globals.remove c
+      for r_item in registries
+        mut r = r_item
+        self.to_client.push_msg (Msg.new r 1 [A.Uint c])
+    rp.replayed_registries = registries
+    wanted = self.plan versions
+    mut ks: Dict[Key, u32] = Dict {}
+    mut deferred: Array[(Key, Rec)] = []
+    for k_item in wanted
+      mut k = k_item
+      mut o = self.model.objs[k]
+      mut iface = o.iface
+      mut msg = match o.creation
+        Creation.Display ->
+          ks.insert k 1
+          continue
+        Creation.Request(mut rec) ->
+          mut parent = o.parent.expect "created by a request on a parent"
+          let (Some(mut ps), mut piface) = (ks.get parent, self.model.objs[parent].iface) else
+            continue
+          (self.build rec piface ps ks).map (fn (m: Msg) = (m, piface))
+        Creation.Event ->
+          mut parent = o.parent.unwrap
+          mut p = self.model.objs[parent]
+          let (Some(mut ps), Some(mut create), Some(mut op)) = (ks.get parent, p.sets.get "create", request_by_name p.iface "create_immed") else
+            continue
+          mut args = [V.New k]
+          args.extend create.args
+          mut piface = p.iface
+          (self.build (Rec { opcode: op, args: args }) piface ps ks).map (fn (m: Msg) = (m, piface))
+      let Some((mut msg, mut target_iface)) = msg else
+        log.debug "wl-proxy: ${self.label}: couldn't rebuild ${iface.name}#${self.model.objs[k].id}"
+        continue
+      if target_iface.name == "zxdg_importer_v2"
+        self.translate_import msg
+      self.send_replay msg target_iface
+      let Some(mut s) = ks.get k else
+        continue
+      if iface.name == "zwp_text_input_v3"
+        _mn4 = self.model.objs[k].commits
+        _mn5 = 1 << 20
+        n = if (_mn4 < _mn5) == true then _mn4 else _mn5
+        if let Some(mut op) = request_by_name iface "commit"
+          for _ in 0..n
+            self.to_server.push_msg (Msg.new s op [])
+      mut o_2 = self.model.objs[k]
+      result = o_2.sets.filter fn ((g, _))
+        (not ((iface.name == "wl_surface") and (g is "attach" | "offset"))) and (not ((wl_proxy.model.FRAMES.contains iface.name) and (g == "copy")))
+      recs: Array[Rec] = (result.map (fn ((_, r)) = r)).chain o_2.accum
+      builder = iface.name is "wl_region" | "wl_shm_pool" | "zwp_linux_buffer_params_v1" | "xdg_positioner"
+      for rec_item in recs
+        mut rec = rec_item
+        if builder and (rec.refs.all (fn (r) = ks.contains_key r))
+          if let Some(mut m) = self.build rec iface s ks
+            self.send_replay m iface
+        else
+          deferred.push (k, rec)
+    for (mut k, mut rec) in deferred
+      let (Some(mut s), mut iface) = (ks.get k, self.model.objs[k].iface) else
+        continue
+      if let Some(mut m) = self.build rec iface s ks
+        self.send_replay m iface
+    result_2 = wanted.filter fn (k)
+      mut o = self.model.objs[k]
+      (o.alive and o.awaiting) and (ks.contains_key k)
+    tokens: Array[Key] = result_2
+    for k in tokens
+      mut iface = self.model.objs[k].iface
+      if let Some(mut op) = request_by_name iface "commit"
+        self.send_replay (Msg.new ks[k] op []) iface
+    result_3 = wanted.filter fn (mut k)
+      call_res = do
+        c: Connection = self
+        k_2: Key = k
+        c.model.objs[k_2].alive and (ks.contains_key k_2)
+      call_res and (self.model.objs[k].iface.name == "wl_surface")
+    surfaces: Array[Key] = result_3
+    mut role_of: Dict[Key, Key] = Dict {}
+    mut parent_of: Dict[Key, Key] = Dict {}
+    for (mut k, o) in self.model.objs
+      if not o.alive
+        continue
+      let Creation.Request(mut rec) = o.creation else
+        continue
+      match o.iface.name
+        name if wl_proxy.model.CONFIGURED_ROLES.contains name ->
+          if let Some(V.Obj(Some(mut surface))) = rec.args.get 1
+            role_of.insert surface k
+        "wl_subsurface" if ks.contains_key k ->
+          if let (Some(V.Obj(Some(mut child))), Some(V.Obj(Some(mut parent)))) = (rec.args.get 1, rec.args.get 2)
+            parent_of.insert child parent
+        _ -> ()
+    mut surface_iface = (interfaces.by_name "wl_surface").unwrap
+    mut commit = (request_by_name surface_iface "commit").unwrap
+    for k_item_2 in surfaces
+      mut k = k_item_2
+      result_4 = (role_of.get k).is_some_and fn (x: Key)
+        (ks.contains_key x) and (self.model.objs[x].iface.name != "ext_session_lock_surface_v1")
+      wants_first_commit = result_4
+      if (wants_first_commit and true)
+        self.send_replay (Msg.new ks[k] commit []) surface_iface
+    rp.auto_ack = true
+    (self.roundtrip rp)?
+    result_5 = self.model.by_id.values.filter fn (k)
+      mut o = self.model.objs[k]
+      ((o.alive and o.awaiting) and (wl_proxy.model.FRAMES.contains o.iface.name)) and (o.creation is Creation.Request(mut rec) if refs_handle self.model rec)
+    postponed: Array[Key] = result_5
+    for k_item_3 in postponed
+      mut k = k_item_3
+      mut o = self.model.objs[k]
+      let (mut frame_id, mut frame_iface) = (o.id, o.iface)
+      let Creation.Request(mut rec) = o.creation else
+        continue
+      mut manager = o.parent.unwrap
+      result_6 = rec.refs.filter_map fn (mut h)
+        mut ho = (self.model.objs.get h)?
+        (if ((ho.alive and ho.on_server)) == true then Some (Some (h, (self.ids.c2s ho.id)?)) else None)?
+      handles: Array[(Key, u32)] = result_6
+      for (mut h, mut hs) in handles
+        ks.insert h hs
+      value = fn ()
+        mut ms = (ks.get manager)?
+        mut miface = self.model.objs[manager].iface
+        (self.build rec miface ms ks).map (fn (m: Msg) = (m, miface))
+      mut block_val = do
+        mut ms = (ks.get manager)?
+        mut miface = self.model.objs[manager].iface
+        (self.build rec miface ms ks).map (fn (m: Msg) = (m, miface))
+      mut msg = (if ((handles.length == rec.refs.length)) == true then Some block_val else None).flatten
+      match msg
+        Some((mut m, mut miface)) -> self.send_replay m miface
+        None ->
+          if let Some(mut op) = wl_proxy.model.event_by_name frame_iface "failed"
+            self.to_client.push_msg (Msg.new frame_id op [])
+          (self.model.objs.get_mut k).unwrap.awaiting = false
+    result_7 = surfaces.filter fn (mut k: Key)
+      (role_of.get k).is_none_or (fn (x: Key) = ks.contains_key x)
+    mut order: Array[Key] = result_7
+    order.sort_by_key fn (mut k)
+      call_res_2 = do
+        mut k_3: Key = k
+        mut d = 0
+        while let Some(p) = parent_of.get k_3
+          d += 1
+          k_3 = p
+          if d > 64
+            break
+        d
+      cmp.Reverse call_res_2
+    for k in order
+      mut s = ks[k]
+      mut o = self.model.objs[k]
+      version = o.version
+      attach = o.sets.get "attach"
+      offset = o.sets.get "offset"
+      if let Some(mut rec) = attach
+        if let Some(V.Obj(Some(mut b))) = rec.args.first
+          mut b_2 = b
+          if let Some(mut m) = self.build rec surface_iface s ks
+            if ks.contains_key b_2
+              self.send_replay m surface_iface
+              if let Some(mut buf) = self.model.objs.get_mut b_2
+                buf.busy = true
+      if let Some(mut m) = offset.and_then (fn (mut r) = self.build r surface_iface s ks)
+        self.send_replay m surface_iface
+      mut full = [A.Int 0, A.Int 0, A.Int 2147483647, A.Int 2147483647]
+      mut damage = if (version >= 4) == true then "damage_buffer" else "damage"
+      mut op = (request_by_name surface_iface damage).unwrap
+      self.send_replay (Msg.new s op full) surface_iface
+      self.send_replay (Msg.new s commit []) surface_iface
+    for k_item_4 in wanted.rev
+      mut k = k_item_4
+      mut o = self.model.objs[k]
+      if o.alive
+        continue
+      let Some(mut s) = ks.get k else
+        continue
+      destroy = o.iface.requests.position (fn (d) = d.is_destructor and d.signature.is_empty)
+      if let Some(op) = destroy
+        mut iface = o.iface
+        self.send_replay (Msg.new s (trunc_u16 op) []) iface
+    (self.roundtrip rp)?
+    held: Array[u32] = rp.pending_handles.keys
+    for s_item in held
+      mut s = s_item
+      mut p = (rp.pending_handles.remove s).unwrap
+      ((self.settle_handle s p rp).map_err (fn (e) = "handle: $e"))?
+    result_8 = self.model.by_id.values.filter_map fn (k)
+      mut o = self.model.objs[k]
+      if (((o.alive and (not o.on_server)) and (wl_proxy.model.HANDLES.contains o.iface.name))) == true then Some (o.id, o.iface) else None
+    closed: Array[(u32, Interface)] = result_8
+    for (mut id, mut iface) in closed
+      if let Some(mut op) = wl_proxy.model.event_by_name iface "closed"
+        self.to_client.push_msg (Msg.new id op [])
+    mut count = 0
+    for k_item_5 in wanted
+      mut k = k_item_5
+      if let Some(mut o) = self.model.objs.get_mut k
+        if o.alive and (ks.contains_key k)
+          o.on_server = true
+          count += 1
+    Ok count
+
+
+pub def recs_of o:Obj -> Iterator
+  mut creation = match o.creation
+    Creation.Request(r) -> Some r
+    _ -> None
+  (creation.chain o.sets.values).chain o.accum
+
+## A creation request's non-nullable object arguments must be rebuildable.
+pub def required_refs_ok c:Connection rec:Rec parent:Option[Key] versions:Dict[u32, u32] inout memo:Dict[Key, bool] -> bool
+  let Some(parent) = parent else
+    return true
+  mut piface = c.model.objs[parent].iface
+  let Some(mut desc) = piface.requests.get (trunc_i64 rec.opcode) else
+    return false
+  (rec.args.zip desc.signature).all fn ((v, ty))
+    match (v, ty)
+      (V.Obj(Some(mut k)), ArgumentType.Object(AllowNull.No)) ->
+        (c.model.objs.contains_key k) and (c.want k versions memo)
+      (V.Obj(None), ArgumentType.Object(AllowNull.No)) -> false
+      _ -> true
+
+## A request that names a foreign-toplevel handle (a window copy through a handle).
+pub def refs_handle m:Model rec:Rec -> bool
+  rec.refs.any fn (mut k)
+    (m.objs.get k).is_some_and (fn (o) = wl_proxy.model.HANDLES.contains o.iface.name)

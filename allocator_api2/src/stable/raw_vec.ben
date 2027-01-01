@@ -1,0 +1,380 @@
+## Auto-ported from raw_vec.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+pub from stable.alloc import Allocator
+pub from stable.alloc import Global
+pub from stable.alloc import Layout
+pub from stable import assume
+pub from stable.boxed import Box
+pub from stable.alloc import handle_alloc_error
+
+pub def do_reserve_and_handle[T, A: Allocator] inout slf:RawVec[T, A] len:i64 additional:i64 -> ()
+  handle_reserve (slf.grow_amortized len additional)
+
+
+## The error type for `try_reserve` methods.
+@derive(Eq, Debug)
+pub struct TryReserveError
+  pub kind: TryReserveErrorKind
+
+impl TryReserveError
+  ## Details about the allocation that caused the error
+  pub def kind self -> TryReserveErrorKind
+    self.kind
+
+
+## Details of the allocation that caused a `TryReserveError`
+@derive(Eq, Debug)
+pub enum TryReserveErrorKind
+  ## Error due to the computed capacity exceeding the collection's maximum
+  ## (usually `isize::MAX` bytes).
+  CapacityOverflow
+  ## The memory allocator returned an error
+  AllocError(layout: Layout, non_exhaustive: ())
+
+impl From[TryReserveErrorKind] for TryReserveError
+  def r_from kind:TryReserveErrorKind -> TryReserveError
+    TryReserveError { kind: kind }
+
+impl From[LayoutError] for TryReserveErrorKind
+  ## Always evaluates to [`TryReserveErrorKind::CapacityOverflow`].
+  def r_from unused:LayoutError -> TryReserveErrorKind
+    TryReserveErrorKind.CapacityOverflow
+
+impl fmt.Display for TryReserveError
+  def fmt self inout fmt:Formatter -> Result[(), Error]
+    (fmt.write_str "memory allocation failed")?
+    mut reason = match self.kind
+      TryReserveErrorKind.CapacityOverflow ->
+        " because the computed capacity exceeded the collection's maximum"
+      TryReserveErrorKind.AllocError(_, _) ->
+        " because the memory allocator returned an error"
+    fmt.write_str reason
+
+pub enum AllocInit
+  ## The contents of the new memory are uninitialized.
+  Uninitialized
+  ## The new memory is guaranteed to be zeroed.
+  Zeroed
+
+## A low-level utility for more ergonomically allocating, reallocating, and deallocating
+## a buffer of memory on the heap without having to worry about all the corner cases
+## involved. This type is excellent for building your own data structures like Vec and VecDeque.
+## In particular:
+##
+## * Produces `NonNull::dangling()` on zero-sized types.
+## * Produces `NonNull::dangling()` on zero-length allocations.
+## * Avoids freeing `NonNull::dangling()`.
+## * Catches all overflows in capacity computations (promotes them to "capacity overflow" panics).
+## * Guards against 32-bit systems allocating more than isize::MAX bytes.
+## * Guards against overflowing your length.
+## * Calls `handle_alloc_error` for fallible allocations.
+## * Contains a `ptr::NonNull` and thus endows the user with all related benefits.
+## * Uses the excess returned from the allocator to use the largest available capacity.
+##
+## This type does not in anyway inspect the memory that it manages. When dropped it *will*
+## free its memory, but it *won't* try to drop its contents. It is up to the user of `RawVec`
+## to handle the actual things *stored* inside of a `RawVec`.
+##
+## Note that the excess of a zero-sized types is always infinite, so `capacity()` always returns
+## `usize::MAX`. This means that you need to be careful when round-tripping this type with a
+## `Box<[T]>`, since `capacity()` won't yield the length.
+pub struct RawVec[T, A: Allocator]
+  pub ptr: i64
+  pub cap: i64
+  pub alloc: A
+
+impl[T, A: Allocator] Send for RawVec[T, A]
+
+impl[T, A: Allocator] Sync for RawVec[T, A]
+
+impl[T] RawVec[T, Global]
+  ## Creates the biggest possible `RawVec` (on the system heap)
+  ## without allocating. If `T` has positive size, then this makes a
+  ## `RawVec` with capacity `0`. If `T` is zero-sized, then it makes a
+  ## `RawVec` with capacity `usize::MAX`. Useful for implementing
+  ## delayed allocation.
+  pub def new -> RawVec[T, Global]
+    RawVec.new_in Global
+
+  ## Creates a `RawVec` (on the system heap) with exactly the
+  ## capacity and alignment requirements for a `[T; capacity]`. This is
+  ## equivalent to calling `RawVec::new` when `capacity` is `0` or `T` is
+  ## zero-sized. Note that if `T` is zero-sized this means you will
+  ## *not* get a `RawVec` with the requested capacity.
+  ##
+  ## # Panics
+  ##
+  ## Panics if the requested capacity exceeds `isize::MAX` bytes.
+  ##
+  ## # Aborts
+  ##
+  ## Aborts on OOM.
+  pub def with_capacity capacity:i64 -> RawVec[T, Global]
+    RawVec.with_capacity_in capacity Global
+
+  ## Like `with_capacity`, but guarantees the buffer is zeroed.
+  pub def with_capacity_zeroed capacity:i64 -> RawVec[T, Global]
+    RawVec.with_capacity_zeroed_in capacity Global
+
+
+impl[T, A: Allocator] RawVec[T, A]
+  pub def MIN_NON_ZERO_CAP -> i64
+    return do
+      if (sizeof T) == 1
+        8
+      elif (sizeof T) <= 1024
+        4
+      else
+        1
+  ## Like `new`, but parameterized over the choice of allocator for
+  ## the returned `RawVec`.
+  pub def new_in alloc:A -> RawVec[T, A]
+    RawVec { ptr: 0, cap: 0, alloc: alloc }
+
+  ## Like `with_capacity`, but parameterized over the choice of
+  ## allocator for the returned `RawVec`.
+  pub def with_capacity_in capacity:i64 alloc:A -> RawVec[T, A]
+    RawVec.allocate_in capacity AllocInit.Uninitialized alloc
+
+  ## Like `with_capacity_zeroed`, but parameterized over the choice
+  ## of allocator for the returned `RawVec`.
+  pub def with_capacity_zeroed_in capacity:i64 alloc:A -> RawVec[T, A]
+    RawVec.allocate_in capacity AllocInit.Zeroed alloc
+
+  ## Converts the entire buffer into `Box<[MaybeUninit<T>]>` with the specified `len`.
+  ##
+  ## Note that this will correctly reconstitute any `cap` changes
+  ## that may have been performed. (See description of type for details.)
+  ##
+  ## # Safety
+  ##
+  ## * `len` must be greater than or equal to the most recently requested capacity, and
+  ## * `len` must be less than or equal to `self.capacity()`.
+  ##
+  ## Note, that the requested capacity and `self.capacity()` could differ, as
+  ## an allocator could overallocate and return a greater memory block than requested.
+  pub def into_box self len:i64 -> Array[T]
+    assert (len <= self.capacity)
+    mut me = ManuallyDrop.new self
+    mut slice = slice.from_raw_parts_mut (me.ptr as Ptr[T]) len
+    Box__from_raw_in[Array[T], A] slice (ptr.read me.alloc)
+
+  pub def allocate_in capacity:i64 init:AllocInit alloc:A -> RawVec[T, A]
+    if ((sizeof T) == 0) or (capacity == 0)
+      RawVec.new_in alloc
+    else
+      mut layout = match Layout__array[T] capacity
+        Ok(layout) -> layout
+        Err(_) -> capacity_overflow
+      match alloc_guard layout.size
+        Ok(_) ->
+          ()
+        Err(_) ->
+          capacity_overflow
+      result = match init
+        AllocInit.Uninitialized -> alloc.allocate layout
+        AllocInit.Zeroed -> alloc.allocate_zeroed layout
+      ptr = match result
+        Ok(ptr) -> ptr
+        Err(_) -> handle_alloc_error layout
+      RawVec { ptr: ptr, cap: capacity, alloc: alloc }
+
+  ## Reconstitutes a `RawVec` from a pointer, capacity, and allocator.
+  ##
+  ## # Safety
+  ##
+  ## The `ptr` must be allocated (via the given allocator `alloc`), and with the given
+  ## `capacity`.
+  ## The `capacity` cannot exceed `isize::MAX` for sized types. (only a concern on 32-bit
+  ## systems). ZST vectors may have a capacity up to `usize::MAX`.
+  ## If the `ptr` and `capacity` come from a `RawVec` created via `alloc`, then this is
+  ## guaranteed.
+  pub def from_raw_parts_in ptr:Ptr[T] capacity:i64 alloc:A -> RawVec[T, A]
+    RawVec { ptr: ptr, cap: capacity, alloc: alloc }
+
+  ## Gets a raw pointer to the start of the allocation. Note that this is
+  ## `NonNull::dangling()` if `capacity == 0` or `T` is zero-sized. In the former case, you must
+  ## be careful.
+  pub def ptr self -> Ptr[T]
+    self.ptr
+
+  ## Gets the capacity of the allocation.
+  ##
+  ## This will always be `usize::MAX` if `T` is zero-sized.
+  pub def capacity self -> i64
+    if (sizeof T) == 0
+      9223372036854775807
+    else
+      self.cap
+
+  ## Returns a shared reference to the allocator backing this `RawVec`.
+  pub def allocator self -> A
+    self.alloc
+
+  pub def current_memory self -> Option[(i64, Layout)]
+    if ((sizeof T) == 0) or (self.cap == 0)
+      None
+    else
+      layout = (Layout__array[T] self.cap).unwrap_unchecked
+      Some (self.ptr, layout)
+
+  ## Ensures that the buffer contains at least enough space to hold `len +
+  ## additional` elements. If it doesn't already have enough capacity, will
+  ## reallocate enough space plus comfortable slack space to get amortized
+  ## *O*(1) behavior. Will limit this behavior if it would needlessly cause
+  ## itself to panic.
+  ##
+  ## If `len` exceeds `self.capacity()`, this may fail to actually allocate
+  ## the requested space. This is not really unsafe, but the unsafe
+  ## code *you* write that relies on the behavior of this function may break.
+  ##
+  ## This is ideal for implementing a bulk-push operation like `extend`.
+  ##
+  ## # Panics
+  ##
+  ## Panics if the new capacity exceeds `isize::MAX` bytes.
+  ##
+  ## # Aborts
+  ##
+  ## Aborts on OOM.
+  pub def reserve inout self len:i64 additional:i64 -> ()
+    if self.needs_to_grow len additional
+      do_reserve_and_handle self len additional
+
+  ## A specialized version of `reserve()` used only by the hot and
+  ## oft-instantiated `Vec::push()`, which does its own capacity check.
+  pub def reserve_for_push inout self len:i64 -> ()
+    handle_reserve (self.grow_amortized len 1)
+
+  ## The same as `reserve`, but returns on errors instead of panicking or aborting.
+  pub def try_reserve inout self len:i64 additional:i64 -> Result[(), TryReserveError]
+    if self.needs_to_grow len additional
+      self.grow_amortized len additional
+    else
+      Ok ()
+
+  ## Ensures that the buffer contains at least enough space to hold `len +
+  ## additional` elements. If it doesn't already, will reallocate the
+  ## minimum possible amount of memory necessary. Generally this will be
+  ## exactly the amount of memory necessary, but in principle the allocator
+  ## is free to give back more than we asked for.
+  ##
+  ## If `len` exceeds `self.capacity()`, this may fail to actually allocate
+  ## the requested space. This is not really unsafe, but the unsafe code
+  ## *you* write that relies on the behavior of this function may break.
+  ##
+  ## # Panics
+  ##
+  ## Panics if the new capacity exceeds `isize::MAX` bytes.
+  ##
+  ## # Aborts
+  ##
+  ## Aborts on OOM.
+  pub def reserve_exact inout self len:i64 additional:i64 -> ()
+    handle_reserve (self.try_reserve_exact len additional)
+
+  ## The same as `reserve_exact`, but returns on errors instead of panicking or aborting.
+  pub def try_reserve_exact inout self len:i64 additional:i64 -> Result[(), TryReserveError]
+    if self.needs_to_grow len additional
+      self.grow_exact len additional
+    else
+      Ok ()
+
+  ## Shrinks the buffer down to the specified capacity. If the given amount
+  ## is 0, actually completely deallocates.
+  ##
+  ## # Panics
+  ##
+  ## Panics if the given amount is *larger* than the current capacity.
+  ##
+  ## # Aborts
+  ##
+  ## Aborts on OOM.
+  pub def shrink_to_fit inout self cap:i64 -> ()
+    handle_reserve (self.shrink cap)
+
+
+impl[T, A: Allocator] RawVec[T, A]
+  ## Returns if the buffer needs to grow to fulfill the needed extra capacity.
+  ## Mainly used to make inlining reserve-calls possible without inlining `grow`.
+  pub def needs_to_grow self len:i64 additional:i64 -> bool
+    additional > (self.capacity - len)
+
+  pub def set_ptr_and_cap inout self ptr:i64 cap:i64 -> ()
+    self.ptr = ptr
+    self.cap = cap
+
+  pub def grow_amortized inout self len:i64 additional:i64 -> Result[(), TryReserveError]
+    assert (additional > 0)
+    if (sizeof T) == 0
+      return Err TryReserveErrorKind.CapacityOverflow
+    let Some(mut required_cap) = len.checked_add additional else
+      return Err TryReserveErrorKind.CapacityOverflow
+    mut cap = cmp.max (self.cap * 2) required_cap
+    mut cap = cmp.max RawVec.MIN_NON_ZERO_CAP cap
+    mut new_layout = Layout__array[T] cap
+    mut ptr = (finish_grow new_layout self.current_memory self.alloc)?
+    self.set_ptr_and_cap ptr cap
+    Ok ()
+
+  pub def grow_exact inout self len:i64 additional:i64 -> Result[(), TryReserveError]
+    if (sizeof T) == 0
+      return Err TryReserveErrorKind.CapacityOverflow
+    let Some(mut cap) = len.checked_add additional else
+      return Err TryReserveErrorKind.CapacityOverflow
+    mut new_layout = Layout__array[T] cap
+    mut ptr = (finish_grow new_layout self.current_memory self.alloc)?
+    self.set_ptr_and_cap ptr cap
+    Ok ()
+
+  pub def shrink inout self cap:i64 -> Result[(), TryReserveError]
+    assert (cap <= self.capacity)
+    branch_val = do
+      if let Some(mem) = self.current_memory
+        mem
+      else
+        return Ok ()
+        ()
+    mut (ptr, layout) = branch_val
+    mut ptr = do
+      mut new_layout = (Layout__array[T] cap).unwrap_unchecked
+      ((self.alloc.shrink ptr layout new_layout).map_err (fn (_) = TryReserveErrorKind.AllocError new_layout ()))?
+    self.set_ptr_and_cap ptr cap
+    Ok ()
+
+
+pub def finish_grow[A] new_layout:Result[Layout, LayoutError] current_memory:Option[(i64, Layout)] inout alloc:A -> Result[i64, TryReserveError] where A: Allocator
+  mut new_layout = (new_layout.map_err (fn (_) = TryReserveErrorKind.CapacityOverflow))?
+  (alloc_guard new_layout.size)?
+  memory = do
+    if let Some((mut ptr, mut old_layout)) = current_memory
+      assert_eq old_layout.align new_layout.align
+      assume (old_layout.align == new_layout.align)
+      alloc.grow ptr old_layout new_layout
+    else
+      alloc.allocate new_layout
+  memory.map_err fn (_)
+    TryReserveErrorKind.AllocError new_layout ()
+
+impl[T, A: Allocator] RawVec[T, A]
+  ## Frees the memory owned by the `RawVec` *without* trying to drop its contents.
+  pub def drop inout self -> ()
+    if let Some((mut ptr, mut layout)) = self.current_memory
+      self.alloc.deallocate ptr layout
+
+pub def handle_reserve result:Result[(), TryReserveError] -> ()
+  match result.map_err (fn (e) = e.kind)
+    Err(TryReserveErrorKind.CapacityOverflow) -> capacity_overflow
+    Err(TryReserveErrorKind.AllocError(mut layout, _)) -> handle_alloc_error layout
+    Ok(()) -> ()
+    _ -> ()
+pub def alloc_guard alloc_size:i64 -> Result[(), TryReserveError]
+  if (64 < 64) and (alloc_size > (trunc_i64 9223372036854775807))
+    Err TryReserveErrorKind.CapacityOverflow
+  else
+    Ok ()
+
+pub def capacity_overflow -> ()
+  panic "capacity overflow"
+  ()

@@ -1,0 +1,210 @@
+## Auto-ported from amended.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import log
+import axum
+pub from axum import HeaderMap
+pub from axum import HeaderValue
+pub from axum import Method
+pub from axum import Request
+pub from lib import Error
+pub from ureq_proto.body import BodyWriter
+pub from ureq_proto.body import parse_content_length_value
+pub from ureq_proto.client.rawheaders import HeaderCasing
+pub from ureq_proto.ext import HeaderIterExt
+pub from ureq_proto.ext import MethodExt
+
+## `Request` with amends.
+##
+## The user provides the `Request<()>`, which we consider an immutable object.
+## When executing a request there are a couple of changes/overrides required to
+## that immutable object. The `AmendedRequest` encapsulates the original request
+## and the amends.
+##
+## The expected amends are:
+##
+## 1.  Cookie headers. Cookie jar functionality is out of scope, but the
+## `headers from such a jar should be possible to add.
+## 2.  `Host` header. Taken from the Request URI unless already set.
+## 3.  `Content-Type` header. The actual request body handling is out of scope,
+## but an implementation must be able to autodetect the content type for a given body
+## and provide that on the request.
+## 4.  `Content-Length` header. When sending non chunked transfer bodies (and not HTTP/1.0
+## which closes the connection).
+## 5.  `Transfer-Encoding: chunked` header when the content length for a body is unknown.
+## 6.  `Content-Encoding` header to indicate on-the-wire compression. The compression itself
+## is out of scope, but the user must be able to set it.
+## 7.  `User-Agent` header.
+## 8.  `Accept` header.
+##
+pub struct AmendedRequest
+  pub request: Request[()]
+  pub headers: Array[(HeaderName, HeaderValue)]
+
+pub enum AllHeaders[N, R]
+  Normal(N)
+  Raw(R)
+
+impl[N, R] Iterator for AllHeaders[N, R]
+  type Item = Item
+  def next inout self -> Option[Self.Item]
+    match self
+      AllHeaders.Normal(headers) ->
+        headers.next
+      AllHeaders.Raw(headers) ->
+        headers.next
+  def nth inout self n:i64 -> Option[Self.Item]
+    match self
+      AllHeaders.Normal(headers) ->
+        headers.nth n
+      AllHeaders.Raw(headers) ->
+        headers.nth n
+
+impl AmendedRequest
+  pub def new request:Request[()] -> AmendedRequest
+    AmendedRequest { request: request, headers: [] }
+
+  pub def take_request inout self -> Request[()]
+    mut empty = Request.new
+    mrp_val = self.request
+    self.request = empty
+    mrp_val
+
+  pub def uri self -> Uri
+    self.request.uri
+
+  pub def prelude self -> (Method, String, Version)
+    r = self.request
+    target = do
+      if r.method == Method.CONNECT
+        self.uri.authority.unwrap
+      else
+        (self.uri.path_and_query.map (fn (p) = p)) ?? "/"
+    (r.method, target, r.version)
+
+  pub def set_header[K, V] inout self name:K value:V -> Result[(), Error]
+    mut name = (((try_from name).map_err (fn (_e) = "$_e")).map_err (fn (e) = Error.BadHeader e))?
+    mut value = (((try_from value).map_err (fn (_e) = "$_e")).map_err (fn (e) = Error.BadHeader e))?
+    self.headers.push (name, value)
+    Ok ()
+
+  pub def original_request_headers self -> HeaderMap
+    self.request.headers
+
+  pub def headers self -> Iterator
+    (self.headers.map (fn (v:(HeaderName, HeaderValue)) = (v.0, v.1))).chain self.request.headers
+
+  ## Iterate over all headers with the name casing used for transmission.
+  pub def all_headers self -> Iterator
+    let Some(mut casing) = self.request.extensions.get else
+      return AllHeaders.Normal (self.headers.map (fn ((a, b)) = (a, b)))
+    call_res = self.request.headers.keys.flat_map fn (name_in)
+      mut name = name_in
+      (self.request.headers.get_all name).enumerate.map (fn ((idx, item)) = (casing.get name idx, item))
+    AllHeaders.Raw ((self.headers.map (fn ((a, b)) = (a, b))).chain call_res)
+
+  pub def headers_get_all self key:HeaderName -> Iterator
+    (self.headers.filter (fn (pair) = pair.0 == key)).map (fn (pair) = pair.1)
+
+  pub def headers_get self key:HeaderName -> Option[HeaderValue]
+    (self.headers_get_all key).next
+
+  pub def headers_len self -> i64
+    self.headers.length
+
+  pub def method self -> Method
+    self.request.method
+
+  pub def version self -> Version
+    self.request.version
+
+  pub def new_uri_from_location self location:String -> Result[Uri, Error]
+    mut base = self.uri
+    join base location
+
+  pub def analyze self wanted_mode:BodyWriter allow_non_standard_methods:bool -> Result[RequestInfo, Error]
+    mut v = self.request.version
+    m = self.method
+    if not allow_non_standard_methods
+      (m.verify_version v)?
+    count_host = (self.headers_get_all "host").length
+    if count_host > 1
+      return Err Error.TooManyHostHeaders
+    count_len = (self.headers_get_all "content-length").length
+    if count_len > 1
+      return Err Error.TooManyContentLengthHeaders
+    mut req_host_header = false
+    if let Some(h) = self.headers_get "host"
+      (h.to_str.map_err (fn (_) = Error.BadHostHeader))?
+      req_host_header = true
+    mut req_auth_header = false
+    if let Some(mut h) = self.headers_get "authorization"
+      (h.to_str.map_err (fn (_) = Error.BadAuthorizationHeader))?
+      req_auth_header = true
+    content_length = (rs_compat.transpose_opt_result ((self.headers_get "content-length").map (fn (h) = parse_content_length_value h.as_bytes)))?
+    has_chunked = self.headers.has "transfer-encoding" "chunked"
+    req_body_header = has_chunked or content_length.is_some
+    body_mode = do
+      if (has_chunked and true)
+        BodyWriter.new_chunked
+      elif let Some(mut n) = content_length
+        BodyWriter.new_sized n
+      else
+        wanted_mode
+    Ok (RequestInfo { body_mode: body_mode, req_host_header: req_host_header, req_auth_header: req_auth_header, req_body_header: req_body_header })
+
+
+pub def join base:Uri location:String -> Result[Uri, Error]
+  mut parts = base.into_parts
+  parsed = location.parse[Uri]
+  maybe = if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error"
+  has_scheme = (maybe.ok.map (fn (u) = u.scheme.is_some)) ?? false
+  if (has_scheme and true)
+    return Ok maybe.unwrap
+  if location.starts_with "//"
+    let Some(scheme) = parts.scheme else
+      return Err (Error.BadLocationHeader location)
+    parsed_2 = "$scheme:$location".parse[Uri]
+    mut joined: Uri = ((if (parsed_2.is_some) == true then Ok (parsed_2.unwrap) else Err "parse error").map_err (fn (_) = Error.BadLocationHeader location))?
+    return Ok joined
+  if location.starts_with "/"
+    parsed_3 = location.parse[PathAndQuery]
+    mut pq: PathAndQuery = ((if (parsed_3.is_some) == true then Ok (parsed_3.unwrap) else Err "parse error").map_err (fn (_) = Error.BadLocationHeader location))?
+    parts.path_and_query = Some pq
+  else
+    mut base_path = (parts.path_and_query.map (fn (p) = p.path)) ?? "/"
+    total_path = (join_relative base_path location)?
+    parsed_4 = total_path.parse[PathAndQuery]
+    mut pq: PathAndQuery = ((if (parsed_4.is_some) == true then Ok (parsed_4.unwrap) else Err "parse error").map_err (fn (_) = Error.BadLocationHeader location))?
+    parts.path_and_query = Some pq
+  mut uri = ((Uri.from_parts parts).map_err (fn (_) = Error.BadLocationHeader location))?
+  Ok uri
+
+pub def join_relative base_path:String location:String -> Result[String, Error]
+  assert (not base_path.is_empty)
+  assert (not (location.starts_with "/"))
+  mut joiner: Array[String] = base_path.split "/"
+  if joiner.length > 1
+    joiner.pop_opt
+  for _segment in location.split "/"
+    mut segment = _segment
+    if segment == "."
+      ()
+    elif segment == ("..")
+      if joiner.length == 1
+        log.trace "Location is relative above root"
+        return Err (Error.BadLocationHeader location)
+      joiner.pop_opt
+    else
+      joiner.push segment
+  Ok (joiner.join "/")
+
+pub struct RequestInfo
+  pub body_mode: BodyWriter
+  pub req_host_header: bool
+  pub req_auth_header: bool
+  pub req_body_header: bool
+
+impl fmt.Debug for AmendedRequest
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "AmendedRequest").field "method" self.request.method).field "headers" self.headers).finish

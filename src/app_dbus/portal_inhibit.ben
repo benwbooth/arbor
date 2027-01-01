@@ -1,0 +1,108 @@
+## Auto-ported from portal_inhibit.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import path
+import sync
+import log
+import dbus
+pub from sync import AtomicBool
+pub from sync import Ordering
+
+pub type OwnedObjectPath = String
+pub const FLAG_IDLE: u32 = 8
+## Active idle inhibitions: request handle → the portal frontend's bus name.
+pub struct Inhibitors
+  pub active: Mutex[Dict[String, String]]
+  pub is_inhibited: sync.AtomicBool
+  pub wake: Option[ping.Ping]
+
+impl Inhibitors
+  pub def update self active:Dict[String, String] -> ()
+    mut inhibited = not active.is_empty
+    if (self.is_inhibited.swap inhibited 0) != inhibited
+      if let Some(mut wake) = self.wake
+        wake.ping
+
+  pub def add self handle:String owner:String -> ()
+    lock_mtx = self.active
+    mut active = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store active
+        lock_mtx.unlock
+    active.insert handle owner
+    self.update active
+
+  pub def remove self handle:String -> ()
+    lock_mtx = self.active
+    mut active = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store active
+        lock_mtx.unlock
+    _ = active.remove handle
+    self.update active
+
+  pub def remove_owner self owner:String -> ()
+    lock_mtx = self.active
+    mut active = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store active
+        lock_mtx.unlock
+    active.retain (fn (_, o) = o != owner)
+    self.update active
+
+
+pub struct Inhibit
+  pub inhibitors: Inhibitors
+
+## `org.freedesktop.impl.portal.Request` at the inhibition's handle: closing it ends it.
+pub struct Request
+  pub inhibitors: Inhibitors
+
+impl Request
+  pub def close self server:ObjectServer emitter:SignalEmitter -> ()
+    self.inhibitors.remove emitter.path
+    server.remove emitter.path
+
+
+impl Inhibit
+  pub def inhibit self hdr:Header server:ObjectServer handle:String app_id:String _window:String flags:u32 _options:Dict[String, json.Json] -> Result[(), String]
+    log.debug ("app_id=$app_id flags=$flags " + "Inhibit portal")
+    if (flags & FLAG_IDLE) == 0
+      return Ok ()
+    mut owner = (hdr.sender.map (fn (s) = "$s")) ?? ""
+    mut request = Request { inhibitors: self.inhibitors }
+    ((server.at handle request).map_err (fn (err) = fdo.Error.Failed err))?
+    self.inhibitors.add handle owner
+    Ok ()
+
+
+pub def watch_owners conn:dbus.ZbusConn inhibitors:Inhibitors -> Result[(), String]
+  mut proxy = (fdo.DBusProxy.new conn)?
+  mut stream = (proxy.receive_name_owner_changed_with_args [(2, UniqueName.null_value)])?
+  while let Some(mut signal) = stream.next
+    mut args = signal.args?
+    if args.new_owner.is_none
+      inhibitors.remove_owner args.name
+  Ok ()
+
+## Adds the Inhibit interface to arbor's portal backend connection.
+pub def register conn:dbus.ZbusConn is_inhibited:sync.AtomicBool wake:Option[ping.Ping] -> Result[(), String]
+  mut inhibitors = Inhibitors { active: Arc.default_val, is_inhibited: is_inhibited, wake: wake }
+  (conn.object_server.at "/org/freedesktop/portal/desktop" (Inhibit { inhibitors: inhibitors }))?
+  mut async_conn = conn.inner
+  mut block_val = do
+    mut conn_2 = async_conn
+    if let Err(err) = watch_owners conn_2 inhibitors
+      log.warn "error watching Inhibit portal clients: $err"
+      ()
+    else
+      ()
+  mut task = block_val
+  (async_conn.executor.spawn task "watch Inhibit portal clients").detach
+  Ok ()

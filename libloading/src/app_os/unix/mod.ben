@@ -1,0 +1,326 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import app_os.unix.unix_imports
+import unix.consts as consts
+import cfg_if
+pub import app_os.unix.consts
+pub from util import cstr_cow_from_bytes
+pub from util import ensure_compatible_types
+
+## Run code and handle errors reported by `dlerror`.
+##
+## This function first executes the `closure` function containing calls to the functions that
+## report their errors via `dlerror`. This closure may return either `None` or `Some(*)` to
+## further affect operation of this function.
+##
+## In case the `closure` returns `None`, `with_dlerror` inspects the `dlerror`. `dlerror` may
+## decide to not provide any error description, in which case `Err(None)` is returned to the
+## caller. Otherwise the `error` callback is invoked to allow inspection and conversion of the
+## error message. The conversion result is returned as `Err(Some(Error))`.
+##
+## If the operations that report their errors via `dlerror` were all successful, `closure` should
+## return `Some(T)` instead. In this case `dlerror` is not inspected at all.
+##
+## # Notes
+##
+## The whole `dlerror` handling scheme is done via setting and querying some global state. For
+## that reason it is not safe to use dynamic library loading in MT-capable environment at all.
+## Only in POSIX 2008+TC1 a thread-local state was allowed for `dlerror`, making the dl* family of
+## functions possibly MT-safe, depending on the implementation of `dlerror`.
+##
+## In practice (as of 2020-04-01) most of the widely used targets use a thread-local for error
+## state and have been doing so for a long time.
+pub def with_dlerror[T, F, Error] closure:F error:fn (String) -> Error -> Result[T, Option[Error]]
+  helper = fn ()
+    dlerror_str = dlerror
+    if dlerror_str == 0
+      None
+    else
+      c_str = do
+        unsafe
+          ffi.read_cstr dlerror_str
+      Some (error c_str)
+  opt_val = closure ()
+  block_val = do
+    dlerror_str = dlerror
+    if dlerror_str == 0
+      None
+    else
+      c_str_2 = do
+        unsafe
+          ffi.read_cstr dlerror_str
+      Some (error c_str_2)
+  if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err block_val
+
+## A platform-specific counterpart of the cross-platform [`Library`](crate::Library).
+pub struct Library
+  pub handle: i64
+
+impl Send for Library
+
+impl Sync for Library
+
+impl Library
+  ## Find and eagerly load a shared library (module).
+  ##
+  ## If the `filename` contains a [path separator], the `filename` is interpreted as a `path` to
+  ## a file. Otherwise, platform-specific algorithms are employed to find a library with a
+  ## matching file name.
+  ##
+  ## This is equivalent to <code>[Library::open](filename, [RTLD_LAZY] | [RTLD_LOCAL])</code>.
+  ##
+  ## [path separator]: std::path::MAIN_SEPARATOR
+  ##
+  ## # Safety
+  ##
+  ## When a library is loaded, initialisation routines contained within the library are executed.
+  ## For the purposes of safety, the execution of these routines is conceptually the same calling an
+  ## unknown foreign function and may impose arbitrary requirements on the caller for the call
+  ## to be sound.
+  ##
+  ## Additionally, the callers of this function must also ensure that execution of the
+  ## termination routines contained within the library is safe as well. These routines may be
+  ## executed when the library is unloaded.
+  pub def new[P] filename:P -> Result[Library, Error]
+    Library.open (Some filename) (RTLD_LAZY | RTLD_LOCAL)
+
+  ## Load the `Library` representing the current executable.
+  ##
+  ## [`Library::get`] calls of the returned `Library` will look for symbols in following
+  ## locations in order:
+  ##
+  ## 1. The original program image;
+  ## 2. Any executable object files (e.g. shared libraries) loaded at program startup;
+  ## 3. Any executable object files loaded at runtime (e.g. via other `Library::new` calls or via
+  ## calls to the `dlopen` function).
+  ##
+  ## Note that the behaviour of a `Library` loaded with this method is different from that of
+  ## Libraries loaded with [`os::windows::Library::this`].
+  ##
+  ## This is equivalent to <code>[Library::open](None, [RTLD_LAZY] | [RTLD_LOCAL])</code>.
+  ##
+  ## [`os::windows::Library::this`]: crate::os::windows::Library::this
+  pub def this -> Library
+    mut opt_val: Option[String] = None
+    (Library.open opt_val (RTLD_LAZY | RTLD_LOCAL)).expect "this should never fail"
+
+  ## Find and load an executable object file (shared library).
+  ##
+  ## See documentation for [`Library::this`] for further description of the behaviour
+  ## when the `filename` is `None`. Otherwise see [`Library::new`].
+  ##
+  ## Corresponds to `dlopen(filename, flags)`.
+  ##
+  ## # Safety
+  ##
+  ## When a library is loaded, initialisation routines contained within the library are executed.
+  ## For the purposes of safety, the execution of these routines is conceptually the same calling an
+  ## unknown foreign function and may impose arbitrary requirements on the caller for the call
+  ## to be sound.
+  ##
+  ## Additionally, the callers of this function must also ensure that execution of the
+  ## termination routines contained within the library is safe as well. These routines may be
+  ## executed when the library is unloaded.
+  pub def open[P] filename:Option[P] flags:i32 -> Result[Library, Error]
+    filename_val = match filename
+      None -> None
+      Some(f) -> Some ((cstr_cow_from_bytes f.as_bytes)?)
+    callback = fn ()
+      match_val = match filename_val
+        None -> 0
+        Some(f) -> f
+      result = dlopen match_val flags
+      if result == 0
+        None
+      else
+        Some (Library { handle: result })
+    (with_dlerror callback (fn (desc) = Error.DlOpen { desc: desc })).map_err (fn (e) = e ?? Error.DlOpenUnknown)
+
+  pub def get_impl[T, F] self symbol:Array[u8] on_null:F -> Result[Symbol[T], Error]
+    (ensure_compatible_types[T, i64]?)
+    mut symbol = (cstr_cow_from_bytes symbol)?
+    callback = fn ()
+      dlerror
+      mut symbol = dlsym self.handle symbol
+      if symbol == 0
+        None
+      else
+        Some (Symbol { pointer: symbol, pd: () })
+    result = with_dlerror callback (fn (desc) = Error.DlSym { desc: desc })
+    match result
+      Err(None) -> on_null ()
+      Err(Some(mut e)) -> Err e
+      Ok(mut x) -> Ok x
+      _ -> panic "non-exhaustive match"
+
+  ## Get a pointer to a function or static variable by symbol name.
+  ##
+  ## The `symbol` may not contain any null bytes, with the exception of the last byte. Providing a
+  ## null terminated `symbol` may help to avoid an allocation.
+  ##
+  ## Symbol is interpreted as-is; no mangling is done. This means that symbols like `x::y` are
+  ## most likely invalid.
+  ##
+  ## # Safety
+  ##
+  ## Users of this API must specify the correct type of the function or variable loaded. Using a
+  ## `Symbol` with a wrong type is undefined.
+  ##
+  ## # Platform-specific behaviour
+  ##
+  ## Implementation of thread local variables is extremely platform specific and uses of such
+  ## variables that work on e.g. Linux may have unintended behaviour on other targets.
+  ##
+  ## On POSIX implementations where the `dlerror` function is not confirmed to be MT-safe (such
+  ## as FreeBSD), this function will unconditionally return an error when the underlying `dlsym`
+  ## call returns a null pointer. There are rare situations where `dlsym` returns a genuine null
+  ## pointer without it being an error. If loading a null pointer is something you care about,
+  ## consider using the [`Library::get_singlethreaded`] call.
+  pub def get[T] self symbol:Array[u8] -> Result[Symbol[T], Error]
+    self.get_singlethreaded symbol
+
+  ## Get a pointer to function or static variable by symbol name.
+  ##
+  ## The `symbol` may not contain any null bytes, with the exception of the last byte. Providing a
+  ## null terminated `symbol` may help to avoid an allocation.
+  ##
+  ## Symbol is interpreted as-is; no mangling is done. This means that symbols like `x::y` are
+  ## most likely invalid.
+  ##
+  ## # Safety
+  ##
+  ## Users of this API must specify the correct type of the function or variable loaded.
+  ##
+  ## It is up to the user of this library to ensure that no other calls to an MT-unsafe
+  ## implementation of `dlerror` occur during the execution of this function. Failing that, the
+  ## behaviour of this function is not defined.
+  ##
+  ## # Platform-specific behaviour
+  ##
+  ## The implementation of thread-local variables is extremely platform specific and uses of such
+  ## variables that work on e.g. Linux may have unintended behaviour on other targets.
+  pub def get_singlethreaded[T] self symbol:Array[u8] -> Result[Symbol[T], Error]
+    self.get_impl symbol fn ()
+      Ok (Symbol { pointer: 0, pd: () })
+
+  ## Convert the `Library` to a raw handle.
+  ##
+  ## The handle returned by this function shall be usable with APIs which accept handles
+  ## as returned by `dlopen`.
+  pub def into_raw self -> i64
+    handle = self.handle
+    handle
+
+  ## Convert a raw handle returned by `dlopen`-family of calls to a `Library`.
+  ##
+  ## # Safety
+  ##
+  ## The pointer shall be a result of a successful call of the `dlopen`-family of functions or a
+  ## pointer previously returned by `Library::into_raw` call. It must be valid to call `dlclose`
+  ## with this pointer as an argument.
+  pub def from_raw handle:i64 -> Library
+    Library { handle: handle }
+
+  ## Unload the library.
+  ##
+  ## This method might be a no-op, depending on the flags with which the `Library` was opened,
+  ## what library was opened or other platform specifics.
+  ##
+  ## You only need to call this if you are interested in handling any errors that may arise when
+  ## library is unloaded. Otherwise the implementation of `Drop` for `Library` will close the
+  ## library and ignore the errors were they arise.
+  ##
+  ## The underlying data structures may still get leaked if an error does occur.
+  pub def close self -> Result[(), Error]
+    callback = fn ()
+      if (dlclose self.handle) == 0
+        Some ()
+      else
+        None
+    result = (with_dlerror callback (fn (desc) = Error.DlClose { desc: desc })).map_err (fn (e) = e ?? Error.DlCloseUnknown)
+    result
+
+
+impl Library
+  pub def drop inout self -> ()
+    dlclose self.handle
+
+impl fmt.Debug for Library
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f.write_str "Library@${self.handle}"
+
+## Symbol from a library.
+##
+## A major difference compared to the cross-platform `Symbol` is that this does not ensure that the
+## `Symbol` does not outlive the `Library` it comes from.
+pub struct Symbol[T]
+  pub pointer: i64
+  pub pd: ()
+
+impl[T] Symbol[T]
+  ## Convert the loaded `Symbol` into a raw pointer.
+  pub def into_raw self -> i64
+    self.pointer
+
+  ## Convert the loaded `Symbol` into a raw pointer.
+  ## For unix this does the same as into_raw.
+  pub def as_raw_ptr self -> i64
+    self.pointer
+
+
+impl[T] Symbol[Option[T]]
+  ## Lift Option out of the symbol.
+  pub def lift_option self -> Option[Symbol[T]]
+    if self.pointer == 0
+      None
+    else
+      Some (Symbol { pointer: self.pointer, pd: () })
+
+
+impl[T] Send for Symbol[T]
+
+impl[T] Sync for Symbol[T]
+
+impl[T] Symbol[T]
+  pub def clone self -> Symbol[T]
+    Symbol { pointer: self.pointer, pd: self.pd }
+
+impl[T] Deref for Symbol[T]
+  type Target = T
+  def deref self -> T
+    (trunc_i64 self.pointer) as Ptr[T]
+
+impl[T] fmt.Debug for Symbol[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut info = DlInfo.default_val
+    if (dladdr self.pointer 0) != 0
+      if info.dli_sname == 0
+        c_str = do
+          unsafe
+            ffi.read_cstr info.dli_fname
+        f.write_str "Symbol@${self.pointer} from $c_str"
+      else
+        c_str_2 = do
+          unsafe
+            ffi.read_cstr info.dli_sname
+        c_str_3 = do
+          unsafe
+            ffi.read_cstr info.dli_fname
+        f.write_str "Symbol $c_str_2@${self.pointer} from $c_str_3"
+    else
+      f.write_str "Symbol@${self.pointer}"
+
+@link("dl")
+extern "C"
+  def dlopen filename:i64 flags:i32 -> i64
+  def dlclose handle:i64 -> i32
+  def dlsym handle:i64 symbol:i64 -> i64
+  def dlerror -> i64
+  def dladdr addr:i64 info:Ptr[DlInfo] -> i32
+
+@repr(C)
+pub struct DlInfo
+  pub dli_fname: i64
+  pub dli_fbase: i64
+  pub dli_sname: i64
+  pub dli_saddr: i64

@@ -1,0 +1,516 @@
+## Auto-ported from reactor.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import reactor.unix as unix
+import driver
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from concurrent_queue import ConcurrentQueue
+pub from polling import Event
+pub from polling import Events
+pub from polling import Poller
+pub from slab import Slab
+pub from reactor.unix  import Registration
+
+pub const TIMER_QUEUE_SIZE: i64 = 1000
+pub const READ: i64 = 0
+pub const WRITE: i64 = 1
+## The reactor.
+##
+## There is only one global instance of this type, accessible by [`Reactor::get()`].
+pub struct Reactor
+  ## Portable bindings to epoll/kqueue/event ports/IOCP.
+  ##
+  ## This is where I/O is polled, producing I/O events.
+  pub poller: Poller
+  ## Ticker bumped before polling.
+  ##
+  ## This is useful for checking what is the current "round" of `ReactorLock::react()` when
+  ## synchronizing things in `Source::readable()` and `Source::writable()`. Both of those
+  ## methods must make sure they don't receive stale I/O events - they only accept events from a
+  ## fresh "round" of `ReactorLock::react()`.
+  pub ticker: sync.AtomicUsize
+  ## Registered sources.
+  pub sources: Mutex[Slab[Source]]
+  ## Temporary storage for I/O events when polling the reactor.
+  ##
+  ## Holding a lock on this event list implies the exclusive right to poll I/O.
+  pub events: Mutex[Events]
+  ## An ordered map of registered timers.
+  ##
+  ## Timers are in the order in which they fire. The `usize` in this type is a timer ID used to
+  ## distinguish timers that fire at the same time. The `Waker` represents the task awaiting the
+  ## timer.
+  pub timers: Mutex[Dict[(i64, i64), Waker]]
+  ## A queue of timer operations (insert and remove).
+  ##
+  ## When inserting or removing a timer, we don't process it immediately - we just push it into
+  ## this queue. Timers actually get processed when the queue fills up or the reactor is polled.
+  pub timer_ops: ConcurrentQueue[TimerOp]
+
+impl Reactor
+  ## Returns a reference to the reactor.
+  pub def get -> Reactor
+    REACTOR: Option[Reactor] = None
+    helper = fn ()
+      driver.init
+      Reactor { poller: Poller.new.expect "cannot initialize I/O event notification", ticker: sync.AtomicUsize.new 0, sources: Mutex.new Slab.new, events: Mutex.new Events.new, timers: Mutex.new (Dict {}), timer_ops: ConcurrentQueue.bounded TIMER_QUEUE_SIZE }
+    block_val = do
+      driver.init
+      Reactor { poller: Poller.new.expect "cannot initialize I/O event notification", ticker: sync.AtomicUsize.new 0, sources: Mutex.new Slab.new, events: Mutex.new Events.new, timers: Mutex.new (Dict {}), timer_ops: ConcurrentQueue.bounded TIMER_QUEUE_SIZE }
+    REACTOR ?? block_val
+
+  ## Returns the current ticker.
+  pub def ticker self -> i64
+    self.ticker.load 0
+
+  ## Registers an I/O source in the reactor.
+  pub def insert_io self raw:Registration -> Result[Source, String]
+    mut source = do
+      lock = self.sources
+      mut sources = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store sources
+          lock.unlock
+      key = sources.vacant_entry.key
+      mut source = Source { registration: raw, key: key, state: Mutex.new ([]) }
+      sources.insert source
+      source
+    if let Err(mut err) = source.registration.add self.poller source.key
+      lock_2 = self.sources
+      mut sources = lock_2.raw_lock
+      mut lock_held_2 = true
+      defer
+        if lock_held_2
+          lock_2.raw_store sources
+          lock_2.unlock
+      sources.remove source.key
+      return Err err
+    Ok source
+
+  ## Deregisters an I/O source from the reactor.
+  pub def remove_io self source:Source -> Result[(), String]
+    lock = self.sources
+    mut sources = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store sources
+        lock.unlock
+    sources.remove source.key
+    source.registration.delete self.poller
+
+  ## Registers a timer in the reactor.
+  ##
+  ## Returns the inserted timer's ID.
+  pub def insert_timer self when:i64 waker:Waker -> i64
+    ID_GENERATOR: sync.AtomicUsize = sync.AtomicUsize.new 1
+    mut id = ID_GENERATOR.fetch_add 1 0
+    while (self.timer_ops.push (TimerOp.Insert when id waker)).is_err
+      lock = self.timers
+      mut timers = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store timers
+          lock.unlock
+      self.process_timer_ops timers
+    self.notify
+    id
+
+  ## Deregisters a timer from the reactor.
+  pub def remove_timer self when:i64 id:i64 -> ()
+    while (self.timer_ops.push (TimerOp.Remove when id)).is_err
+      lock = self.timers
+      mut timers = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store timers
+          lock.unlock
+      self.process_timer_ops timers
+
+  ## Notifies the thread blocked on the reactor.
+  pub def notify self -> ()
+    self.poller.notify.expect "failed to notify reactor"
+
+  ## Locks the reactor, potentially blocking if the lock is held by another thread.
+  pub def lock self -> ReactorLock
+    reactor = self
+    lock_2 = self.events
+    mut events = lock_2.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_2.raw_store events
+        lock_2.unlock
+    ReactorLock { reactor: reactor, events: events }
+
+  ## Attempts to lock the reactor.
+  pub def try_lock self -> Option[ReactorLock]
+    self.events.try_lock.ok.map fn (events)
+      reactor = self
+      ReactorLock { reactor: reactor, events: events }
+
+  ## Processes ready timers and extends the list of wakers to wake.
+  ##
+  ## Returns the duration until the next timer before this method was called.
+  pub def process_timers self inout wakers:Array[Waker] -> Option[i64]
+    lock = self.timers
+    mut timers = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store timers
+        lock.unlock
+    self.process_timer_ops timers
+    now = os_monotonic_ms
+    mut pending = timers.split_off (now + (1 / 1000000), 0)
+    mrp_val = timers
+    timers = pending
+    ready = mrp_val
+    dur = do
+      if ready.is_empty
+        timers.keys.next.map (fn (pair) = if (pair.0 > now) == true then (pair.0 - now) else 0)
+      else
+        Some (0 * 1000)
+    if lock_held
+      lock.raw_store timers
+      lock.unlock
+      lock_held = false
+    for entry in ready
+      mut waker = entry.1
+      wakers.push waker
+    dur
+
+  ## Processes queued timer operations.
+  pub def process_timer_ops self inout timers:MutexGuard[Dict[(i64, i64), Waker]] -> ()
+    (self.timer_ops.try_drain.take self.timer_ops.capacity.unwrap).for_each fn (op)
+      match op
+        TimerOp.Insert(when, id, mut waker) ->
+          timers.insert (when, id) waker
+          ()
+        TimerOp.Remove(when, id) ->
+          timers.remove (when, id)
+          ()
+
+
+## A lock on the reactor.
+pub struct ReactorLock
+  pub reactor: Reactor
+  pub events: MutexGuard[Events]
+
+impl ReactorLock
+  ## Processes new events, blocking until the first event or the timeout.
+  pub def react inout self timeout:Option[i64] -> Result[(), String]
+    mut wakers = []
+    next_timer = self.reactor.process_timers wakers
+    mut timeout = match (next_timer, timeout)
+      (None, None) -> None
+      (Some(mut t), None) -> Some t
+      (None, Some(mut t)) -> Some t
+      (Some(mut a), Some(mut b)) -> Some (if (a < b) == true then a else b)
+      _ -> panic "non-exhaustive match"
+    tick = (self.reactor.ticker.fetch_add 1 0) + 1
+    self.events.clear
+    res = match self.reactor.poller.wait self.events timeout
+      Ok(0) ->
+        if timeout != (Some (0 * 1000))
+          self.reactor.process_timers wakers
+        Ok ()
+      Ok(_) ->
+        lock = self.reactor.sources
+        mut sources = lock.raw_lock
+        mut lock_held = true
+        defer
+          if lock_held
+            lock.raw_store sources
+            lock.unlock
+        for _ev in self.events
+          mut ev = _ev
+          if let Some(mut source) = sources.get ev.key
+            lock_2 = source.state
+            mut state = lock_2.raw_lock
+            mut lock_held_2 = true
+            defer
+              if lock_held_2
+                lock_2.raw_store state
+                lock_2.unlock
+            for (mut dir, mut emitted) in [(WRITE, ev.writable), (READ, ev.readable)]
+              if (emitted and true)
+                state[dir].tick = tick
+                state[dir].drain_into wakers
+            if (not state[READ].is_empty) or (not state[WRITE].is_empty)
+              mut event = do
+                mut event = Event.none source.key
+                event.readable = not state[READ].is_empty
+                event.writable = not state[WRITE].is_empty
+                event
+              (source.registration.modify self.reactor.poller event)?
+        Ok ()
+      Err(err) if err.kind == "Interrupted" -> Ok ()
+      Err(mut err) -> Err err
+    for waker in wakers
+      (panic.catch_unwind (fn () = waker.wake)).ok
+    res
+
+
+## A single timer operation.
+pub enum TimerOp
+  Insert(i64, i64, Waker)
+  Remove(i64, i64)
+
+## A registered source of I/O events.
+@derive(Debug)
+pub struct Source
+  ## This source's registration into the reactor.
+  pub registration: Registration
+  ## The key of this source obtained during registration.
+  pub key: i64
+  ## Inner state with registered wakers.
+  pub state: Mutex[Array[Direction]]
+
+## A read or write direction.
+@derive(Debug, Default)
+pub struct Direction
+  ## Last reactor tick that delivered an event.
+  pub tick: i64
+  ## Ticks remembered by `Async::poll_readable()` or `Async::poll_writable()`.
+  pub ticks: Option[(i64, i64)]
+  ## Waker stored by `Async::poll_readable()` or `Async::poll_writable()`.
+  pub waker: Option[Waker]
+  ## Wakers of tasks waiting for the next event.
+  ##
+  ## Registered by `Async::readable()` and `Async::writable()`.
+  pub wakers: Slab[Option[Waker]]
+
+impl Direction
+  pub def default -> Direction
+    Direction
+      tick: 0
+      ticks: None
+      waker: None
+      wakers: ""
+  pub def default_val -> Direction = Direction.default
+
+impl Direction
+  ## Returns `true` if there are no wakers interested in this direction.
+  pub def is_empty self -> bool
+    self.waker.is_none and (self.wakers.all (fn (pair) = pair.1.is_none))
+
+  ## Moves all wakers into a `Vec`.
+  pub def drain_into inout self inout dst:Array[Waker] -> ()
+    if let Some(mut w) = self.waker.take
+      dst.push w
+    for entry in self.wakers
+      mut opt = entry.1
+      if let Some(mut w) = opt.take
+        dst.push w
+
+
+impl Source
+  ## Polls the I/O source for readability.
+  pub def poll_readable self inout cx:Context -> Poll[Result[(), String]]
+    self.poll_ready READ cx
+
+  ## Polls the I/O source for writability.
+  pub def poll_writable self inout cx:Context -> Poll[Result[(), String]]
+    self.poll_ready WRITE cx
+
+  ## Registers a waker from `poll_readable()` or `poll_writable()`.
+  ##
+  ## If a different waker is already registered, it gets replaced and woken.
+  pub def poll_ready self dir:i64 inout cx:Context -> Poll[Result[(), String]]
+    lock = self.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    if let Some((mut a, mut b)) = state[dir].ticks
+      if (state[dir].tick != a) and (state[dir].tick != b)
+        state[dir].ticks = None
+        return Poll.Ready (Ok ())
+    was_empty = state[dir].is_empty
+    if let Some(mut w) = state[dir].waker.take
+      if w.will_wake cx.waker
+        state[dir].waker = Some w
+        return Poll.Pending
+      (panic.catch_unwind (fn () = w.wake)).ok
+    state[dir].waker = Some cx.waker
+    state[dir].ticks = Some (Reactor.get.ticker, state[dir].tick)
+    if (was_empty and true)
+      mut event = do
+        mut event = Event.none self.key
+        event.readable = not state[READ].is_empty
+        event.writable = not state[WRITE].is_empty
+        event
+      (self.registration.modify Reactor.get.poller event)?
+    Poll.Pending
+
+  ## Waits until the I/O source is readable.
+  pub def readable[T] handle:Async[T] -> Readable[T]
+    Readable (Source.ready handle READ)
+
+  ## Waits until the I/O source is readable.
+  pub def readable_owned[T] handle:Async[T] -> ReadableOwned[T]
+    ReadableOwned (Source.ready handle READ)
+
+  ## Waits until the I/O source is writable.
+  pub def writable[T] handle:Async[T] -> Writable[T]
+    Writable (Source.ready handle WRITE)
+
+  ## Waits until the I/O source is writable.
+  pub def writable_owned[T] handle:Async[T] -> WritableOwned[T]
+    WritableOwned (Source.ready handle WRITE)
+
+  ## Waits until the I/O source is readable or writable.
+  pub def ready[H, T] handle:H dir:i64 -> Ready[H, T]
+    Ready { handle: handle, dir: dir, ticks: None, index: None, _capture: () }
+
+
+## Future for [`Async::readable`](crate::Async::readable).
+pub struct Readable[T]
+  pub _0: Ready[Async[T], T]
+
+pub def Readable[T] _0:Ready[Async[T], T] -> Readable[T]
+  Readable { _0 }
+
+impl[T] Future for Readable[T]
+  type Output = Result[(), String]
+  def poll inout self inout cx:Context -> Poll[Self.Output]
+    rpoll_val = self._0.poll cx
+    rval_val = match rpoll_val
+      Poll.Ready(rvp_val) -> rvp_val
+      Poll.Pending -> return Poll.Pending
+    (rval_val)?
+    Poll.Ready (Ok ())
+
+impl[T] fmt.Debug for Readable[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "Readable").finish
+
+## Future for [`Async::readable_owned`](crate::Async::readable_owned).
+pub struct ReadableOwned[T]
+  pub _0: Ready[Async[T], T]
+
+pub def ReadableOwned[T] _0:Ready[Async[T], T] -> ReadableOwned[T]
+  ReadableOwned { _0 }
+
+impl[T] Future for ReadableOwned[T]
+  type Output = Result[(), String]
+  def poll inout self inout cx:Context -> Poll[Self.Output]
+    rpoll_val = self._0.poll cx
+    rval_val = match rpoll_val
+      Poll.Ready(rvp_val) -> rvp_val
+      Poll.Pending -> return Poll.Pending
+    (rval_val)?
+    Poll.Ready (Ok ())
+
+impl[T] fmt.Debug for ReadableOwned[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "ReadableOwned").finish
+
+## Future for [`Async::writable`](crate::Async::writable).
+pub struct Writable[T]
+  pub _0: Ready[Async[T], T]
+
+pub def Writable[T] _0:Ready[Async[T], T] -> Writable[T]
+  Writable { _0 }
+
+impl[T] Future for Writable[T]
+  type Output = Result[(), String]
+  def poll inout self inout cx:Context -> Poll[Self.Output]
+    rpoll_val = self._0.poll cx
+    rval_val = match rpoll_val
+      Poll.Ready(rvp_val) -> rvp_val
+      Poll.Pending -> return Poll.Pending
+    (rval_val)?
+    Poll.Ready (Ok ())
+
+impl[T] fmt.Debug for Writable[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "Writable").finish
+
+## Future for [`Async::writable_owned`](crate::Async::writable_owned).
+pub struct WritableOwned[T]
+  pub _0: Ready[Async[T], T]
+
+pub def WritableOwned[T] _0:Ready[Async[T], T] -> WritableOwned[T]
+  WritableOwned { _0 }
+
+impl[T] Future for WritableOwned[T]
+  type Output = Result[(), String]
+  def poll inout self inout cx:Context -> Poll[Self.Output]
+    rpoll_val = self._0.poll cx
+    rval_val = match rpoll_val
+      Poll.Ready(rvp_val) -> rvp_val
+      Poll.Pending -> return Poll.Pending
+    (rval_val)?
+    Poll.Ready (Ok ())
+
+impl[T] fmt.Debug for WritableOwned[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "WritableOwned").finish
+
+pub struct Ready[H, T]
+  pub handle: H
+  pub dir: i64
+  pub ticks: Option[(i64, i64)]
+  pub index: Option[i64]
+  pub _capture: ()
+
+impl[H, T] Unpin for Ready[H, T]
+
+impl[H, T] Future for Ready[H, T]
+  type Output = Result[(), String]
+  def poll inout self inout cx:Context -> Poll[Self.Output]
+    unpacked = self
+    mut handle = unpacked.handle
+    mut dir = unpacked.dir
+    mut ticks = unpacked.ticks
+    mut index = unpacked.index
+    lock = handle.source.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    if let Some((mut a, mut b)) = ticks
+      if (state[dir].tick != a) and (state[dir].tick != b)
+        return Poll.Ready (Ok ())
+    was_empty = state[dir].is_empty
+    mut i = match index
+      Some(i) -> i
+      None ->
+        mut i = state[dir].wakers.insert None
+        index = Some i
+        ticks = Some (Reactor.get.ticker, state[dir].tick)
+        i
+    state[dir].wakers[i] = Some cx.waker
+    if (was_empty and true)
+      mut event = do
+        mut event = Event.none handle.source.key
+        event.readable = not state[READ].is_empty
+        event.writable = not state[WRITE].is_empty
+        event
+      (handle.source.registration.modify Reactor.get.poller event)?
+    Poll.Pending
+
+impl[H, T] Ready[H, T]
+  pub def drop inout self -> ()
+    if let Some(mut key) = self.index
+      lock = self.handle.source.state
+      mut state = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store state
+          lock.unlock
+      mut wakers = state[self.dir].wakers
+      if wakers.contains key
+        wakers.remove key

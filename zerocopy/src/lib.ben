@@ -1,0 +1,3534 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import util
+import byte_slice
+import byteorder
+import deprecated
+import app_error as error
+import impls
+import layout
+import macros
+import pointer
+import ref
+import split_at
+import wrappers
+pub import zerocopy.byte_slice
+pub import zerocopy.byteorder
+pub import zerocopy.app_error
+pub import zerocopy.ref
+pub import zerocopy.wrappers
+pub import zerocopy.layout
+import zerocopy.pointer.invariant as invariant
+pub from zerocopy.pointer.invariant import BecauseExclusive
+pub from zerocopy.pointer import PtrInner
+pub from zerocopy.split_at import Split
+pub from zerocopy.split_at import SplitAt
+pub from util import MetadataOf
+pub from zerocopy.pointer.invariant import BecauseImmutable
+pub from zerocopy.pointer import Maybe
+pub from zerocopy.pointer import Ptr
+import zerocopy.util.polyfills as polyfills
+pub from zerocopy.util.polyfills import NonNullExt
+pub from zerocopy.util.polyfills import NumExt
+pub from zerocopy.invariant import Validity
+pub from zerocopy.invariant import ValidityKind
+
+pub protocol LayoutFacts
+  const SIZE_INFO: TrailingSliceLayout = TrailingSliceLayout.default_val
+
+
+impl[T] LayoutFacts for T where T: KnownLayout
+  pub def SIZE_INFO -> TrailingSliceLayout
+    return match T.LAYOUT.size_info
+      SizeInfo.Sized(_) -> const_panic "unreachable"
+      SizeInfo.SliceDst(info) -> info
+      _ -> panic "non-exhaustive match"
+
+
+pub protocol IsInfallible
+  const IS_INFALLIBLE: bool = false
+
+
+pub struct Projection[T, Field, I, const VARIANT_ID: i64, const FIELD_ID: i64]
+  pub _0: ()
+
+pub def Projection[T, Field, I, const VARIANT_ID: i64, const FIELD_ID: i64] _0:() -> Projection[T, Field, I, const VARIANT_ID, const FIELD_ID]
+  Projection { _0 }
+
+
+impl[T, Field, I, const VARIANT_ID: i64, const FIELD_ID: i64] IsInfallible for Projection[T, Field, I, VARIANT_ID, FIELD_ID] where T: HasField, I: Invariants
+  pub def IS_INFALLIBLE -> bool
+    return do
+      is_infallible = match VARIANT_ID
+        STRUCT_VARIANT_ID -> true
+        UNION_VARIANT_ID -> true
+        _ ->
+          _enum_variant = VARIANT_ID
+          match I.Validity.KIND
+            ValidityKind.Uninit ->
+              true
+            ValidityKind.Initialized ->
+              true
+            ValidityKind.AsInitialized ->
+              false
+            ValidityKind.Valid ->
+              false
+      const_assert is_infallible
+      is_infallible
+
+
+pub def _assert_same_size_and_validity[T] -> () where T: TransmuteFrom
+  ()
+
+
+## Indicates that zerocopy can reason about certain aspects of a type's layout.
+##
+## This trait is required by many of zerocopy's APIs. It supports sized types,
+## slices, and [slice DSTs](#dynamically-sized-types).
+##
+## # Implementation
+##
+## **Do not implement this trait yourself!** Instead, use
+## [`#[derive(KnownLayout)]`][derive]; e.g.:
+##
+## ```
+## # use zerocopy_derive::KnownLayout;
+## #[derive(KnownLayout)]
+## struct MyStruct {
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(KnownLayout)]
+## enum MyEnum {
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(KnownLayout)]
+## union MyUnion {
+## #   variant: u8,
+## # /*
+## ...
+## # */
+## }
+## ```
+##
+## This derive performs a sophisticated analysis to deduce the layout
+## characteristics of types. You **must** implement this trait via the derive.
+##
+## # Dynamically-sized types
+##
+## `KnownLayout` supports slice-based dynamically sized types ("slice DSTs").
+##
+## A slice DST is a type whose trailing field is either a slice or another
+## slice DST, rather than a type with fixed size. For example:
+##
+## ```
+## #[repr(C)]
+## struct PacketHeader {
+## # /*
+## ...
+## # */
+## }
+##
+## #[repr(C)]
+## struct Packet {
+## header: PacketHeader,
+## body: [u8],
+## }
+## ```
+##
+## It can be useful to think of slice DSTs as a generalization of slices - in
+## other words, a normal slice is just the special case of a slice DST with
+## zero leading fields. In particular:
+## - Like slices, slice DSTs can have different lengths at runtime
+## - Like slices, slice DSTs cannot be passed by-value, but only by reference
+## or via other indirection such as `Box`
+## - Like slices, a reference (or `Box`, or other pointer type) to a slice DST
+## encodes the number of elements in the trailing slice field
+##
+## ## Slice DST layout
+##
+## Just like other composite Rust types, the layout of a slice DST is not
+## well-defined unless it is specified using an explicit `#[repr(...)]`
+## attribute such as `#[repr(C)]`. [Other representations are
+## supported][reprs], but in this section, we'll use `#[repr(C)]` as our
+## example.
+##
+## A `#[repr(C)]` slice DST is laid out [just like sized `#[repr(C)]`
+## types][repr-c-structs], but the presence of a variable-length field
+## introduces the possibility of *dynamic padding*. In particular, it may be
+## necessary to add trailing padding *after* the trailing slice field in order
+## to satisfy the outer type's alignment, and the amount of padding required
+## may be a function of the length of the trailing slice field. This is just a
+## natural consequence of the normal `#[repr(C)]` rules applied to slice DSTs,
+## but it can result in surprising behavior. For example, consider the
+## following type:
+##
+## ```
+## #[repr(C)]
+## struct Foo {
+## a: u32,
+## b: u8,
+## z: [u16],
+## }
+## ```
+##
+## Assuming that `u32` has alignment 4 (this is not true on all platforms),
+## then `Foo` has alignment 4 as well. Here is the smallest possible value for
+## `Foo`:
+##
+## ```text
+## byte offset | 01234567
+## field | aaaab---
+## ><
+## ```
+##
+## In this value, `z` has length 0. Abiding by `#[repr(C)]`, the lowest offset
+## that we can place `z` at is 5, but since `z` has alignment 2, we need to
+## round up to offset 6. This means that there is one byte of padding between
+## `b` and `z`, then 0 bytes of `z` itself (denoted `><` in this diagram), and
+## then two bytes of padding after `z` in order to satisfy the overall
+## alignment of `Foo`. The size of this instance is 8 bytes.
+##
+## What about if `z` has length 1?
+##
+## ```text
+## byte offset | 01234567
+## field | aaaab-zz
+## ```
+##
+## In this instance, `z` has length 1, and thus takes up 2 bytes. That means
+## that we no longer need padding after `z` in order to satisfy `Foo`'s
+## alignment. We've now seen two different values of `Foo` with two different
+## lengths of `z`, but they both have the same size - 8 bytes.
+##
+## What about if `z` has length 2?
+##
+## ```text
+## byte offset | 012345678901
+## field | aaaab-zzzz--
+## ```
+##
+## Now `z` has length 2, and thus takes up 4 bytes. This brings our un-padded
+## size to 10, and so we now need another 2 bytes of padding after `z` to
+## satisfy `Foo`'s alignment.
+##
+## Again, all of this is just a logical consequence of the `#[repr(C)]` rules
+## applied to slice DSTs, but it can be surprising that the amount of trailing
+## padding becomes a function of the trailing slice field's length, and thus
+## can only be computed at runtime.
+##
+## [reprs]: https://doc.rust-lang.org/reference/type-layout.html#representations
+## [repr-c-structs]: https://doc.rust-lang.org/reference/type-layout.html#reprc-structs
+##
+## ## What is a valid size?
+##
+## There are two places in zerocopy's API that we refer to "a valid size" of a
+## type. In normal casts or conversions, where the source is a byte slice, we
+## need to know whether the source byte slice is a valid size of the
+## destination type. In prefix or suffix casts, we need to know whether *there
+## exists* a valid size of the destination type which fits in the source byte
+## slice and, if so, what the largest such size is.
+##
+## As outlined above, a slice DST's size is defined by the number of elements
+## in its trailing slice field. However, there is not necessarily a 1-to-1
+## mapping between trailing slice field length and overall size. As we saw in
+## the previous section with the type `Foo`, instances with both 0 and 1
+## elements in the trailing `z` field result in a `Foo` whose size is 8 bytes.
+##
+## When we say "x is a valid size of `T`", we mean one of two things:
+## - If `T: Sized`, then we mean that `x == size_of::<T>()`
+## - If `T` is a slice DST, then we mean that there exists a `len` such that the instance of
+## `T` with `len` trailing slice elements has size `x`
+##
+## When we say "largest possible size of `T` that fits in a byte slice", we
+## mean one of two things:
+## - If `T: Sized`, then we mean `size_of::<T>()` if the byte slice is at least
+## `size_of::<T>()` bytes long
+## - If `T` is a slice DST, then we mean to consider all values, `len`, such
+## that the instance of `T` with `len` trailing slice elements fits in the
+## byte slice, and to choose the largest such `len`, if any
+##
+##
+## # Safety
+##
+## This trait does not convey any safety guarantees to code outside this crate.
+##
+## You must not rely on the `#[doc(hidden)]` internals of `KnownLayout`. Future
+## releases of zerocopy may make backwards-breaking changes to these items,
+## including changes that only affect soundness, which may cause code which
+## uses those items to silently become unsound.
+##
+pub protocol KnownLayout
+  def only_derive_is_allowed_to_implement_this_trait -> ()
+  type PointerMetadata
+  type MaybeUninit
+  ## The layout of `Self`.
+  ##
+  ## # Safety
+  ##
+  ## Callers may assume that `LAYOUT` accurately reflects the layout of
+  ## `Self`. In particular:
+  ## - `LAYOUT.align` is equal to `Self`'s alignment
+  ## - If `Self: Sized`, then `LAYOUT.size_info == SizeInfo::Sized { size }`
+  ## where `size == size_of::<Self>()`
+  ## - If `Self` is a slice DST, then `LAYOUT.size_info ==
+  ## SizeInfo::SliceDst(slice_layout)` where:
+  ## - The size, `size`, of an instance of `Self` with `elems` trailing
+  ## slice elements is equal to `slice_layout.offset +
+  ## slice_layout.elem_size * elems` rounded up to the nearest multiple
+  ## of `LAYOUT.align`
+  ## - For such an instance, any bytes in the range `[slice_layout.offset +
+  ## slice_layout.elem_size * elems, size)` are padding and must not be
+  ## assumed to be initialized
+  const LAYOUT: DstLayout = DstLayout.default_val
+  ## SAFETY: The returned pointer has the same address and provenance as
+  ## `bytes`. If `Self` is a DST, the returned pointer's referent has `elems`
+  ## elements in its trailing slice.
+  def raw_from_ptr_len bytes:i64 meta:Self.PointerMetadata -> i64
+  ## Extracts the metadata from a pointer to `Self`.
+  ##
+  ## # Safety
+  ##
+  ## `pointer_to_metadata` always returns the correct metadata stored in
+  ## `ptr`.
+  def pointer_to_metadata ptr:Ptr[KnownLayout] -> Self.PointerMetadata
+  ## Computes the length of the byte range addressed by `ptr`.
+  ##
+  ## Returns `None` if the resulting length would not fit in an `usize`.
+  ##
+  ## # Safety
+  ##
+  ## Callers may assume that `size_of_val_raw` always returns the correct
+  ## size.
+  ##
+  ## Callers may assume that, if `ptr` addresses a byte range whose length
+  ## fits in an `usize`, this will return `Some`.
+  def size_of_val_raw ptr:i64 -> Option[i64]
+    mut meta = Self.pointer_to_metadata ptr
+    Self.size_for_metadata meta
+  def raw_dangling -> i64
+    mut meta = Self.PointerMetadata.from_elem_count 0
+    Self.raw_from_ptr_len 0 meta
+  ## Computes the size of an object of type `Self` with the given pointer
+  ## metadata.
+  ##
+  ## # Safety
+  ##
+  ## `size_for_metadata` promises to return `None` if and only if the
+  ## resulting size would not fit in a [`usize`]. Note that the returned size
+  ## could exceed the actual maximum valid size of an allocated object,
+  ## [`isize::MAX`].
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::KnownLayout;
+  ##
+  ## assert_eq!(u8::size_for_metadata(()), Some(1));
+  ## assert_eq!(u16::size_for_metadata(()), Some(2));
+  ## assert_eq!(<[u8]>::size_for_metadata(42), Some(42));
+  ## assert_eq!(<[u16]>::size_for_metadata(42), Some(84));
+  ##
+  ## // This size exceeds the maximum valid object size (`isize::MAX`):
+  ## assert_eq!(<[u8]>::size_for_metadata(usize::MAX), Some(usize::MAX));
+  ##
+  ## // This size, if computed, would exceed `usize::MAX`:
+  ## assert_eq!(<[u16]>::size_for_metadata(usize::MAX), None);
+  ## ```
+  def size_for_metadata meta:Self.PointerMetadata -> Option[i64]
+    meta.size_for_metadata Self.LAYOUT
+
+## Efficiently produces the [`TrailingSliceLayout`] of `T`.
+pub def trailing_slice_layout[T] -> TrailingSliceLayout where T: KnownLayout
+  T.SIZE_INFO
+
+## The metadata associated with a [`KnownLayout`] type.
+pub protocol PointerMetadata
+  ## Constructs a `Self` from an element count.
+  ##
+  ## If `Self = ()`, this returns `()`. If `Self = usize`, this returns
+  ## `elems`. No other types are currently supported.
+  def from_elem_count elems:i64 -> PointerMetadata
+  ## Converts `self` to an element count.
+  ##
+  ## If `Self = ()`, this returns `0`. If `Self = usize`, this returns
+  ## `self`. No other types are currently supported.
+  def to_elem_count self -> i64
+  ## Computes the size of the object with the given layout and pointer
+  ## metadata.
+  ##
+  ## # Panics
+  ##
+  ## If `Self = ()`, `layout` must describe a sized type. If `Self = usize`,
+  ## `layout` must describe a slice DST. Otherwise, `size_for_metadata` may
+  ## panic.
+  ##
+  ## # Safety
+  ##
+  ## `size_for_metadata` promises to only return `None` if the resulting size
+  ## would not fit in a `usize`.
+  def size_for_metadata self layout:DstLayout -> Option[i64]
+
+impl PointerMetadata for ()
+  def from_elem_count _elems:i64 -> ()
+    ()
+  def to_elem_count self -> i64
+    0
+  def size_for_metadata self layout:DstLayout -> Option[i64]
+    match layout.size_info
+      SizeInfo.Sized(mut size) -> Some size
+      SizeInfo.SliceDst(_) -> None
+      _ -> panic "non-exhaustive match"
+
+impl PointerMetadata for i64
+  def from_elem_count elems:i64 -> i64
+    elems
+  def to_elem_count self -> i64
+    self
+  def size_for_metadata self layout:DstLayout -> Option[i64]
+    scrutinee = layout.size_info
+    mut matched = false
+    mut match_result: Option[Option[i64]] = None
+    if not matched
+      match scrutinee
+        SizeInfo.SliceDst(inner) ->
+          mut offset = inner.offset
+          mut elem_size = inner.elem_size
+          matched = true
+          mut slice_len = (elem_size.checked_mul self)?
+          mut without_padding = (offset.checked_add slice_len)?
+          match_result = Some (without_padding.checked_add (util.padding_needed_for without_padding layout.align))
+        _ -> ()
+    if not matched
+      match scrutinee
+        SizeInfo.Sized(_) ->
+          matched = true
+          match_result = Some (None)
+        _ -> ()
+    match_result.unwrap
+
+impl[T] KnownLayout for Array[T]
+  def only_derive_is_allowed_to_implement_this_trait -> ()
+    ()
+  type PointerMetadata = i64
+  type MaybeUninit = Array[CoreMaybeUninit[T]]
+  pub def LAYOUT -> DstLayout
+    return DstLayout__for_slice[T]
+  def raw_from_ptr_len data:i64 elems:i64 -> i64
+    NonNull.slice_from_raw_parts data elems
+  def pointer_to_metadata ptr:i64 -> i64
+    slc = trunc_i64 ptr
+    slc.length
+
+pub const STRUCT_VARIANT_ID: i64 = -1
+pub const UNION_VARIANT_ID: i64 = -2
+pub const REPR_C_UNION_VARIANT_ID: i64 = -3
+## # Safety
+##
+## `Self::ProjectToTag` must satisfy its safety invariant.
+pub protocol HasTag
+  def only_derive_is_allowed_to_implement_this_trait -> ()
+  type Tag
+  type ProjectToTag
+
+## Projects a given field from `Self`.
+##
+## All implementations of `HasField` for a particular field `f` in `Self`
+## should use the same `Field` type; this ensures that `Field` is inferable
+## given an explicit `VARIANT_ID` and `FIELD_ID`.
+##
+## # Safety
+##
+## A field `f` is `HasField` for `Self` if and only if:
+##
+## - If `Self` has the layout of a struct or union type, then `VARIANT_ID` is
+## `STRUCT_VARIANT_ID` or `UNION_VARIANT_ID` respectively; otherwise, if
+## `Self` has the layout of an enum type, `VARIANT_ID` is the numerical index
+## of the enum variant in which `f` appears. Note that `Self` does not need
+## to actually *be* such a type – it just needs to have the same layout as
+## such a type. For example, a `#[repr(transparent)]` wrapper around an enum
+## has the same layout as that enum.
+## - If `f` has name `n`, `FIELD_ID` is `zerocopy::ident_id!(n)`; otherwise,
+## if `f` is at index `i`, `FIELD_ID` is `zerocopy::ident_id!(i)`.
+## - `Field` is a type with the same visibility as `f`.
+## - `Type` has the same type as `f`.
+##
+## The caller must **not** assume that a pointer's referent being aligned
+## implies that calling `project` on that pointer will result in a pointer to
+## an aligned referent. For example, `HasField` may be implemented for
+## `#[repr(packed)]` structs.
+##
+## The implementation of `project` must satisfy its safety post-condition.
+## Supertraits: HasTag
+pub protocol HasField[Field, const VARIANT_ID: i64, const FIELD_ID: i64]
+  def only_derive_is_allowed_to_implement_this_trait -> ()
+  type Type
+  ## Projects from `slf` to the field.
+  ##
+  ## Users should generally not call `project` directly, and instead should
+  ## use high-level APIs like [`PtrInner::project`] or [`Ptr::project`].
+  ##
+  ## # Safety
+  ##
+  ## The returned pointer refers to a non-strict subset of the bytes of
+  ## `slf`'s referent, and has the same provenance as `slf`.
+  def project slf:PtrInner[HasField] -> Ptr[Self.Type]
+
+## Projects a given field from `Self`.
+##
+## Implementations of this trait encode the conditions under which a field can
+## be projected from a `Ptr<'_, Self, I>`, and how the invariants of that
+## [`Ptr`] (`I`) determine the invariants of pointers projected from it. In
+## other words, it is a type-level function over invariants; `I` goes in,
+## `Self::Invariants` comes out.
+##
+## # Safety
+##
+## `T: ProjectField<Field, I, VARIANT_ID, FIELD_ID>` if, for a
+## `ptr: Ptr<'_, T, I>` such that `T::is_projectable(ptr).is_ok()`,
+## `<T as HasField<Field, VARIANT_ID, FIELD_ID>>::project(ptr.as_inner())`
+## conforms to `T::Invariants`.
+## Supertraits: HasField
+pub protocol ProjectField[Field, I, const VARIANT_ID: i64, const FIELD_ID: i64]
+  def only_derive_is_allowed_to_implement_this_trait -> ()
+  type Invariants
+  type Error
+  ## Is the given field projectable from `ptr`?
+  ##
+  ## If a field with [`Self::Invariants`] is projectable from the referent,
+  ## this function produces an `Ok(ptr)` from which the projection can be
+  ## made; otherwise `Err`.
+  ##
+  ## This method must be overriden if the field's projectability depends on
+  ## the value of the bytes in `ptr`.
+  def is_projectable _ptr:Ptr[Self.Tag, I] -> Result[(), Self.Error]
+    const_assert IS_INFALLIBLE
+    Ok ()
+
+## Types which are free from interior mutability.
+##
+## `T: Immutable` indicates that `T` does not permit interior mutation, except
+## by ownership or an exclusive (`&mut`) borrow.
+##
+## # Implementation
+##
+## **Do not implement this trait yourself!** Instead, use
+## [`#[derive(Immutable)]`][derive] (requires the `derive` Cargo feature);
+## e.g.:
+##
+## ```
+## # use zerocopy_derive::Immutable;
+## #[derive(Immutable)]
+## struct MyStruct {
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(Immutable)]
+## enum MyEnum {
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(Immutable)]
+## union MyUnion {
+## #   variant: u8,
+## # /*
+## ...
+## # */
+## }
+## ```
+##
+## This derive performs a sophisticated, compile-time safety analysis to
+## determine whether a type is `Immutable`.
+##
+## # Safety
+##
+## Unsafe code outside of this crate must not make any assumptions about `T`
+## based on `T: Immutable`. We reserve the right to relax the requirements for
+## `Immutable` in the future, and if unsafe code outside of this crate makes
+## assumptions based on `T: Immutable`, future relaxations may cause that code
+## to become unsound.
+##
+pub protocol Immutable
+  def only_derive_is_allowed_to_implement_this_trait -> ()
+
+## Types for which some bit patterns are valid.
+##
+## A memory region of the appropriate length which contains initialized bytes
+## can be viewed as a `TryFromBytes` type so long as the runtime value of those
+## bytes corresponds to a [*valid instance*] of that type. For example,
+## [`bool`] is `TryFromBytes`, so zerocopy can transmute a [`u8`] into a
+## [`bool`] so long as it first checks that the value of the [`u8`] is `0` or
+## `1`.
+##
+## # Implementation
+##
+## **Do not implement this trait yourself!** Instead, use
+## [`#[derive(TryFromBytes)]`][derive]; e.g.:
+##
+## ```
+## # use zerocopy_derive::{TryFromBytes, Immutable};
+## #[derive(TryFromBytes)]
+## struct MyStruct {
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(TryFromBytes)]
+## #[repr(u8)]
+## enum MyEnum {
+## #   V00,
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(TryFromBytes, Immutable)]
+## union MyUnion {
+## #   variant: u8,
+## # /*
+## ...
+## # */
+## }
+## ```
+##
+## This derive ensures that the runtime check of whether bytes correspond to a
+## valid instance is sound. You **must** implement this trait via the derive.
+##
+## # What is a "valid instance"?
+##
+## In Rust, each type has *bit validity*, which refers to the set of bit
+## patterns which may appear in an instance of that type. It is impossible for
+## safe Rust code to produce values which violate bit validity (ie, values
+## outside of the "valid" set of bit patterns). If `unsafe` code produces an
+## invalid value, this is considered [undefined behavior].
+##
+## Rust's bit validity rules are currently being decided, which means that some
+## types have three classes of bit patterns: those which are definitely valid,
+## and whose validity is documented in the language; those which may or may not
+## be considered valid at some point in the future; and those which are
+## definitely invalid.
+##
+## Zerocopy takes a conservative approach, and only considers a bit pattern to
+## be valid if its validity is a documented guarantee provided by the
+## language.
+##
+## For most use cases, Rust's current guarantees align with programmers'
+## intuitions about what ought to be valid. As a result, zerocopy's
+## conservatism should not affect most users.
+##
+## If you are negatively affected by lack of support for a particular type,
+## we encourage you to let us know by [filing an issue][github-repo].
+##
+## # `TryFromBytes` is not symmetrical with [`IntoBytes`]
+##
+## There are some types which implement both `TryFromBytes` and [`IntoBytes`],
+## but for which `TryFromBytes` is not guaranteed to accept all byte sequences
+## produced by `IntoBytes`. In other words, for some `T: TryFromBytes +
+## IntoBytes`, there exist values of `t: T` such that
+## `TryFromBytes::try_ref_from_bytes(t.as_bytes()) == None`. Code should not
+## generally assume that values produced by `IntoBytes` will necessarily be
+## accepted as valid by `TryFromBytes`.
+##
+## # Safety
+##
+## On its own, `T: TryFromBytes` does not make any guarantees about the layout
+## or representation of `T`. It merely provides the ability to perform a
+## validity check at runtime via methods like [`try_ref_from_bytes`].
+##
+## You must not rely on the `#[doc(hidden)]` internals of `TryFromBytes`.
+## Future releases of zerocopy may make backwards-breaking changes to these
+## items, including changes that only affect soundness, which may cause code
+## which uses those items to silently become unsound.
+##
+## [undefined behavior]: https://raphlinus.github.io/programming/rust/2018/08/17/undefined-behavior.html
+## [github-repo]: https://github.com/google/zerocopy
+## [`try_ref_from_bytes`]: TryFromBytes::try_ref_from_bytes
+## [*valid instance*]: #what-is-a-valid-instance
+pub protocol TryFromBytes
+  def only_derive_is_allowed_to_implement_this_trait -> ()
+  ## Does a given memory range contain a valid instance of `Self`?
+  ##
+  ## # Safety
+  ##
+  ## Unsafe code may assume that, if `is_bit_valid(candidate)` returns true,
+  ## `*candidate` contains a valid `Self`.
+  ##
+  ## # Panics
+  ##
+  ## `is_bit_valid` may panic. Callers are responsible for ensuring that any
+  ## `unsafe` code remains sound even in the face of `is_bit_valid`
+  ## panicking. (We support user-defined validation routines; so long as
+  ## these routines are not required to be `unsafe`, there is no way to
+  ## ensure that these do not generate panics.)
+  ##
+  ## Besides user-defined validation routines panicking, `is_bit_valid` will
+  ## either panic or fail to compile if called on a pointer with [`Shared`]
+  ## aliasing when `Self: !Immutable`.
+  ##
+  ## [`UnsafeCell`]: core::cell::UnsafeCell
+  ## [`Shared`]: invariant::Shared
+  def is_bit_valid[A] candidate:Maybe[TryFromBytes, A] -> bool where A: Alignment
+  ## Attempts to interpret the given `source` as a `&Self`.
+  ##
+  ## If the bytes of `source` are a valid instance of `Self`, this method
+  ## returns a reference to those bytes interpreted as a `Self`. If the
+  ## length of `source` is not a [valid size of `Self`][valid-size], or if
+  ## `source` is not appropriately aligned, or if `source` is not a valid
+  ## instance of `Self`, this returns `Err`. If [`Self:
+  ## Unaligned`][self-unaligned], you can [infallibly discard the alignment
+  ## error][ConvertError::from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. Attempting to use this method on such types
+  ## results in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: u16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let _ = ZSTy::try_ref_from_bytes(0u16.as_bytes()); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the byte sequence `0xC0C0`.
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## let bytes = &[0xC0, 0xC0, 240, 77, 0, 1, 2, 3, 4, 5][..];
+  ##
+  ## let packet = Packet::try_ref_from_bytes(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[0, 1], [2, 3], [4, 5]]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &[0x10, 0xC0, 240, 77, 0, 1, 2, 3, 4, 5][..];
+  ## assert!(Packet::try_ref_from_bytes(bytes).is_err());
+  ## ```
+  ##
+  def try_ref_from_bytes source:Array[u8] -> Result[TryFromBytes, TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + Immutable
+    static_assert_dst_is_not_zst TryFromBytes
+    match (Ptr.from_ref source).try_cast_into_no_leftover None
+      Ok(source) ->
+        match source.try_into_valid
+          Ok(valid) ->
+            Ok valid
+          Err(e) ->
+            Err (e.map_src (fn (src) = src.as_bytes))
+      Err(e) ->
+        Err (e.map_src Ptr.as_ref)
+  ## Attempts to interpret the prefix of the given `source` as a `&Self`.
+  ##
+  ## This method computes the [largest possible size of `Self`][valid-size]
+  ## that can fit in the leading bytes of `source`. If that prefix is a valid
+  ## instance of `Self`, this method returns a reference to those bytes
+  ## interpreted as `Self`, and a reference to the remaining bytes. If there
+  ## are insufficient bytes, or if `source` is not appropriately aligned, or
+  ## if those bytes are not a valid instance of `Self`, this returns `Err`.
+  ## If [`Self: Unaligned`][self-unaligned], you can [infallibly discard the
+  ## alignment error][ConvertError::from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. Attempting to use this method on such types
+  ## results in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: u16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let _ = ZSTy::try_ref_from_prefix(0u16.as_bytes()); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `Packet`.
+  ## let bytes = &[0xC0, 0xC0, 240, 77, 0, 1, 2, 3, 4, 5, 6][..];
+  ##
+  ## let (packet, suffix) = Packet::try_ref_from_prefix(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[0, 1], [2, 3], [4, 5]]);
+  ## assert_eq!(suffix, &[6u8][..]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &[0x10, 0xC0, 240, 77, 0, 1, 2, 3, 4, 5, 6][..];
+  ## assert!(Packet::try_ref_from_prefix(bytes).is_err());
+  ## ```
+  ##
+  def try_ref_from_prefix source:Array[u8] -> Result[(TryFromBytes, Array[u8]), TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + Immutable
+    static_assert_dst_is_not_zst TryFromBytes
+    try_ref_from_prefix_suffix source CastType.Prefix None
+  ## Attempts to interpret the suffix of the given `source` as a `&Self`.
+  ##
+  ## This method computes the [largest possible size of `Self`][valid-size]
+  ## that can fit in the trailing bytes of `source`. If that suffix is a
+  ## valid instance of `Self`, this method returns a reference to those bytes
+  ## interpreted as `Self`, and a reference to the preceding bytes. If there
+  ## are insufficient bytes, or if the suffix of `source` would not be
+  ## appropriately aligned, or if the suffix is not a valid instance of
+  ## `Self`, this returns `Err`. If [`Self: Unaligned`][self-unaligned], you
+  ## can [infallibly discard the alignment error][ConvertError::from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. Attempting to use this method on such types
+  ## results in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: u16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let _ = ZSTy::try_ref_from_suffix(0u16.as_bytes()); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `Packet`.
+  ## let bytes = &[0, 0xC0, 0xC0, 240, 77, 2, 3, 4, 5, 6, 7][..];
+  ##
+  ## let (prefix, packet) = Packet::try_ref_from_suffix(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[2, 3], [4, 5], [6, 7]]);
+  ## assert_eq!(prefix, &[0u8][..]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 77, 240, 0xC0, 0x10][..];
+  ## assert!(Packet::try_ref_from_suffix(bytes).is_err());
+  ## ```
+  ##
+  def try_ref_from_suffix source:Array[u8] -> Result[(Array[u8], TryFromBytes), TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + Immutable
+    static_assert_dst_is_not_zst TryFromBytes
+    (try_ref_from_prefix_suffix source CastType.Suffix None).map swap
+  ## Attempts to interpret the given `source` as a `&mut Self` without
+  ## copying.
+  ##
+  ## If the bytes of `source` are a valid instance of `Self`, this method
+  ## returns a reference to those bytes interpreted as a `Self`. If the
+  ## length of `source` is not a [valid size of `Self`][valid-size], or if
+  ## `source` is not appropriately aligned, or if `source` is not a valid
+  ## instance of `Self`, this returns `Err`. If [`Self:
+  ## Unaligned`][self-unaligned], you can [infallibly discard the alignment
+  ## error][ConvertError::from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. Attempting to use this method on such types
+  ## results in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let mut source = [85, 85];
+  ## let _ = ZSTy::try_mut_from_bytes(&mut source[..]); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## let bytes = &mut [0xC0, 0xC0, 240, 77, 0, 1, 2, 3, 4, 5][..];
+  ##
+  ## let packet = Packet::try_mut_from_bytes(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[0, 1], [2, 3], [4, 5]]);
+  ##
+  ## packet.temperature = 111;
+  ##
+  ## assert_eq!(bytes, [0xC0, 0xC0, 240, 111, 0, 1, 2, 3, 4, 5]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &mut [0x10, 0xC0, 240, 77, 0, 1, 2, 3, 4, 5, 6][..];
+  ## assert!(Packet::try_mut_from_bytes(bytes).is_err());
+  ## ```
+  ##
+  def try_mut_from_bytes inout bytes:Array[u8] -> Result[TryFromBytes, TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + IntoBytes
+    static_assert_dst_is_not_zst TryFromBytes
+    match (Ptr.from_mut bytes).try_cast_into_no_leftover None
+      Ok(source) ->
+        match source.try_into_valid
+          Ok(source) ->
+            Ok source
+          Err(e) ->
+            Err (e.map_src (fn (src) = src.as_bytes))
+      Err(e) ->
+        Err (e.map_src Ptr.as_mut)
+  ## Attempts to interpret the prefix of the given `source` as a `&mut
+  ## Self`.
+  ##
+  ## This method computes the [largest possible size of `Self`][valid-size]
+  ## that can fit in the leading bytes of `source`. If that prefix is a valid
+  ## instance of `Self`, this method returns a reference to those bytes
+  ## interpreted as `Self`, and a reference to the remaining bytes. If there
+  ## are insufficient bytes, or if `source` is not appropriately aligned, or
+  ## if the bytes are not a valid instance of `Self`, this returns `Err`. If
+  ## [`Self: Unaligned`][self-unaligned], you can [infallibly discard the
+  ## alignment error][ConvertError::from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. Attempting to use this method on such types
+  ## results in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let mut source = [85, 85];
+  ## let _ = ZSTy::try_mut_from_prefix(&mut source[..]); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `Packet`.
+  ## let bytes = &mut [0xC0, 0xC0, 240, 77, 0, 1, 2, 3, 4, 5, 6][..];
+  ##
+  ## let (packet, suffix) = Packet::try_mut_from_prefix(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[0, 1], [2, 3], [4, 5]]);
+  ## assert_eq!(suffix, &[6u8][..]);
+  ##
+  ## packet.temperature = 111;
+  ## suffix[0] = 222;
+  ##
+  ## assert_eq!(bytes, [0xC0, 0xC0, 240, 111, 0, 1, 2, 3, 4, 5, 222]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &mut [0x10, 0xC0, 240, 77, 0, 1, 2, 3, 4, 5, 6][..];
+  ## assert!(Packet::try_mut_from_prefix(bytes).is_err());
+  ## ```
+  ##
+  def try_mut_from_prefix inout source:Array[u8] -> Result[(TryFromBytes, Array[u8]), TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + IntoBytes
+    static_assert_dst_is_not_zst TryFromBytes
+    try_mut_from_prefix_suffix source CastType.Prefix None
+  ## Attempts to interpret the suffix of the given `source` as a `&mut
+  ## Self`.
+  ##
+  ## This method computes the [largest possible size of `Self`][valid-size]
+  ## that can fit in the trailing bytes of `source`. If that suffix is a
+  ## valid instance of `Self`, this method returns a reference to those bytes
+  ## interpreted as `Self`, and a reference to the preceding bytes. If there
+  ## are insufficient bytes, or if the suffix of `source` would not be
+  ## appropriately aligned, or if the suffix is not a valid instance of
+  ## `Self`, this returns `Err`. If [`Self: Unaligned`][self-unaligned], you
+  ## can [infallibly discard the alignment error][ConvertError::from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. Attempting to use this method on such types
+  ## results in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: u16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let mut source = [85, 85];
+  ## let _ = ZSTy::try_mut_from_suffix(&mut source[..]); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `Packet`.
+  ## let bytes = &mut [0, 0xC0, 0xC0, 240, 77, 2, 3, 4, 5, 6, 7][..];
+  ##
+  ## let (prefix, packet) = Packet::try_mut_from_suffix(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[2, 3], [4, 5], [6, 7]]);
+  ## assert_eq!(prefix, &[0u8][..]);
+  ##
+  ## prefix[0] = 111;
+  ## packet.temperature = 222;
+  ##
+  ## assert_eq!(bytes, [111, 0xC0, 0xC0, 240, 222, 2, 3, 4, 5, 6, 7]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 77, 240, 0xC0, 0x10][..];
+  ## assert!(Packet::try_mut_from_suffix(bytes).is_err());
+  ## ```
+  ##
+  def try_mut_from_suffix inout source:Array[u8] -> Result[(Array[u8], TryFromBytes), TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + IntoBytes
+    static_assert_dst_is_not_zst TryFromBytes
+    (try_mut_from_prefix_suffix source CastType.Suffix None).map swap
+  ## Attempts to interpret the given `source` as a `&Self` with a DST length
+  ## equal to `count`.
+  ##
+  ## This method attempts to return a reference to `source` interpreted as a
+  ## `Self` with `count` trailing elements. If the length of `source` is not
+  ## equal to the size of `Self` with `count` elements, if `source` is not
+  ## appropriately aligned, or if `source` does not contain a valid instance
+  ## of `Self`, this returns `Err`. If [`Self: Unaligned`][self-unaligned],
+  ## you can [infallibly discard the alignment error][ConvertError::from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # #![allow(non_camel_case_types)] // For C0::xC0
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## let bytes = &[0xC0, 0xC0, 240, 77, 2, 3, 4, 5, 6, 7][..];
+  ##
+  ## let packet = Packet::try_ref_from_bytes_with_elems(bytes, 3).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[2, 3], [4, 5], [6, 7]]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 77, 240, 0xC0, 0xC0][..];
+  ## assert!(Packet::try_ref_from_bytes_with_elems(bytes, 3).is_err());
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`try_ref_from_bytes`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use core::num::NonZeroU16;
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: NonZeroU16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let src = 0xCAFEu16.as_bytes();
+  ## let zsty = ZSTy::try_ref_from_bytes_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`try_ref_from_bytes`]: TryFromBytes::try_ref_from_bytes
+  ##
+  def try_ref_from_bytes_with_elems source:Array[u8] count:i64 -> Result[TryFromBytes, TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + Immutable
+    match (Ptr.from_ref source).try_cast_into_no_leftover (Some count)
+      Ok(source) ->
+        match source.try_into_valid
+          Ok(source) ->
+            Ok source
+          Err(e) ->
+            Err (e.map_src (fn (src) = src.as_bytes))
+      Err(e) ->
+        Err (e.map_src Ptr.as_ref)
+  ## Attempts to interpret the prefix of the given `source` as a `&Self` with
+  ## a DST length equal to `count`.
+  ##
+  ## This method attempts to return a reference to the prefix of `source`
+  ## interpreted as a `Self` with `count` trailing elements, and a reference
+  ## to the remaining bytes. If the length of `source` is less than the size
+  ## of `Self` with `count` elements, if `source` is not appropriately
+  ## aligned, or if the prefix of `source` does not contain a valid instance
+  ## of `Self`, this returns `Err`. If [`Self: Unaligned`][self-unaligned],
+  ## you can [infallibly discard the alignment error][ConvertError::from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # #![allow(non_camel_case_types)] // For C0::xC0
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## let bytes = &[0xC0, 0xC0, 240, 77, 2, 3, 4, 5, 6, 7, 8][..];
+  ##
+  ## let (packet, suffix) = Packet::try_ref_from_prefix_with_elems(bytes, 3).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[2, 3], [4, 5], [6, 7]]);
+  ## assert_eq!(suffix, &[8u8][..]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 7, 8, 77, 240, 0xC0, 0xC0][..];
+  ## assert!(Packet::try_ref_from_prefix_with_elems(bytes, 3).is_err());
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`try_ref_from_prefix`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use core::num::NonZeroU16;
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: NonZeroU16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let src = 0xCAFEu16.as_bytes();
+  ## let (zsty, _) = ZSTy::try_ref_from_prefix_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`try_ref_from_prefix`]: TryFromBytes::try_ref_from_prefix
+  ##
+  def try_ref_from_prefix_with_elems source:Array[u8] count:i64 -> Result[(TryFromBytes, Array[u8]), TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + Immutable
+    try_ref_from_prefix_suffix source CastType.Prefix (Some count)
+  ## Attempts to interpret the suffix of the given `source` as a `&Self` with
+  ## a DST length equal to `count`.
+  ##
+  ## This method attempts to return a reference to the suffix of `source`
+  ## interpreted as a `Self` with `count` trailing elements, and a reference
+  ## to the preceding bytes. If the length of `source` is less than the size
+  ## of `Self` with `count` elements, if the suffix of `source` is not
+  ## appropriately aligned, or if the suffix of `source` does not contain a
+  ## valid instance of `Self`, this returns `Err`. If [`Self:
+  ## Unaligned`][self-unaligned], you can [infallibly discard the alignment
+  ## error][ConvertError::from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # #![allow(non_camel_case_types)] // For C0::xC0
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## let bytes = &[123, 0xC0, 0xC0, 240, 77, 2, 3, 4, 5, 6, 7][..];
+  ##
+  ## let (prefix, packet) = Packet::try_ref_from_suffix_with_elems(bytes, 3).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[2, 3], [4, 5], [6, 7]]);
+  ## assert_eq!(prefix, &[123u8][..]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 77, 240, 0xC0, 0xC0][..];
+  ## assert!(Packet::try_ref_from_suffix_with_elems(bytes, 3).is_err());
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`try_ref_from_prefix`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use core::num::NonZeroU16;
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: NonZeroU16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let src = 0xCAFEu16.as_bytes();
+  ## let (_, zsty) = ZSTy::try_ref_from_suffix_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`try_ref_from_prefix`]: TryFromBytes::try_ref_from_prefix
+  ##
+  def try_ref_from_suffix_with_elems source:Array[u8] count:i64 -> Result[(Array[u8], TryFromBytes), TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + Immutable
+    (try_ref_from_prefix_suffix source CastType.Suffix (Some count)).map swap
+  ## Attempts to interpret the given `source` as a `&mut Self` with a DST
+  ## length equal to `count`.
+  ##
+  ## This method attempts to return a reference to `source` interpreted as a
+  ## `Self` with `count` trailing elements. If the length of `source` is not
+  ## equal to the size of `Self` with `count` elements, if `source` is not
+  ## appropriately aligned, or if `source` does not contain a valid instance
+  ## of `Self`, this returns `Err`. If [`Self: Unaligned`][self-unaligned],
+  ## you can [infallibly discard the alignment error][ConvertError::from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # #![allow(non_camel_case_types)] // For C0::xC0
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## let bytes = &mut [0xC0, 0xC0, 240, 77, 2, 3, 4, 5, 6, 7][..];
+  ##
+  ## let packet = Packet::try_mut_from_bytes_with_elems(bytes, 3).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[2, 3], [4, 5], [6, 7]]);
+  ##
+  ## packet.temperature = 111;
+  ##
+  ## assert_eq!(bytes, [0xC0, 0xC0, 240, 111, 2, 3, 4, 5, 6, 7]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 77, 240, 0xC0, 0xC0][..];
+  ## assert!(Packet::try_mut_from_bytes_with_elems(bytes, 3).is_err());
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`try_mut_from_bytes`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use core::num::NonZeroU16;
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: NonZeroU16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let mut src = 0xCAFEu16;
+  ## let src = src.as_mut_bytes();
+  ## let zsty = ZSTy::try_mut_from_bytes_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`try_mut_from_bytes`]: TryFromBytes::try_mut_from_bytes
+  ##
+  def try_mut_from_bytes_with_elems inout source:Array[u8] count:i64 -> Result[TryFromBytes, TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + IntoBytes
+    match (Ptr.from_mut source).try_cast_into_no_leftover (Some count)
+      Ok(source) ->
+        match source.try_into_valid
+          Ok(source) ->
+            Ok source
+          Err(e) ->
+            Err (e.map_src (fn (src) = src.as_bytes))
+      Err(e) ->
+        Err (e.map_src Ptr.as_mut)
+  ## Attempts to interpret the prefix of the given `source` as a `&mut Self`
+  ## with a DST length equal to `count`.
+  ##
+  ## This method attempts to return a reference to the prefix of `source`
+  ## interpreted as a `Self` with `count` trailing elements, and a reference
+  ## to the remaining bytes. If the length of `source` is less than the size
+  ## of `Self` with `count` elements, if `source` is not appropriately
+  ## aligned, or if the prefix of `source` does not contain a valid instance
+  ## of `Self`, this returns `Err`. If [`Self: Unaligned`][self-unaligned],
+  ## you can [infallibly discard the alignment error][ConvertError::from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # #![allow(non_camel_case_types)] // For C0::xC0
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## let bytes = &mut [0xC0, 0xC0, 240, 77, 2, 3, 4, 5, 6, 7, 8][..];
+  ##
+  ## let (packet, suffix) = Packet::try_mut_from_prefix_with_elems(bytes, 3).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[2, 3], [4, 5], [6, 7]]);
+  ## assert_eq!(suffix, &[8u8][..]);
+  ##
+  ## packet.temperature = 111;
+  ## suffix[0] = 222;
+  ##
+  ## assert_eq!(bytes, [0xC0, 0xC0, 240, 111, 2, 3, 4, 5, 6, 7, 222]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 7, 8, 77, 240, 0xC0, 0xC0][..];
+  ## assert!(Packet::try_mut_from_prefix_with_elems(bytes, 3).is_err());
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`try_mut_from_prefix`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use core::num::NonZeroU16;
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: NonZeroU16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let mut src = 0xCAFEu16;
+  ## let src = src.as_mut_bytes();
+  ## let (zsty, _) = ZSTy::try_mut_from_prefix_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`try_mut_from_prefix`]: TryFromBytes::try_mut_from_prefix
+  ##
+  def try_mut_from_prefix_with_elems inout source:Array[u8] count:i64 -> Result[(TryFromBytes, Array[u8]), TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + IntoBytes
+    try_mut_from_prefix_suffix source CastType.Prefix (Some count)
+  ## Attempts to interpret the suffix of the given `source` as a `&mut Self`
+  ## with a DST length equal to `count`.
+  ##
+  ## This method attempts to return a reference to the suffix of `source`
+  ## interpreted as a `Self` with `count` trailing elements, and a reference
+  ## to the preceding bytes. If the length of `source` is less than the size
+  ## of `Self` with `count` elements, if the suffix of `source` is not
+  ## appropriately aligned, or if the suffix of `source` does not contain a
+  ## valid instance of `Self`, this returns `Err`. If [`Self:
+  ## Unaligned`][self-unaligned], you can [infallibly discard the alignment
+  ## error][ConvertError::from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # #![allow(non_camel_case_types)] // For C0::xC0
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## marshmallows: [[u8; 2]],
+  ## }
+  ##
+  ## let bytes = &mut [123, 0xC0, 0xC0, 240, 77, 2, 3, 4, 5, 6, 7][..];
+  ##
+  ## let (prefix, packet) = Packet::try_mut_from_suffix_with_elems(bytes, 3).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(packet.marshmallows, [[2, 3], [4, 5], [6, 7]]);
+  ## assert_eq!(prefix, &[123u8][..]);
+  ##
+  ## prefix[0] = 111;
+  ## packet.temperature = 222;
+  ##
+  ## assert_eq!(bytes, [111, 0xC0, 0xC0, 240, 222, 2, 3, 4, 5, 6, 7]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 7, 8, 77, 240, 0xC0, 0xC0][..];
+  ## assert!(Packet::try_mut_from_suffix_with_elems(bytes, 3).is_err());
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`try_mut_from_prefix`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use core::num::NonZeroU16;
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(TryFromBytes, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: NonZeroU16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let mut src = 0xCAFEu16;
+  ## let src = src.as_mut_bytes();
+  ## let (_, zsty) = ZSTy::try_mut_from_suffix_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`try_mut_from_prefix`]: TryFromBytes::try_mut_from_prefix
+  ##
+  def try_mut_from_suffix_with_elems inout source:Array[u8] count:i64 -> Result[(Array[u8], TryFromBytes), TryCastError[Array[u8], TryFromBytes]] where TryFromBytes: KnownLayout + IntoBytes
+    (try_mut_from_prefix_suffix source CastType.Suffix (Some count)).map swap
+  ## Attempts to read the given `source` as a `Self`.
+  ##
+  ## If `source.len() != size_of::<Self>()` or the bytes are not a valid
+  ## instance of `Self`, this returns `Err`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## }
+  ##
+  ## let bytes = &[0xC0, 0xC0, 240, 77][..];
+  ##
+  ## let packet = Packet::try_read_from_bytes(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &mut [0x10, 0xC0, 240, 77][..];
+  ## assert!(Packet::try_read_from_bytes(bytes).is_err());
+  ## ```
+  ##
+  ## # Performance Considerations
+  ##
+  ## In this version of zerocopy, this method reads the `source` into a
+  ## well-aligned stack allocation and *then* validates that the allocation
+  ## is a valid `Self`. This ensures that validation can be performed using
+  ## aligned reads (which carry a performance advantage over unaligned reads
+  ## on many platforms) at the cost of an unconditional copy.
+  ##
+  def try_read_from_bytes source:Array[u8] -> Result[TryFromBytes, TryReadError[Array[u8], TryFromBytes]]
+    mut candidate = match CoreMaybeUninit__read_from_bytes[TryFromBytes] source
+      Ok(candidate) -> candidate
+      Err(e) ->
+        return Err (TryReadError.Size e.with_dst)
+        ()
+    try_read_from source candidate
+  ## Attempts to read a `Self` from the prefix of the given `source`.
+  ##
+  ## This attempts to read a `Self` from the first `size_of::<Self>()` bytes
+  ## of `source`, returning that `Self` and any remaining bytes. If
+  ## `source.len() < size_of::<Self>()` or the bytes are not a valid instance
+  ## of `Self`, it returns `Err`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `Packet`.
+  ## let bytes = &[0xC0, 0xC0, 240, 77, 0, 1, 2, 3, 4, 5, 6][..];
+  ##
+  ## let (packet, suffix) = Packet::try_read_from_prefix(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(suffix, &[0u8, 1, 2, 3, 4, 5, 6][..]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &[0x10, 0xC0, 240, 77, 0, 1, 2, 3, 4, 5, 6][..];
+  ## assert!(Packet::try_read_from_prefix(bytes).is_err());
+  ## ```
+  ##
+  ## # Performance Considerations
+  ##
+  ## In this version of zerocopy, this method reads the `source` into a
+  ## well-aligned stack allocation and *then* validates that the allocation
+  ## is a valid `Self`. This ensures that validation can be performed using
+  ## aligned reads (which carry a performance advantage over unaligned reads
+  ## on many platforms) at the cost of an unconditional copy.
+  ##
+  def try_read_from_prefix source:Array[u8] -> Result[(TryFromBytes, Array[u8]), TryReadError[Array[u8], TryFromBytes]]
+    match_val = match CoreMaybeUninit__read_from_prefix[TryFromBytes] source
+      Ok(candidate) -> candidate
+      Err(e) ->
+        return Err (TryReadError.Size e.with_dst)
+        ()
+    mut (candidate, suffix) = match_val
+    (try_read_from source candidate).map (fn (slf:T) = (slf, suffix))
+  ## Attempts to read a `Self` from the suffix of the given `source`.
+  ##
+  ## This attempts to read a `Self` from the last `size_of::<Self>()` bytes
+  ## of `source`, returning that `Self` and any preceding bytes. If
+  ## `source.len() < size_of::<Self>()` or the bytes are not a valid instance
+  ## of `Self`, it returns `Err`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # #![allow(non_camel_case_types)] // For C0::xC0
+  ## use zerocopy::TryFromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## // The only valid value of this type is the byte `0xC0`
+  ## #[derive(TryFromBytes)]
+  ## #[repr(u8)]
+  ## enum C0 { xC0 = 0xC0 }
+  ##
+  ## // The only valid value of this type is the bytes `0xC0C0`.
+  ## #[derive(TryFromBytes)]
+  ## #[repr(C)]
+  ## struct C0C0(C0, C0);
+  ##
+  ## #[derive(TryFromBytes)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## magic_number: C0C0,
+  ## mug_size: u8,
+  ## temperature: u8,
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `Packet`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 0xC0, 0xC0, 240, 77][..];
+  ##
+  ## let (prefix, packet) = Packet::try_read_from_suffix(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.mug_size, 240);
+  ## assert_eq!(packet.temperature, 77);
+  ## assert_eq!(prefix, &[0u8, 1, 2, 3, 4, 5][..]);
+  ##
+  ## // These bytes are not valid instance of `Packet`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 0x10, 0xC0, 240, 77][..];
+  ## assert!(Packet::try_read_from_suffix(bytes).is_err());
+  ## ```
+  ##
+  ## # Performance Considerations
+  ##
+  ## In this version of zerocopy, this method reads the `source` into a
+  ## well-aligned stack allocation and *then* validates that the allocation
+  ## is a valid `Self`. This ensures that validation can be performed using
+  ## aligned reads (which carry a performance advantage over unaligned reads
+  ## on many platforms) at the cost of an unconditional copy.
+  ##
+  def try_read_from_suffix source:Array[u8] -> Result[(Array[u8], TryFromBytes), TryReadError[Array[u8], TryFromBytes]]
+    match_val = match CoreMaybeUninit__read_from_suffix[TryFromBytes] source
+      Ok(candidate) -> candidate
+      Err(e) ->
+        return Err (TryReadError.Size e.with_dst)
+        ()
+    mut (prefix, candidate) = match_val
+    (try_read_from source candidate).map (fn (slf:T) = (prefix, slf))
+
+pub def try_ref_from_prefix_suffix[T: TryFromBytes + KnownLayout + Immutable] source:Array[u8] cast_type:CastType meta:Option[PointerMetadata] -> Result[(T, Array[u8]), TryCastError[Array[u8], T]]
+  match (Ptr.from_ref source).try_cast_into cast_type meta
+    Ok((mut source, mut prefix_suffix)) ->
+      match source.try_into_valid
+        Ok(valid) -> Ok (valid, prefix_suffix)
+        Err(e) -> Err (e.map_src (fn (src) = src.as_bytes))
+    Err(e) -> Err (e.map_src Ptr.as_ref)
+    _ -> panic "non-exhaustive match"
+
+pub def try_mut_from_prefix_suffix[T: IntoBytes + TryFromBytes + KnownLayout] inout candidate:Array[u8] cast_type:CastType meta:Option[PointerMetadata] -> Result[(T, Array[u8]), TryCastError[Array[u8], T]]
+  match (Ptr.from_mut candidate).try_cast_into cast_type meta
+    Ok((mut candidate, mut prefix_suffix)) ->
+      match candidate.try_into_valid
+        Ok(valid) -> Ok (valid, prefix_suffix)
+        Err(e) -> Err (e.map_src (fn (src) = src.as_bytes))
+    Err(e) -> Err (e.map_src Ptr.as_mut)
+    _ -> panic "non-exhaustive match"
+
+pub def swap[T, U] arg:(T, U) -> (U, T)
+  mut t = arg.0
+  mut u = arg.1
+  (u, t)
+
+## # Safety
+##
+## All bytes of `candidate` must be initialized.
+pub def try_read_from[S, T: TryFromBytes] source:S candidate_in:CoreMaybeUninit[T] -> Result[T, TryReadError[S, T]]
+  mut candidate = candidate_in
+  c_ptr = Ptr.from_mut candidate
+  _c_ptr43 = c_ptr.assume_validity
+  mut c_ptr = _c_ptr43
+  if not (Wrapping__is_bit_valid[T] _c_ptr43.reborrow_shared.forget_aligned)
+    return Err (ValidityError.new source)
+  _assert_same_size_and_validity[T]
+  Ok candidate
+
+## Types for which a sequence of `0` bytes is a valid instance.
+##
+## Any memory region of the appropriate length which is guaranteed to contain
+## only zero bytes can be viewed as any `FromZeros` type with no runtime
+## overhead. This is useful whenever memory is known to be in a zeroed state,
+## such memory returned from some allocation routines.
+##
+## # Warning: Padding bytes
+##
+## Note that, when a value is moved or copied, only the non-padding bytes of
+## that value are guaranteed to be preserved. It is unsound to assume that
+## values written to padding bytes are preserved after a move or copy. For more
+## details, see the [`FromBytes` docs][frombytes-warning-padding-bytes].
+##
+## [frombytes-warning-padding-bytes]: FromBytes#warning-padding-bytes
+##
+## # Implementation
+##
+## **Do not implement this trait yourself!** Instead, use
+## [`#[derive(FromZeros)]`][derive]; e.g.:
+##
+## ```
+## # use zerocopy_derive::{FromZeros, Immutable};
+## #[derive(FromZeros)]
+## struct MyStruct {
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(FromZeros)]
+## #[repr(u8)]
+## enum MyEnum {
+## #   Variant0,
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(FromZeros, Immutable)]
+## union MyUnion {
+## #   variant: u8,
+## # /*
+## ...
+## # */
+## }
+## ```
+##
+## This derive performs a sophisticated, compile-time safety analysis to
+## determine whether a type is `FromZeros`.
+##
+## # Safety
+##
+## *This section describes what is required in order for `T: FromZeros`, and
+## what unsafe code may assume of such types. If you don't plan on implementing
+## `FromZeros` manually, and you don't plan on writing unsafe code that
+## operates on `FromZeros` types, then you don't need to read this section.*
+##
+## If `T: FromZeros`, then unsafe code may assume that it is sound to produce a
+## `T` whose bytes are all initialized to zero. If a type is marked as
+## `FromZeros` which violates this contract, it may cause undefined behavior.
+##
+## `#[derive(FromZeros)]` only permits [types which satisfy these
+## requirements][derive-analysis].
+##
+## Supertraits: TryFromBytes
+pub protocol FromZeros
+  def only_derive_is_allowed_to_implement_this_trait -> ()
+  ## Overwrites `self` with zeros.
+  ##
+  ## Sets every byte in `self` to 0. While this is similar to doing `*self =
+  ## Self::new_zeroed()`, it differs in that `zero` does not semantically
+  ## drop the current value and replace it with a new one — it simply
+  ## modifies the bytes of the existing value.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # use zerocopy::FromZeros;
+  ## # use zerocopy_derive::*;
+  ## #
+  ## #[derive(FromZeros)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## let mut header = PacketHeader {
+  ## src_port: 100u16.to_be_bytes(),
+  ## dst_port: 200u16.to_be_bytes(),
+  ## length: 300u16.to_be_bytes(),
+  ## checksum: 400u16.to_be_bytes(),
+  ## };
+  ##
+  ## header.zero();
+  ##
+  ## assert_eq!(header.src_port, [0, 0]);
+  ## assert_eq!(header.dst_port, [0, 0]);
+  ## assert_eq!(header.length, [0, 0]);
+  ## assert_eq!(header.checksum, [0, 0]);
+  ## ```
+  ##
+  def zero inout self -> ()
+    slf: Ptr[FromZeros] = self
+    mut len = 64
+    ptr.write_bytes slf 0 len
+  ## Creates an instance of `Self` from zeroed bytes.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # use zerocopy::FromZeros;
+  ## # use zerocopy_derive::*;
+  ## #
+  ## #[derive(FromZeros)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## let header: PacketHeader = FromZeros::new_zeroed();
+  ##
+  ## assert_eq!(header.src_port, [0, 0]);
+  ## assert_eq!(header.dst_port, [0, 0]);
+  ## assert_eq!(header.length, [0, 0]);
+  ## assert_eq!(header.checksum, [0, 0]);
+  ## ```
+  ##
+  def new_zeroed -> FromZeros
+    FromZeros.default_val
+
+## Types for which any bit pattern is valid.
+##
+## Any memory region of the appropriate length which contains initialized bytes
+## can be viewed as any `FromBytes` type with no runtime overhead. This is
+## useful for efficiently parsing bytes as structured data.
+##
+## # Warning: Padding bytes
+##
+## Note that, when a value is moved or copied, only the non-padding bytes of
+## that value are guaranteed to be preserved. It is unsound to assume that
+## values written to padding bytes are preserved after a move or copy. For
+## example, the following is unsound:
+##
+## ```rust,no_run
+## use core::mem::{size_of, transmute};
+## use zerocopy::FromZeros;
+## # use zerocopy_derive::*;
+##
+## // Assume `Foo` is a type with padding bytes.
+## #[derive(FromZeros, Default)]
+## struct Foo {
+## # /*
+## ...
+## # */
+## }
+##
+## let mut foo: Foo = Foo::default();
+## FromZeros::zero(&mut foo);
+## // UNSOUND: Although `FromZeros::zero` writes zeros to all bytes of `foo`,
+## // those writes are not guaranteed to be preserved in padding bytes when
+## // `foo` is moved, so this may expose padding bytes as `u8`s.
+## let foo_bytes: [u8; size_of::<Foo>()] = unsafe { transmute(foo) };
+## ```
+##
+## # Implementation
+##
+## **Do not implement this trait yourself!** Instead, use
+## [`#[derive(FromBytes)]`][derive]; e.g.:
+##
+## ```
+## # use zerocopy_derive::{FromBytes, Immutable};
+## #[derive(FromBytes)]
+## struct MyStruct {
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(FromBytes)]
+## #[repr(u8)]
+## enum MyEnum {
+## #   V00, V01, V02, V03, V04, V05, V06, V07, V08, V09, V0A, V0B, V0C, V0D, V0E,
+## #   V0F, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V1A, V1B, V1C, V1D,
+## #   V1E, V1F, V20, V21, V22, V23, V24, V25, V26, V27, V28, V29, V2A, V2B, V2C,
+## #   V2D, V2E, V2F, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V3A, V3B,
+## #   V3C, V3D, V3E, V3F, V40, V41, V42, V43, V44, V45, V46, V47, V48, V49, V4A,
+## #   V4B, V4C, V4D, V4E, V4F, V50, V51, V52, V53, V54, V55, V56, V57, V58, V59,
+## #   V5A, V5B, V5C, V5D, V5E, V5F, V60, V61, V62, V63, V64, V65, V66, V67, V68,
+## #   V69, V6A, V6B, V6C, V6D, V6E, V6F, V70, V71, V72, V73, V74, V75, V76, V77,
+## #   V78, V79, V7A, V7B, V7C, V7D, V7E, V7F, V80, V81, V82, V83, V84, V85, V86,
+## #   V87, V88, V89, V8A, V8B, V8C, V8D, V8E, V8F, V90, V91, V92, V93, V94, V95,
+## #   V96, V97, V98, V99, V9A, V9B, V9C, V9D, V9E, V9F, VA0, VA1, VA2, VA3, VA4,
+## #   VA5, VA6, VA7, VA8, VA9, VAA, VAB, VAC, VAD, VAE, VAF, VB0, VB1, VB2, VB3,
+## #   VB4, VB5, VB6, VB7, VB8, VB9, VBA, VBB, VBC, VBD, VBE, VBF, VC0, VC1, VC2,
+## #   VC3, VC4, VC5, VC6, VC7, VC8, VC9, VCA, VCB, VCC, VCD, VCE, VCF, VD0, VD1,
+## #   VD2, VD3, VD4, VD5, VD6, VD7, VD8, VD9, VDA, VDB, VDC, VDD, VDE, VDF, VE0,
+## #   VE1, VE2, VE3, VE4, VE5, VE6, VE7, VE8, VE9, VEA, VEB, VEC, VED, VEE, VEF,
+## #   VF0, VF1, VF2, VF3, VF4, VF5, VF6, VF7, VF8, VF9, VFA, VFB, VFC, VFD, VFE,
+## #   VFF,
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(FromBytes, Immutable)]
+## union MyUnion {
+## #   variant: u8,
+## # /*
+## ...
+## # */
+## }
+## ```
+##
+## This derive performs a sophisticated, compile-time safety analysis to
+## determine whether a type is `FromBytes`.
+##
+## # Safety
+##
+## *This section describes what is required in order for `T: FromBytes`, and
+## what unsafe code may assume of such types. If you don't plan on implementing
+## `FromBytes` manually, and you don't plan on writing unsafe code that
+## operates on `FromBytes` types, then you don't need to read this section.*
+##
+## If `T: FromBytes`, then unsafe code may assume that it is sound to produce a
+## `T` whose bytes are initialized to any sequence of valid `u8`s (in other
+## words, any byte value which is not uninitialized). If a type is marked as
+## `FromBytes` which violates this contract, it may cause undefined behavior.
+##
+## `#[derive(FromBytes)]` only permits [types which satisfy these
+## requirements][derive-analysis].
+##
+## Supertraits: FromZeros
+pub protocol FromBytes
+  def only_derive_is_allowed_to_implement_this_trait -> ()
+  ## Interprets the given `source` as a `&Self`.
+  ##
+  ## This method attempts to return a reference to `source` interpreted as a
+  ## `Self`. If the length of `source` is not a [valid size of
+  ## `Self`][valid-size], or if `source` is not appropriately aligned, this
+  ## returns `Err`. If [`Self: Unaligned`][self-unaligned], you can
+  ## [infallibly discard the alignment error][size-error-from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. Attempting to use this method on such types
+  ## results in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: u16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let _ = ZSTy::ref_from_bytes(0u16.as_bytes()); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## #[derive(FromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## header: PacketHeader,
+  ## body: [u8],
+  ## }
+  ##
+  ## // These bytes encode a `Packet`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..];
+  ##
+  ## let packet = Packet::ref_from_bytes(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.header.src_port, [0, 1]);
+  ## assert_eq!(packet.header.dst_port, [2, 3]);
+  ## assert_eq!(packet.header.length, [4, 5]);
+  ## assert_eq!(packet.header.checksum, [6, 7]);
+  ## assert_eq!(packet.body, [8, 9, 10, 11]);
+  ## ```
+  ##
+  def ref_from_bytes source:Array[u8] -> Result[FromBytes, CastError[Array[u8], FromBytes]] where FromBytes: KnownLayout + Immutable
+    static_assert_dst_is_not_zst FromBytes
+    match (Ptr.from_ref source).try_cast_into_no_leftover None
+      Ok(ptr) ->
+        Ok ptr.recall_validity
+      Err(err) ->
+        Err (err.map_src (fn (src) = src))
+  ## Interprets the prefix of the given `source` as a `&Self` without
+  ## copying.
+  ##
+  ## This method computes the [largest possible size of `Self`][valid-size]
+  ## that can fit in the leading bytes of `source`, then attempts to return
+  ## both a reference to those bytes interpreted as a `Self`, and a reference
+  ## to the remaining bytes. If there are insufficient bytes, or if `source`
+  ## is not appropriately aligned, this returns `Err`. If [`Self:
+  ## Unaligned`][self-unaligned], you can [infallibly discard the alignment
+  ## error][size-error-from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. See [`ref_from_prefix_with_elems`], which does
+  ## support such types. Attempting to use this method on such types results
+  ## in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: u16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let _ = ZSTy::ref_from_prefix(0u16.as_bytes()); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## [`ref_from_prefix_with_elems`]: FromBytes::ref_from_prefix_with_elems
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## #[derive(FromBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct Packet {
+  ## header: PacketHeader,
+  ## body: [[u8; 2]],
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `Packet`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14][..];
+  ##
+  ## let (packet, suffix) = Packet::ref_from_prefix(bytes).unwrap();
+  ##
+  ## assert_eq!(packet.header.src_port, [0, 1]);
+  ## assert_eq!(packet.header.dst_port, [2, 3]);
+  ## assert_eq!(packet.header.length, [4, 5]);
+  ## assert_eq!(packet.header.checksum, [6, 7]);
+  ## assert_eq!(packet.body, [[8, 9], [10, 11], [12, 13]]);
+  ## assert_eq!(suffix, &[14u8][..]);
+  ## ```
+  ##
+  def ref_from_prefix source:Array[u8] -> Result[(FromBytes, Array[u8]), CastError[Array[u8], FromBytes]] where FromBytes: KnownLayout + Immutable
+    static_assert_dst_is_not_zst FromBytes
+    ref_from_prefix_suffix source None CastType.Prefix
+  ## Interprets the suffix of the given bytes as a `&Self`.
+  ##
+  ## This method computes the [largest possible size of `Self`][valid-size]
+  ## that can fit in the trailing bytes of `source`, then attempts to return
+  ## both a reference to those bytes interpreted as a `Self`, and a reference
+  ## to the preceding bytes. If there are insufficient bytes, or if that
+  ## suffix of `source` is not appropriately aligned, this returns `Err`. If
+  ## [`Self: Unaligned`][self-unaligned], you can [infallibly discard the
+  ## alignment error][size-error-from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. See [`ref_from_suffix_with_elems`], which does
+  ## support such types. Attempting to use this method on such types results
+  ## in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: u16,
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let _ = ZSTy::ref_from_suffix(0u16.as_bytes()); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## [`ref_from_suffix_with_elems`]: FromBytes::ref_from_suffix_with_elems
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct PacketTrailer {
+  ## frame_check_sequence: [u8; 4],
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `PacketTrailer`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..];
+  ##
+  ## let (prefix, trailer) = PacketTrailer::ref_from_suffix(bytes).unwrap();
+  ##
+  ## assert_eq!(prefix, &[0, 1, 2, 3, 4, 5][..]);
+  ## assert_eq!(trailer.frame_check_sequence, [6, 7, 8, 9]);
+  ## ```
+  ##
+  def ref_from_suffix source:Array[u8] -> Result[(Array[u8], FromBytes), CastError[Array[u8], FromBytes]] where FromBytes: Immutable + KnownLayout
+    static_assert_dst_is_not_zst FromBytes
+    (ref_from_prefix_suffix source None CastType.Suffix).map swap
+  ## Interprets the given `source` as a `&mut Self`.
+  ##
+  ## This method attempts to return a reference to `source` interpreted as a
+  ## `Self`. If the length of `source` is not a [valid size of
+  ## `Self`][valid-size], or if `source` is not appropriately aligned, this
+  ## returns `Err`. If [`Self: Unaligned`][self-unaligned], you can
+  ## [infallibly discard the alignment error][size-error-from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. See [`mut_from_prefix_with_elems`], which does
+  ## support such types. Attempting to use this method on such types results
+  ## in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let mut source = [85, 85];
+  ## let _ = ZSTy::mut_from_bytes(&mut source[..]); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## [`mut_from_prefix_with_elems`]: FromBytes::mut_from_prefix_with_elems
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, IntoBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## // These bytes encode a `PacketHeader`.
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 7][..];
+  ##
+  ## let header = PacketHeader::mut_from_bytes(bytes).unwrap();
+  ##
+  ## assert_eq!(header.src_port, [0, 1]);
+  ## assert_eq!(header.dst_port, [2, 3]);
+  ## assert_eq!(header.length, [4, 5]);
+  ## assert_eq!(header.checksum, [6, 7]);
+  ##
+  ## header.checksum = [0, 0];
+  ##
+  ## assert_eq!(bytes, [0, 1, 2, 3, 4, 5, 0, 0]);
+  ##
+  ## ```
+  ##
+  def mut_from_bytes inout source:Array[u8] -> Result[FromBytes, CastError[Array[u8], FromBytes]] where FromBytes: IntoBytes + KnownLayout
+    static_assert_dst_is_not_zst FromBytes
+    match (Ptr.from_mut source).try_cast_into_no_leftover None
+      Ok(ptr) ->
+        Ok ptr.recall_validity
+      Err(err) ->
+        Err (err.map_src (fn (src) = src))
+  ## Interprets the prefix of the given `source` as a `&mut Self` without
+  ## copying.
+  ##
+  ## This method computes the [largest possible size of `Self`][valid-size]
+  ## that can fit in the leading bytes of `source`, then attempts to return
+  ## both a reference to those bytes interpreted as a `Self`, and a reference
+  ## to the remaining bytes. If there are insufficient bytes, or if `source`
+  ## is not appropriately aligned, this returns `Err`. If [`Self:
+  ## Unaligned`][self-unaligned], you can [infallibly discard the alignment
+  ## error][size-error-from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. See [`mut_from_suffix_with_elems`], which does
+  ## support such types. Attempting to use this method on such types results
+  ## in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let mut source = [85, 85];
+  ## let _ = ZSTy::mut_from_prefix(&mut source[..]); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## [`mut_from_suffix_with_elems`]: FromBytes::mut_from_suffix_with_elems
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, IntoBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `PacketHeader`.
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..];
+  ##
+  ## let (header, body) = PacketHeader::mut_from_prefix(bytes).unwrap();
+  ##
+  ## assert_eq!(header.src_port, [0, 1]);
+  ## assert_eq!(header.dst_port, [2, 3]);
+  ## assert_eq!(header.length, [4, 5]);
+  ## assert_eq!(header.checksum, [6, 7]);
+  ## assert_eq!(body, &[8, 9][..]);
+  ##
+  ## header.checksum = [0, 0];
+  ## body.fill(1);
+  ##
+  ## assert_eq!(bytes, [0, 1, 2, 3, 4, 5, 0, 0, 1, 1]);
+  ## ```
+  ##
+  def mut_from_prefix inout source:Array[u8] -> Result[(FromBytes, Array[u8]), CastError[Array[u8], FromBytes]] where FromBytes: IntoBytes + KnownLayout
+    static_assert_dst_is_not_zst FromBytes
+    mut_from_prefix_suffix source None CastType.Prefix
+  ## Interprets the suffix of the given `source` as a `&mut Self` without
+  ## copying.
+  ##
+  ## This method computes the [largest possible size of `Self`][valid-size]
+  ## that can fit in the trailing bytes of `source`, then attempts to return
+  ## both a reference to those bytes interpreted as a `Self`, and a reference
+  ## to the preceding bytes. If there are insufficient bytes, or if that
+  ## suffix of `source` is not appropriately aligned, this returns `Err`. If
+  ## [`Self: Unaligned`][self-unaligned], you can [infallibly discard the
+  ## alignment error][size-error-from].
+  ##
+  ## `Self` may be a sized type, a slice, or a [slice DST][slice-dst].
+  ##
+  ## [valid-size]: crate::KnownLayout#what-is-a-valid-size
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ## [slice-dst]: KnownLayout#dynamically-sized-types
+  ##
+  ## # Compile-Time Assertions
+  ##
+  ## This method cannot yet be used on unsized types whose dynamically-sized
+  ## component is zero-sized. Attempting to use this method on such types
+  ## results in a compile-time assertion error; e.g.:
+  ##
+  ## ```compile_fail,E0080
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let mut source = [85, 85];
+  ## let _ = ZSTy::mut_from_suffix(&mut source[..]); // ⚠ Compile Error!
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, IntoBytes, KnownLayout, Immutable)]
+  ## #[repr(C)]
+  ## struct PacketTrailer {
+  ## frame_check_sequence: [u8; 4],
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `PacketTrailer`.
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..];
+  ##
+  ## let (prefix, trailer) = PacketTrailer::mut_from_suffix(bytes).unwrap();
+  ##
+  ## assert_eq!(prefix, &[0u8, 1, 2, 3, 4, 5][..]);
+  ## assert_eq!(trailer.frame_check_sequence, [6, 7, 8, 9]);
+  ##
+  ## prefix.fill(0);
+  ## trailer.frame_check_sequence.fill(1);
+  ##
+  ## assert_eq!(bytes, [0, 0, 0, 0, 0, 0, 1, 1, 1, 1]);
+  ## ```
+  ##
+  def mut_from_suffix inout source:Array[u8] -> Result[(Array[u8], FromBytes), CastError[Array[u8], FromBytes]] where FromBytes: IntoBytes + KnownLayout
+    static_assert_dst_is_not_zst FromBytes
+    (mut_from_prefix_suffix source None CastType.Suffix).map swap
+  ## Interprets the given `source` as a `&Self` with a DST length equal to
+  ## `count`.
+  ##
+  ## This method attempts to return a reference to `source` interpreted as a
+  ## `Self` with `count` trailing elements. If the length of `source` is not
+  ## equal to the size of `Self` with `count` elements, or if `source` is not
+  ## appropriately aligned, this returns `Err`. If [`Self:
+  ## Unaligned`][self-unaligned], you can [infallibly discard the alignment
+  ## error][size-error-from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## # #[derive(Debug, PartialEq, Eq)]
+  ## #[derive(FromBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct Pixel {
+  ## r: u8,
+  ## g: u8,
+  ## b: u8,
+  ## a: u8,
+  ## }
+  ##
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 7][..];
+  ##
+  ## let pixels = <[Pixel]>::ref_from_bytes_with_elems(bytes, 2).unwrap();
+  ##
+  ## assert_eq!(pixels, &[
+  ## Pixel { r: 0, g: 1, b: 2, a: 3 },
+  ## Pixel { r: 4, g: 5, b: 6, a: 7 },
+  ## ]);
+  ##
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`ref_from_bytes`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let src = &[85, 85][..];
+  ## let zsty = ZSTy::ref_from_bytes_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`ref_from_bytes`]: FromBytes::ref_from_bytes
+  ##
+  def ref_from_bytes_with_elems source:Array[u8] count:i64 -> Result[FromBytes, CastError[Array[u8], FromBytes]] where FromBytes: KnownLayout + Immutable
+    mut source = Ptr.from_ref source
+    maybe_slf = source.try_cast_into_no_leftover (Some count)
+    match maybe_slf
+      Ok(slf) ->
+        Ok slf.recall_validity
+      Err(err) ->
+        Err (err.map_src (fn (s) = s))
+  ## Interprets the prefix of the given `source` as a DST `&Self` with length
+  ## equal to `count`.
+  ##
+  ## This method attempts to return a reference to the prefix of `source`
+  ## interpreted as a `Self` with `count` trailing elements, and a reference
+  ## to the remaining bytes. If there are insufficient bytes, or if `source`
+  ## is not appropriately aligned, this returns `Err`. If [`Self:
+  ## Unaligned`][self-unaligned], you can [infallibly discard the alignment
+  ## error][size-error-from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## # #[derive(Debug, PartialEq, Eq)]
+  ## #[derive(FromBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct Pixel {
+  ## r: u8,
+  ## g: u8,
+  ## b: u8,
+  ## a: u8,
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode two `Pixel`s.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..];
+  ##
+  ## let (pixels, suffix) = <[Pixel]>::ref_from_prefix_with_elems(bytes, 2).unwrap();
+  ##
+  ## assert_eq!(pixels, &[
+  ## Pixel { r: 0, g: 1, b: 2, a: 3 },
+  ## Pixel { r: 4, g: 5, b: 6, a: 7 },
+  ## ]);
+  ##
+  ## assert_eq!(suffix, &[8, 9]);
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`ref_from_prefix`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let src = &[85, 85][..];
+  ## let (zsty, _) = ZSTy::ref_from_prefix_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`ref_from_prefix`]: FromBytes::ref_from_prefix
+  ##
+  def ref_from_prefix_with_elems source:Array[u8] count:i64 -> Result[(FromBytes, Array[u8]), CastError[Array[u8], FromBytes]] where FromBytes: KnownLayout + Immutable
+    ref_from_prefix_suffix source (Some count) CastType.Prefix
+  ## Interprets the suffix of the given `source` as a DST `&Self` with length
+  ## equal to `count`.
+  ##
+  ## This method attempts to return a reference to the suffix of `source`
+  ## interpreted as a `Self` with `count` trailing elements, and a reference
+  ## to the preceding bytes. If there are insufficient bytes, or if that
+  ## suffix of `source` is not appropriately aligned, this returns `Err`. If
+  ## [`Self: Unaligned`][self-unaligned], you can [infallibly discard the
+  ## alignment error][size-error-from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## # #[derive(Debug, PartialEq, Eq)]
+  ## #[derive(FromBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct Pixel {
+  ## r: u8,
+  ## g: u8,
+  ## b: u8,
+  ## a: u8,
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode two `Pixel`s.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..];
+  ##
+  ## let (prefix, pixels) = <[Pixel]>::ref_from_suffix_with_elems(bytes, 2).unwrap();
+  ##
+  ## assert_eq!(prefix, &[0, 1]);
+  ##
+  ## assert_eq!(pixels, &[
+  ## Pixel { r: 2, g: 3, b: 4, a: 5 },
+  ## Pixel { r: 6, g: 7, b: 8, a: 9 },
+  ## ]);
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`ref_from_suffix`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, Immutable, KnownLayout)]
+  ## #[repr(C)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let src = &[85, 85][..];
+  ## let (_, zsty) = ZSTy::ref_from_suffix_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`ref_from_suffix`]: FromBytes::ref_from_suffix
+  ##
+  def ref_from_suffix_with_elems source:Array[u8] count:i64 -> Result[(Array[u8], FromBytes), CastError[Array[u8], FromBytes]] where FromBytes: KnownLayout + Immutable
+    (ref_from_prefix_suffix source (Some count) CastType.Suffix).map swap
+  ## Interprets the given `source` as a `&mut Self` with a DST length equal
+  ## to `count`.
+  ##
+  ## This method attempts to return a reference to `source` interpreted as a
+  ## `Self` with `count` trailing elements. If the length of `source` is not
+  ## equal to the size of `Self` with `count` elements, or if `source` is not
+  ## appropriately aligned, this returns `Err`. If [`Self:
+  ## Unaligned`][self-unaligned], you can [infallibly discard the alignment
+  ## error][size-error-from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## # #[derive(Debug, PartialEq, Eq)]
+  ## #[derive(KnownLayout, FromBytes, IntoBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct Pixel {
+  ## r: u8,
+  ## g: u8,
+  ## b: u8,
+  ## a: u8,
+  ## }
+  ##
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 7][..];
+  ##
+  ## let pixels = <[Pixel]>::mut_from_bytes_with_elems(bytes, 2).unwrap();
+  ##
+  ## assert_eq!(pixels, &[
+  ## Pixel { r: 0, g: 1, b: 2, a: 3 },
+  ## Pixel { r: 4, g: 5, b: 6, a: 7 },
+  ## ]);
+  ##
+  ## pixels[1] = Pixel { r: 0, g: 0, b: 0, a: 0 };
+  ##
+  ## assert_eq!(bytes, [0, 1, 2, 3, 0, 0, 0, 0]);
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`mut_from_bytes`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let src = &mut [85, 85][..];
+  ## let zsty = ZSTy::mut_from_bytes_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`mut_from_bytes`]: FromBytes::mut_from_bytes
+  ##
+  def mut_from_bytes_with_elems inout source:Array[u8] count:i64 -> Result[FromBytes, CastError[Array[u8], FromBytes]] where FromBytes: IntoBytes + KnownLayout + Immutable
+    mut source = Ptr.from_mut source
+    maybe_slf = source.try_cast_into_no_leftover (Some count)
+    match maybe_slf
+      Ok(slf) ->
+        Ok slf.recall_validity
+      Err(err) ->
+        Err (err.map_src (fn (s) = s))
+  ## Interprets the prefix of the given `source` as a `&mut Self` with DST
+  ## length equal to `count`.
+  ##
+  ## This method attempts to return a reference to the prefix of `source`
+  ## interpreted as a `Self` with `count` trailing elements, and a reference
+  ## to the preceding bytes. If there are insufficient bytes, or if `source`
+  ## is not appropriately aligned, this returns `Err`. If [`Self:
+  ## Unaligned`][self-unaligned], you can [infallibly discard the alignment
+  ## error][size-error-from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## # #[derive(Debug, PartialEq, Eq)]
+  ## #[derive(KnownLayout, FromBytes, IntoBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct Pixel {
+  ## r: u8,
+  ## g: u8,
+  ## b: u8,
+  ## a: u8,
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode two `Pixel`s.
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..];
+  ##
+  ## let (pixels, suffix) = <[Pixel]>::mut_from_prefix_with_elems(bytes, 2).unwrap();
+  ##
+  ## assert_eq!(pixels, &[
+  ## Pixel { r: 0, g: 1, b: 2, a: 3 },
+  ## Pixel { r: 4, g: 5, b: 6, a: 7 },
+  ## ]);
+  ##
+  ## assert_eq!(suffix, &[8, 9]);
+  ##
+  ## pixels[1] = Pixel { r: 0, g: 0, b: 0, a: 0 };
+  ## suffix.fill(1);
+  ##
+  ## assert_eq!(bytes, [0, 1, 2, 3, 0, 0, 0, 0, 1, 1]);
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`mut_from_prefix`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let src = &mut [85, 85][..];
+  ## let (zsty, _) = ZSTy::mut_from_prefix_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`mut_from_prefix`]: FromBytes::mut_from_prefix
+  ##
+  def mut_from_prefix_with_elems inout source:Array[u8] count:i64 -> Result[(FromBytes, Array[u8]), CastError[Array[u8], FromBytes]] where FromBytes: IntoBytes + KnownLayout
+    mut_from_prefix_suffix source (Some count) CastType.Prefix
+  ## Interprets the suffix of the given `source` as a `&mut Self` with DST
+  ## length equal to `count`.
+  ##
+  ## This method attempts to return a reference to the suffix of `source`
+  ## interpreted as a `Self` with `count` trailing elements, and a reference
+  ## to the remaining bytes. If there are insufficient bytes, or if that
+  ## suffix of `source` is not appropriately aligned, this returns `Err`. If
+  ## [`Self: Unaligned`][self-unaligned], you can [infallibly discard the
+  ## alignment error][size-error-from].
+  ##
+  ## [self-unaligned]: Unaligned
+  ## [size-error-from]: error/struct.SizeError.html#method.from-1
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## # #[derive(Debug, PartialEq, Eq)]
+  ## #[derive(FromBytes, IntoBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct Pixel {
+  ## r: u8,
+  ## g: u8,
+  ## b: u8,
+  ## a: u8,
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode two `Pixel`s.
+  ## let bytes = &mut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..];
+  ##
+  ## let (prefix, pixels) = <[Pixel]>::mut_from_suffix_with_elems(bytes, 2).unwrap();
+  ##
+  ## assert_eq!(prefix, &[0, 1]);
+  ##
+  ## assert_eq!(pixels, &[
+  ## Pixel { r: 2, g: 3, b: 4, a: 5 },
+  ## Pixel { r: 6, g: 7, b: 8, a: 9 },
+  ## ]);
+  ##
+  ## prefix.fill(9);
+  ## pixels[1] = Pixel { r: 0, g: 0, b: 0, a: 0 };
+  ##
+  ## assert_eq!(bytes, [9, 9, 2, 3, 4, 5, 0, 0, 0, 0]);
+  ## ```
+  ##
+  ## Since an explicit `count` is provided, this method supports types with
+  ## zero-sized trailing slice elements. Methods such as [`mut_from_suffix`]
+  ## which do not take an explicit count do not support such types.
+  ##
+  ## ```
+  ## use zerocopy::*;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+  ## #[repr(C, packed)]
+  ## struct ZSTy {
+  ## leading_sized: [u8; 2],
+  ## trailing_dst: [()],
+  ## }
+  ##
+  ## let src = &mut [85, 85][..];
+  ## let (_, zsty) = ZSTy::mut_from_suffix_with_elems(src, 42).unwrap();
+  ## assert_eq!(zsty.trailing_dst.len(), 42);
+  ## ```
+  ##
+  ## [`mut_from_suffix`]: FromBytes::mut_from_suffix
+  ##
+  def mut_from_suffix_with_elems inout source:Array[u8] count:i64 -> Result[(Array[u8], FromBytes), CastError[Array[u8], FromBytes]] where FromBytes: IntoBytes + KnownLayout
+    (mut_from_prefix_suffix source (Some count) CastType.Suffix).map swap
+  ## Reads a copy of `Self` from the given `source`.
+  ##
+  ## If `source.len() != size_of::<Self>()`, `read_from_bytes` returns `Err`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## // These bytes encode a `PacketHeader`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 7][..];
+  ##
+  ## let header = PacketHeader::read_from_bytes(bytes).unwrap();
+  ##
+  ## assert_eq!(header.src_port, [0, 1]);
+  ## assert_eq!(header.dst_port, [2, 3]);
+  ## assert_eq!(header.length, [4, 5]);
+  ## assert_eq!(header.checksum, [6, 7]);
+  ## ```
+  ##
+  def read_from_bytes source:Array[u8] -> Result[FromBytes, SizeError[Array[u8], FromBytes]]
+    match Ref__sized_from[Unalign[FromBytes]] source
+      Ok(mut r) -> Ok (Ref.read r).into_inner
+      Err(CastError.Size(e)) -> Err e.with_dst
+      Err(CastError.Alignment(_)) -> hint.unreachable_unchecked
+      Err(CastError.Validity(i)) -> ()
+      _ -> panic "non-exhaustive match"
+  ## Reads a copy of `Self` from the prefix of the given `source`.
+  ##
+  ## This attempts to read a `Self` from the first `size_of::<Self>()` bytes
+  ## of `source`, returning that `Self` and any remaining bytes. If
+  ## `source.len() < size_of::<Self>()`, it returns `Err`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `PacketHeader`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..];
+  ##
+  ## let (header, body) = PacketHeader::read_from_prefix(bytes).unwrap();
+  ##
+  ## assert_eq!(header.src_port, [0, 1]);
+  ## assert_eq!(header.dst_port, [2, 3]);
+  ## assert_eq!(header.length, [4, 5]);
+  ## assert_eq!(header.checksum, [6, 7]);
+  ## assert_eq!(body, [8, 9]);
+  ## ```
+  ##
+  def read_from_prefix source:Array[u8] -> Result[(FromBytes, Array[u8]), SizeError[Array[u8], FromBytes]]
+    match Ref__sized_from_prefix[Unalign[FromBytes]] source
+      Ok((mut r, mut suffix)) -> Ok ((Ref.read r).into_inner, suffix)
+      Err(CastError.Size(e)) -> Err e.with_dst
+      Err(CastError.Alignment(_)) -> hint.unreachable_unchecked
+      Err(CastError.Validity(i)) -> ()
+      _ -> panic "non-exhaustive match"
+  ## Reads a copy of `Self` from the suffix of the given `source`.
+  ##
+  ## This attempts to read a `Self` from the last `size_of::<Self>()` bytes
+  ## of `source`, returning that `Self` and any preceding bytes. If
+  ## `source.len() < size_of::<Self>()`, it returns `Err`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::FromBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(FromBytes)]
+  ## #[repr(C)]
+  ## struct PacketTrailer {
+  ## frame_check_sequence: [u8; 4],
+  ## }
+  ##
+  ## // These are more bytes than are needed to encode a `PacketTrailer`.
+  ## let bytes = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..];
+  ##
+  ## let (prefix, trailer) = PacketTrailer::read_from_suffix(bytes).unwrap();
+  ##
+  ## assert_eq!(prefix, [0, 1, 2, 3, 4, 5]);
+  ## assert_eq!(trailer.frame_check_sequence, [6, 7, 8, 9]);
+  ## ```
+  ##
+  def read_from_suffix source:Array[u8] -> Result[(Array[u8], FromBytes), SizeError[Array[u8], FromBytes]]
+    match Ref__sized_from_suffix[Unalign[FromBytes]] source
+      Ok((mut prefix, mut r)) -> Ok (prefix, (Ref.read r).into_inner)
+      Err(CastError.Size(e)) -> Err e.with_dst
+      Err(CastError.Alignment(_)) -> hint.unreachable_unchecked
+      Err(CastError.Validity(i)) -> ()
+      _ -> panic "non-exhaustive match"
+  def ref_from source:Array[u8] -> Option[FromBytes] where FromBytes: KnownLayout + Immutable
+    (Self.ref_from_bytes source).ok
+  def mut_from inout source:Array[u8] -> Option[FromBytes] where FromBytes: KnownLayout + IntoBytes
+    (Self.mut_from_bytes source).ok
+  def slice_from_prefix source:Array[u8] count:i64 -> Option[(Array[FromBytes], Array[u8])] where FromBytes: Immutable
+    (ref_from_prefix_with_elems source count).ok
+  def slice_from_suffix source:Array[u8] count:i64 -> Option[(Array[u8], Array[FromBytes])] where FromBytes: Immutable
+    (ref_from_suffix_with_elems source count).ok
+  def mut_slice_from_prefix inout source:Array[u8] count:i64 -> Option[(Array[FromBytes], Array[u8])] where FromBytes: IntoBytes
+    (mut_from_prefix_with_elems source count).ok
+  def mut_slice_from_suffix inout source:Array[u8] count:i64 -> Option[(Array[u8], Array[FromBytes])] where FromBytes: IntoBytes
+    (mut_from_suffix_with_elems source count).ok
+  def read_from source:Array[u8] -> Option[FromBytes]
+    (Self.read_from_bytes source).ok
+
+## Interprets the given affix of the given bytes as a `&Self`.
+##
+## This method computes the largest possible size of `Self` that can fit in the
+## prefix or suffix bytes of `source`, then attempts to return both a reference
+## to those bytes interpreted as a `Self`, and a reference to the excess bytes.
+## If there are insufficient bytes, or if that affix of `source` is not
+## appropriately aligned, this returns `Err`.
+pub def ref_from_prefix_suffix[T: FromBytes + KnownLayout + Immutable] source:Array[u8] meta:Option[PointerMetadata] cast_type:CastType -> Result[(T, Array[u8]), CastError[Array[u8], T]]
+  call_res = ((Ptr.from_ref source).try_cast_into cast_type meta).map_err fn (err)
+    err.map_src (fn (s) = s)
+  (slf, prefix_suffix) = call_res?
+  Ok (slf.recall_validity, prefix_suffix)
+
+## Interprets the given affix of the given bytes as a `&mut Self` without
+## copying.
+##
+## This method computes the largest possible size of `Self` that can fit in the
+## prefix or suffix bytes of `source`, then attempts to return both a reference
+## to those bytes interpreted as a `Self`, and a reference to the excess bytes.
+## If there are insufficient bytes, or if that affix of `source` is not
+## appropriately aligned, this returns `Err`.
+pub def mut_from_prefix_suffix[T: FromBytes + IntoBytes + KnownLayout] inout source:Array[u8] meta:Option[PointerMetadata] cast_type:CastType -> Result[(T, Array[u8]), CastError[Array[u8], T]]
+  call_res = ((Ptr.from_mut source).try_cast_into cast_type meta).map_err fn (err)
+    err.map_src (fn (s) = s)
+  (slf, prefix_suffix) = call_res?
+  Ok (slf.recall_validity, prefix_suffix)
+
+## Types that can be converted to an immutable slice of initialized bytes.
+##
+## Any `IntoBytes` type can be converted to a slice of initialized bytes of the
+## same size. This is useful for efficiently serializing structured data as raw
+## bytes.
+##
+## # Implementation
+##
+## **Do not implement this trait yourself!** Instead, use
+## [`#[derive(IntoBytes)]`][derive]; e.g.:
+##
+## ```
+## # use zerocopy_derive::IntoBytes;
+## #[derive(IntoBytes)]
+## #[repr(C)]
+## struct MyStruct {
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(IntoBytes)]
+## #[repr(u8)]
+## enum MyEnum {
+## #   Variant0,
+## # /*
+## ...
+## # */
+## }
+## ```
+##
+## This derive performs a sophisticated, compile-time safety analysis to
+## determine whether a type is `IntoBytes`. See the [derive
+## documentation][derive] for guidance on how to interpret error messages
+## produced by the derive's analysis.
+##
+## # Safety
+##
+## *This section describes what is required in order for `T: IntoBytes`, and
+## what unsafe code may assume of such types. If you don't plan on implementing
+## `IntoBytes` manually, and you don't plan on writing unsafe code that
+## operates on `IntoBytes` types, then you don't need to read this section.*
+##
+## If `T: IntoBytes`, then unsafe code may assume that it is sound to treat any
+## `t: T` as an immutable `[u8]` of length `size_of_val(t)`. If a type is
+## marked as `IntoBytes` which violates this contract, it may cause undefined
+## behavior.
+##
+## `#[derive(IntoBytes)]` only permits [types which satisfy these
+## requirements][derive-analysis].
+##
+pub protocol IntoBytes
+  def only_derive_is_allowed_to_implement_this_trait -> ()
+  ## Gets the bytes of this value.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::IntoBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(IntoBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## let header = PacketHeader {
+  ## src_port: [0, 1],
+  ## dst_port: [2, 3],
+  ## length: [4, 5],
+  ## checksum: [6, 7],
+  ## };
+  ##
+  ## let bytes = header.as_bytes();
+  ##
+  ## assert_eq!(bytes, [0, 1, 2, 3, 4, 5, 6, 7]);
+  ## ```
+  ##
+  def as_bytes self -> Array[u8] where IntoBytes: Immutable
+    mut len = 64
+    slf: Ptr[IntoBytes] = self
+    slice.from_raw_parts slf len
+  ## Gets the bytes of this value mutably.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::IntoBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## # #[derive(Eq, PartialEq, Debug)]
+  ## #[derive(FromBytes, IntoBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## let mut header = PacketHeader {
+  ## src_port: [0, 1],
+  ## dst_port: [2, 3],
+  ## length: [4, 5],
+  ## checksum: [6, 7],
+  ## };
+  ##
+  ## let bytes = header.as_mut_bytes();
+  ##
+  ## assert_eq!(bytes, [0, 1, 2, 3, 4, 5, 6, 7]);
+  ##
+  ## bytes.reverse();
+  ##
+  ## assert_eq!(header, PacketHeader {
+  ## src_port: [7, 6],
+  ## dst_port: [5, 4],
+  ## length: [3, 2],
+  ## checksum: [1, 0],
+  ## });
+  ## ```
+  ##
+  def as_mut_bytes inout self -> Array[u8] where IntoBytes: FromBytes
+    mut len = 64
+    slf: Ptr[IntoBytes] = self
+    slice.from_raw_parts_mut slf len
+  ## Writes a copy of `self` to `dst`.
+  ##
+  ## If `dst.len() != size_of_val(self)`, `write_to` returns `Err`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::IntoBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(IntoBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## let header = PacketHeader {
+  ## src_port: [0, 1],
+  ## dst_port: [2, 3],
+  ## length: [4, 5],
+  ## checksum: [6, 7],
+  ## };
+  ##
+  ## let mut bytes = [0, 0, 0, 0, 0, 0, 0, 0];
+  ##
+  ## header.write_to(&mut bytes[..]);
+  ##
+  ## assert_eq!(bytes, [0, 1, 2, 3, 4, 5, 6, 7]);
+  ## ```
+  ##
+  ## If too many or too few target bytes are provided, `write_to` returns
+  ## `Err` and leaves the target bytes unmodified:
+  ##
+  ## ```
+  ## # use zerocopy::IntoBytes;
+  ## # let header = u128::MAX;
+  ## let mut excessive_bytes = &mut [0u8; 128][..];
+  ##
+  ## let write_result = header.write_to(excessive_bytes);
+  ##
+  ## assert!(write_result.is_err());
+  ## assert_eq!(excessive_bytes, [0u8; 128]);
+  ## ```
+  ##
+  def write_to self inout dst:Array[u8] -> Result[(), SizeError[IntoBytes, Array[u8]]] where IntoBytes: Immutable
+    mut src = self.as_bytes
+    if dst.length == src.length
+      util.copy_unchecked src dst
+      Ok ()
+    else
+      Err (SizeError.new self)
+  ## Writes a copy of `self` to the prefix of `dst`.
+  ##
+  ## `write_to_prefix` writes `self` to the first `size_of_val(self)` bytes
+  ## of `dst`. If `dst.len() < size_of_val(self)`, it returns `Err`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::IntoBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(IntoBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## let header = PacketHeader {
+  ## src_port: [0, 1],
+  ## dst_port: [2, 3],
+  ## length: [4, 5],
+  ## checksum: [6, 7],
+  ## };
+  ##
+  ## let mut bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  ##
+  ## header.write_to_prefix(&mut bytes[..]);
+  ##
+  ## assert_eq!(bytes, [0, 1, 2, 3, 4, 5, 6, 7, 0, 0]);
+  ## ```
+  ##
+  ## If insufficient target bytes are provided, `write_to_prefix` returns
+  ## `Err` and leaves the target bytes unmodified:
+  ##
+  ## ```
+  ## # use zerocopy::IntoBytes;
+  ## # let header = u128::MAX;
+  ## let mut insufficient_bytes = &mut [0, 0][..];
+  ##
+  ## let write_result = header.write_to_suffix(insufficient_bytes);
+  ##
+  ## assert!(write_result.is_err());
+  ## assert_eq!(insufficient_bytes, [0, 0]);
+  ## ```
+  ##
+  def write_to_prefix self inout dst:Array[u8] -> Result[(), SizeError[IntoBytes, Array[u8]]] where IntoBytes: Immutable
+    mut src = self.as_bytes
+    match dst.get_mut (0..src.length)
+      Some(mut dst) ->
+        util.copy_unchecked src dst
+        Ok ()
+      None ->
+        Err (SizeError.new self)
+  ## Writes a copy of `self` to the suffix of `dst`.
+  ##
+  ## `write_to_suffix` writes `self` to the last `size_of_val(self)` bytes of
+  ## `dst`. If `dst.len() < size_of_val(self)`, it returns `Err`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use zerocopy::IntoBytes;
+  ## # use zerocopy_derive::*;
+  ##
+  ## #[derive(IntoBytes, Immutable)]
+  ## #[repr(C)]
+  ## struct PacketHeader {
+  ## src_port: [u8; 2],
+  ## dst_port: [u8; 2],
+  ## length: [u8; 2],
+  ## checksum: [u8; 2],
+  ## }
+  ##
+  ## let header = PacketHeader {
+  ## src_port: [0, 1],
+  ## dst_port: [2, 3],
+  ## length: [4, 5],
+  ## checksum: [6, 7],
+  ## };
+  ##
+  ## let mut bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  ##
+  ## header.write_to_suffix(&mut bytes[..]);
+  ##
+  ## assert_eq!(bytes, [0, 0, 0, 1, 2, 3, 4, 5, 6, 7]);
+  ##
+  ## let mut insufficient_bytes = &mut [0, 0][..];
+  ##
+  ## let write_result = header.write_to_suffix(insufficient_bytes);
+  ##
+  ## assert!(write_result.is_err());
+  ## assert_eq!(insufficient_bytes, [0, 0]);
+  ## ```
+  ##
+  ## If insufficient target bytes are provided, `write_to_suffix` returns
+  ## `Err` and leaves the target bytes unmodified:
+  ##
+  ## ```
+  ## # use zerocopy::IntoBytes;
+  ## # let header = u128::MAX;
+  ## let mut insufficient_bytes = &mut [0, 0][..];
+  ##
+  ## let write_result = header.write_to_suffix(insufficient_bytes);
+  ##
+  ## assert!(write_result.is_err());
+  ## assert_eq!(insufficient_bytes, [0, 0]);
+  ## ```
+  ##
+  def write_to_suffix self inout dst:Array[u8] -> Result[(), SizeError[IntoBytes, Array[u8]]] where IntoBytes: Immutable
+    mut src = self.as_bytes
+    start = do
+      if let Some(start) = dst.length.checked_sub src.length
+        start
+      else
+        return Err (SizeError.new self)
+        ()
+    mut dst = do
+      if let Some(mut dst) = dst.get_mut (start..9223372036854775807)
+        dst
+      else
+        return Err (SizeError.new self)
+        ()
+    util.copy_unchecked src dst
+    Ok ()
+  def as_bytes_mut inout self -> Array[u8] where IntoBytes: FromBytes
+    self.as_mut_bytes
+
+## Types with no alignment requirement.
+##
+## If `T: Unaligned`, then `align_of::<T>() == 1`.
+##
+## # Implementation
+##
+## **Do not implement this trait yourself!** Instead, use
+## [`#[derive(Unaligned)]`][derive]; e.g.:
+##
+## ```
+## # use zerocopy_derive::Unaligned;
+## #[derive(Unaligned)]
+## #[repr(C)]
+## struct MyStruct {
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(Unaligned)]
+## #[repr(u8)]
+## enum MyEnum {
+## #   Variant0,
+## # /*
+## ...
+## # */
+## }
+##
+## #[derive(Unaligned)]
+## #[repr(packed)]
+## union MyUnion {
+## #   variant: u8,
+## # /*
+## ...
+## # */
+## }
+## ```
+##
+## This derive performs a sophisticated, compile-time safety analysis to
+## determine whether a type is `Unaligned`.
+##
+## # Safety
+##
+## *This section describes what is required in order for `T: Unaligned`, and
+## what unsafe code may assume of such types. If you don't plan on implementing
+## `Unaligned` manually, and you don't plan on writing unsafe code that
+## operates on `Unaligned` types, then you don't need to read this section.*
+##
+## If `T: Unaligned`, then unsafe code may assume that it is sound to produce a
+## reference to `T` at any memory location regardless of alignment. If a type
+## is marked as `Unaligned` which violates this contract, it may cause
+## undefined behavior.
+##
+## `#[derive(Unaligned)]` only permits [types which satisfy these
+## requirements][derive-analysis].
+##
+pub protocol Unaligned
+  def only_derive_is_allowed_to_implement_this_trait -> ()

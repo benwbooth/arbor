@@ -1,0 +1,196 @@
+## Auto-ported from glass.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from arbor_ipc import GlassParams
+pub from arbor_ipc import GlassShape
+pub from arbor_ipc import SetGlass
+pub from smithay.backend.renderer.element import Id
+pub from smithay.backend.renderer.utils import CommitCounter
+pub from smithay.utils import Logical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Size
+
+## Two surface sizes closer than this (logical px) are the same size.
+pub const SIZE_TOLERANCE: f64 = 1.0
+@derive(Debug, Eq)
+pub struct GlassTarget
+  pub namespace: String
+  pub output: Option[String]
+  pub popup: bool
+  pub key: String
+
+impl GlassTarget
+  pub def applies_to_output self output:String -> bool
+    self.output.is_none_or (fn (o: String) = o == output)
+
+
+## One shape with the element id and commit counter its render element uses (stable across
+## updates so the damage tracker can follow it).
+@derive(Debug)
+pub struct RegisteredShape
+  pub shape: GlassShape
+  pub id: Id
+  pub commit: CommitCounter
+
+@derive(Debug)
+pub struct GlassEntry
+  pub target: GlassTarget
+  pub surface_size: Option[(f64, f64)]
+  pub shapes: Array[RegisteredShape]
+
+## A shape resolved for one surface: everything the render element needs except the surface's
+## position and the config defaults.
+@derive(Debug)
+pub struct GlassInstance
+  ## Surface-local logical rectangle.
+  pub rect: Rectangle[f64, Logical]
+  ## Corner radius clamped to the rectangle.
+  pub radius: f64
+  pub params: GlassParams
+  pub id: Id
+  pub commit: CommitCounter
+
+## Shapes for the pop-ups of a layer surface.
+@derive(Debug)
+pub struct PopupGlass
+  pub surface_size: Option[(f64, f64)]
+  pub shapes: Array[GlassInstance]
+
+@derive(Debug, Default)
+pub struct GlassRegistry
+  pub entries: Array[GlassEntry]
+
+impl GlassRegistry
+  pub def default -> GlassRegistry
+    GlassRegistry
+      entries: []
+  pub def default_val -> GlassRegistry = GlassRegistry.default
+
+impl GlassRegistry
+  pub def is_empty self -> bool
+    self.entries.is_empty
+
+  pub def entries self -> Array[GlassEntry]
+    self.entries
+
+  ## Applies a `SetGlass` request. Returns whether anything changed.
+  pub def set inout self req:SetGlass -> bool
+    target = GlassTarget { namespace: req.namespace, output: req.output, popup: req.popup, key: req.key }
+    mut pos = self.entries.position (fn (e) = e.target == target)
+    if req.shapes.is_empty
+      return match pos
+        Some(mut pos) ->
+          self.entries.remove pos
+          true
+        None -> false
+    mut entry = match pos
+      Some(pos) -> self.entries[pos]
+      None ->
+        self.entries.push (GlassEntry { target: target, surface_size: None, shapes: [] })
+        self.entries.last_mut.unwrap
+    mut changed = entry.surface_size != req.surface_size
+    entry.surface_size = req.surface_size
+    changed = (changed | (entry.shapes.length != req.shapes.length))
+    entry.shapes.truncate req.shapes.length
+    for (mut i, shape) in req.shapes.enumerate
+      match entry.shapes.get_mut i
+        Some(mut old) ->
+          if old.shape != shape
+            old.shape = shape
+            old.commit.increment
+            changed = true
+        None -> entry.shapes.push (RegisteredShape { shape: shape, id: Id.new, commit: CommitCounter.default_val })
+    changed
+
+  ## Drops the non-pop-up and pop-up entries that no longer match any mapped layer surface,
+  ## after a surface with `namespace` unmapped. `still_mapped(namespace, output)` says whether
+  ## some mapped layer surface with that namespace remains on that output (any output when
+  ## `None`). Returns whether anything was removed.
+  pub def surface_gone inout self namespace:String output:String still_mapped:fn (String, Option[String]) -> bool -> bool
+    before = self.entries.length
+    self.entries.retain fn (e)
+      mut t = e.target
+      if (t.namespace != namespace) or (not (t.applies_to_output output))
+        return true
+      still_mapped t.namespace t.output
+    before != self.entries.length
+
+
+## Which of the candidate surfaces (their logical sizes) an entry with `surface_size` applies to.
+##
+## One candidate: that one, whatever its size. Several: the one closest to `surface_size` within
+## [`SIZE_TOLERANCE`], or every candidate when the entry gives no size.
+pub def pick_targets surface_size:Option[(f64, f64)] candidates:Array[(f64, f64)] -> Array[i64]
+  match candidates.length
+    0 -> []
+    1 -> [0]
+    _ ->
+      let Some((w, h)) = surface_size else
+        return 0..candidates.length
+      result = candidates.enumerate.map fn ((i, (cw, ch)))
+        _mx0 = math_fabs (cw - w)
+        _mx1 = math_fabs (ch - h)
+        (i, if (_mx0 > _mx1) == true then _mx0 else _mx1)
+      (((result.filter (fn ((_, dist)) = dist <= SIZE_TOLERANCE)).min_by (fn (mut a, mut b) = a.1.total_cmp b.1)).map (fn ((i, _)) = [i])) ?? []
+
+## Which pop-up entries (by index) a pop-up of `size` draws, with `popup_count` pop-ups open.
+##
+## Entries with a size go to the pop-up of that size (within [`SIZE_TOLERANCE`]); entries
+## without one go to every pop-up. With a single pop-up open, its size may lag behind its
+## entry's, so when no sized entry matches it takes the closest one, but never every entry: a
+## shell that leaves entries of closed pop-ups behind would otherwise stack all of their panes
+## under it.
+pub def popup_entries_for entries:Array[PopupGlass] size:(f64, f64) popup_count:i64 fresh:bool -> Array[i64]
+  result = ((0..entries.length).filter) fn (i)
+    entries[i].surface_size.is_none_or fn (mut s: (f64, f64))
+      call_res = do
+        let (w, h) = s
+        _mx2 = math_fabs (w - size.0)
+        _mx3 = math_fabs (h - size.1)
+        if (_mx2 > _mx3) == true then _mx2 else _mx3
+      call_res <= SIZE_TOLERANCE
+  mut out: Array[i64] = result
+  any_sized_match = out.any (fn (i) = entries[i].surface_size.is_some)
+  if ((popup_count == 1) and (not any_sized_match)) and (not fresh)
+    result_2 = ((0..entries.length).filter_map) fn (i)
+      entries[i].surface_size.map fn (mut s: (f64, f64))
+        call_res_2 = do
+          let (w, h) = s
+          _mx4 = math_fabs (w - size.0)
+          _mx5 = math_fabs (h - size.1)
+          if (_mx4 > _mx5) == true then _mx4 else _mx5
+        (i, call_res_2)
+    closest = result_2.min_by (fn (mut a, mut b) = a.1.total_cmp b.1)
+    if let Some((mut i, _)) = closest
+      out.push i
+      out.sort_unstable
+  out
+
+## Resolves an entry's shapes into instances (surface-local).
+pub def instances entry:GlassEntry -> Array[GlassInstance]
+  result = (entry.shapes.filter (fn (s: RegisteredShape) = (s.shape.width > 0.0) and (s.shape.height > 0.0))).map fn (s: RegisteredShape)
+    mut shape = s.shape
+    mut rect = Rectangle.new (Point.r_from (shape.x, shape.y)) (Size.r_from (shape.width, shape.height))
+    GlassInstance { rect: rect, radius: clamp_radius shape.radius rect.size, params: shape.params, id: s.id, commit: s.commit }
+  result
+
+pub def clamp_radius radius:f64 size:Size[f64, Logical] -> f64
+  _mn6 = size.w
+  _mn7 = size.h
+  _mx8 = (if (_mn6 < _mn7) == true then _mn6 else _mn7) / 2.0
+  _mx9 = 0.0
+  if (radius < 0.0) == true then 0.0 else (if (radius > (if (_mx8 > _mx9) == true then _mx8 else _mx9)) == true then (if (_mx8 > _mx9) == true then _mx8 else _mx9) else radius)
+
+## Snaps a logical rectangle's edges to the physical pixel grid of `scale` (each edge rounds on
+## its own, so a shape's far edge lands where the client's own rendering puts it at fractional
+## scales instead of drifting with a separately rounded size).
+pub def snap_rect rect:Rectangle[f64, Logical] scale:f64 -> Rectangle[f64, Logical]
+  x0 = math_round (rect.loc.x * scale)
+  y0 = math_round (rect.loc.y * scale)
+  x1 = math_round ((rect.loc.x + rect.size.w) * scale)
+  y1 = math_round ((rect.loc.y + rect.size.h) * scale)
+  _mx10 = x1 - x0
+  _mx11 = 0.0
+  _mx12 = y1 - y0
+  _mx13 = 0.0
+  Rectangle.new (Point.r_from (x0 / scale, y0 / scale)) (Size.r_from ((if (_mx10 > _mx11) == true then _mx10 else _mx11) / scale, (if (_mx12 > _mx13) == true then _mx12 else _mx13) / scale))

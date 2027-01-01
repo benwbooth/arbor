@@ -1,0 +1,649 @@
+## Auto-ported from registry.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import rayon_core.unwind as unwind
+import lib
+import registry. as
+pub from rayon_core.job import JobFifo
+pub from rayon_core.job import JobRef
+pub from rayon_core.job import StackJob
+pub from rayon_core.latch import AsCoreLatch
+pub from rayon_core.latch import CoreLatch
+pub from rayon_core.latch import Latch
+pub from rayon_core.latch import LatchRef
+pub from rayon_core.latch import LockLatch
+pub from rayon_core.latch import OnceLatch
+pub from rayon_core.latch import SpinLatch
+pub from rayon_core.sleep import Sleep
+pub from rayon_core.app_sync import Mutex
+pub from lib import ErrorKind
+pub from lib import ExitHandler
+pub from lib import PanicHandler
+pub from lib import StartHandler
+pub from lib import ThreadPoolBuildError
+pub from lib import ThreadPoolBuilder
+pub from lib import Yield
+pub from crossbeam_deque import Injector
+pub from crossbeam_deque import Steal
+pub from crossbeam_deque import Stealer
+pub from crossbeam_deque import Worker
+pub from sync import AtomicUsize
+pub from sync import Ordering
+
+## Thread builder used for customization via [`ThreadPoolBuilder::spawn_handler()`].
+pub struct ThreadBuilder
+  pub name: Option[String]
+  pub stack_size: Option[i64]
+  pub worker: Worker[JobRef]
+  pub stealer: Stealer[JobRef]
+  pub registry: Registry
+  pub index: i64
+
+impl ThreadBuilder
+  ## Gets the index of this thread in the pool, within `0..num_threads`.
+  pub def index self -> i64
+    self.index
+
+  ## Gets the string that was specified by `ThreadPoolBuilder::name()`.
+  pub def name self -> Option[String]
+    self.name
+
+  ## Gets the value that was specified by `ThreadPoolBuilder::stack_size()`.
+  pub def stack_size self -> Option[i64]
+    self.stack_size
+
+  ## Executes the main loop for this thread. This will not return until the
+  ## thread pool is dropped.
+  pub def run self -> ()
+    main_loop self
+
+
+impl fmt.Debug for ThreadBuilder
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((((f.debug_struct "ThreadBuilder").field "pool" self.registry.id).field "index" self.index).field "name" self.name).field "stack_size" self.stack_size).finish
+
+## Generalized trait for spawning a thread in the `Registry`.
+##
+## This trait is pub-in-private -- E0445 forces us to make it public,
+## but we don't actually want to expose these details in the API.
+pub protocol ThreadSpawn
+  ## Spawn a thread with the `ThreadBuilder` parameters, and then
+  ## call `ThreadBuilder::run()`.
+  def spawn inout self thread:ThreadBuilder -> Result[(), String]
+
+## Spawns a thread in the "normal" way with `std::thread::Builder`.
+##
+## This type is pub-in-private -- E0445 forces us to make it public,
+## but we don't actually want to expose these details in the API.
+@derive(Debug, Default)
+pub struct DefaultSpawn
+
+impl DefaultSpawn
+  pub def default -> DefaultSpawn
+    DefaultSpawn {}
+  pub def default_val -> DefaultSpawn = DefaultSpawn.default
+
+impl ThreadSpawn for DefaultSpawn
+  def spawn inout self thread:ThreadBuilder -> Result[(), String]
+    mut b = sync.ThreadBuilder.new
+    if let Some(name) = thread.name
+      b = b.name name
+    if let Some(mut stack_size) = thread.stack_size
+      b = b.stack_size stack_size
+    (b.spawn (fn () = thread.run))?
+    Ok ()
+
+## Spawns a thread with a user's custom callback.
+##
+## This type is pub-in-private -- E0445 forces us to make it public,
+## but we don't actually want to expose these details in the API.
+@derive(Debug)
+pub struct CustomSpawn[F]
+  pub _0: F
+
+pub def CustomSpawn[F] _0:F -> CustomSpawn[F]
+  CustomSpawn { _0 }
+
+impl[F] CustomSpawn[F]
+  pub def new spawn:F -> CustomSpawn[F]
+    CustomSpawn spawn
+
+
+impl[F] ThreadSpawn for CustomSpawn[F]
+  def spawn inout self thread:ThreadBuilder -> Result[(), String]
+    self._0 thread
+
+pub struct Registry
+  pub thread_infos: Array[ThreadInfo]
+  pub sleep: Sleep
+  pub injected_jobs: Injector[JobRef]
+  pub broadcasts: Mutex[Array[Worker[JobRef]]]
+  pub panic_handler: Option[PanicHandler]
+  pub start_handler: Option[StartHandler]
+  pub exit_handler: Option[ExitHandler]
+  pub terminate_count: sync.AtomicUsize
+
+pub static mut THE_REGISTRY: Option[Registry] = None
+pub static mut THE_REGISTRY_SET: Once = Once.new
+## Starts the worker threads (if that has not already happened). If
+## initialization has not already occurred, use the default
+## configuration.
+pub def global_registry -> Registry
+  call_res = (set_global_registry default_global_registry).or_else fn (err_in)
+    mut err = err_in
+    assert THE_REGISTRY_SET.is_completed
+    the_registry = ffi.addr_of THE_REGISTRY
+    if (the_registry.is_some) == true then Ok (the_registry.unwrap) else Err err
+  call_res.expect "The global thread pool has not been initialized."
+
+## Starts the worker threads (if that has not already happened) with
+## the given builder.
+pub def init_global_registry[S] builder:ThreadPoolBuilder[S] -> Result[Registry, ThreadPoolBuildError] where S: ThreadSpawn
+  set_global_registry (fn () = Registry.new builder)
+
+## Starts the worker threads (if that has not already happened)
+## by creating a registry with the given callback.
+pub def set_global_registry[F] registry:F -> Result[Registry, ThreadPoolBuildError]
+  mut result = Err (ThreadPoolBuildError.new "GlobalPoolAlreadyInitialized")
+  helper = fn ()
+    result = (registry ()).map fn (registry_in:Registry)
+      mut registry = registry_in
+      (ffi.addr_of THE_REGISTRY).write (Some registry)
+      (ffi.addr_of THE_REGISTRY).unwrap_unchecked
+  THE_REGISTRY_SET.call_once fn ()
+    result = (registry ()).map fn (registry_in:Registry)
+      mut registry = registry_in
+      (ffi.addr_of THE_REGISTRY).write (Some registry)
+      (ffi.addr_of THE_REGISTRY).unwrap_unchecked
+  result
+
+pub def default_global_registry -> Result[Registry, ThreadPoolBuildError]
+  result = Registry.new ThreadPoolBuilder.new
+  mut match_result: Option[bool] = Some false
+  mut matched = false
+  if not matched
+    match result
+      Err(e) ->
+        if (e.is_unsupported)
+          matched = true
+          match_result = Some (true)
+      _ -> ()
+  unsupported = match_result ?? false
+  if unsupported and (WorkerThread.current == 0)
+    mut builder = (ThreadPoolBuilder.new.num_threads 1).use_current_thread
+    fallback_result = Registry.new builder
+    if fallback_result.is_ok
+      return fallback_result
+  result
+
+pub struct Terminator
+  pub _0: Registry
+
+pub def Terminator _0:Registry -> Terminator
+  Terminator { _0 }
+
+impl Terminator
+  pub def drop inout self -> ()
+    self._0.terminate
+
+impl Registry
+  pub def new[S] builder_in:ThreadPoolBuilder[S] -> Result[Registry, ThreadPoolBuildError] where S: ThreadSpawn
+    mut builder = builder_in
+    mut n_threads = Ord.min builder.get_num_threads lib.max_num_threads
+    breadth_first = builder.get_breadth_first
+    call_res = ((0..n_threads).map) fn (_)
+      worker = if (breadth_first) == true then Worker.new_fifo else Worker.new_lifo
+      stealer = worker.stealer
+      (worker, stealer)
+    (workers, stealers) = call_res.unzip
+    call_res_2 = ((0..n_threads).map) fn (_)
+      worker = Worker.new_fifo
+      stealer = worker.stealer
+      (worker, stealer)
+    mut (broadcasts, broadcast_stealers) = call_res_2.unzip
+    mut registry = Registry { thread_infos: stealers.map ThreadInfo.new, sleep: Sleep.new n_threads, injected_jobs: Injector.new, broadcasts: Mutex.new broadcasts, terminate_count: sync.AtomicUsize.new 1, panic_handler: builder.take_panic_handler, start_handler: builder.take_start_handler, exit_handler: builder.take_exit_handler }
+    mut t1000 = Terminator registry
+    for entry in (workers.zip broadcast_stealers).enumerate
+      mut index = entry.0
+      mut worker = (entry.1).0
+      mut stealer = (entry.1).1
+      mut thread = ThreadBuilder { name: builder.get_thread_name index, stack_size: builder.get_stack_size, registry: Arc.clone registry, worker: worker, stealer: stealer, index: index }
+      if (index == 0) and builder.use_current_thread
+        if not (WorkerThread.current == 0)
+          return Err (ThreadPoolBuildError.new "CurrentThreadAlreadyInPool")
+        mut worker_thread = 0
+        WorkerThread.set_current worker_thread
+        Latch.set registry.thread_infos[index].primed
+        continue
+      if let Err(mut e) = builder.get_spawn_handler.spawn thread
+        return Err (ThreadPoolBuildError.new ("IOError" e))
+    Ok registry
+
+  pub def current -> Registry
+    worker_thread = WorkerThread.current
+    mut registry = if (worker_thread == 0) == true then global_registry else worker_thread.registry
+    Arc.clone registry
+
+  ## Returns the number of threads in the current registry.  This
+  ## is better than `Registry::current().num_threads()` because it
+  ## avoids incrementing the `Arc`.
+  pub def current_num_threads -> i64
+    worker_thread = WorkerThread.current
+    if worker_thread == 0
+      global_registry.num_threads
+    else
+      worker_thread.registry.num_threads
+
+  ## Returns the current `WorkerThread` if it's part of this `Registry`.
+  pub def current_thread self -> Option[WorkerThread]
+    mut worker = WorkerThread.current?
+    if worker.registry.id == self.id
+      Some worker
+    else
+      None
+
+  ## Returns an opaque identifier for this registry.
+  pub def id self -> RegistryId
+    RegistryId { addr: trunc_i64 (self as Ptr[Registry]) }
+
+  pub def num_threads self -> i64
+    self.thread_infos.length
+
+  pub def catch_unwind self f:fn () -> () -> ()
+    if let Err(mut err) = unwind.halt_unwinding f
+      mut abort_guard = unwind.AbortIfPanic
+      if let Some(handler) = self.panic_handler
+        handler err
+
+  ## Waits for the worker threads to get up and running.  This is
+  ## meant to be used for benchmarking purposes, primarily, so that
+  ## you can get more consistent numbers by having everything
+  ## "ready to go".
+  pub def wait_until_primed self -> ()
+    for info in self.thread_infos
+      info.primed.wait
+
+  ## Push a job into the given `registry`. If we are running on a
+  ## worker thread for the registry, this will push onto the
+  ## deque. Else, it will inject from the outside (which is slower).
+  pub def inject_or_push self job_ref:JobRef -> ()
+    mut worker_thread = WorkerThread.current
+    if (not (worker_thread == 0)) and (worker_thread.registry.id == self.id)
+      worker_thread.push job_ref
+    else
+      self.inject job_ref
+
+  ## Push a job into the "external jobs" queue; it will be taken by
+  ## whatever worker has nothing to do. Use this if you know that
+  ## you are not on a worker of this registry.
+  pub def inject self injected_job:JobRef -> ()
+    assert_ne (self.terminate_count.load 0) 0
+    mut queue_was_empty = self.injected_jobs.is_empty
+    self.injected_jobs.push injected_job
+    self.sleep.new_injected_jobs 1 queue_was_empty
+
+  pub def has_injected_job self -> bool
+    not self.injected_jobs.is_empty
+
+  pub def pop_injected_job self -> Option[JobRef]
+    while true
+      match self.injected_jobs.steal
+        Steal.Success(mut job) ->
+          return Some job
+        Steal.Empty ->
+          return None
+        Steal.Retry ->
+          ()
+    ()
+
+  ## Push a job into each thread's own "external jobs" queue; it will be
+  ## executed only on that thread, when it has nothing else to do locally,
+  ## before it tries to steal other work.
+  ##
+  ## **Panics** if not given exactly as many jobs as there are threads.
+  pub def inject_broadcast self injected_jobs:ExactSizeIterator -> ()
+    assert_eq self.num_threads injected_jobs.length
+    lock = self.broadcasts
+    mut broadcasts = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store broadcasts
+        lock.unlock
+    assert_ne (self.terminate_count.load 0) 0
+    assert_eq broadcasts.length injected_jobs.length
+    for (mut worker, mut job_ref) in broadcasts.zip injected_jobs
+      worker.push job_ref
+    for _i in 0..self.num_threads
+      mut i = _i
+      self.sleep.notify_worker_latch_is_set i
+
+  ## If already in a worker-thread of this registry, just execute `op`.
+  ## Otherwise, inject `op` in this thread pool. Either way, block until `op`
+  ## completes and return its return value. If `op` panics, that panic will
+  ## be propagated as well.  The second argument indicates `true` if injection
+  ## was performed, `false` if executed directly.
+  pub def in_worker[OP, R] self op:OP -> R
+    mut worker_thread = WorkerThread.current
+    if worker_thread == 0
+      self.in_worker_cold op
+    elif worker_thread.registry.id != self.id
+      self.in_worker_cross worker_thread op
+    else
+      op worker_thread false
+
+  pub def in_worker_cold[OP, R] self op:OP -> R
+    callback = fn (l_in)
+      mut l = l_in
+      assert (WorkerThread.current == 0)
+      callback_2 = fn (injected)
+        worker_thread = WorkerThread.current
+        assert (injected and (not (worker_thread == 0)))
+        op worker_thread true
+      job = StackJob.new callback_2 (LatchRef.new l)
+      self.inject job.as_job_ref
+      job.latch.wait_and_reset
+      job.into_result
+    callback LOCK_LATCH
+
+  pub def in_worker_cross[OP, R] self current_thread:WorkerThread op:OP -> R
+    assert (current_thread.registry.id != self.id)
+    mut latch = SpinLatch.cross current_thread
+    callback = fn (injected)
+      worker_thread = WorkerThread.current
+      assert (injected and (not (worker_thread == 0)))
+      op worker_thread true
+    mut job = StackJob.new callback latch
+    self.inject job.as_job_ref
+    current_thread.wait_until job.latch
+    job.into_result
+
+  ## Increments the terminate counter. This increment should be
+  ## balanced by a call to `terminate`, which will decrement. This
+  ## is used when spawning asynchronous work, which needs to
+  ## prevent the registry from terminating so long as it is active.
+  ##
+  ## Note that blocking functions such as `join` and `scope` do not
+  ## need to concern themselves with this fn; their context is
+  ## responsible for ensuring the current thread pool will not
+  ## terminate until they return.
+  ##
+  ## The global thread pool always has an outstanding reference
+  ## (the initial one). Custom thread pools have one outstanding
+  ## reference that is dropped when the `ThreadPool` is dropped:
+  ## since installing the thread pool blocks until any joins/scopes
+  ## complete, this ensures that joins/scopes are covered.
+  ##
+  ## The exception is `::spawn()`, which can create a job outside
+  ## of any blocking scope. In that case, the job itself holds a
+  ## terminate count and is responsible for invoking `terminate()`
+  ## when finished.
+  pub def increment_terminate_count self -> ()
+    previous = self.terminate_count.fetch_add 1 0
+    assert (previous != 0)
+    assert (previous != 9223372036854775807)
+
+  ## Signals that the thread pool which owns this registry has been
+  ## dropped. The worker threads will gradually terminate, once any
+  ## extant work is completed.
+  pub def terminate self -> ()
+    if (self.terminate_count.fetch_sub 1 0) == 1
+      for (mut i, mut thread_info) in self.thread_infos.enumerate
+        OnceLatch.set_and_tickle_one thread_info.terminate self i
+
+  ## Notify the worker that the latch they are sleeping on has been "set".
+  pub def notify_worker_latch_is_set self target_worker_index:i64 -> ()
+    self.sleep.notify_worker_latch_is_set target_worker_index
+
+
+@derive(Debug, Eq, Ord)
+pub struct RegistryId
+  pub addr: i64
+
+pub struct ThreadInfo
+  ## Latch set once thread has started and we are entering into the
+  ## main loop. Used to wait for worker threads to become primed,
+  ## primarily of interest for benchmarking.
+  pub primed: LockLatch
+  ## Latch is set once worker thread has completed. Used to wait
+  ## until workers have stopped; only used for tests.
+  pub stopped: LockLatch
+  ## The latch used to signal that terminated has been requested.
+  ## This latch is *set* by the `terminate` method on the
+  ## `Registry`, once the registry's main "terminate" counter
+  ## reaches zero.
+  pub terminate: OnceLatch
+  ## the "stealer" half of the worker's deque
+  pub stealer: Stealer[JobRef]
+
+impl ThreadInfo
+  pub def new stealer:Stealer[JobRef] -> ThreadInfo
+    ThreadInfo { primed: LockLatch.new, stopped: LockLatch.new, terminate: OnceLatch.new, stealer: stealer }
+
+
+pub struct WorkerThread
+  ## the "worker" half of our local deque
+  pub worker: Worker[JobRef]
+  ## the "stealer" half of the worker's broadcast deque
+  pub stealer: Stealer[JobRef]
+  ## local queue used for `spawn_fifo` indirection
+  pub fifo: JobFifo
+  pub index: i64
+  ## A weak random number generator.
+  pub rng: XorShift64Star
+  pub registry: Registry
+
+impl From[ThreadBuilder] for WorkerThread
+  def r_from thread:ThreadBuilder -> WorkerThread
+    WorkerThread { worker: thread.worker, stealer: thread.stealer, fifo: JobFifo.new, index: thread.index, rng: XorShift64Star.new, registry: thread.registry }
+
+impl WorkerThread
+  pub def drop inout self -> ()
+    callback = fn (t)
+      assert (t.get.eq (trunc_i64 self))
+      t.set 0
+      ()
+    callback WORKER_THREAD_STATE
+
+impl WorkerThread
+  ## Gets the `WorkerThread` index for the current thread; returns
+  ## NULL if this is not a worker thread. This pointer is valid
+  ## anywhere on the current thread.
+  pub def current -> Ptr[WorkerThread]
+    WORKER_THREAD_STATE.get
+
+  ## Sets `self` as the worker-thread index for the current thread.
+  ## This is done during worker-thread startup.
+  pub def set_current thread:Ptr[WorkerThread] -> ()
+    callback = fn (t)
+      assert (t.get == 0)
+      t.set thread
+      ()
+    callback WORKER_THREAD_STATE
+
+  ## Returns the registry that owns this worker thread.
+  pub def registry self -> Registry
+    self.registry
+
+  ## Our index amongst the worker threads (ranges from `0..self.num_threads()`).
+  pub def index self -> i64
+    self.index
+
+  pub def push self job:JobRef -> ()
+    mut queue_was_empty = self.worker.is_empty
+    self.worker.push job
+    self.registry.sleep.new_internal_jobs 1 queue_was_empty
+
+  pub def push_fifo self job:JobRef -> ()
+    self.push (self.fifo.push job)
+
+  pub def local_deque_is_empty self -> bool
+    self.worker.is_empty
+
+  ## Attempts to obtain a "local" job -- typically this means
+  ## popping from the top of the stack, though if we are configured
+  ## for breadth-first execution, it would mean dequeuing from the
+  ## bottom.
+  pub def take_local_job self -> Option[JobRef]
+    popped_job = self.worker.pop
+    if popped_job.is_some
+      return popped_job
+    while true
+      match self.stealer.steal
+        Steal.Success(mut job) ->
+          return Some job
+        Steal.Empty ->
+          return None
+        Steal.Retry ->
+          ()
+    ()
+
+  pub def has_injected_job self -> bool
+    (not self.stealer.is_empty) or self.registry.has_injected_job
+
+  ## Wait until the latch is set. Try to keep busy by popping and
+  ## stealing tasks as necessary.
+  pub def wait_until[L: AsCoreLatch] self latch:L -> ()
+    mut latch = latch.as_core_latch
+    if not latch.probe
+      self.wait_until_cold latch
+
+  pub def wait_until_cold self latch:CoreLatch -> ()
+    mut abort_guard = unwind.AbortIfPanic
+    mut _brk_outer = false
+    mut _cnt_outer = false
+    while not latch.probe
+      if let Some(mut job) = self.take_local_job
+        self.execute job
+        continue
+      mut idle_state = self.registry.sleep.start_looking self.index
+      while not latch.probe
+        if let Some(mut job) = self.find_work
+          self.registry.sleep.work_found
+          self.execute job
+          _cnt_outer = true
+          break
+        else
+          self.registry.sleep.no_work_found idle_state latch (fn () = self.has_injected_job)
+      if _brk_outer
+        break
+      if _cnt_outer
+        _cnt_outer = false
+        continue
+      self.registry.sleep.work_found
+      break
+
+  pub def wait_until_out_of_work self -> ()
+    assert_eq (trunc_i64 self) WorkerThread.current
+    mut registry = self.registry
+    index = self.index
+    self.wait_until registry.thread_infos[index].terminate
+    assert self.take_local_job.is_none
+    Latch.set registry.thread_infos[index].stopped
+
+  pub def find_work self -> Option[JobRef]
+    (self.take_local_job.or_else (fn () = self.steal)).or_else (fn () = self.registry.pop_injected_job)
+
+  pub def yield_now self -> Yield
+    match self.find_work
+      Some(mut job) ->
+        do
+          self.execute job
+          Yield.Executed
+      None ->
+        Yield.Idle
+
+  pub def yield_local self -> Yield
+    match self.take_local_job
+      Some(mut job) ->
+        do
+          self.execute job
+          Yield.Executed
+      None ->
+        Yield.Idle
+
+  pub def execute self job:JobRef -> ()
+    job.execute
+
+  ## Try to steal a single job and return it.
+  ##
+  ## This should only be done as a last resort, when there is no
+  ## local work to do.
+  pub def steal self -> Option[JobRef]
+    assert self.local_deque_is_empty
+    thread_infos = self.registry.thread_infos.as_slice
+    mut num_threads = thread_infos.length
+    if num_threads <= 1
+      return None
+    while true
+      mut retry = false
+      start = self.rng.next_usize num_threads
+      job = ((((((start..num_threads).chain) (0..start)).filter) (fn (i) = i != self.index)).find_map) fn (victim_index)
+        victim = thread_infos[victim_index]
+        match victim.stealer.steal
+          Steal.Success(mut job) ->
+            Some job
+          Steal.Empty ->
+            None
+          Steal.Retry ->
+            retry = true
+            None
+      if job.is_some or (not retry)
+        return job
+    ()
+
+
+pub def main_loop thread:ThreadBuilder -> ()
+  mut worker_thread = WorkerThread.r_from thread
+  WorkerThread.set_current worker_thread
+  mut registry = worker_thread.registry
+  index = worker_thread.index
+  Latch.set registry.thread_infos[index].primed
+  mut abort_guard = unwind.AbortIfPanic
+  if let Some(handler) = registry.start_handler
+    registry.catch_unwind (fn () = handler index)
+  worker_thread.wait_until_out_of_work
+  if let Some(mut handler) = registry.exit_handler
+    registry.catch_unwind (fn () = handler index)
+
+## If already in a worker-thread, just execute `op`.  Otherwise,
+## execute `op` in the default thread pool. Either way, block until
+## `op` completes and return its return value. If `op` panics, that
+## panic will be propagated as well.  The second argument indicates
+## `true` if injection was performed, `false` if executed directly.
+pub def in_worker[OP, R] op:OP -> R
+  mut owner_thread = WorkerThread.current
+  if not (owner_thread == 0)
+    op owner_thread false
+  else
+    global_registry.in_worker op
+
+## [xorshift*] is a fast pseudorandom number generator which will
+## even tolerate weak seeding, as long as it's not zero.
+##
+## [xorshift*]: https://en.wikipedia.org/wiki/Xorshift#xorshift*
+pub struct XorShift64Star
+  pub state: Mutex[u64]
+
+impl XorShift64Star
+  pub def new -> XorShift64Star
+    mut seed = 0
+    while seed == 0
+      mut hasher = DefaultHasher.new
+      COUNTER: sync.AtomicUsize = sync.AtomicUsize.new 0
+      hasher.write_usize (COUNTER.fetch_add 1 0)
+      seed = hasher.finish
+    XorShift64Star { state: Mutex.new seed }
+
+  pub def next self -> u64
+    mut x = self.state.get
+    assert_ne x 0
+    x = (x ^ (x >> 12))
+    x = (x ^ (x << 25))
+    x = (x ^ (x >> 27))
+    self.state.set x
+    x * 0x2545f4914f6cdd1d
+
+  ## Return a value from `0..n`.
+  pub def next_usize self n:i64 -> i64
+    trunc_i64 (self.next % (trunc_u64 n))

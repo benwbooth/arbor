@@ -1,0 +1,431 @@
+## Auto-ported from slot.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import fs
+import sync
+import log
+import wayland_client.backend.r_protocol
+pub from sync import AtomicUsize
+pub from sync import Ordering
+import wayland_client.r_protocol.wl_buffer as wl_buffer
+import wayland_client.r_protocol.wl_shm as wl_shm
+import wayland_client.r_protocol.wl_surface as wl_surface
+pub from wayland_client import Proxy
+pub from smithay_client_toolkit.globals import ProvidesBoundGlobal
+pub from smithay_client_toolkit.shm.raw import RawPool
+pub from smithay_client_toolkit.shm import CreatePoolError
+
+@derive(Debug)
+pub enum CreateBufferError
+  ## Slot creation error.
+  Io(String)
+  ## Pool mismatch.
+  PoolMismatch
+  ## Slot size mismatch
+  SlotTooSmall
+
+@derive(Debug)
+pub enum ActivateSlotError
+  ## Buffer was already active
+  AlreadyActive
+
+@derive(Debug)
+pub struct SlotPool
+  pub inner: RawPool
+  pub free_list: Mutex[Array[FreelistEntry]]
+
+@derive(Debug)
+pub struct FreelistEntry
+  pub offset: i64
+  pub len: i64
+
+## A chunk of memory allocated from a [SlotPool]
+##
+## Retaining this object is only required if you wish to resize or change the buffer's format
+## without changing the contents of the backing memory.
+@derive(Debug)
+pub struct Slot
+  pub inner: SlotInner
+
+@derive(Debug)
+pub struct SlotInner
+  pub free_list: Weak[Mutex[Array[FreelistEntry]]]
+  pub offset: i64
+  pub len: i64
+  pub active_buffers: sync.AtomicUsize
+  ## Count of all "real" references to this slot.  This includes all Slot objects and any
+  ## BufferData object that is not in the DEAD state.  When this reaches zero, the memory for
+  ## this slot will return to the free_list.  It is not possible for it to reach zero and have a
+  ## Slot or Buffer referring to it.
+  pub all_refs: sync.AtomicUsize
+
+## A wrapper around a [`wl_buffer::WlBuffer`] which has been allocated via a [SlotPool].
+##
+## When this object is dropped, the buffer will be destroyed immediately if it is not active, or
+## upon the server's release if it is.
+@derive(Debug)
+pub struct Buffer
+  pub buffer: wl_buffer.WlBuffer
+  pub height: i32
+  pub stride: i32
+  pub slot: Slot
+
+## ObjectData for the WlBuffer
+@derive(Debug)
+pub struct BufferData
+  pub inner: SlotInner
+  pub state: sync.AtomicUsize
+
+impl BufferData
+  pub def ACTIVE -> u8
+    return 0
+  pub def INACTIVE -> u8
+    return 1
+  pub def DESTROY_ON_RELEASE -> u8
+    return 2
+  pub def DEAD -> u8
+    return 3
+  pub def RELEASE_SET -> u8
+    return 1
+  pub def DESTROY_SET -> u8
+    return 2
+  ## Call after successfully transitioning the state to DEAD
+  pub def record_death self -> ()
+
+
+impl SlotPool
+  pub def new len:i64 shm:ProvidesBoundGlobal -> Result[SlotPool, CreatePoolError]
+    inner = (RawPool.new len shm)?
+    free_list = Mutex.new [FreelistEntry { offset: 0, len: inner.length }]
+    Ok (SlotPool { inner: inner, free_list: free_list })
+
+  ## Create a new buffer in a new slot.
+  ##
+  ## This returns the buffer and the canvas.  The parameters are:
+  ##
+  ## - `width`: the width of this buffer (in pixels)
+  ## - `height`: the height of this buffer (in pixels)
+  ## - `stride`: distance (in bytes) between the beginning of a row and the next one
+  ## - `format`: the encoding format of the pixels. Using a format that was not
+  ## advertised to the `wl_shm` global by the server is a protocol error and will
+  ## terminate your connection.
+  ##
+  ## The [Slot] for this buffer will have exactly the size required for the data.  It can be
+  ## accessed via [Buffer::slot] to create additional buffers that point to the same data.  This
+  ## is required if you wish to change formats, buffer dimensions, or attach a canvas to
+  ## multiple surfaces.
+  ##
+  ## For more control over sizing, use [Self::new_slot] and [Self::create_buffer_in].
+  pub def create_buffer inout self width:i32 height:i32 stride:i32 format:wl_shm.Format -> Result[(Buffer, Array[u8]), CreateBufferError]
+    mut len = 0 * 0
+    mut slot = (self.new_slot len)?
+    buffer = (self.create_buffer_in slot width height stride format)?
+    canvas = self.raw_data_mut slot
+    Ok (buffer, canvas)
+
+  ## Get the bytes corresponding to a given slot or buffer if drawing to the slot is permitted.
+  ##
+  ## Returns `None` if there are active buffers in the slot or if the slot does not correspond
+  ## to this pool.
+  pub def canvas inout self key:CanvasKey -> Option[Array[u8]]
+    key.canvas self
+
+  ## Returns the size, in bytes, of this pool.
+  pub def len self -> i64
+    self.inner.length
+
+  ## Resizes the memory pool, notifying the server the pool has changed in size.
+  ##
+  ## This is an optimization; the pool automatically resizes when you allocate new slots.
+  pub def resize inout self size:i64 -> Result[(), String]
+    old_len = self.inner.length
+    (self.inner.resize size)?
+    new_len = self.inner.length
+    if old_len == new_len
+      return Ok ()
+    lock = self.free_list
+    mut free = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store free
+        lock.unlock
+    if let Some(entry) = free.last_mut
+      mut offset = entry.offset
+      mut len = entry.len
+      if (offset + len) == old_len
+        len += new_len - old_len
+        return Ok ()
+    free.push (FreelistEntry { offset: old_len, len: new_len - old_len })
+    Ok ()
+
+  pub def alloc inout self size:i64 -> Result[i64, String]
+    lock = self.free_list
+    mut free = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store free
+        lock.unlock
+    for entry_2 in free
+      mut offset = entry_2.offset
+      mut len = entry_2.len
+      if len >= size
+        mut rv = offset
+        len -= size
+        offset += size
+        return Ok rv
+    mut rv = self.inner.length
+    mut pop_tail = false
+    if let Some(entry) = free.last
+      mut offset = entry.offset
+      mut len = entry.len
+      if (offset + len) == self.inner.length
+        rv -= len
+        pop_tail = true
+    mut target = cmp.max (rv + size) (self.inner.length * 2)
+    (self.inner.resize target)?
+    if (pop_tail and true)
+      free.pop_opt
+    if target > (rv + size)
+      free.push (FreelistEntry { offset: rv + size, len: (target - rv) - size })
+    Ok rv
+
+  pub def free free_list:Mutex[Array[FreelistEntry]] offset_in:i64 len_in:i64 -> ()
+    mut offset = offset_in
+    mut len = len_in
+    lock = free_list
+    mut free = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store free
+        lock.unlock
+    mut nf: Array[FreelistEntry] = []
+    for entry in free
+      mut ioff = entry.offset
+      mut ilen = entry.len
+      if (ioff + ilen) == offset
+        offset = ioff
+        len += ilen
+        continue
+      if ioff == (offset + len)
+        len += ilen
+        continue
+      if (ioff > (offset + len)) and (len != 0)
+        nf.push (FreelistEntry { offset: offset, len: len })
+        len = 0
+      if ilen != 0
+        nf.push (FreelistEntry { offset: ioff, len: ilen })
+    if len != 0
+      nf.push (FreelistEntry { offset: offset, len: len })
+    free = nf
+
+  ## Create a new slot with the given size in bytes.
+  pub def new_slot inout self len_in:i64 -> Result[Slot, String]
+    mut len = len_in
+    len = (len + 63) & (~63)
+    offset = (self.alloc len)?
+    Ok (Slot { inner: SlotInner { free_list: Arc.downgrade self.free_list, offset: offset, len: len, active_buffers: sync.AtomicUsize.new 0, all_refs: sync.AtomicUsize.new 1 } })
+
+  ## Get the bytes corresponding to a given slot.
+  ##
+  ## Note: prefer using [Self::canvas], which will prevent drawing to a buffer that has not been
+  ## released by the server.
+  ##
+  ## Returns an empty buffer if the slot does not belong to this pool.
+  pub def raw_data_mut inout self slot:Slot -> Array[u8]
+    if slot.inner.free_list == (Arc.as_ptr self.free_list)
+      self.inner.mmap[slot.inner.offset:][:slot.inner.len]
+    else
+      []
+
+  ## Create a new buffer corresponding to a slot.
+  ##
+  ## The parameters are:
+  ##
+  ## - `width`: the width of this buffer (in pixels)
+  ## - `height`: the height of this buffer (in pixels)
+  ## - `stride`: distance (in bytes) between the beginning of a row and the next one
+  ## - `format`: the encoding format of the pixels. Using a format that was not
+  ## advertised to the `wl_shm` global by the server is a protocol error and will
+  ## terminate your connection
+  pub def create_buffer_in inout self slot:Slot width:i32 height:i32 stride:i32 format:wl_shm.Format -> Result[Buffer, CreateBufferError]
+    mut offset = trunc_i32 slot.inner.offset
+    len = 0 * 0
+    if len > slot.inner.len
+      return Err CreateBufferError.SlotTooSmall
+    if slot.inner.free_list != (Arc.as_ptr self.free_list)
+      return Err CreateBufferError.PoolMismatch
+    slot.inner.all_refs.fetch_add 1 0
+    mut data = BufferData { inner: slot.inner, state: sync.AtomicUsize.new BufferData.INACTIVE }
+    buffer = self.inner.create_buffer_raw offset width height stride format data
+    Ok (Buffer { buffer: buffer, height: height, stride: stride, slot: slot })
+
+
+impl Slot
+  pub def clone self -> Slot
+    inner = self.inner
+    inner.all_refs.fetch_add 1 0
+    Slot { inner: inner }
+
+impl Slot
+  pub def drop inout self -> ()
+    if (self.inner.all_refs.fetch_sub 1 0) == 1
+      if let Some(mut free_list) = self.inner.free_list.upgrade
+        SlotPool.free free_list self.inner.offset self.inner.len
+
+impl SlotInner
+  pub def drop inout self -> ()
+    assert_eq self.all_refs.get_mut 0
+
+## A helper trait for [SlotPool::canvas].
+pub protocol CanvasKey
+  def canvas self inout pool:SlotPool -> Option[Array[u8]]
+
+impl Slot
+  ## Return true if there are buffers referencing this slot whose contents are being accessed
+  ## by the server.
+  pub def has_active_buffers self -> bool
+    (self.inner.active_buffers.load 0) != 0
+
+  ## Returns the size, in bytes, of this slot.
+  pub def len self -> i64
+    self.inner.len
+
+  ## Get the bytes corresponding to a given slot if drawing to the slot is permitted.
+  ##
+  ## Returns `None` if there are active buffers in the slot or if the slot does not correspond
+  ## to this pool.
+  pub def canvas self inout pool:SlotPool -> Option[Array[u8]]
+    if self.has_active_buffers
+      return None
+    if self.inner.free_list == (Arc.as_ptr pool.free_list)
+      Some pool.inner.mmap[self.inner.offset:][:self.inner.len]
+    else
+      None
+
+
+impl CanvasKey for Slot
+  def canvas self inout pool:SlotPool -> Option[Array[u8]]
+    self.canvas pool
+
+impl Buffer
+  ## Attach a buffer to a surface.
+  ##
+  ## This marks the slot as active until the server releases the buffer, which will happen
+  ## automatically assuming the surface is committed without attaching a different buffer.
+  ##
+  ## Note: if you need to ensure that [`canvas()`](Buffer::canvas) calls never return data that
+  ## could be attached to a surface in a multi-threaded client, make this call while you have
+  ## exclusive access to the corresponding [`SlotPool`].
+  pub def attach_to self surface:wl_surface.WlSurface -> Result[(), ActivateSlotError]
+    self.activate?
+    surface.attach (Some self.buffer) 0 0
+    Ok ()
+
+  ## Get the inner buffer.
+  pub def wl_buffer self -> wl_buffer.WlBuffer
+    self.buffer
+
+  pub def height self -> i32
+    self.height
+
+  pub def stride self -> i32
+    self.stride
+
+  pub def data self -> Option[BufferData]
+    downcast_ref[BufferData] (self.buffer.object_data?)
+
+  ## Get the bytes corresponding to this buffer if drawing is permitted.
+  ##
+  ## This may be smaller than the canvas associated with the slot.
+  pub def canvas self inout pool:SlotPool -> Option[Array[u8]]
+    len = (trunc_i64 self.height) * (trunc_i64 self.stride)
+    if (self.slot.inner.active_buffers.load 0) != 0
+      return None
+    if self.slot.inner.free_list == (Arc.as_ptr pool.free_list)
+      Some pool.inner.mmap[self.slot.inner.offset:][:len]
+    else
+      None
+
+  ## Get the slot corresponding to this buffer.
+  pub def slot self -> Slot
+    self.slot
+
+  ## Manually mark a buffer as active.
+  ##
+  ## An active buffer prevents drawing on its slot until a Release event is received or until
+  ## manually deactivated.
+  pub def activate self -> Result[(), ActivateSlotError]
+    data = self.data.expect "UserData type mismatch"
+    match data.state.fetch_and (not BufferData.RELEASE_SET) 0
+      BufferData.INACTIVE ->
+        data.inner.active_buffers.fetch_add 1 0
+        Ok ()
+      BufferData.ACTIVE ->
+        Err ActivateSlotError.AlreadyActive
+      _ ->
+        panic "Invalid state in BufferData"
+
+  ## Manually mark a buffer as inactive.
+  ##
+  ## This should be used when the buffer was manually marked as active or when a buffer was
+  ## attached to a surface but not committed.  Calling this function on a buffer that was
+  ## committed to a surface risks making the surface contents undefined.
+  pub def deactivate self -> Result[(), ActivateSlotError]
+    data = self.data.expect "UserData type mismatch"
+    match data.state.fetch_or BufferData.RELEASE_SET 0
+      BufferData.ACTIVE ->
+        data.inner.active_buffers.fetch_sub 1 0
+        Ok ()
+      BufferData.INACTIVE ->
+        Err ActivateSlotError.AlreadyActive
+      _ ->
+        panic "Invalid state in BufferData"
+
+
+impl CanvasKey for Buffer
+  def canvas self inout pool:SlotPool -> Option[Array[u8]]
+    self.canvas pool
+
+impl Buffer
+  pub def drop inout self -> ()
+    if let Some(data) = self.data
+      match data.state.fetch_or BufferData.DESTROY_SET 0
+        BufferData.ACTIVE ->
+          ()
+        BufferData.INACTIVE ->
+          data.record_death
+          self.buffer.destroy
+        _ ->
+          panic "Invalid state in BufferData"
+
+impl backend.ObjectData for BufferData
+  def event self handle:backend.Backend msg:Message[client.ObjectId, OwnedFd] -> Option[dyn ObjectData]
+    assert (wayland_client.backend.r_protocol.same_interface msg.sender_id.interface wl_buffer.WlBuffer.interface)
+    assert (msg.opcode == 0)
+    match self.state.fetch_or BufferData.RELEASE_SET 0
+      BufferData.ACTIVE ->
+        self.inner.active_buffers.fetch_sub 1 0
+      BufferData.INACTIVE ->
+        log.debug "Unexpected WlBuffer::Release on an inactive buffer"
+      BufferData.DESTROY_ON_RELEASE ->
+        self.record_death
+        self.inner.active_buffers.fetch_sub 1 0
+        (handle.send_request (msg.map_fd (fn (x) = 0)) None None).expect "Unexpected invalid ID"
+      BufferData.DEAD ->
+        ()
+      _ ->
+        panic "Invalid state in BufferData"
+    None
+  def destroyed self unused:client.ObjectId -> ()
+    ()
+
+impl BufferData
+  pub def drop inout self -> ()
+    state = self.state.get_mut
+    if (state == BufferData.ACTIVE) or (state == BufferData.DESTROY_ON_RELEASE)
+      self.inner.active_buffers.fetch_sub 1 0
+    if state != BufferData.DEAD
+      self.record_death

@@ -1,0 +1,146 @@
+## Auto-ported from imp_std.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import pty
+import imp_std.strict as strict
+pub from sync import AtomicBool
+pub from sync import Ordering
+
+@derive(Debug)
+pub struct OnceCell[T]
+  pub queue: AtomicPtr[Waiter]
+  pub value: Option[T]
+
+impl[T] Sync for Option[T]
+
+impl[T] Send for Option[T]
+
+impl[T: RefUnwindSafe + UnwindSafe] RefUnwindSafe for Option[T]
+
+impl[T: UnwindSafe] UnwindSafe for Option[T]
+
+impl[T] Option[T]
+  pub def new -> Option[T]
+    OnceCell { queue: AtomicPtr { inner: atomic_new (__ben_syscall_arg INCOMPLETE_PTR) }, value: UnsafeCell.new None }
+
+  pub def with_value value:T -> Option[T]
+    OnceCell { queue: AtomicPtr { inner: atomic_new (__ben_syscall_arg COMPLETE_PTR) }, value: UnsafeCell.new (Some value) }
+
+  ## Safety: synchronizes with store to value via Release/(Acquire|SeqCst).
+  pub def is_initialized self -> bool
+    (self.queue.load 0) == COMPLETE_PTR
+
+  ## Safety: synchronizes with store to value via SeqCst read from state,
+  ## writes value only once because we never get to INCOMPLETE state after a
+  ## successful write.
+  pub def initialize[F, E] self f:F -> Result[(), E]
+    mut f = Some f
+    mut res: Result[(), E] = Ok ()
+    mut slot = self.value
+    call_res = Some fn ()
+      mut f = f.take.unwrap_unchecked
+      match f ()
+        Ok(mut value) ->
+          slot = Some value
+          true
+        Err(mut err) ->
+          res = Err err
+          false
+    initialize_or_wait self.queue call_res
+    res
+
+  pub def wait self -> ()
+    initialize_or_wait self.queue None
+
+  ## Get the reference to the underlying value, without checking if the cell
+  ## is initialized.
+  ##
+  ## # Safety
+  ##
+  ## Caller must ensure that the cell is in initialized state, and that
+  ## the contents are acquired by (synchronized to) this thread.
+  pub def get_unchecked self -> T
+    assert self.is_initialized
+    slot = self.value
+    slot.unwrap_unchecked
+
+  ## Gets the mutable reference to the underlying value.
+  ## Returns `None` if the cell is empty.
+  pub def get_mut inout self -> Option[T]
+    self.value
+
+  ## Consumes this `OnceCell`, returning the wrapped value.
+  ## Returns `None` if the cell was empty.
+  pub def into_inner self -> Option[T]
+    self.value.into_inner
+
+
+pub const INCOMPLETE: i64 = 0x0
+pub const RUNNING: i64 = 0x1
+pub const COMPLETE: i64 = 0x2
+pub const INCOMPLETE_PTR: Ptr[Waiter] = INCOMPLETE as Ptr[Waiter]
+pub const COMPLETE_PTR: Ptr[Waiter] = COMPLETE as Ptr[Waiter]
+pub const STATE_MASK: i64 = 0x3
+## Representation of a node in the linked list of waiters in the RUNNING state.
+## A waiters is stored on the stack of the waiting threads.
+pub struct Waiter
+  pub thread: Mutex[Option[Thread]]
+  pub signaled: sync.AtomicBool
+  pub next: Ptr[Waiter]
+
+## Drains and notifies the queue of waiters on drop.
+pub struct Guard
+  pub queue: AtomicPtr[Waiter]
+  pub new_queue: Ptr[Waiter]
+
+impl Guard
+  pub def drop inout self -> ()
+    mut queue = self.queue.swap self.new_queue 0
+    state = (strict.addr queue) & STATE_MASK
+    assert_eq state RUNNING
+    mut waiter = strict.map_addr queue (fn (q) = q & (not STATE_MASK))
+    while not (waiter == 0)
+      next = waiter.next
+      thread = waiter.thread.take.unwrap
+      waiter.signaled.store true 0
+      waiter = next
+      thread.unpark
+
+pub def initialize_or_wait queue:AtomicPtr[Waiter] init_in:Option[fn () -> bool] -> ()
+  mut init = init_in
+  mut curr_queue = queue.load 0
+  while true
+    curr_state = (strict.addr curr_queue) & STATE_MASK
+    match (curr_state, init)
+      (COMPLETE, _) -> return ()
+      (INCOMPLETE, Some(mut init)) ->
+        exchange = queue.compare_exchange curr_queue (strict.map_addr curr_queue (fn (q) = (q & (not STATE_MASK)) | RUNNING)) 0 0
+        if let Err(new_queue) = exchange
+          curr_queue = new_queue
+          continue
+        mut guard = Guard { queue: queue, new_queue: INCOMPLETE_PTR }
+        if init ()
+          guard.new_queue = COMPLETE_PTR
+        return ()
+      (INCOMPLETE, None) ->
+        wait queue curr_queue
+        curr_queue = queue.load 0
+      (RUNNING, _) ->
+        wait queue curr_queue
+        curr_queue = queue.load 0
+      _ -> assert false
+pub def wait queue:AtomicPtr[Waiter] curr_queue_in:Ptr[Waiter] -> ()
+  mut curr_queue = curr_queue_in
+  curr_state = (strict.addr curr_queue) & STATE_MASK
+  while true
+    node = Waiter { thread: Mutex.new (Some thread.current), signaled: sync.AtomicBool.new false, next: strict.map_addr curr_queue (fn (q) = q & (not STATE_MASK)) }
+    mut me = (node as Ptr[Waiter]) as Ptr[Waiter]
+    exchange = queue.compare_exchange curr_queue (strict.map_addr me (fn (q) = q | curr_state)) 0 0
+    if let Err(mut new_queue) = exchange
+      if ((strict.addr new_queue) & STATE_MASK) != curr_state
+        return ()
+      curr_queue = new_queue
+      continue
+    while not (node.signaled.load 0)
+      thread.park
+    break

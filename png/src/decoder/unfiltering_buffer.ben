@@ -1,0 +1,265 @@
+## Auto-ported from unfiltering_buffer.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from decoder.stream import DecodingError
+pub from decoder.stream import FormatErrorInner
+pub from decoder.zlib import UnfilterBuf
+pub from png.common import BytesPerPixel
+pub from png.filter import unfilter
+pub from png.filter import RowFilter
+pub from lib import Info
+
+pub struct UnfilteringBuffer
+  ## Vec containing the uncompressed image data currently being processed.
+  pub data_stream: Array[u8]
+  pub prev_row: PrevRow
+  ## Index in `data_stream` where the current row starts.
+  ## This points at the filter type byte of the current row (i.e. the actual pixel data starts at `current_start + 1`)
+  ## The pixel data is not-yet-`unfilter`-ed.
+  ##
+  ## `current_start` can wrap around the length.
+  pub current_start: i64
+  ## Logical length of data that must be preserved.
+  pub filled: i64
+  ## Length of data that can be modified.
+  pub available: i64
+  ## The number of bytes before we shift the buffer back.
+  pub shift_back_limit: i64
+  ## How many bytes are left to decompress into this buffer for the current frame.
+  pub remaining_bytes: u64
+  ## To avoid always allocating a new vector in `fn unfilter_curr_row_using_scratch_buffer`.
+  pub scratch_buffer: Array[u8]
+
+impl UnfilteringBuffer
+  pub def GROWTH_BYTES -> i64
+    return 8 * 1024
+  ## Asserts in debug builds that all the invariants hold.  No-op in release
+  ## builds.  Intended to be called after creating or mutating `self` to
+  ## ensure that the final state preserves the invariants.
+  pub def debug_assert_invariants self -> ()
+    ()
+
+  ## Create a buffer tuned for filtering rows of the image type.
+  pub def new info:Info -> UnfilteringBuffer
+    mut data_stream_capacity = do
+      call_res = info.checked_raw_row_length.and_then fn (v)
+        min_val = info.height
+        min_val_2 = 128
+        v.checked_mul (trunc_i64 (if (min_val < min_val_2) == true then min_val else min_val_2))
+      call_res_2 = call_res.and_then fn (v_in)
+        mut v = v_in
+        checked_next_multiple_of v 256
+      max_data = call_res_2 ?? 9223372036854775807
+      min_val_3 = 128 * 1024
+      if (max_data < min_val_3) == true then max_data else min_val_3
+    shift_back_limit = do
+      call_res_3 = (info.checked_raw_row_length.and_then (fn (v) = v.checked_mul 4)).and_then fn (v_in)
+        mut v = v_in
+        checked_next_multiple_of v 64
+      rowlen_pot = call_res_3 ?? (trunc_i64 9223372036854775807)
+      max_val = 128 * 1024
+      if (rowlen_pot > max_val) == true then rowlen_pot else max_val
+    result = UnfilteringBuffer { data_stream: [], prev_row: PrevRow.None, current_start: 0, filled: 0, available: 0, shift_back_limit: shift_back_limit, remaining_bytes: 0xffffffffffffffff, scratch_buffer: [] }
+    result.debug_assert_invariants
+    result
+
+  ## Called to indicate that there is no previous row (e.g. when the current
+  ## row is the first scanline of a given Adam7 pass).
+  pub def reset_prev_row inout self -> ()
+    if let PrevRow.Scratch(mut buf) = self.prev_row
+      self.scratch_buffer = buf
+    self.prev_row = PrevRow.None
+    self.debug_assert_invariants
+
+  pub def start_frame inout self frame_bytes:u64 -> ()
+    self.data_stream.clear
+    self.prev_row = PrevRow.None
+    self.current_start = 0
+    self.filled = 0
+    self.available = 0
+    self.remaining_bytes = frame_bytes
+
+  pub def remaining_bytes self -> u64
+    self.remaining_bytes
+
+  ## Returns the previous (already `unfilter`-ed) row.
+  pub def prev_row self -> Array[u8]
+    self.prev_row.as_slice self.data_stream[:self.current_start]
+
+  ## Returns how many bytes of the current row are present in the mutable
+  ## part of the buffer (32kB most recently decompressed bytes are read-only
+  ## to retain the "lookback" window as needed for inflate algorithm).  If a
+  ## full row is mutable, then it may be unfiltered using
+  ## `unfilter_curr_row_in_place`.
+  ##
+  ## See also `readable_len_of_curr_row`.
+  pub def mutable_len_of_curr_row self -> i64
+    lhs_val = self.available
+    lhs_val_2 = self.current_start
+    if (lhs_val > lhs_val_2) == true then (lhs_val - lhs_val_2) else 0
+
+  ## Returns how many bytes of the current row have been already
+  ## decompressed.  If a full row is available, then it may be unfiltered
+  ## using `unfilter_curr_row_using_scratch_buffer`.
+  ##
+  ## See also `mutable_len_of_curr_row`.
+  pub def readable_len_of_curr_row self -> i64
+    self.filled - self.current_start
+
+  ## Runs `f` on the underlying buffer.
+  ##
+  ## Invariants of `self` depend on the assumption that the caller will only
+  ## append new bytes to the returned vector (which is indeed the behavior of
+  ## `ReadDecoder` and `StreamingDecoder`).  TODO: Consider protecting the
+  ## invariants by returning an append-only view of the vector
+  ## (`FnMut(&[u8])`??? or maybe `std::io::Write`???).
+  pub def with_unfilled_buffer[F, T] inout self f:F -> T
+    match_val = match self.prev_row
+      PrevRow.None -> self.current_start
+      PrevRow.Scratch(_) -> self.current_start
+      PrevRow.InPlace(prev_start) -> prev_start
+    min_val = self.available
+    mut discard_size = if (min_val < match_val) == true then min_val else match_val
+    if (discard_size >= self.shift_back_limit) and (self.filled >= (self.data_stream.length / 2))
+      self.shift_buffer_left discard_size
+    if (self.filled + UnfilteringBuffer.GROWTH_BYTES) > self.data_stream.length
+      self.data_stream.resize (self.filled + UnfilteringBuffer.GROWTH_BYTES) 0
+    if (self.remaining_bytes < (trunc_u64 9223372036854775807)) and ((self.filled + (trunc_i64 self.remaining_bytes)) < self.data_stream.length)
+      self.data_stream.resize (self.filled + (trunc_i64 self.remaining_bytes)) 0
+    old_filled = self.filled
+    ret = f (UnfilterBuf { buffer: self.data_stream, filled: self.filled, available: self.available })
+    assert (self.filled >= old_filled)
+    self.remaining_bytes -= trunc_u64 (self.filled - old_filled)
+    if self.remaining_bytes == 0
+      self.available = self.filled
+    self.debug_assert_invariants
+    ret
+
+  ## Shifts the contents of `self.data_stream` left,
+  ## discarding the first `discard_size` bytes.
+  pub def shift_buffer_left inout self discard_size:i64 -> ()
+    assert (discard_size <= self.available)
+    if let Some(16..) = self.data_stream.length.checked_sub self.filled
+      self.data_stream.copy_within (discard_size..self.filled) 0
+    else
+      self.data_stream.copy_within (discard_size..9223372036854775807) 0
+    self.current_start -= discard_size
+    self.available -= discard_size
+    self.filled -= discard_size
+    match self.prev_row
+      PrevRow.None ->
+        ()
+      PrevRow.Scratch(_) ->
+        ()
+      PrevRow.InPlace(mut prev_start) ->
+        prev_start -= discard_size
+
+  pub def curr_row_filter self -> Result[RowFilter, DecodingError]
+    mut filter = self.data_stream[self.current_start]
+    match RowFilter.from_u8 filter
+      Some(val) -> Ok val
+      None -> Err (DecodingError.Format (FormatErrorInner.UnknownFilterMethod filter))
+
+  ## Runs `unfilter` on the current row, and then shifts rows so that the
+  ## current row becomes the previous row.
+  ##
+  ## `unfilter` will mutate the current row in-place, and therefore the
+  ## caller should first consult `mutable_len_of_curr_row` to check if all
+  ## bytes of the current row are indeed mutable.
+  pub def unfilter_curr_row_in_place inout self rowlen:i64 bpp:BytesPerPixel -> Result[(), DecodingError]
+    assert (rowlen >= 2)
+    assert (self.mutable_len_of_curr_row >= rowlen)
+    mut filter = self.curr_row_filter?
+    mut (prev, row) = self.data_stream.split_at_mut self.current_start
+    mut prev: Array[u8] = self.prev_row.as_slice prev
+    mut row = row[1:rowlen]
+    assert (prev.is_empty or (prev.length == row.length))
+    unfilter filter bpp prev row
+    self.reset_prev_row
+    self.prev_row = PrevRow.InPlace (self.current_start + 1)
+    self.current_start += rowlen
+    self.debug_assert_invariants
+    Ok ()
+
+  ## Runs `unfilter` on the current row, and then shifts rows so that the
+  ## current row becomes the previous row.
+  ##
+  ## Before running `unfilter`, the contents of the current row will be
+  ## copied into a scratch buffer.  This allows unfiltering to happen even
+  ## if `mutable_len_of_curr_row < rowlen` (e.g. when handling partial
+  ## or not-yet-complete input streams).
+  pub def unfilter_curr_row_using_scratch_buffer inout self rowlen:i64 bpp:BytesPerPixel -> Result[(), DecodingError]
+    assert (rowlen >= 2)
+    assert (self.readable_len_of_curr_row >= rowlen)
+    assert (self.mutable_len_of_curr_row < rowlen)
+    mut filter = self.curr_row_filter?
+    mut row = self.scratch_buffer
+    row.resize (rowlen - 1) 0
+    row.as_mut_slice.copy_from_slice self.data_stream[(self.current_start + 1):][:(rowlen - 1)]
+    mut prev = self.prev_row
+    assert (prev.is_empty or (prev.length == (rowlen - 1)))
+    unfilter filter bpp prev row
+    self.reset_prev_row
+    self.prev_row = PrevRow.Scratch row
+    self.current_start += rowlen
+    self.debug_assert_invariants
+    Ok ()
+
+
+## An already `unfilter`-ed, previous row.
+##
+## The data excludes the `RowFilter` byte - it only includes the actual pixel data.
+pub enum PrevRow
+  ## No unfiltered row.
+  ##
+  ## `None` is the value of `UnfilteringBuffer::prev_row` before any row has
+  ## been unfiltered (or at the start of a new interlace pass).
+  None
+  ## Offset of `UnfilteringBuffer::data_stream` where the unfiltered row
+  ## starts.
+  ##
+  ## `UnfilteringBuffer::InPlace(_)` is used by `unfilter_curr_row_in_place`
+  ## when setting `UnfilteringBuffer::prev_row`.
+  InPlace(i64)
+  ## Separate scratch buffer containing the unfiltered row data.
+  ##
+  ## `UnfilteringBuffer::Scratch(_)` is used by
+  ## `unfilter_curr_row_using_scratch_buffer`
+  ## when setting `UnfilteringBuffer::prev_row`.
+  Scratch(Array[u8])
+
+impl PrevRow
+  ## Returns the previous unfiltered row as a slice of bytes.
+  ##
+  ## `buf` should refer to the `..current_start` portion of
+  ## `UnfilteringBuffer::data_stream`.
+  pub def as_slice self buf:Array[u8] -> Array[u8]
+    match self
+      PrevRow.None ->
+        []
+      PrevRow.InPlace(prev_start) ->
+        buf[prev_start:]
+      PrevRow.Scratch(scratch) ->
+        scratch.as_slice
+
+
+pub def checked_next_multiple_of val:i64 factor:i64 -> Option[i64]
+  if factor == 0
+    return None
+  remainder = val % factor
+  if remainder > 0
+    val.checked_add (factor - remainder)
+  else
+    Some val
+
+@test
+pub def test_next_multiple_of_backport_testsuite -> ()
+  assert_eq (checked_next_multiple_of 1 0) None
+  assert_eq (checked_next_multiple_of 2 0) None
+  assert_eq (checked_next_multiple_of 1 2) (Some 2)
+  assert_eq (checked_next_multiple_of 2 2) (Some 2)
+  assert_eq (checked_next_multiple_of 2 5) (Some 5)
+  assert_eq (checked_next_multiple_of 1 9223372036854775807) (Some 9223372036854775807)
+  assert_eq (checked_next_multiple_of 9223372036854775807 2) None
+
+test "next_multiple_of_backport_testsuite"
+  test_next_multiple_of_backport_testsuite

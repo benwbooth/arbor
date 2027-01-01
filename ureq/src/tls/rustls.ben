@@ -1,0 +1,184 @@
+## Auto-ported from rustls.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import crypto
+pub from crypto import HandshakeSignatureValid
+pub from crypto import ServerCertVerified
+pub from crypto import ServerCertVerifier
+pub from crypto import TlsProvider as CryptoProvider
+pub from crypto import TlsClientConfig as ClientConfig
+pub from rustls_pki_types import CertificateDer
+pub from rustls_pki_types import PrivateKeyDer
+pub from rustls_pki_types import PrivatePkcs1KeyDer
+pub from rustls_pki_types import PrivatePkcs8KeyDer
+pub from rustls_pki_types import PrivateSec1KeyDer
+pub from rustls_pki_types import ServerName
+pub from lib import Error
+pub from ureq.tls.cert import KeyKind
+pub from ureq.tls import RootCerts
+pub from ureq.tls import TlsProvider
+pub from ureq.transport import Buffers
+pub from ureq.transport import ConnectionDetails
+pub from ureq.transport import Connector
+pub from ureq.transport import LazyBuffers
+pub from ureq.transport import Either
+pub from ureq.transport import NextTimeout
+pub from ureq.transport import Transport
+pub from ureq.transport import TransportAdapter
+pub from ureq.util import AuthorityExt
+pub from tls import TlsConfig
+
+pub def ring_if_enabled -> CryptoProvider
+  crypto.tls_default_provider
+
+
+## Wrapper for TLS using rustls.
+##
+## Requires feature flag **rustls**.
+@derive(Default)
+pub struct RustlsConnector
+  pub config: Option[CachedRustlConfig]
+
+impl RustlsConnector
+  pub def default -> RustlsConnector
+    RustlsConnector
+      config: None
+  pub def default_val -> RustlsConnector = RustlsConnector.default
+
+pub struct CachedRustlConfig
+  pub config_hash: u64
+  pub rustls_config: ClientConfig
+
+impl[In: Transport] Connector[In] for RustlsConnector
+  type Out = Either[In, RustlsTransport]
+  def connect self details:ConnectionDetails chained:Option[In] -> Result[Option[Self.Out], Error]
+    let Some(mut transport) = chained else
+      panic "RustlConnector requires a chained transport"
+    if (not details.needs_tls) or transport.is_tls
+      log.trace "Skip"
+      return Ok (Some (Either.A transport))
+    if details.config.tls_config.provider != TlsProvider.Rustls
+      log.debug "Skip because config is not set to Rustls"
+      return Ok (Some (Either.A transport))
+    log.trace "Try wrap in TLS"
+    mut config = (self.get_cached_config details)?
+    call_res = (ServerName.try_from (details.uri.authority.expect "uri authority for tls").host_bare).map_err fn (e)
+      log.debug "rustls invalid dns name: $e"
+      Error.Tls "Rustls invalid dns name error"
+    name_borrowed: ServerName = call_res?
+    mut name = name_borrowed
+    mut conn = (ClientConnection.new config name)?
+    mut sock = TransportAdapter.new transport.boxed details.current_time
+    sock.set_timeout_at details.timeout details.now
+    (conn.complete_io sock)?
+    stream = StreamOwned { conn: conn, sock: sock }
+    buffers = LazyBuffers.new details.config.input_buffer_size details.config.output_buffer_size
+    mut transport = RustlsTransport { buffers: buffers, stream: stream }
+    log.debug "Wrapped TLS"
+    Ok (Some (Either.B transport))
+
+impl RustlsConnector
+  pub def get_cached_config self details:ConnectionDetails -> Result[ClientConfig, Error]
+    mut tls_config = details.config.tls_config
+    branch_val = do
+      if details.request_level
+        is_cached = (self.config.map (fn (c) = c.config_hash == tls_config.hash_value)) ?? false
+        if (is_cached and true)
+          self.config.unwrap.rustls_config
+        else
+          ((build_config tls_config)?).rustls_config
+      else
+        while true
+          if let Some(config_ref) = self.config
+            break
+          else
+            mut config = (build_config tls_config)?
+            self.config = Some config
+            Ok ()
+        ()
+    Ok branch_val
+
+
+pub def build_config tls_config:TlsConfig -> Result[CachedRustlConfig, Error]
+  opt_val = tls_config.rustls_crypto_provider.or_else (fn () = crypto.get_default)
+  provider = if (opt_val.is_some) == true then opt_val.unwrap else ring_if_enabled
+  builder = ((ClientConfig.builder_with_provider provider).with_protocol_versions ALL_VERSIONS).expect "all TLS versions"
+  builder_val = do
+    if tls_config.disable_verification
+      log.debug "Certificate verification disabled"
+      builder.dangerous.with_custom_certificate_verifier DisabledVerifier
+    else
+      match tls_config.root_certs
+        RootCerts.Specific(certs) ->
+          mut root_certs = certs.map (fn (c) = CertificateDer.r_from c.der)
+          mut root_store = RootCertStore.empty
+          (added, ignored) = root_store.add_parsable_certificates root_certs
+          log.debug "Added $added and ignored $ignored root certs"
+          builder.with_root_certificates root_store
+        RootCerts.PlatformVerifier ->
+          panic "Rustls + PlatformVerifier requires feature: platform-verifier"
+          ()
+        RootCerts.WebPki ->
+          mut root_store = RootCertStore { roots: webpki_roots.TLS_SERVER_ROOTS.to_vec }
+          builder.with_root_certificates root_store
+  mut config = do
+    if let Some(certs_and_key) = tls_config.client_cert
+      cert_chain = certs_and_key.certs.map (fn (c) = CertificateDer.r_from c.der)
+      key = certs_and_key.private_key
+      match_val = match key.kind
+        KeyKind.Pkcs1 -> PrivateKeyDer.Pkcs1 (PrivatePkcs1KeyDer.r_from key.der)
+        KeyKind.Pkcs8 -> PrivateKeyDer.Pkcs8 (PrivatePkcs8KeyDer.r_from key.der)
+        KeyKind.Sec1 -> PrivateKeyDer.Sec1 (PrivateSec1KeyDer.r_from key.der)
+      mut key_der = match_val.clone_key
+      log.debug "Use client certficiate with key kind ${key.kind}"
+      (builder_val.with_client_auth_cert cert_chain key_der).expect "valid client auth certificate"
+    else
+      builder_val.with_no_client_auth
+  config.enable_sni = tls_config.use_sni
+  if not tls_config.use_sni
+    log.debug "Disable SNI"
+  Ok (CachedRustlConfig { config_hash: tls_config.hash_value, rustls_config: config })
+
+pub struct RustlsTransport
+  pub buffers: LazyBuffers
+  pub stream: StreamOwned[ClientConnection, TransportAdapter]
+
+impl Transport for RustlsTransport
+  def buffers inout self -> dyn Buffers
+    self.buffers
+  def transmit_output inout self amount:i64 timeout:NextTimeout -> Result[(), Error]
+    self.stream.get_mut.set_timeout timeout
+    mut output = self.buffers.output[:amount]
+    (self.stream.write_all output)?
+    Ok ()
+  def await_input inout self timeout:NextTimeout -> Result[bool, Error]
+    self.stream.get_mut.set_timeout timeout
+    mut input = self.buffers.input_append_buf
+    mut amount = (self.stream.read input)?
+    self.buffers.input_appended amount
+    Ok (amount > 0)
+  def is_open inout self -> bool
+    self.stream.get_mut.get_mut.is_open
+  def is_tls self -> bool
+    true
+
+@derive(Debug)
+pub struct DisabledVerifier
+
+impl ServerCertVerifier for DisabledVerifier
+  def verify_server_cert self _end_entity:CertificateDer _intermediates:Array[CertificateDer] _server_name:rustls_pki_types.ServerName _ocsp_response:Array[u8] _now:rustls_pki_types.UnixTime -> Result[ServerCertVerified, String]
+    Ok ServerCertVerified.assertion
+  def verify_tls12_signature self _message:Array[u8] _cert:CertificateDer _dss:crypto.DigitallySignedStruct -> Result[HandshakeSignatureValid, String]
+    Ok HandshakeSignatureValid.assertion
+  def verify_tls13_signature self _message:Array[u8] _cert:CertificateDer _dss:crypto.DigitallySignedStruct -> Result[HandshakeSignatureValid, String]
+    Ok HandshakeSignatureValid.assertion
+  def supported_verify_schemes self -> Array[i64]
+    [crypto.RSA_PKCS1_SHA1, crypto.RSA_PKCS1_SHA256, crypto.RSA_PKCS1_SHA384, crypto.RSA_PKCS1_SHA512, crypto.ECDSA_NISTP256_SHA256, crypto.ECDSA_NISTP384_SHA384, crypto.ECDSA_NISTP521_SHA512, crypto.RSA_PSS_SHA256, crypto.RSA_PSS_SHA384, crypto.RSA_PSS_SHA512, crypto.ED25519, crypto.ED448]
+
+impl fmt.Debug for RustlsConnector
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "RustlsConnector").finish
+
+impl fmt.Debug for RustlsTransport
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_struct "RustlsTransport").field "chained" self.stream.sock.inner).finish

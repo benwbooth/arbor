@@ -1,0 +1,259 @@
+## Auto-ported from wire.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from wayland_backend.r_protocol import ArgumentType
+
+## Who sent a message.
+@derive(Debug, Eq)
+pub enum Dir
+  ## Client to compositor: a request.
+  Request
+  ## Compositor to client: an event.
+  Event
+
+@derive(Debug, Eq)
+pub struct Header
+  pub object: u32
+  pub opcode: u16
+  ## Of the whole message, header included.
+  pub size: i64
+
+pub const HEADER_SIZE: i64 = 8
+## Ids from here up are allocated by the compositor.
+pub const SERVER_ID_START: u32 = 0xff000000
+pub def parse_header buf:Array[u8] -> Option[Header]
+  if buf.length < HEADER_SIZE
+    return None
+  object = u32.from_ne_bytes buf[0:4].try_into.unwrap
+  word = u32.from_ne_bytes buf[4:8].try_into.unwrap
+  Some (Header { object: object, opcode: trunc_u16 (word & 0xffff), size: trunc_i64 (word >> 16) })
+
+## A decoded argument.
+@derive(Debug)
+pub enum A
+  Int(i32)
+  Uint(u32)
+  Fixed(i32)
+  ## Without the trailing NUL; `None` for a null string.
+  Str(Option[Array[u8]])
+  ## 0 is null.
+  Obj(u32)
+  New(u32)
+  Array(Array[u8])
+  Fd(OwnedFd)
+
+impl A
+  pub def try_clone self -> Result[A, String]
+    matched = match self
+      A.Int(v) -> A.Int v
+      A.Uint(v) -> A.Uint v
+      A.Fixed(v) -> A.Fixed v
+      A.Str(v) -> A.Str v
+      A.Obj(v) -> A.Obj v
+      A.New(v) -> A.New v
+      A.Array(v) -> A.Array v
+      A.Fd(mut fd) -> A.Fd (fd.try_clone?)
+    Ok matched
+
+
+## A decoded message.
+@derive(Debug)
+pub struct Msg
+  pub object: u32
+  pub opcode: u16
+  pub args: Array[A]
+
+impl Msg
+  pub def new object:u32 opcode:u16 args:Array[A] -> Msg
+    Msg { object: object, opcode: opcode, args: args }
+
+  ## The bytes and the fds to send with them.
+  pub def encode self -> (Array[u8], Array[OwnedFd])
+    mut out: Array[i64] = []
+    out.extend_from_slice self.object.to_ne_bytes
+    out.extend_from_slice [0; 4]
+    mut fds = []
+    for arg in self.args
+      match arg
+        A.Int(v) | A.Fixed(v) -> out.extend_from_slice v.to_ne_bytes
+        A.Uint(v) | A.Obj(v) | A.New(v) -> out.extend_from_slice v.to_ne_bytes
+        A.Str(None) -> out.extend_from_slice 0.to_ne_bytes
+        A.Str(Some(mut s)) ->
+          call_res = do
+            mut out_2: Array[u8] = out
+            mut bytes: Array[u8] = s
+            nul: bool = true
+            len = bytes.length + (trunc_i64 nul)
+            out_2.extend_from_slice (trunc_u32 len).to_ne_bytes
+            out_2.extend_from_slice bytes
+            if (nul and true)
+              out_2.push 0
+            while (out_2.length % 4) != 0
+              out_2.push 0
+            ()
+          call_res
+        A.Array(mut a) ->
+          call_res_2 = do
+            mut out_3: Array[u8] = out
+            mut bytes: Array[u8] = a
+            nul: bool = false
+            len = bytes.length + (trunc_i64 nul)
+            out_3.extend_from_slice (trunc_u32 len).to_ne_bytes
+            out_3.extend_from_slice bytes
+            if (nul and true)
+              out_3.push 0
+            while (out_3.length % 4) != 0
+              out_3.push 0
+            ()
+          call_res_2
+        A.Fd(mut fd) -> fds.push fd
+    word = ((trunc_u32 out.length) << 16) | (trunc_u32 self.opcode)
+    out[4:8].copy_from_slice word.to_ne_bytes
+    (out, fds)
+
+
+@derive(Debug, Eq)
+pub enum WireError
+  BadSize(Header)
+  TooLong
+  Truncated(interface: String, message: String)
+  UnknownObject(id: u32, dir: Dir)
+  BadOpcode(interface: String, opcode: u16, dir: Dir)
+  UnknownInterface(String)
+  MissingFd(interface: String, message: String)
+
+impl fmt.Display for WireError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      WireError.BadSize(h) -> f += "bad message size ${h.size} (object ${h.object})"
+      WireError.TooLong -> f += "message too long"
+      WireError.Truncated { interface, message } ->
+        f += "malformed $interface.$message"
+      WireError.UnknownObject { id, dir } -> f += "$dir to unknown object $id"
+      WireError.BadOpcode { interface, opcode, dir } -> f += "$dir with bad opcode $opcode on $interface"
+      WireError.UnknownInterface(name) -> f += "unknown interface $name"
+      WireError.MissingFd { interface, message } ->
+        f += "$interface.$message without its fd"
+
+pub def read_u32 body:Array[u8] inout pos:i64 -> Option[u32]
+  bytes = (body.get (pos..(pos + 4)))?
+  pos += 4
+  Some (u32.from_ne_bytes bytes.try_into.unwrap)
+
+pub def read_blob body:Array[u8] inout pos:i64 -> Option[Array[u8]]
+  len = trunc_i64 ((read_u32 body pos)?)
+  padded = ((len.checked_add 3)?) & (~3)
+  bytes = (body.get (pos..(pos + len)))?
+  if (pos + padded) > body.length
+    return None
+  pos += padded
+  Some bytes
+
+@derive(Debug, Eq)
+pub enum DecodeError
+  Malformed
+  MissingFd
+
+## Decodes a message body (after the header) by its signature, taking its fds from `fds`.
+pub def decode_args signature:Array[ArgumentType] body:Array[u8] inout fds:Array[OwnedFd] -> Result[Array[A], DecodeError]
+  needed = (signature.filter (fn (t: ArgumentType) = t is ArgumentType.Fd)).length
+  if needed > fds.length
+    return Err DecodeError.MissingFd
+  mut pos = 0
+  mut args = []
+  for ty in signature
+    m = DecodeError.Malformed
+    mut arg = match ty
+      ArgumentType.Int ->
+        result = match read_u32 body pos
+          Some(val) -> Ok(val)
+          None -> Err(m)
+        A.Int (trunc_i32 (result?))
+      ArgumentType.Uint ->
+        result_2 = match read_u32 body pos
+          Some(val) -> Ok(val)
+          None -> Err(m)
+        A.Uint (result_2?)
+      ArgumentType.Fixed ->
+        result_3 = match read_u32 body pos
+          Some(val) -> Ok(val)
+          None -> Err(m)
+        A.Fixed (trunc_i32 (result_3?))
+      ArgumentType.Object(_) ->
+        result_4 = match read_u32 body pos
+          Some(val) -> Ok(val)
+          None -> Err(m)
+        A.Obj (result_4?)
+      ArgumentType.NewId ->
+        result_5 = match read_u32 body pos
+          Some(val) -> Ok(val)
+          None -> Err(m)
+        A.New (result_5?)
+      ArgumentType.Str(_) ->
+        result_6 = match read_blob body pos
+          Some(val) -> Ok(val)
+          None -> Err(m)
+        match result_6?
+          [] -> A.Str None
+          [..s, 0] -> A.Str (Some s.to_vec)
+          _ -> return Err DecodeError.Malformed
+      ArgumentType.Array ->
+        result_7 = match read_blob body pos
+          Some(val) -> Ok(val)
+          None -> Err(m)
+        A.Array (result_7?).to_vec
+      ArgumentType.Fd -> A.Fd fds.pop_front.unwrap
+    args.push arg
+  if pos != body.length
+    return Err DecodeError.Malformed
+  Ok args
+
+## Splits one direction's byte stream into messages.
+@derive(Debug, Default)
+pub struct Splitter
+  pub buf: Array[u8]
+  pub start: i64
+  ## Fds received and not yet claimed by a message.
+  pub fds: Array[OwnedFd]
+
+impl Splitter
+  pub def default -> Splitter
+    Splitter
+      buf: []
+      start: 0
+      fds: []
+  pub def default_val -> Splitter = Splitter.default
+
+impl Splitter
+  pub def push inout self bytes:Array[u8] fds:Array[OwnedFd] -> ()
+    if (self.start > 0) and (self.start == self.buf.length)
+      self.buf.clear
+      self.start = 0
+    self.buf.extend_from_slice bytes
+    self.fds.extend fds
+
+  ## The next complete message: its header and body.
+  pub def next_msg inout self -> Result[Option[(Header, Array[u8])], WireError]
+    mut rest = self.buf[self.start:]
+    let Some(r_header) = parse_header rest else
+      self.compact
+      return Ok None
+    if (r_header.size < HEADER_SIZE) or ((r_header.size % 4) != 0)
+      return Err (WireError.BadSize r_header)
+    if rest.length < r_header.size
+      self.compact
+      return Ok None
+    body = rest[HEADER_SIZE:r_header.size].to_vec
+    self.start += r_header.size
+    Ok (Some (r_header, body))
+
+  pub def compact inout self -> ()
+    if self.start > 0
+      self.buf.drain (0..self.start)
+      self.start = 0
+
+  ## Everything not yet split off (to pass on raw).
+  pub def take_rest inout self -> (Array[u8], Array[OwnedFd])
+    bytes = self.buf.split_off self.start
+    self.buf.clear
+    self.start = 0
+    (bytes, self.fds.drain (0..9223372036854775807))

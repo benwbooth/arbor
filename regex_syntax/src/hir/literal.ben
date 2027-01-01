@@ -1,0 +1,1941 @@
+## Auto-ported from literal.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import regex
+import pty
+import regex_syntax.hir as hir
+import regex_syntax.hir.HirKind
+import debug
+import rank
+pub from regex_syntax.hir import Hir
+
+## Extracts prefix or suffix literal sequences from [`Hir`] expressions.
+##
+## Literal extraction is based on the following observations:
+##
+## * Many regexes start with one or a small number of literals.
+## * Substring search for literals is often much faster (sometimes by an order
+## of magnitude) than a regex search.
+##
+## Thus, in many cases, one can search for literals to find candidate starting
+## locations of a match, and then only run the full regex engine at each such
+## location instead of over the full haystack.
+##
+## The main downside of literal extraction is that it can wind up causing a
+## search to be slower overall. For example, if there are many matches or if
+## there are many candidates that don't ultimately lead to a match, then a
+## lot of overhead will be spent in shuffling back-and-forth between substring
+## search and the regex engine. This is the fundamental reason why literal
+## optimizations for regex patterns is sometimes considered a "black art."
+##
+## # Look-around assertions
+##
+## Literal extraction treats all look-around assertions as-if they match every
+## empty string. So for example, the regex `\bquux\b` will yield a sequence
+## containing a single exact literal `quux`. However, not all occurrences
+## of `quux` correspond to a match a of the regex. For example, `\bquux\b`
+## does not match `ZquuxZ` anywhere because `quux` does not fall on a word
+## boundary.
+##
+## In effect, if your regex contains look-around assertions, then a match of
+## an exact literal does not necessarily mean the regex overall matches. So
+## you may still need to run the regex engine in such cases to confirm the
+## match.
+##
+## The precise guarantee you get from a literal sequence is: if every literal
+## in the sequence is exact and the original regex contains zero look-around
+## assertions, then a preference-order multi-substring search of those
+## literals will precisely match a preference-order search of the original
+## regex.
+##
+## # Example
+##
+## This shows how to extract prefixes:
+##
+## ```
+## use regex_syntax::{hir::literal::{Extractor, Literal, Seq}, parse};
+##
+## let hir = parse(r"(a|b|c)(x|y|z)[A-Z]+foo")?;
+## let got = Extractor::new().extract(&hir);
+## // All literals returned are "inexact" because none of them reach the
+## // match state.
+## let expected = Seq::from_iter([
+## Literal::inexact("ax"),
+## Literal::inexact("ay"),
+## Literal::inexact("az"),
+## Literal::inexact("bx"),
+## Literal::inexact("by"),
+## Literal::inexact("bz"),
+## Literal::inexact("cx"),
+## Literal::inexact("cy"),
+## Literal::inexact("cz"),
+## ]);
+## assert_eq!(expected, got);
+##
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+##
+## This shows how to extract suffixes:
+##
+## ```
+## use regex_syntax::{
+## hir::literal::{Extractor, ExtractKind, Literal, Seq},
+## parse,
+## };
+##
+## let hir = parse(r"foo|[A-Z]+bar")?;
+## let got = Extractor::new().kind(ExtractKind::Suffix).extract(&hir);
+## // Since 'foo' gets to a match state, it is considered exact. But 'bar'
+## // does not because of the '[A-Z]+', and thus is marked inexact.
+## let expected = Seq::from_iter([
+## Literal::exact("foo"),
+## Literal::inexact("bar"),
+## ]);
+## assert_eq!(expected, got);
+##
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+@derive(Debug)
+pub struct Extractor
+  pub kind: ExtractKind
+  pub limit_class: i64
+  pub limit_repeat: i64
+  pub limit_literal_len: i64
+  pub limit_total: i64
+
+impl Extractor
+  ## Create a new extractor with a default configuration.
+  ##
+  ## The extractor can be optionally configured before calling
+  ## [`Extractor::extract`] to get a literal sequence.
+  pub def new -> Extractor
+    Extractor { kind: ExtractKind.Prefix, limit_class: 10, limit_repeat: 10, limit_literal_len: 100, limit_total: 250 }
+
+  ## Execute the extractor and return a sequence of literals.
+  pub def extract self hir:Hir -> Seq
+    scrutinee = hir.kind
+    mut matched = false
+    mut match_result: Option[Seq] = None
+    if not matched
+      if (scrutinee == Empty)
+        matched = true
+        match_result = Some (Seq.singleton (hir.literal.Literal.exact []))
+    if not matched
+      match scrutinee
+        Look(_) ->
+          matched = true
+          match_result = Some (Seq.singleton (hir.literal.Literal.exact []))
+        _ -> ()
+    if not matched
+      match scrutinee
+        Literal(inner) ->
+          match inner
+            hir.Literal(bytes) ->
+              matched = true
+              mut seq = Seq.singleton (hir.literal.Literal.exact bytes.to_vec)
+              self.enforce_literal_len seq
+              match_result = Some (seq)
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Class(inner_2) ->
+          match inner_2
+            hir.Class.Unicode(inner_3) ->
+              mut cls = inner_3
+              matched = true
+              match_result = Some (self.extract_class_unicode cls)
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Class(inner_4) ->
+          match inner_4
+            hir.Class.Bytes(inner_5) ->
+              mut cls = inner_5
+              matched = true
+              match_result = Some (self.extract_class_bytes cls)
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Repetition(inner_6) ->
+          mut rep = inner_6
+          matched = true
+          match_result = Some (self.extract_repetition rep)
+        _ -> ()
+    if not matched
+      match scrutinee
+        Capture(inner_7) ->
+          mut sub = inner_7.sub
+          matched = true
+          match_result = Some (self.extract sub)
+        _ -> ()
+    if not matched
+      match scrutinee
+        Concat(hirs) ->
+          matched = true
+          match_val = match self.kind
+            ExtractKind.Prefix -> self.extract_concat hirs
+            ExtractKind.Suffix -> self.extract_concat hirs.rev
+          match_result = Some (match_val)
+        _ -> ()
+    if not matched
+      match scrutinee
+        Alternation(hirs) ->
+          matched = true
+          match_result = Some (self.extract_alternation hirs)
+        _ -> ()
+    match_result.unwrap
+
+  ## Set the kind of literal sequence to extract from an [`Hir`] expression.
+  ##
+  ## The default is to extract prefixes, but suffixes can be selected
+  ## instead. The contract for prefixes is that every match of the
+  ## corresponding `Hir` must start with one of the literals in the sequence
+  ## returned. Moreover, the _order_ of the sequence returned corresponds to
+  ## the preference order.
+  ##
+  ## Suffixes satisfy a similar contract in that every match of the
+  ## corresponding `Hir` must end with one of the literals in the sequence
+  ## returned. However, there is no guarantee that the literals are in
+  ## preference order.
+  ##
+  ## Remember that a sequence can be infinite. For example, unless the
+  ## limits are configured to be impractically large, attempting to extract
+  ## prefixes (or suffixes) for the pattern `[A-Z]` will return an infinite
+  ## sequence. Generally speaking, if the sequence returned is infinite,
+  ## then it is presumed to be unwise to do prefix (or suffix) optimizations
+  ## for the pattern.
+  pub def kind inout self kind:ExtractKind -> Extractor
+    self.kind = kind
+    self
+
+  ## Configure a limit on the length of the sequence that is permitted for
+  ## a character class. If a character class exceeds this limit, then the
+  ## sequence returned for it is infinite.
+  ##
+  ## This prevents classes like `[A-Z]` or `\pL` from getting turned into
+  ## huge and likely unproductive sequences of literals.
+  ##
+  ## # Example
+  ##
+  ## This example shows how this limit can be lowered to decrease the tolerance
+  ## for character classes being turned into literal sequences.
+  ##
+  ## ```
+  ## use regex_syntax::{hir::literal::{Extractor, Seq}, parse};
+  ##
+  ## let hir = parse(r"[0-9]")?;
+  ##
+  ## let got = Extractor::new().extract(&hir);
+  ## let expected = Seq::new([
+  ## "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  ## ]);
+  ## assert_eq!(expected, got);
+  ##
+  ## // Now let's shrink the limit and see how that changes things.
+  ## let got = Extractor::new().limit_class(4).extract(&hir);
+  ## let expected = Seq::infinite();
+  ## assert_eq!(expected, got);
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def limit_class inout self limit:i64 -> Extractor
+    self.limit_class = limit
+    self
+
+  ## Configure a limit on the total number of repetitions that is permitted
+  ## before literal extraction is stopped.
+  ##
+  ## This is useful for limiting things like `(abcde){50}`, or more
+  ## insidiously, `(?:){1000000000}`. This limit prevents any one single
+  ## repetition from adding too much to a literal sequence.
+  ##
+  ## With this limit set, repetitions that exceed it will be stopped and any
+  ## literals extracted up to that point will be made inexact.
+  ##
+  ## # Example
+  ##
+  ## This shows how to decrease the limit and compares it with the default.
+  ##
+  ## ```
+  ## use regex_syntax::{hir::literal::{Extractor, Literal, Seq}, parse};
+  ##
+  ## let hir = parse(r"(abc){8}")?;
+  ##
+  ## let got = Extractor::new().extract(&hir);
+  ## let expected = Seq::new(["abcabcabcabcabcabcabcabc"]);
+  ## assert_eq!(expected, got);
+  ##
+  ## // Now let's shrink the limit and see how that changes things.
+  ## let got = Extractor::new().limit_repeat(4).extract(&hir);
+  ## let expected = Seq::from_iter([
+  ## Literal::inexact("abcabcabcabc"),
+  ## ]);
+  ## assert_eq!(expected, got);
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def limit_repeat inout self limit:i64 -> Extractor
+    self.limit_repeat = limit
+    self
+
+  ## Configure a limit on the maximum length of any literal in a sequence.
+  ##
+  ## This is useful for limiting things like `(abcde){5}{5}{5}{5}`. While
+  ## each repetition or literal in that regex is small, when all the
+  ## repetitions are applied, one ends up with a literal of length `5^4 =
+  ## 625`.
+  ##
+  ## With this limit set, literals that exceed it will be made inexact and
+  ## thus prevented from growing.
+  ##
+  ## # Example
+  ##
+  ## This shows how to decrease the limit and compares it with the default.
+  ##
+  ## ```
+  ## use regex_syntax::{hir::literal::{Extractor, Literal, Seq}, parse};
+  ##
+  ## let hir = parse(r"(abc){2}{2}{2}")?;
+  ##
+  ## let got = Extractor::new().extract(&hir);
+  ## let expected = Seq::new(["abcabcabcabcabcabcabcabc"]);
+  ## assert_eq!(expected, got);
+  ##
+  ## // Now let's shrink the limit and see how that changes things.
+  ## let got = Extractor::new().limit_literal_len(14).extract(&hir);
+  ## let expected = Seq::from_iter([
+  ## Literal::inexact("abcabcabcabcab"),
+  ## ]);
+  ## assert_eq!(expected, got);
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def limit_literal_len inout self limit:i64 -> Extractor
+    self.limit_literal_len = limit
+    self
+
+  ## Configure a limit on the total number of literals that will be
+  ## returned.
+  ##
+  ## This is useful as a practical measure for avoiding the creation of
+  ## large sequences of literals. While the extractor will automatically
+  ## handle local creations of large sequences (for example, `[A-Z]` yields
+  ## an infinite sequence by default), large sequences can be created
+  ## through non-local means as well.
+  ##
+  ## For example, `[ab]{3}{3}` would yield a sequence of length `512 = 2^9`
+  ## despite each of the repetitions being small on their own. This limit
+  ## thus represents a "catch all" for avoiding locally small sequences from
+  ## combining into large sequences.
+  ##
+  ## # Example
+  ##
+  ## This example shows how reducing the limit will change the literal
+  ## sequence returned.
+  ##
+  ## ```
+  ## use regex_syntax::{hir::literal::{Extractor, Literal, Seq}, parse};
+  ##
+  ## let hir = parse(r"[ab]{2}{2}")?;
+  ##
+  ## let got = Extractor::new().extract(&hir);
+  ## let expected = Seq::new([
+  ## "aaaa", "aaab", "aaba", "aabb",
+  ## "abaa", "abab", "abba", "abbb",
+  ## "baaa", "baab", "baba", "babb",
+  ## "bbaa", "bbab", "bbba", "bbbb",
+  ## ]);
+  ## assert_eq!(expected, got);
+  ##
+  ## // The default limit is not too big, but big enough to extract all
+  ## // literals from '[ab]{2}{2}'. If we shrink the limit to less than 16,
+  ## // then we'll get a truncated set. Notice that it returns a sequence of
+  ## // length 4 even though our limit was 10. This is because the sequence
+  ## // is difficult to increase without blowing the limit. Notice also
+  ## // that every literal in the sequence is now inexact because they were
+  ## // stripped of some suffix.
+  ## let got = Extractor::new().limit_total(10).extract(&hir);
+  ## let expected = Seq::from_iter([
+  ## Literal::inexact("aa"),
+  ## Literal::inexact("ab"),
+  ## Literal::inexact("ba"),
+  ## Literal::inexact("bb"),
+  ## ]);
+  ## assert_eq!(expected, got);
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def limit_total inout self limit:i64 -> Extractor
+    self.limit_total = limit
+    self
+
+  ## Extract a sequence from the given concatenation. Sequences from each of
+  ## the child HIR expressions are combined via cross product.
+  ##
+  ## This short circuits once the cross product turns into a sequence
+  ## containing only inexact literals.
+  pub def extract_concat[I] self it:I -> Seq
+    mut seq = Seq.singleton (hir.literal.Literal.exact [])
+    for _hir in it
+      mut hir = _hir
+      if seq.is_inexact
+        break
+      seq = self.cross seq (self.extract hir)
+    seq
+
+  ## Extract a sequence from the given alternation.
+  ##
+  ## This short circuits once the union turns into an infinite sequence.
+  pub def extract_alternation[I] self it:I -> Seq
+    mut seq = Seq.empty
+    for _hir in it
+      mut hir = _hir
+      if not ((seq == seq) and (seq < 1.7976931348623157e308) and (seq > -1.7976931348623157e308))
+        break
+      seq = self.union seq (self.extract hir)
+    seq
+
+  ## Extract a sequence of literals from the given repetition. We do our
+  ## best, Some examples:
+  ##
+  ## 'a*'    => [inexact(a), exact("")]
+  ## 'a*?'   => [exact(""), inexact(a)]
+  ## 'a+'    => [inexact(a)]
+  ## 'a{3}'  => [exact(aaa)]
+  ## 'a{3,5} => [inexact(aaa)]
+  ##
+  ## The key here really is making sure we get the 'inexact' vs 'exact'
+  ## attributes correct on each of the literals we add. For example, the
+  ## fact that 'a*' gives us an inexact 'a' and an exact empty string means
+  ## that a regex like 'ab*c' will result in [inexact(ab), exact(ac)]
+  ## literals being extracted, which might actually be a better prefilter
+  ## than just 'a'.
+  pub def extract_repetition self rep:hir.Repetition -> Seq
+    mut subseq = self.extract rep.sub
+    scrutinee = rep
+    mut matched = false
+    mut match_result: Option[Seq] = None
+    if not matched
+      if (scrutinee.min == 0)
+        mut max = scrutinee.max
+        mut greedy = scrutinee.greedy
+        matched = true
+        if max != (Some 1)
+          subseq.make_inexact
+        mut empty = Seq.singleton (Literal.exact [])
+        if not greedy
+          msw_val = subseq
+          subseq = empty
+          empty = msw_val
+        match_result = Some (self.union subseq empty)
+    if not matched
+      mut min = scrutinee.min
+      if (scrutinee.max.is_some)
+        mut max = (scrutinee.max.unwrap)
+        if (min == max)
+          matched = true
+          assert (min > 0)
+          mut limit = (u32.try_from self.limit_repeat) ?? 4294967295
+          mut seq = Seq.singleton (Literal.exact [])
+          for _ in 0..(cmp.min min limit)
+            if seq.is_inexact
+              break
+            seq = self.cross seq subseq
+          if (usize.try_from min).is_err or (min > limit)
+            seq.make_inexact
+          match_result = Some (seq)
+    if not matched
+      mut min = scrutinee.min
+      matched = true
+      assert (min > 0)
+      mut limit = (u32.try_from self.limit_repeat) ?? 4294967295
+      mut seq = Seq.singleton (Literal.exact [])
+      for _ in 0..(cmp.min min limit)
+        if seq.is_inexact
+          break
+        seq = self.cross seq subseq
+      seq.make_inexact
+      match_result = Some (seq)
+    match_result.unwrap
+
+  ## Convert the given Unicode class into a sequence of literals if the
+  ## class is small enough. If the class is too big, return an infinite
+  ## sequence.
+  pub def extract_class_unicode self cls:hir.ClassUnicode -> Seq
+    if self.class_over_limit_unicode cls
+      return Seq.infinite
+    mut seq = Seq.empty
+    for r in cls
+      for _ch in r.start..=r.r_end
+        mut ch = _ch
+        seq.push (Literal.r_from ch)
+    self.enforce_literal_len seq
+    seq
+
+  ## Convert the given byte class into a sequence of literals if the class
+  ## is small enough. If the class is too big, return an infinite sequence.
+  pub def extract_class_bytes self cls:hir.ClassBytes -> Seq
+    if self.class_over_limit_bytes cls
+      return Seq.infinite
+    mut seq = Seq.empty
+    for r in cls
+      for _b in r.start..=r.r_end
+        mut b = _b
+        seq.push (Literal.r_from b)
+    self.enforce_literal_len seq
+    seq
+
+  ## Returns true if the given Unicode class exceeds the configured limits
+  ## on this extractor.
+  pub def class_over_limit_unicode self cls:hir.ClassUnicode -> bool
+    mut count = 0
+    for r in cls
+      if count > self.limit_class
+        return true
+      count += r.length
+    count > self.limit_class
+
+  ## Returns true if the given byte class exceeds the configured limits on
+  ## this extractor.
+  pub def class_over_limit_bytes self cls:hir.ClassBytes -> bool
+    mut count = 0
+    for r in cls
+      if count > self.limit_class
+        return true
+      count += r.length
+    count > self.limit_class
+
+  ## Compute the cross product of the two sequences if the result would be
+  ## within configured limits. Otherwise, make `seq2` infinite and cross the
+  ## infinite sequence with `seq1`.
+  pub def cross self seq1_in:Seq inout seq2:Seq -> Seq
+    mut seq1 = seq1_in
+    if (seq1.max_cross_len seq2).map_or false (fn (len) = len > self.limit_total)
+      seq2.make_infinite
+    if let ExtractKind.Suffix = self.kind
+      seq1.cross_reverse seq2
+    else
+      seq1.cross_forward seq2
+    assert (seq1.length.map_or true (fn (x) = x <= self.limit_total))
+    self.enforce_literal_len seq1
+    seq1
+
+  ## Union the two sequences if the result would be within configured
+  ## limits. Otherwise, make `seq2` infinite and union the infinite sequence
+  ## with `seq1`.
+  pub def union self seq1_in:Seq inout seq2:Seq -> Seq
+    mut seq1 = seq1_in
+    if (seq1.max_union_len seq2).map_or false (fn (len) = len > self.limit_total)
+      match self.kind
+        ExtractKind.Prefix ->
+          seq1.keep_first_bytes 4
+          seq2.keep_first_bytes 4
+        ExtractKind.Suffix ->
+          seq1.keep_last_bytes 4
+          seq2.keep_last_bytes 4
+      seq1.dedup
+      seq2.dedup
+      if (seq1.max_union_len seq2).map_or false (fn (len) = len > self.limit_total)
+        seq2.make_infinite
+    seq1.union seq2
+    assert (seq1.length.map_or true (fn (x) = x <= self.limit_total))
+    seq1
+
+  ## Applies the literal length limit to the given sequence. If none of the
+  ## literals in the sequence exceed the limit, then this is a no-op.
+  pub def enforce_literal_len self inout seq:Seq -> ()
+    mut len = self.limit_literal_len
+    match self.kind
+      ExtractKind.Prefix ->
+        seq.keep_first_bytes len
+      ExtractKind.Suffix ->
+        seq.keep_last_bytes len
+
+
+impl Extractor
+  pub def default -> Extractor
+    Extractor.new
+
+  pub def default_val -> Extractor = Extractor.default
+
+## The kind of literals to extract from an [`Hir`] expression.
+##
+## The default extraction kind is `Prefix`.
+@derive(Debug)
+pub enum ExtractKind
+  ## Extracts only prefix literals from a regex.
+  Prefix
+  ## Extracts only suffix literals from a regex.
+  ##
+  ## Note that the sequence returned by suffix literals currently may
+  ## not correctly represent leftmost-first or "preference" order match
+  ## semantics.
+  Suffix
+
+impl ExtractKind
+  ## Returns true if this kind is the `Prefix` variant.
+  pub def is_prefix self -> bool
+    self == ExtractKind.Prefix
+
+  ## Returns true if this kind is the `Suffix` variant.
+  pub def is_suffix self -> bool
+    self == ExtractKind.Suffix
+
+
+impl ExtractKind
+  pub def default -> ExtractKind
+    ExtractKind.Prefix
+
+  pub def default_val -> ExtractKind = ExtractKind.default
+
+## A sequence of literals.
+##
+## A `Seq` is very much like a set in that it represents a union of its
+## members. That is, it corresponds to a set of literals where at least one
+## must match in order for a particular [`Hir`] expression to match. (Whether
+## this corresponds to the entire `Hir` expression, a prefix of it or a suffix
+## of it depends on how the `Seq` was extracted from the `Hir`.)
+##
+## It is also unlike a set in that multiple identical literals may appear,
+## and that the order of the literals in the `Seq` matters. For example, if
+## the sequence is `[sam, samwise]` and leftmost-first matching is used, then
+## `samwise` can never match and the sequence is equivalent to `[sam]`.
+##
+## # States of a sequence
+##
+## A `Seq` has a few different logical states to consider:
+##
+## * The sequence can represent "any" literal. When this happens, the set does
+## not have a finite size. The purpose of this state is to inhibit callers
+## from making assumptions about what literals are required in order to match
+## a particular [`Hir`] expression. Generally speaking, when a set is in this
+## state, literal optimizations are inhibited. A good example of a regex that
+## will cause this sort of set to appear is `[A-Za-z]`. The character class
+## is just too big (and also too narrow) to be usefully expanded into 52
+## different literals. (Note that the decision for when a seq should become
+## infinite is determined by the caller. A seq itself has no hard-coded
+## limits.)
+## * The sequence can be empty, in which case, it is an affirmative statement
+## that there are no literals that can match the corresponding `Hir`.
+## Consequently, the `Hir` never matches any input. For example, `[a&&b]`.
+## * The sequence can be non-empty, in which case, at least one of the
+## literals must match in order for the corresponding `Hir` to match.
+##
+## # Example
+##
+## This example shows how literal sequences can be simplified by stripping
+## suffixes and minimizing while maintaining preference order.
+##
+## ```
+## use regex_syntax::hir::literal::{Literal, Seq};
+##
+## let mut seq = Seq::new(&[
+## "farm",
+## "appliance",
+## "faraway",
+## "apple",
+## "fare",
+## "gap",
+## "applicant",
+## "applaud",
+## ]);
+## seq.keep_first_bytes(3);
+## seq.minimize_by_preference();
+## // Notice that 'far' comes before 'app', which matches the order in the
+## // original sequence. This guarantees that leftmost-first semantics are
+## // not altered by simplifying the set.
+## let expected = Seq::from_iter([
+## Literal::inexact("far"),
+## Literal::inexact("app"),
+## Literal::exact("gap"),
+## ]);
+## assert_eq!(expected, seq);
+## ```
+@derive(Eq)
+pub struct Seq
+  ## The members of this seq.
+  ##
+  ## When `None`, the seq represents all possible literals. That is, it
+  ## prevents one from making assumptions about specific literals in the
+  ## seq, and forces one to treat it as if any literal might be in the seq.
+  ##
+  ## Note that `Some(vec![])` is valid and corresponds to the empty seq of
+  ## literals, i.e., a regex that can never match. For example, `[a&&b]`.
+  ## It is distinct from `Some(vec![""])`, which corresponds to the seq
+  ## containing an empty string, which matches at every position.
+  pub literals: Option[Array[Literal]]
+
+impl Seq
+  ## Returns an empty sequence.
+  ##
+  ## An empty sequence matches zero literals, and thus corresponds to a
+  ## regex that itself can never match.
+  pub def empty -> Seq
+    Seq { literals: Some [] }
+
+  ## Returns a sequence of literals without a finite size and may contain
+  ## any literal.
+  ##
+  ## A sequence without finite size does not reveal anything about the
+  ## characteristics of the literals in its set. There are no fixed prefixes
+  ## or suffixes, nor are lower or upper bounds on the length of the literals
+  ## in the set known.
+  ##
+  ## This is useful to represent constructs in a regex that are "too big"
+  ## to useful represent as a sequence of literals. For example, `[A-Za-z]`.
+  ## When sequences get too big, they lose their discriminating nature and
+  ## are more likely to produce false positives, which in turn makes them
+  ## less likely to speed up searches.
+  ##
+  ## More pragmatically, for many regexes, enumerating all possible literals
+  ## is itself not possible or might otherwise use too many resources. So
+  ## constraining the size of sets during extraction is a practical trade
+  ## off to make.
+  pub def infinite -> Seq
+    Seq { literals: None }
+
+  ## Returns a sequence containing a single literal.
+  pub def singleton lit:Literal -> Seq
+    Seq { literals: Some [lit] }
+
+  ## Returns a sequence of exact literals from the given byte strings.
+  pub def new[I, B] it:I -> Seq
+    it.map (fn (b) = Literal.exact b)
+
+  ## If this is a finite sequence, return its members as a slice of
+  ## literals.
+  ##
+  ## The slice returned may be empty, in which case, there are no literals
+  ## that can match this sequence.
+  pub def literals self -> Option[Array[Literal]]
+    self.literals
+
+  ## Push a literal to the end of this sequence.
+  ##
+  ## If this sequence is not finite, then this is a no-op.
+  ##
+  ## Similarly, if the most recently added item of this sequence is
+  ## equivalent to the literal given, then it is not added. This reflects
+  ## a `Seq`'s "set like" behavior, and represents a practical trade off.
+  ## Namely, there is never any need to have two adjacent and equivalent
+  ## literals in the same sequence, _and_ it is easy to detect in some
+  ## cases.
+  pub def push inout self lit:Literal -> ()
+    mut lits = match self.literals
+      None -> return ()
+      Some(mut lits) ->
+        lits
+    if lits.last.map_or false (fn (m) = m == lit)
+      return ()
+    lits.push lit
+
+  ## Make all of the literals in this sequence inexact.
+  ##
+  ## This is a no-op if this sequence is not finite.
+  pub def make_inexact inout self -> ()
+    lits = match self.literals
+      None -> return ()
+      Some(mut lits) ->
+        lits
+    for lit in lits
+      lit.make_inexact
+
+  ## Converts this sequence to an infinite sequence.
+  ##
+  ## This is a no-op if the sequence is already infinite.
+  pub def make_infinite inout self -> ()
+    self.literals = None
+
+  ## Modify this sequence to contain the cross product between it and the
+  ## sequence given.
+  ##
+  ## The cross product only considers literals in this sequence that are
+  ## exact. That is, inexact literals are not extended.
+  ##
+  ## The literals are always drained from `other`, even if none are used.
+  ## This permits callers to reuse the sequence allocation elsewhere.
+  ##
+  ## If this sequence is infinite, then this is a no-op, regardless of what
+  ## `other` contains (and in this case, the literals are still drained from
+  ## `other`). If `other` is infinite and this sequence is finite, then this
+  ## is a no-op, unless this sequence contains a zero-length literal. In
+  ## which case, the infiniteness of `other` infects this sequence, and this
+  ## sequence is itself made infinite.
+  ##
+  ## Like [`Seq::union`], this may attempt to deduplicate literals. See
+  ## [`Seq::dedup`] for how deduplication deals with exact and inexact
+  ## literals.
+  ##
+  ## # Example
+  ##
+  ## This example shows basic usage and how exact and inexact literals
+  ## interact.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq1 = Seq::from_iter([
+  ## Literal::exact("foo"),
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## let mut seq2 = Seq::from_iter([
+  ## Literal::inexact("quux"),
+  ## Literal::exact("baz"),
+  ## ]);
+  ## seq1.cross_forward(&mut seq2);
+  ##
+  ## // The literals are pulled out of seq2.
+  ## assert_eq!(Some(0), seq2.len());
+  ##
+  ## let expected = Seq::from_iter([
+  ## Literal::inexact("fooquux"),
+  ## Literal::exact("foobaz"),
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## assert_eq!(expected, seq1);
+  ## ```
+  ##
+  ## This example shows the behavior of when `other` is an infinite
+  ## sequence.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq1 = Seq::from_iter([
+  ## Literal::exact("foo"),
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## let mut seq2 = Seq::infinite();
+  ## seq1.cross_forward(&mut seq2);
+  ##
+  ## // When seq2 is infinite, cross product doesn't add anything, but
+  ## // ensures all members of seq1 are inexact.
+  ## let expected = Seq::from_iter([
+  ## Literal::inexact("foo"),
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## assert_eq!(expected, seq1);
+  ## ```
+  ##
+  ## This example is like the one above, but shows what happens when this
+  ## sequence contains an empty string. In this case, an infinite `other`
+  ## sequence infects this sequence (because the empty string means that
+  ## there are no finite prefixes):
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq1 = Seq::from_iter([
+  ## Literal::exact("foo"),
+  ## Literal::exact(""), // inexact provokes same behavior
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## let mut seq2 = Seq::infinite();
+  ## seq1.cross_forward(&mut seq2);
+  ##
+  ## // seq1 is now infinite!
+  ## assert!(!seq1.is_finite());
+  ## ```
+  ##
+  ## This example shows the behavior of this sequence is infinite.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq1 = Seq::infinite();
+  ## let mut seq2 = Seq::from_iter([
+  ## Literal::exact("foo"),
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## seq1.cross_forward(&mut seq2);
+  ##
+  ## // seq1 remains unchanged.
+  ## assert!(!seq1.is_finite());
+  ## // Even though the literals in seq2 weren't used, it was still drained.
+  ## assert_eq!(Some(0), seq2.len());
+  ## ```
+  pub def cross_forward inout self inout other:Seq -> ()
+    match_val = match self.cross_preamble other
+      None -> return ()
+      Some((mut lits1, mut lits2)) -> (lits1, lits2)
+      _ -> panic "non-exhaustive match"
+    mut (lits1, lits2) = match_val
+    mut newcap = lits1.length.saturating_mul lits2.length
+    mrp_val = lits1
+    lits1 = []
+    for _selflit in mrp_val
+      mut selflit = _selflit
+      if not selflit.is_exact
+        lits1.push selflit
+        continue
+      for _otherlit in lits2
+        mut otherlit = _otherlit
+        mut newlit = Literal.exact []
+        newlit.extend selflit
+        newlit.extend otherlit
+        if not otherlit.is_exact
+          newlit.make_inexact
+        lits1.push newlit
+    lits2.drain (0..9223372036854775807)
+    self.dedup
+
+  ## Modify this sequence to contain the cross product between it and
+  ## the sequence given, where the sequences are treated as suffixes
+  ## instead of prefixes. Namely, the sequence `other` is *prepended*
+  ## to `self` (as opposed to `other` being *appended* to `self` in
+  ## [`Seq::cross_forward`]).
+  ##
+  ## The cross product only considers literals in this sequence that are
+  ## exact. That is, inexact literals are not extended.
+  ##
+  ## The literals are always drained from `other`, even if none are used.
+  ## This permits callers to reuse the sequence allocation elsewhere.
+  ##
+  ## If this sequence is infinite, then this is a no-op, regardless of what
+  ## `other` contains (and in this case, the literals are still drained from
+  ## `other`). If `other` is infinite and this sequence is finite, then this
+  ## is a no-op, unless this sequence contains a zero-length literal. In
+  ## which case, the infiniteness of `other` infects this sequence, and this
+  ## sequence is itself made infinite.
+  ##
+  ## Like [`Seq::union`], this may attempt to deduplicate literals. See
+  ## [`Seq::dedup`] for how deduplication deals with exact and inexact
+  ## literals.
+  ##
+  ## # Example
+  ##
+  ## This example shows basic usage and how exact and inexact literals
+  ## interact.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq1 = Seq::from_iter([
+  ## Literal::exact("foo"),
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## let mut seq2 = Seq::from_iter([
+  ## Literal::inexact("quux"),
+  ## Literal::exact("baz"),
+  ## ]);
+  ## seq1.cross_reverse(&mut seq2);
+  ##
+  ## // The literals are pulled out of seq2.
+  ## assert_eq!(Some(0), seq2.len());
+  ##
+  ## let expected = Seq::from_iter([
+  ## Literal::inexact("quuxfoo"),
+  ## Literal::inexact("bar"),
+  ## Literal::exact("bazfoo"),
+  ## ]);
+  ## assert_eq!(expected, seq1);
+  ## ```
+  ##
+  ## This example shows the behavior of when `other` is an infinite
+  ## sequence.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq1 = Seq::from_iter([
+  ## Literal::exact("foo"),
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## let mut seq2 = Seq::infinite();
+  ## seq1.cross_reverse(&mut seq2);
+  ##
+  ## // When seq2 is infinite, cross product doesn't add anything, but
+  ## // ensures all members of seq1 are inexact.
+  ## let expected = Seq::from_iter([
+  ## Literal::inexact("foo"),
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## assert_eq!(expected, seq1);
+  ## ```
+  ##
+  ## This example is like the one above, but shows what happens when this
+  ## sequence contains an empty string. In this case, an infinite `other`
+  ## sequence infects this sequence (because the empty string means that
+  ## there are no finite suffixes):
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq1 = Seq::from_iter([
+  ## Literal::exact("foo"),
+  ## Literal::exact(""), // inexact provokes same behavior
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## let mut seq2 = Seq::infinite();
+  ## seq1.cross_reverse(&mut seq2);
+  ##
+  ## // seq1 is now infinite!
+  ## assert!(!seq1.is_finite());
+  ## ```
+  ##
+  ## This example shows the behavior when this sequence is infinite.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq1 = Seq::infinite();
+  ## let mut seq2 = Seq::from_iter([
+  ## Literal::exact("foo"),
+  ## Literal::inexact("bar"),
+  ## ]);
+  ## seq1.cross_reverse(&mut seq2);
+  ##
+  ## // seq1 remains unchanged.
+  ## assert!(!seq1.is_finite());
+  ## // Even though the literals in seq2 weren't used, it was still drained.
+  ## assert_eq!(Some(0), seq2.len());
+  ## ```
+  pub def cross_reverse inout self inout other:Seq -> ()
+    match_val = match self.cross_preamble other
+      None -> return ()
+      Some((mut lits1, mut lits2)) -> (lits1, lits2)
+      _ -> panic "non-exhaustive match"
+    mut (lits1, lits2) = match_val
+    mut newcap = lits1.length.saturating_mul lits2.length
+    mrp_val = lits1
+    lits1 = []
+    selflits = mrp_val
+    for (mut i, mut otherlit) in (lits2.drain (0..9223372036854775807)).enumerate
+      for _selflit in selflits
+        mut selflit = _selflit
+        if not selflit.is_exact
+          if i == 0
+            lits1.push selflit
+          continue
+        mut newlit = Literal.exact []
+        newlit.extend otherlit
+        newlit.extend selflit
+        if not otherlit.is_exact
+          newlit.make_inexact
+        lits1.push newlit
+    self.dedup
+
+  ## A helper function the corresponds to the subtle preamble for both
+  ## `cross_forward` and `cross_reverse`. In effect, it handles the cases
+  ## of infinite sequences for both `self` and `other`, as well as ensuring
+  ## that literals from `other` are drained even if they aren't used.
+  pub def cross_preamble inout self inout other:Seq -> Option[(Array[Literal], Array[Literal])]
+    mut lits2 = match other.literals
+      None ->
+        if self.min_literal_len == (Some 0)
+          self = Seq.infinite
+        else
+          self.make_inexact
+        return None
+        ()
+      Some(mut lits) ->
+        lits
+    lits1 = match self.literals
+      None ->
+        lits2.drain (0..9223372036854775807)
+        return None
+        ()
+      Some(mut lits) ->
+        lits
+    Some (lits1, lits2)
+
+  ## Unions the `other` sequence into this one.
+  ##
+  ## The literals are always drained out of the given `other` sequence,
+  ## even if they are being unioned into an infinite sequence. This permits
+  ## the caller to reuse the `other` sequence in another context.
+  ##
+  ## Some literal deduping may be performed. If any deduping happens,
+  ## any leftmost-first or "preference" order match semantics will be
+  ## preserved.
+  ##
+  ## # Example
+  ##
+  ## This example shows basic usage.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::Seq;
+  ##
+  ## let mut seq1 = Seq::new(&["foo", "bar"]);
+  ## let mut seq2 = Seq::new(&["bar", "quux", "foo"]);
+  ## seq1.union(&mut seq2);
+  ##
+  ## // The literals are pulled out of seq2.
+  ## assert_eq!(Some(0), seq2.len());
+  ##
+  ## // Adjacent literals are deduped, but non-adjacent literals may not be.
+  ## assert_eq!(Seq::new(&["foo", "bar", "quux", "foo"]), seq1);
+  ## ```
+  ##
+  ## This example shows that literals are drained from `other` even when
+  ## they aren't necessarily used.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::Seq;
+  ##
+  ## let mut seq1 = Seq::infinite();
+  ## // Infinite sequences have no finite length.
+  ## assert_eq!(None, seq1.len());
+  ##
+  ## let mut seq2 = Seq::new(&["bar", "quux", "foo"]);
+  ## seq1.union(&mut seq2);
+  ##
+  ## // seq1 is still infinite and seq2 has been drained.
+  ## assert_eq!(None, seq1.len());
+  ## assert_eq!(Some(0), seq2.len());
+  ## ```
+  pub def union inout self inout other:Seq -> ()
+    mut lits2 = match other.literals
+      None ->
+        self.make_infinite
+        return ()
+        ()
+      Some(mut lits) ->
+        lits.drain (0..9223372036854775807)
+    mut lits1 = match self.literals
+      None -> return ()
+      Some(mut lits) ->
+        lits
+    lits1.extend lits2
+    self.dedup
+
+  ## Unions the `other` sequence into this one by splice the `other`
+  ## sequence at the position of the first zero-length literal.
+  ##
+  ## This is useful for preserving preference order semantics when combining
+  ## two literal sequences. For example, in the regex `(a||f)+foo`, the
+  ## correct preference order prefix sequence is `[a, foo, f]`.
+  ##
+  ## The literals are always drained out of the given `other` sequence,
+  ## even if they are being unioned into an infinite sequence. This permits
+  ## the caller to reuse the `other` sequence in another context. Note that
+  ## the literals are drained even if no union is performed as well, i.e.,
+  ## when this sequence does not contain a zero-length literal.
+  ##
+  ## Some literal deduping may be performed. If any deduping happens,
+  ## any leftmost-first or "preference" order match semantics will be
+  ## preserved.
+  ##
+  ## # Example
+  ##
+  ## This example shows basic usage.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::Seq;
+  ##
+  ## let mut seq1 = Seq::new(&["a", "", "f", ""]);
+  ## let mut seq2 = Seq::new(&["foo"]);
+  ## seq1.union_into_empty(&mut seq2);
+  ##
+  ## // The literals are pulled out of seq2.
+  ## assert_eq!(Some(0), seq2.len());
+  ## // 'foo' gets spliced into seq1 where the first empty string occurs.
+  ## assert_eq!(Seq::new(&["a", "foo", "f"]), seq1);
+  ## ```
+  ##
+  ## This example shows that literals are drained from `other` even when
+  ## they aren't necessarily used.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::Seq;
+  ##
+  ## let mut seq1 = Seq::new(&["foo", "bar"]);
+  ## let mut seq2 = Seq::new(&["bar", "quux", "foo"]);
+  ## seq1.union_into_empty(&mut seq2);
+  ##
+  ## // seq1 has no zero length literals, so no splicing happens.
+  ## assert_eq!(Seq::new(&["foo", "bar"]), seq1);
+  ## // Even though no splicing happens, seq2 is still drained.
+  ## assert_eq!(Some(0), seq2.len());
+  ## ```
+  pub def union_into_empty inout self inout other:Seq -> ()
+    mut lits2 = other.literals.map fn (lits_in:Array[Literal])
+      mut lits = lits_in
+      lits.drain (0..9223372036854775807)
+    mut lits1 = match self.literals
+      None -> return ()
+      Some(mut lits) ->
+        lits
+    first_empty = match lits1.position (fn (m) = m.is_empty)
+      None -> return ()
+      Some(i) -> i
+    mut lits2 = match lits2
+      None ->
+        self.literals = None
+        return ()
+        ()
+      Some(lits) -> lits
+    lits1.retain (fn (m) = not m.is_empty)
+    lits1.splice (first_empty..first_empty) lits2
+    self.dedup
+
+  ## Deduplicate adjacent equivalent literals in this sequence.
+  ##
+  ## If adjacent literals are equivalent strings but one is exact and the
+  ## other inexact, the inexact literal is kept and the exact one is
+  ## removed.
+  ##
+  ## Deduping an infinite sequence is a no-op.
+  ##
+  ## # Example
+  ##
+  ## This example shows how literals that are duplicate byte strings but
+  ## are not equivalent with respect to exactness are resolved.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq = Seq::from_iter([
+  ## Literal::exact("foo"),
+  ## Literal::inexact("foo"),
+  ## ]);
+  ## seq.dedup();
+  ##
+  ## assert_eq!(Seq::from_iter([Literal::inexact("foo")]), seq);
+  ## ```
+  pub def dedup inout self -> ()
+    if let Some(mut lits) = self.literals
+      helper = fn (lit1, lit2)
+        if lit1.as_bytes != lit2.as_bytes
+          return false
+        if lit1.is_exact != lit2.is_exact
+          lit1.make_inexact
+          lit2.make_inexact
+        true
+      lits.dedup_by fn (lit1, lit2)
+        if lit1.as_bytes != lit2.as_bytes
+          return false
+        if lit1.is_exact != lit2.is_exact
+          lit1.make_inexact
+          lit2.make_inexact
+        true
+
+  ## Sorts this sequence of literals lexicographically.
+  ##
+  ## Note that if, before sorting, if a literal that is a prefix of another
+  ## literal appears after it, then after sorting, the sequence will not
+  ## represent the same preference order match semantics. For example,
+  ## sorting the sequence `[samwise, sam]` yields the sequence `[sam,
+  ## samwise]`. Under preference order semantics, the latter sequence will
+  ## never match `samwise` where as the first sequence can.
+  ##
+  ## # Example
+  ##
+  ## This example shows basic usage.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::Seq;
+  ##
+  ## let mut seq = Seq::new(&["foo", "quux", "bar"]);
+  ## seq.sort();
+  ##
+  ## assert_eq!(Seq::new(&["bar", "foo", "quux"]), seq);
+  ## ```
+  pub def sort inout self -> ()
+    if let Some(mut lits) = self.literals
+      lits.sort
+
+  ## Reverses all of the literals in this sequence.
+  ##
+  ## The order of the sequence itself is preserved.
+  ##
+  ## # Example
+  ##
+  ## This example shows basic usage.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::Seq;
+  ##
+  ## let mut seq = Seq::new(&["oof", "rab"]);
+  ## seq.reverse_literals();
+  ## assert_eq!(Seq::new(&["foo", "bar"]), seq);
+  ## ```
+  pub def reverse_literals inout self -> ()
+    if let Some(mut lits) = self.literals
+      for found_idx in 0..lits.length
+        lits[found_idx].reverse
+
+  ## Shrinks this seq to its minimal size while respecting the preference
+  ## order of its literals.
+  ##
+  ## While this routine will remove duplicate literals from this seq, it
+  ## will also remove literals that can never match in a leftmost-first or
+  ## "preference order" search. Similar to [`Seq::dedup`], if a literal is
+  ## deduped, then the one that remains is made inexact.
+  ##
+  ## This is a no-op on seqs that are empty or not finite.
+  ##
+  ## # Example
+  ##
+  ## This example shows the difference between `{sam, samwise}` and
+  ## `{samwise, sam}`.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## // If 'sam' comes before 'samwise' and a preference order search is
+  ## // executed, then 'samwise' can never match.
+  ## let mut seq = Seq::new(&["sam", "samwise"]);
+  ## seq.minimize_by_preference();
+  ## assert_eq!(Seq::from_iter([Literal::inexact("sam")]), seq);
+  ##
+  ## // But if they are reversed, then it's possible for 'samwise' to match
+  ## // since it is given higher preference.
+  ## let mut seq = Seq::new(&["samwise", "sam"]);
+  ## seq.minimize_by_preference();
+  ## assert_eq!(Seq::new(&["samwise", "sam"]), seq);
+  ## ```
+  ##
+  ## This example shows that if an empty string is in this seq, then
+  ## anything that comes after it can never match.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## // An empty string is a prefix of all strings, so it automatically
+  ## // inhibits any subsequent strings from matching.
+  ## let mut seq = Seq::new(&["foo", "bar", "", "quux", "fox"]);
+  ## seq.minimize_by_preference();
+  ## let expected = Seq::from_iter([
+  ## Literal::exact("foo"),
+  ## Literal::exact("bar"),
+  ## Literal::inexact(""),
+  ## ]);
+  ## assert_eq!(expected, seq);
+  ##
+  ## // And of course, if it's at the beginning, then it makes it impossible
+  ## // for anything else to match.
+  ## let mut seq = Seq::new(&["", "foo", "quux", "fox"]);
+  ## seq.minimize_by_preference();
+  ## assert_eq!(Seq::from_iter([Literal::inexact("")]), seq);
+  ## ```
+  pub def minimize_by_preference inout self -> ()
+    if let Some(mut lits) = self.literals
+      PreferenceTrie.minimize lits false
+
+  ## Trims all literals in this seq such that only the first `len` bytes
+  ## remain. If a literal has less than or equal to `len` bytes, then it
+  ## remains unchanged. Otherwise, it is trimmed and made inexact.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq = Seq::new(&["a", "foo", "quux"]);
+  ## seq.keep_first_bytes(2);
+  ##
+  ## let expected = Seq::from_iter([
+  ## Literal::exact("a"),
+  ## Literal::inexact("fo"),
+  ## Literal::inexact("qu"),
+  ## ]);
+  ## assert_eq!(expected, seq);
+  ## ```
+  pub def keep_first_bytes inout self len:i64 -> ()
+    if let Some(mut lits) = self.literals
+      for m in lits
+        m.keep_first_bytes len
+
+  ## Trims all literals in this seq such that only the last `len` bytes
+  ## remain. If a literal has less than or equal to `len` bytes, then it
+  ## remains unchanged. Otherwise, it is trimmed and made inexact.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Literal, Seq};
+  ##
+  ## let mut seq = Seq::new(&["a", "foo", "quux"]);
+  ## seq.keep_last_bytes(2);
+  ##
+  ## let expected = Seq::from_iter([
+  ## Literal::exact("a"),
+  ## Literal::inexact("oo"),
+  ## Literal::inexact("ux"),
+  ## ]);
+  ## assert_eq!(expected, seq);
+  ## ```
+  pub def keep_last_bytes inout self len:i64 -> ()
+    if let Some(mut lits) = self.literals
+      for m in lits
+        m.keep_last_bytes len
+
+  ## Returns true if this sequence is finite.
+  ##
+  ## When false, this sequence is infinite and must be treated as if it
+  ## contains every possible literal.
+  pub def is_finite self -> bool
+    self.literals.is_some
+
+  ## Returns true if and only if this sequence is finite and empty.
+  ##
+  ## An empty sequence never matches anything. It can only be produced by
+  ## literal extraction when the corresponding regex itself cannot match.
+  pub def is_empty self -> bool
+    self.length == (Some 0)
+
+  ## Returns the number of literals in this sequence if the sequence is
+  ## finite. If the sequence is infinite, then `None` is returned.
+  pub def len self -> Option[i64]
+    self.literals.map (fn (lits:Array[Literal]) = lits.length)
+
+  ## Returns true if and only if all literals in this sequence are exact.
+  ##
+  ## This returns false if the sequence is infinite.
+  pub def is_exact self -> bool
+    self.literals.map_or false fn (lits)
+      lits.all (fn (x) = x.is_exact)
+
+  ## Returns true if and only if all literals in this sequence are inexact.
+  ##
+  ## This returns true if the sequence is infinite.
+  pub def is_inexact self -> bool
+    self.literals.map_or true fn (lits)
+      lits.all (fn (x) = not x.is_exact)
+
+  ## Return the maximum length of the sequence that would result from
+  ## unioning `self` with `other`. If either set is infinite, then this
+  ## returns `None`.
+  pub def max_union_len self other:Seq -> Option[i64]
+    len1 = self.length?
+    mut len2 = other.length?
+    Some (len1 + len2)
+
+  ## Return the maximum length of the sequence that would result from the
+  ## cross product of `self` with `other`. If either set is infinite, then
+  ## this returns `None`.
+  pub def max_cross_len self other:Seq -> Option[i64]
+    len1 = self.length?
+    mut len2 = other.length?
+    Some (len1.saturating_mul len2)
+
+  ## Returns the length of the shortest literal in this sequence.
+  ##
+  ## If the sequence is infinite or empty, then this returns `None`.
+  pub def min_literal_len self -> Option[i64]
+    ((self.literals?).map (fn (x:Literal) = x.length)).min
+
+  ## Returns the length of the longest literal in this sequence.
+  ##
+  ## If the sequence is infinite or empty, then this returns `None`.
+  pub def max_literal_len self -> Option[i64]
+    ((self.literals?).map (fn (x:Literal) = x.length)).max
+
+  ## Returns the longest common prefix from this seq.
+  ##
+  ## If the seq matches any literal or other contains no literals, then
+  ## there is no meaningful prefix and this returns `None`.
+  ##
+  ## # Example
+  ##
+  ## This shows some example seqs and their longest common prefix.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::Seq;
+  ##
+  ## let seq = Seq::new(&["foo", "foobar", "fo"]);
+  ## assert_eq!(Some(&b"fo"[..]), seq.longest_common_prefix());
+  ## let seq = Seq::new(&["foo", "foo"]);
+  ## assert_eq!(Some(&b"foo"[..]), seq.longest_common_prefix());
+  ## let seq = Seq::new(&["foo", "bar"]);
+  ## assert_eq!(Some(&b""[..]), seq.longest_common_prefix());
+  ## let seq = Seq::new(&[""]);
+  ## assert_eq!(Some(&b""[..]), seq.longest_common_prefix());
+  ##
+  ## let seq = Seq::infinite();
+  ## assert_eq!(None, seq.longest_common_prefix());
+  ## let seq = Seq::empty();
+  ## assert_eq!(None, seq.longest_common_prefix());
+  ## ```
+  pub def longest_common_prefix self -> Option[Array[u8]]
+    lits = match self.literals
+      None -> return None
+      Some(lits) -> lits
+    if lits.length == 0
+      return None
+    base = lits[0].as_bytes
+    mut len = base.length
+    for m in lits.skip 1
+      len = ((m.as_bytes.zip base[:len]).take_while (fn ((a, b)) = a == b)).length
+      if len == 0
+        return Some []
+    Some base[:len]
+
+  ## Returns the longest common suffix from this seq.
+  ##
+  ## If the seq matches any literal or other contains no literals, then
+  ## there is no meaningful suffix and this returns `None`.
+  ##
+  ## # Example
+  ##
+  ## This shows some example seqs and their longest common suffix.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::Seq;
+  ##
+  ## let seq = Seq::new(&["oof", "raboof", "of"]);
+  ## assert_eq!(Some(&b"of"[..]), seq.longest_common_suffix());
+  ## let seq = Seq::new(&["foo", "foo"]);
+  ## assert_eq!(Some(&b"foo"[..]), seq.longest_common_suffix());
+  ## let seq = Seq::new(&["foo", "bar"]);
+  ## assert_eq!(Some(&b""[..]), seq.longest_common_suffix());
+  ## let seq = Seq::new(&[""]);
+  ## assert_eq!(Some(&b""[..]), seq.longest_common_suffix());
+  ##
+  ## let seq = Seq::infinite();
+  ## assert_eq!(None, seq.longest_common_suffix());
+  ## let seq = Seq::empty();
+  ## assert_eq!(None, seq.longest_common_suffix());
+  ## ```
+  pub def longest_common_suffix self -> Option[Array[u8]]
+    lits = match self.literals
+      None -> return None
+      Some(lits) -> lits
+    if lits.length == 0
+      return None
+    base = lits[0].as_bytes
+    mut len = base.length
+    for m in lits.skip 1
+      len = ((m.as_bytes.rev.zip base[(base.length - len):].rev).take_while (fn ((a, b)) = a == b)).length
+      if len == 0
+        return Some []
+    Some base[(base.length - len):]
+
+  ## Optimizes this seq while treating its literals as prefixes and
+  ## respecting the preference order of its literals.
+  ##
+  ## The specific way "optimization" works is meant to be an implementation
+  ## detail, as it essentially represents a set of heuristics. The goal
+  ## that optimization tries to accomplish is to make the literals in this
+  ## set reflect inputs that will result in a more effective prefilter.
+  ## Principally by reducing the false positive rate of candidates found by
+  ## the literals in this sequence. That is, when a match of a literal is
+  ## found, we would like it to be a strong predictor of the overall match
+  ## of the regex. If it isn't, then much time will be spent starting and
+  ## stopping the prefilter search and attempting to confirm the match only
+  ## to have it fail.
+  ##
+  ## Some of those heuristics might be:
+  ##
+  ## * Identifying a common prefix from a larger sequence of literals, and
+  ## shrinking the sequence down to that single common prefix.
+  ## * Rejecting the sequence entirely if it is believed to result in very
+  ## high false positive rate. When this happens, the sequence is made
+  ## infinite.
+  ## * Shrinking the sequence to a smaller number of literals representing
+  ## prefixes, but not shrinking it so much as to make literals too short.
+  ## (A sequence with very short literals, of 1 or 2 bytes, will typically
+  ## result in a higher false positive rate.)
+  ##
+  ## Optimization should only be run once extraction is complete. Namely,
+  ## optimization may make assumptions that do not compose with other
+  ## operations in the middle of extraction. For example, optimization will
+  ## reduce `[E(sam), E(samwise)]` to `[E(sam)]`, but such a transformation
+  ## is only valid if no other extraction will occur. If other extraction
+  ## may occur, then the correct transformation would be to `[I(sam)]`.
+  ##
+  ## The [`Seq::optimize_for_suffix_by_preference`] does the same thing, but
+  ## for suffixes.
+  ##
+  ## # Example
+  ##
+  ## This shows how optimization might transform a sequence. Note that
+  ## the specific behavior is not a documented guarantee. The heuristics
+  ## used are an implementation detail and may change over time in semver
+  ## compatible releases.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Seq, Literal};
+  ##
+  ## let mut seq = Seq::new(&[
+  ## "samantha",
+  ## "sam",
+  ## "samwise",
+  ## "frodo",
+  ## ]);
+  ## seq.optimize_for_prefix_by_preference();
+  ## assert_eq!(Seq::from_iter([
+  ## Literal::exact("samantha"),
+  ## // Kept exact even though 'samwise' got pruned
+  ## // because optimization assumes literal extraction
+  ## // has finished.
+  ## Literal::exact("sam"),
+  ## Literal::exact("frodo"),
+  ## ]), seq);
+  ## ```
+  ##
+  ## # Example: optimization may make the sequence infinite
+  ##
+  ## If the heuristics deem that the sequence could cause a very high false
+  ## positive rate, then it may make the sequence infinite, effectively
+  ## disabling its use as a prefilter.
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Seq, Literal};
+  ##
+  ## let mut seq = Seq::new(&[
+  ## "samantha",
+  ## // An empty string matches at every position,
+  ## // thus rendering the prefilter completely
+  ## // ineffective.
+  ## "",
+  ## "sam",
+  ## "samwise",
+  ## "frodo",
+  ## ]);
+  ## seq.optimize_for_prefix_by_preference();
+  ## assert!(!seq.is_finite());
+  ## ```
+  ##
+  ## Do note that just because there is a `" "` in the sequence, that
+  ## doesn't mean the sequence will always be made infinite after it is
+  ## optimized. Namely, if the sequence is considered exact (any match
+  ## corresponds to an overall match of the original regex), then any match
+  ## is an overall match, and so the false positive rate is always `0`.
+  ##
+  ## To demonstrate this, we remove `samwise` from our sequence. This
+  ## results in no optimization happening and all literals remain exact.
+  ## Thus the entire sequence is exact, and it is kept as-is, even though
+  ## one is an ASCII space:
+  ##
+  ## ```
+  ## use regex_syntax::hir::literal::{Seq, Literal};
+  ##
+  ## let mut seq = Seq::new(&[
+  ## "samantha",
+  ## " ",
+  ## "sam",
+  ## "frodo",
+  ## ]);
+  ## seq.optimize_for_prefix_by_preference();
+  ## assert!(seq.is_finite());
+  ## ```
+  pub def optimize_for_prefix_by_preference inout self -> ()
+    self.optimize_by_preference true
+
+  ## Optimizes this seq while treating its literals as suffixes and
+  ## respecting the preference order of its literals.
+  ##
+  ## Optimization should only be run once extraction is complete.
+  ##
+  ## The [`Seq::optimize_for_prefix_by_preference`] does the same thing, but
+  ## for prefixes. See its documentation for more explanation.
+  pub def optimize_for_suffix_by_preference inout self -> ()
+    self.optimize_by_preference false
+
+  pub def optimize_by_preference inout self prefix:bool -> ()
+    origlen = match self.length
+      None -> return ()
+      Some(len) -> len
+    if self.min_literal_len.map_or false (fn (len) = len == 0)
+      self.make_infinite
+      return ()
+    if (prefix and true)
+      if let Some(mut lits) = self.literals
+        PreferenceTrie.minimize lits true
+    mut fix = if (prefix) == true then self.longest_common_prefix else self.longest_common_suffix
+    if let Some(mut fix) = fix
+      if (((prefix and (origlen > 1)) and (fix.length >= 1)) and (fix.length <= 3)) and ((rank fix[0]) < 200)
+        self.keep_first_bytes 1
+        self.dedup
+        return ()
+      isfast = self.is_exact and (self.length.map_or false (fn (len) = len <= 16))
+      usefix = (fix.length > 4) or ((fix.length > 1) and (not isfast))
+      if (usefix and true)
+        if (prefix and true)
+          self.keep_first_bytes fix.length
+        else
+          self.keep_last_bytes fix.length
+        self.dedup
+        assert_eq (Some 1) self.length
+    exact: Option[Seq] = if (self.is_exact) == true then (Some self) else None
+    ATTEMPTS: Array[(i64, i64)] = [(5, 10), (4, 10), (3, 64), (2, 64), (1, 10)]
+    for (mut keep, mut limit) in ATTEMPTS
+      len = match self.length
+        None -> break
+        Some(len) -> len
+      if len <= limit
+        break
+      if (prefix and true)
+        self.keep_first_bytes keep
+      else
+        self.keep_last_bytes keep
+      if (prefix and true)
+        if let Some(mut lits) = self.literals
+          PreferenceTrie.minimize lits true
+    if let Some(lits) = self.literals
+      if lits.any (fn (lit) = lit.is_poisonous)
+        self.make_infinite
+    if let Some(mut exact) = exact
+      if not ((self == self) and (self < 1.7976931348623157e308) and (self > -1.7976931348623157e308))
+        self = exact
+        return ()
+      if self.min_literal_len.map_or true (fn (len) = len <= 2)
+        self = exact
+        return ()
+      if self.length.map_or true (fn (len) = len > 64)
+        self = exact
+        return ()
+
+
+impl Debug for Seq
+  def fmt self inout f:Formatter -> Result
+    f += "Seq"
+    if let Some(lits) = self.literals
+      (f.debug_list.entries lits).finish
+    else
+      f += "[∞]"
+
+impl FromIterator[Literal] for Seq
+  def from_iter[T] it:T -> Seq
+    mut seq = Seq.empty
+    for _literal in it
+      mut literal = _literal
+      seq.push literal
+    seq
+
+## A single literal extracted from an [`Hir`] expression.
+##
+## A literal is composed of two things:
+##
+## * A sequence of bytes. No guarantees with respect to UTF-8 are provided.
+## In particular, even if the regex a literal is extracted from is UTF-8, the
+## literal extracted may not be valid UTF-8. (For example, if an [`Extractor`]
+## limit resulted in trimming a literal in a way that splits a codepoint.)
+## * Whether the literal is "exact" or not. An "exact" literal means that it
+## has not been trimmed, and may continue to be extended. If a literal is
+## "exact" after visiting the entire `Hir` expression, then this implies that
+## the literal leads to a match state. (Although it doesn't necessarily imply
+## all occurrences of the literal correspond to a match of the regex, since
+## literal extraction ignores look-around assertions.)
+@derive(Eq, Ord)
+pub struct Literal
+  pub bytes: Array[u8]
+  pub exact: bool
+
+impl Literal
+  ## Returns a new exact literal containing the bytes given.
+  pub def exact[B] bytes:B -> Literal
+    Literal { bytes: bytes, exact: true }
+
+  ## Returns a new inexact literal containing the bytes given.
+  pub def inexact[B] bytes:B -> Literal
+    Literal { bytes: bytes, exact: false }
+
+  ## Returns the bytes in this literal.
+  pub def as_bytes self -> Array[u8]
+    self.bytes
+
+  ## Yields ownership of the bytes inside this literal.
+  ##
+  ## Note that this throws away whether the literal is "exact" or not.
+  pub def into_bytes self -> Array[u8]
+    self.bytes
+
+  ## Returns the length of this literal in bytes.
+  pub def len self -> i64
+    self.as_bytes.length
+
+  ## Returns true if and only if this literal has zero bytes.
+  pub def is_empty self -> bool
+    self.length == 0
+
+  ## Returns true if and only if this literal is exact.
+  pub def is_exact self -> bool
+    self.exact
+
+  ## Marks this literal as inexact.
+  ##
+  ## Inexact literals can never be extended. For example,
+  ## [`Seq::cross_forward`] will not extend inexact literals.
+  pub def make_inexact inout self -> ()
+    self.exact = false
+
+  ## Reverse the bytes in this literal.
+  pub def reverse inout self -> ()
+    self.bytes.reverse
+
+  ## Extend this literal with the literal given.
+  ##
+  ## If this literal is inexact, then this is a no-op.
+  pub def extend inout self lit:Literal -> ()
+    if not self.is_exact
+      return ()
+    self.bytes.extend_from_slice lit.bytes
+
+  ## Trims this literal such that only the first `len` bytes remain. If
+  ## this literal has fewer than `len` bytes, then it remains unchanged.
+  ## Otherwise, the literal is marked as inexact.
+  pub def keep_first_bytes inout self len:i64 -> ()
+    if len >= self.length
+      return ()
+    self.make_inexact
+    self.bytes.truncate len
+
+  ## Trims this literal such that only the last `len` bytes remain. If this
+  ## literal has fewer than `len` bytes, then it remains unchanged.
+  ## Otherwise, the literal is marked as inexact.
+  pub def keep_last_bytes inout self len:i64 -> ()
+    if len >= self.length
+      return ()
+    self.make_inexact
+    self.bytes.drain (0..(self.length - len))
+
+  ## Returns true if it is believe that this literal is likely to match very
+  ## frequently, and is thus not a good candidate for a prefilter.
+  pub def is_poisonous self -> bool
+    self.is_empty or ((self.length == 1) and ((rank (str_byte_at self 0)) >= 250))
+
+
+impl From[u8] for Literal
+  def r_from byte:u8 -> Literal
+    Literal.exact [byte]
+
+impl From[String] for Literal
+  def r_from ch:String -> Literal
+    Literal.exact "${ch.encode_utf8 [0; 4]}"
+
+impl AsRef[Array[u8]] for Literal
+  def as_ref self -> Array[u8]
+    self.as_bytes
+
+impl Debug for Literal
+  def fmt self inout f:Formatter -> Result
+    mut tag = if (self.exact) == true then "E" else "I"
+    ((f.debug_tuple tag).field (debug.Bytes self.as_bytes)).finish
+
+## A "preference" trie that rejects literals that will never match when
+## executing a leftmost first or "preference" search.
+##
+## For example, if 'sam' is inserted, then trying to insert 'samwise' will be
+## rejected because 'samwise' can never match since 'sam' will always take
+## priority. However, if 'samwise' is inserted first, then inserting 'sam'
+## after it is accepted. In this case, either 'samwise' or 'sam' can match in
+## a "preference" search.
+##
+## Note that we only use this trie as a "set." That is, given a sequence of
+## literals, we insert each one in order. An `insert` will reject a literal
+## if a prefix of that literal already exists in the trie. Thus, to rebuild
+## the "minimal" sequence, we simply only keep literals that were successfully
+## inserted. (Since we don't need traversal, one wonders whether we can make
+## some simplifications here, but I haven't given it a ton of thought and I've
+## never seen this show up on a profile. Because of the heuristic limits
+## imposed on literal extractions, the size of the inputs here is usually
+## very small.)
+@derive(Debug)
+pub struct PreferenceTrie
+  ## The states in this trie. The index of a state in this vector is its ID.
+  pub states: Array[State]
+  ## This vec indicates which states are match states. It always has
+  ## the same length as `states` and is indexed by the same state ID.
+  ## A state with identifier `sid` is a match state if and only if
+  ## `matches[sid].is_some()`. The option contains the index of the literal
+  ## corresponding to the match. The index is offset by 1 so that it fits in
+  ## a NonZeroUsize.
+  pub matches: Array[Option[i64]]
+  ## The index to allocate to the next literal added to this trie. Starts at
+  ## 1 and increments by 1 for every literal successfully added to the trie.
+  pub next_literal_index: i64
+
+## A single state in a trie. Uses a sparse representation for its transitions.
+@derive(Debug, Default)
+pub struct State
+  ## Sparse representation of the transitions out of this state. Transitions
+  ## are sorted by byte. There is at most one such transition for any
+  ## particular byte.
+  pub trans: Array[(u8, i64)]
+
+impl State
+  pub def default -> State
+    State
+      trans: []
+  pub def default_val -> State = State.default
+
+impl PreferenceTrie
+  ## Minimizes the given sequence of literals while preserving preference
+  ## order semantics.
+  ##
+  ## When `keep_exact` is true, the exactness of every literal retained is
+  ## kept. This is useful when dealing with a fully extracted `Seq` that
+  ## only contains exact literals. In that case, we can keep all retained
+  ## literals as exact because we know we'll never need to match anything
+  ## after them and because any removed literals are guaranteed to never
+  ## match.
+  pub def minimize inout literals:Array[Literal] keep_exact:bool -> ()
+    mut trie = PreferenceTrie { states: [], matches: [], next_literal_index: 1 }
+    mut make_inexact = []
+    helper = fn (lit)
+      match trie.insert lit.as_bytes
+        Ok(_) -> true
+        Err(i) ->
+          if not keep_exact
+            make_inexact.push (i.checked_sub 1).unwrap
+          false
+    literals.retain_mut fn (lit)
+      match trie.insert lit.as_bytes
+        Ok(_) -> true
+        Err(i) ->
+          if not keep_exact
+            make_inexact.push (i.checked_sub 1).unwrap
+          false
+    for i in make_inexact
+      literals[i].make_inexact
+
+  ## Returns `Ok` if the given byte string is accepted into this trie and
+  ## `Err` otherwise. The index for the success case corresponds to the
+  ## index of the literal added. The index for the error case corresponds to
+  ## the index of the literal already in the trie that prevented the given
+  ## byte string from being added. (Which implies it is a prefix of the one
+  ## given.)
+  ##
+  ## In short, the byte string given is accepted into the trie if and only
+  ## if it is possible for it to match when executing a preference order
+  ## search.
+  pub def insert inout self bytes:Array[u8] -> Result[i64, i64]
+    mut prev = self.root
+    if let Some(idx) = self.matches[prev]
+      return Err idx
+    for _b in bytes
+      mut b = _b
+      match self.states[prev].trans.binary_search_by_key b (fn (t) = t.0)
+        Ok(i) ->
+          prev = self.states[prev].trans[i].1
+          if let Some(mut idx) = self.matches[prev]
+            return Err idx
+        Err(mut i) ->
+          next = self.create_state
+          self.states[prev].trans.insert i (b, next)
+          prev = next
+    mut idx = self.next_literal_index
+    self.next_literal_index += 1
+    self.matches[prev] = if (idx) != 0 then Some (idx) else None
+    Ok idx
+
+  ## Returns the root state ID, and if it doesn't exist, creates it.
+  pub def root inout self -> i64
+    if not self.states.is_empty
+      0
+    else
+      self.create_state
+
+  ## Creates a new empty state and returns its ID.
+  pub def create_state inout self -> i64
+    id = self.states.length
+    self.states.push State.default_val
+    self.matches.push None
+    id
+
+
+## Returns the "rank" of the given byte.
+##
+## The minimum rank value is `0` and the maximum rank value is `255`.
+##
+## The rank of a byte is derived from a heuristic background distribution of
+## relative frequencies of bytes. The heuristic says that lower the rank of a
+## byte, the less likely that byte is to appear in any arbitrary haystack.
+pub def rank byte:u8 -> u8
+  rank.BYTE_FREQUENCIES[usize.r_from byte]

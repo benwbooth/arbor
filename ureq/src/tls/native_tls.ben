@@ -1,0 +1,245 @@
+## Auto-ported from native_tls.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import ureq.transport
+pub from ureq.tls import RootCerts
+pub from ureq.tls import TlsProvider
+pub from ureq.util import AuthorityExt
+pub from lib import Error
+pub from der import Document
+pub from der.pem import LineEnding
+pub from native_tls import Certificate
+pub from native_tls import HandshakeError
+pub from native_tls import Identity
+pub from native_tls import TlsConnector
+pub from native_tls import TlsConnectorBuilder
+pub from native_tls import TlsStream
+pub from tls import TlsConfig
+
+## Wrapper for TLS using native-tls.
+##
+## Requires feature flag **native-tls** or **native-tls-no-default**.
+@derive(Default)
+pub struct NativeTlsConnector
+  pub connector: Option[CachedNativeTlsConnector]
+
+impl NativeTlsConnector
+  pub def default -> NativeTlsConnector
+    NativeTlsConnector
+      connector: None
+  pub def default_val -> NativeTlsConnector = NativeTlsConnector.default
+
+pub struct CachedNativeTlsConnector
+  pub config_hash: u64
+  pub native_tls_connector: TlsConnector
+
+impl[In: Transport] Connector[In] for NativeTlsConnector
+  type Out = Either[In, NativeTlsTransport]
+  def connect self details:ConnectionDetails chained:Option[In] -> Result[Option[Self.Out], Error]
+    let Some(mut transport) = chained else
+      panic "NativeTlsConnector requires a chained transport"
+    if (not details.needs_tls) or transport.is_tls
+      log.trace "Skip"
+      return Ok (Some (Either.A transport))
+    if details.config.tls_config.provider != TlsProvider.NativeTls
+      log.debug "Skip because config is not set to Native TLS"
+      return Ok (Some (Either.A transport))
+    log.trace "Try wrap TLS"
+    connector = (self.get_cached_native_tls_connector details)?
+    ts_val = (details.uri.authority.expect "uri authority for tls").host_bare
+    mut domain = "$ts_val"
+    mut adapter = ErrorCapture.wrap (TransportAdapter.new transport.boxed details.current_time)
+    adapter.get_mut.set_timeout_at details.timeout details.now
+    capture = adapter.capture
+    result = (connector.connect domain adapter).map_err fn (e)
+      match e
+        HandshakeError.Failure(e) -> e
+        HandshakeError.WouldBlock(_) -> panic "unreachable"
+    stream = match result
+      Ok(v) -> v
+      Err(e) ->
+        lock_2 = capture
+        mut lock = lock_2.raw_lock
+        mut lock_held = true
+        defer
+          if lock_held
+            lock_2.raw_store lock
+            lock_2.unlock
+        if let Some(mut error) = lock.take
+          return Err error
+        return Err e
+        ()
+    buffers = LazyBuffers.new details.config.input_buffer_size details.config.output_buffer_size
+    mut transport = NativeTlsTransport { buffers: buffers, stream: stream }
+    log.debug "Wrapped TLS"
+    Ok (Some (Either.B transport))
+
+impl NativeTlsConnector
+  pub def get_cached_native_tls_connector self details:ConnectionDetails -> Result[TlsConnector, Error]
+    mut tls_config = details.config.tls_config
+    mut connector = do
+      if details.request_level
+        is_cached = (self.connector.map (fn (c) = c.config_hash == tls_config.hash_value)) ?? false
+        if (is_cached and true)
+          self.connector.unwrap.native_tls_connector
+        else
+          ((build_connector tls_config)?).native_tls_connector
+      else
+        connector_ref = match self.connector
+          Some(v) -> v
+          None ->
+            mut c = (build_connector tls_config)?
+            self.connector = Some c
+            Ok ()
+            self.connector.unwrap
+        connector_ref.native_tls_connector
+    Ok connector
+
+
+pub def build_connector tls_config:TlsConfig -> Result[CachedNativeTlsConnector, Error]
+  mut builder = TlsConnector.builder
+  if tls_config.disable_verification
+    log.debug "Certificate verification disabled"
+    builder.danger_accept_invalid_certs true
+    builder.danger_accept_invalid_hostnames true
+  else
+    match tls_config.root_certs
+      RootCerts.Specific(certs) ->
+        builder.disable_built_in_roots true
+        add_valid_der (certs.map (fn (c) = c.der)) builder
+      RootCerts.PlatformVerifier ->
+        builder.disable_built_in_roots false
+      RootCerts.WebPki ->
+        panic "WebPki is disabled. You need to explicitly configure root certs on Agent"
+  if let Some(certs_and_key) = tls_config.client_cert
+    (certs, key) = certs_and_key.0
+    certs_pem = (certs.map (fn (c) = pemify c.der "CERTIFICATE"))?
+    key_pem = (pemify key.der "PRIVATE KEY")?
+    log.debug "Use client certficiate with key kind ${key.kind}"
+    mut identity = (Identity.from_pkcs8 certs_pem.as_bytes key_pem.bytes)?
+    builder.identity identity
+  builder.use_sni tls_config.use_sni
+  if not tls_config.use_sni
+    log.debug "Disable SNI"
+  mut conn = builder.build?
+  mut cached = CachedNativeTlsConnector { config_hash: tls_config.hash_value, native_tls_connector: conn }
+  Ok cached
+
+pub def add_valid_der[C] certs:C inout builder:TlsConnectorBuilder -> ()
+  mut added = 0
+  mut ignored = 0
+  for _der in certs
+    mut der = _der
+    mut c = match Certificate.from_der der
+      Ok(v) -> v
+      Err(e) ->
+        log.trace "Ignore invalid root cert: $e"
+        ignored += 1
+        continue
+        ()
+    builder.add_root_certificate c
+    added += 1
+  log.debug "Added $added and ignored $ignored root certs"
+
+pub def pemify der:Array[u8] label:String -> Result[String, Error]
+  doc = (Document.try_from der)?
+  mut pem = (doc.to_pem label LineEnding.LF)?
+  Ok pem
+
+pub struct NativeTlsTransport
+  pub buffers: LazyBuffers
+  pub stream: TlsStream[ErrorCapture[TransportAdapter]]
+
+impl Transport for NativeTlsTransport
+  def buffers inout self -> dyn Buffers
+    self.buffers
+  def transmit_output inout self amount:i64 timeout:NextTimeout -> Result[(), Error]
+    mut stream = self.stream
+    stream.get_mut.get_mut.set_timeout timeout
+    mut output = self.buffers.output[:amount]
+    ret = stream.write_all output
+    stream.get_mut.take_captured?
+    ret?
+    Ok ()
+  def await_input inout self timeout:NextTimeout -> Result[bool, Error]
+    stream = self.stream
+    stream.get_mut.get_mut.set_timeout timeout
+    mut input = self.buffers.input_append_buf
+    result = stream.read input
+    mut amount = match result
+      Ok(v) ->
+        if v == 0
+          stream.get_mut.take_captured?
+        v
+      Err(e) ->
+        stream.get_mut.take_captured?
+        return Err e
+        ()
+    self.buffers.input_appended amount
+    Ok (amount > 0)
+  def is_open inout self -> bool
+    self.stream.get_mut.get_mut.get_mut.is_open
+  def is_tls self -> bool
+    true
+
+impl fmt.Debug for NativeTlsConnector
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "NativeTlsConnector").finish
+
+impl fmt.Debug for NativeTlsTransport
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "NativeTlsTransport").finish
+
+## A wrapper that captures and preserves underlying transport errors.
+##
+## Native-tls may normalize or obscure specific errors from the underlying transport,
+## such as timeout errors. This wrapper intercepts and stores ureq errors for later
+## retrieval, allowing us to surface more specific error information (like timeouts)
+## rather than generic TLS errors.
+##
+## When an error occurs during IO operations, it's captured in the mutex and a generic
+## "fake error" is returned to native-tls.
+pub struct ErrorCapture[S]
+  pub stream: S
+  pub capture: Mutex[Option[Error]]
+
+impl[S] ErrorCapture[S]
+  pub def wrap stream:S -> ErrorCapture[S]
+    ErrorCapture { stream: stream, capture: Mutex.new None }
+
+  pub def capture self -> Mutex[Option[Error]]
+    self.capture
+
+  pub def get_mut inout self -> S
+    self.stream
+
+  pub def take_captured self -> Result[(), Error]
+    lock_2 = self.capture
+    mut lock = lock_2.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_2.raw_store lock
+        lock_2.unlock
+    if let Some(mut error) = lock.take
+      return Err error
+    Ok ()
+
+
+impl[S] ErrorCapture[S]
+  pub def read inout self inout buf:Array[u8] -> Result[i64, String]
+    (self.stream.read buf).map_err fn (e_in)
+      mut e = e_in
+      capture_error e self.capture
+
+pub def capture_error e:String capture:Mutex[Option[Error]] -> String
+  mut error: Error = e
+  lock_2 = capture
+  mut lock = lock_2.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock_2.raw_store lock
+      lock_2.unlock
+  lock = Some error
+  "fake error towards native-tls"

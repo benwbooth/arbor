@@ -1,0 +1,84 @@
+## Auto-ported from realtime.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import env
+import libc
+import sync
+import log
+pub from sync import AtomicBool
+pub from sync import Ordering
+
+pub const PRIORITY: i32 = 2
+pub const RTTIME_SOFT_US: libc.rlim_t = 150000
+pub static mut MAIN_TID: sync.AtomicUsize = sync.AtomicUsize.new 0
+pub static mut DEMOTED: sync.AtomicBool = sync.AtomicBool.new false
+extern "C" def on_sigxcpu _unused0:i32 -> ()
+  mut tid = MAIN_TID.load 0
+  if tid > 0
+    mut param = libc.sched_param { sched_priority: 0 }
+    libc.sched_setscheduler tid (libc.SCHED_OTHER | libc.SCHED_RESET_ON_FORK) param
+  DEMOTED.store true 0
+
+## Whether the SIGXCPU safety net has the main thread at normal scheduling right now.
+pub def demoted -> bool
+  DEMOTED.load 0
+
+## Sets the soft RLIMIT_RTTIME back to 150 ms (the kernel raises it by a second at every
+## SIGXCPU) with no hard limit, then makes `tid` SCHED_RR.
+pub def promote tid:i32 -> Result[(), String]
+  mut limit = libc.Rlimit { current: Some (RTTIME_SOFT_US as u64), maximum: None }
+  if let Err(err) = libc.setrlimit libc.RLIMIT_RTTIME limit
+    return Err err
+  mut param = libc.sched_param { sched_priority: PRIORITY }
+  if (libc.sched_setscheduler tid (libc.SCHED_RR | libc.SCHED_RESET_ON_FORK) param) != 0
+    return Err (libc.strerror libc.errno)
+  Ok ()
+
+## Makes the calling thread (call it on the main thread) realtime, and starts the watcher that
+## restores it after the safety net drops it. Failures are logged and leave normal scheduling.
+pub def make_main_thread_realtime -> ()
+  if ((env.get "ARBOR_NO_REALTIME").is_some_and (fn (v) = v != "0")) or ((env.var "ARBOR_BACKEND").is_ok_and (fn (b) = b == "headless"))
+    return ()
+  unsafe_val = unsafe
+    libc.syscall libc.SYS_gettid
+  mut tid = trunc_i32 unsafe_val
+  MAIN_TID.store tid 0
+  mut action: libc.sigaction = libc.sigaction {}
+  action.sa_sigaction = trunc_i64 0
+  libc.sigemptyset action.sa_mask
+  if (libc.sigaction libc.SIGXCPU action 0) != 0
+    log.warn "realtime: can't handle SIGXCPU, staying at normal scheduling"
+    return ()
+  if let Err(err) = promote tid
+    log.warn "realtime: staying at normal scheduling ($err); it needs RLIMIT_RTPRIO >= $PRIORITY (LimitRTPRIO on user@.service)"
+    return ()
+  log.info "realtime: main thread $tid is SCHED_RR priority $PRIORITY, soft RLIMIT_RTTIME 150 ms"
+  res = (sync.ThreadBuilder.new.name "realtime-watch").spawn (fn () = watch tid)
+  if let Err(err) = res
+    log.warn "realtime: can't start the watcher, a demotion will last until restart: $err"
+
+## Puts realtime back after the SIGXCPU handler dropped it: after 5 s, doubling (up to a minute)
+## when it happens again within a minute of coming back.
+pub def watch tid:i32 -> ()
+  mut wait = 5 * 1000
+  mut back_at: Option[i64] = None
+  while true
+    sync.sleep_ms (1 * 1000)
+    if not (DEMOTED.load 0)
+      continue
+    if back_at.is_some_and (fn (mut t) = (os_monotonic_ms - t) < (60 * 1000))
+      _mn0 = wait * 2
+      _mn1 = 60 * 1000
+      wait = if (_mn0 < _mn1) == true then _mn0 else _mn1
+    else
+      wait = 5 * 1000
+    log.warn "realtime: main thread ran 150 ms without a break, at normal scheduling for ${wait / 1000} s"
+    sync.sleep_ms wait
+    DEMOTED.store false 0
+    match promote tid
+      Ok(()) ->
+        back_at = Some os_monotonic_ms
+        log.info "realtime: main thread back to SCHED_RR"
+      Err(err) ->
+        DEMOTED.store true 0
+        log.warn "realtime: can't go back to realtime, staying at normal scheduling: $err"
+        return ()

@@ -1,0 +1,518 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from winit.app_error import os_error
+import path
+import sync
+import log
+import window.state as state
+import rwh_06
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from sctk.reexports.client.r_protocol.wl_display import WlDisplay
+pub from sctk.reexports.client.r_protocol.wl_surface import WlSurface
+pub from sctk.reexports.client import Proxy
+pub from sctk.reexports.client import QueueHandle
+pub from sctk.compositor import CompositorState
+pub from sctk.compositor import Region
+pub from sctk.compositor import Surface
+pub from sctk.compositor import SurfaceData
+pub from sctk.reexports.protocols.xdg.activation.v1.client.xdg_activation_v1 import XdgActivationV1
+pub from sctk.shell.xdg.window import Window as SctkWindow
+pub from sctk.shell.xdg.window import WindowDecorations
+pub from sctk.shell import WaylandSurface
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from winit.dpi import LogicalSize
+pub from winit.dpi import PhysicalPosition
+pub from winit.dpi import PhysicalSize
+pub from winit.dpi import Position
+pub from winit.dpi import Size
+pub from winit.app_error import ExternalError
+pub from winit.app_error import NotSupportedError
+pub from winit.app_error import OsError as RootOsError
+pub from winit.event import Ime
+pub from winit.event import WindowEvent
+pub from winit.event_loop import AsyncRequestSerial
+pub from winit.platform_impl import Fullscreen
+pub from winit.platform_impl import MonitorHandle as PlatformMonitorHandle
+pub from winit.platform_impl import OsError
+pub from winit.platform_impl import PlatformIcon
+pub from winit.window import Cursor
+pub from winit.window import CursorGrabMode
+pub from winit.window import ImePurpose
+pub from winit.window import ResizeDirection
+pub from winit.window import Theme
+pub from winit.window import UserAttentionType
+pub from winit.window import WindowAttributes
+pub from winit.window import WindowButtons
+pub from winit.window import WindowLevel
+pub from platform_impl.linux.app_wayland.event_loop.sink import EventSink
+pub from platform_impl.linux.app_wayland.output import MonitorHandle
+pub from platform_impl.linux.app_wayland.state import WinitState
+pub from platform_impl.linux.app_wayland.types.xdg_activation import XdgActivationTokenData
+pub from platform_impl.linux.app_wayland import ActiveEventLoop
+pub from platform_impl.linux.app_wayland import WaylandError
+pub from platform_impl.linux.app_wayland import WindowId
+pub from window.state  import WindowState
+pub from rwh_06 import WaylandDisplayHandle
+
+## The Wayland window.
+pub struct Window
+  ## Reference to the underlying SCTK window.
+  pub window: SctkWindow
+  ## Window id.
+  pub window_id: WindowId
+  ## The state of the window.
+  pub window_state: Mutex[WindowState]
+  ## Compositor to handle WlRegion stuff.
+  pub compositor: CompositorState
+  ## The wayland display used solely for raw window handle.
+  pub display: WlDisplay
+  ## Xdg activation to request user attention.
+  pub xdg_activation: Option[XdgActivationV1]
+  ## The state of the requested attention from the `xdg_activation`.
+  pub attention_requested: sync.AtomicBool
+  ## Handle to the main queue to perform requests.
+  pub queue_handle: QueueHandle[WinitState]
+  ## Window requests to the event loop.
+  pub window_requests: WindowRequests
+  ## Observed monitors.
+  pub monitors: Mutex[Array[MonitorHandle]]
+  ## Source to wake-up the event-loop for window requests.
+  pub event_loop_awakener: ping.Ping
+  ## The event sink to deliver synthetic events.
+  pub window_events_sink: Mutex[EventSink]
+
+impl Window
+  pub def new event_loop_window_target:ActiveEventLoop attributes:WindowAttributes -> Result[Window, RootOsError]
+    mut queue_handle = event_loop_window_target.queue_handle
+    mut state = event_loop_window_target.state
+    monitors = state.monitors
+    mut surface = state.compositor_state.create_surface queue_handle
+    compositor = state.compositor_state
+    xdg_activation = state.xdg_activation.map (fn (activation_state) = activation_state.global)
+    display = event_loop_window_target.connection.display
+    mut size: Size = attributes.inner_size ?? (LogicalSize.new 800.0 600.0)
+    mut default_decorations = if (attributes.decorations) == true then WindowDecorations.RequestServer else WindowDecorations.RequestClient
+    window = state.xdg_shell.create_window (Surface.r_from surface) default_decorations queue_handle
+    mut window_state = WindowState.new event_loop_window_target.connection event_loop_window_target.queue_handle state size window attributes.preferred_theme
+    window_state.set_transparent attributes.transparent
+    window_state.set_blur attributes.blur
+    window_state.set_decorate attributes.decorations
+    if let Some(mut name) = attributes.platform_specific.name.map (fn (name) = name.general)
+      window.set_app_id name
+    window_state.set_title attributes.title
+    mut min_size = attributes.min_inner_size.map (fn (size) = size.to_logical 1.0)
+    mut max_size = attributes.max_inner_size.map (fn (size) = size.to_logical 1.0)
+    window_state.set_min_inner_size min_size
+    window_state.set_max_inner_size max_size
+    window_state.set_resizable attributes.resizable
+    match attributes.fullscreen.map (fn (_x) = Path _x)
+      Some(Fullscreen.Exclusive(_)) -> log.warn "`Fullscreen::Exclusive` is ignored on Wayland"
+      Some(Fullscreen.Borderless(monitor)) ->
+        output = monitor.and_then fn (monitor_in)
+          mut monitor = monitor_in
+          match monitor
+            PlatformMonitorHandle.Wayland(mut monitor) ->
+              Some monitor.proxy
+            _ -> None
+        window.set_fullscreen output
+      _ if attributes.maximized -> window.set_maximized
+      _ -> ()
+    match attributes.cursor
+      Cursor.Icon(mut icon) ->
+        window_state.set_cursor icon
+      Cursor.Custom(mut cursor) ->
+        window_state.set_custom_cursor cursor
+    if let Some(mut increments) = attributes.resize_increments
+      mut increments = increments.to_logical window_state.scale_factor
+      window_state.set_resize_increments (Some increments)
+    if let (Some(mut xdg_activation), Some(mut token)) = (xdg_activation, attributes.platform_specific.activation_token)
+      xdg_activation.activate token.token surface
+    window.commit
+    mut window_state = Mutex.new window_state
+    mut window_id = make_wid surface
+    state.windows.get_mut.insert window_id window_state
+    mut window_requests = WindowRequests { redraw_requested: sync.AtomicBool.new true, closed: sync.AtomicBool.new false }
+    state.window_requests.get_mut.insert window_id window_requests
+    window_events_sink = state.window_events_sink
+    mut wayland_source = event_loop_window_target.wayland_dispatcher.as_source_mut
+    mut event_queue = wayland_source.queue
+    call_res = (event_queue.roundtrip state).map_err fn (error_in)
+      mut error = error_in
+      os_error (OsError.WaylandError (WaylandError.Dispatch error))
+    call_res?
+    while not (window_state.with_lock (fn (guard) = guard.is_configured))
+      call_res_2 = (event_queue.blocking_dispatch state).map_err fn (error_in)
+        mut error = error_in
+        os_error (OsError.WaylandError (WaylandError.Dispatch error))
+      call_res_2?
+    event_loop_awakener = event_loop_window_target.event_loop_awakener
+    event_loop_awakener.ping
+    Ok (Window { window: window, display: display, monitors: monitors, window_id: window_id, compositor: compositor, window_state: window_state, queue_handle: queue_handle, xdg_activation: xdg_activation, attention_requested: sync.AtomicBool.new false, event_loop_awakener: event_loop_awakener, window_requests: window_requests, window_events_sink: window_events_sink })
+
+  pub def xdg_toplevel self -> Option[i64]
+    if ((ffi.addr_of self.window.xdg_toplevel.id)) != 0 then Some ((ffi.addr_of self.window.xdg_toplevel.id)) else None
+
+
+impl Window
+  pub def id self -> WindowId
+    self.window_id
+
+  pub def set_title self title:ToString -> ()
+    mut new_title = "$title"
+    self.window_state.with_lock (fn (guard) = guard.set_title new_title)
+
+  pub def set_visible self _visible:bool -> ()
+    ()
+
+  pub def is_visible self -> Option[bool]
+    None
+
+  pub def outer_position self -> Result[PhysicalPosition[i32], NotSupportedError]
+    Err NotSupportedError.new
+
+  pub def inner_position self -> Result[PhysicalPosition[i32], NotSupportedError]
+    Err NotSupportedError.new
+
+  pub def set_outer_position self unused:Position -> ()
+    ()
+
+  pub def inner_size self -> PhysicalSize[u32]
+    lock = self.window_state
+    mut window_state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store window_state
+        lock.unlock
+    mut scale_factor = window_state.scale_factor
+    logical_to_physical_rounded window_state.inner_size scale_factor
+
+  pub def request_redraw self -> ()
+    if (self.window_requests.redraw_requested.compare_exchange false true 0 0).is_ok
+      self.event_loop_awakener.ping
+
+  pub def pre_present_notify self -> ()
+    self.window_state.with_lock (fn (guard) = guard.request_frame_callback)
+
+  pub def outer_size self -> PhysicalSize[u32]
+    lock = self.window_state
+    mut window_state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store window_state
+        lock.unlock
+    mut scale_factor = window_state.scale_factor
+    logical_to_physical_rounded window_state.outer_size scale_factor
+
+  pub def request_inner_size self size:Size -> Option[PhysicalSize[u32]]
+    lock = self.window_state
+    mut window_state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store window_state
+        lock.unlock
+    mut new_size = window_state.request_inner_size size
+    self.request_redraw
+    Some new_size
+
+  ## Set the minimum inner size for the window.
+  pub def set_min_inner_size self min_size:Option[Size] -> ()
+    scale_factor = self.scale_factor
+    mut min_size = min_size.map (fn (size:Size) = size.to_logical scale_factor)
+    self.window_state.with_lock (fn (guard) = guard.set_min_inner_size min_size)
+    self.request_redraw
+
+  ## Set the maximum inner size for the window.
+  pub def set_max_inner_size self max_size:Option[Size] -> ()
+    scale_factor = self.scale_factor
+    mut max_size = max_size.map (fn (size:Size) = size.to_logical scale_factor)
+    self.window_state.with_lock (fn (guard) = guard.set_max_inner_size max_size)
+    self.request_redraw
+
+  pub def resize_increments self -> Option[PhysicalSize[u32]]
+    lock = self.window_state
+    mut window_state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store window_state
+        lock.unlock
+    scale_factor = window_state.scale_factor
+    window_state.resize_increments.map fn (size_in)
+      mut size = size_in
+      logical_to_physical_rounded size scale_factor
+
+  pub def set_resize_increments self increments:Option[Size] -> ()
+    lock = self.window_state
+    mut window_state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store window_state
+        lock.unlock
+    scale_factor = window_state.scale_factor
+    mut increments = increments.map (fn (size:Size) = size.to_logical scale_factor)
+    window_state.set_resize_increments increments
+
+  pub def set_transparent self transparent:bool -> ()
+    self.window_state.with_lock (fn (guard) = guard.set_transparent transparent)
+
+  pub def has_focus self -> bool
+    self.window_state.with_lock (fn (guard) = guard.has_focus)
+
+  pub def is_minimized self -> Option[bool]
+    None
+
+  pub def show_window_menu self position:Position -> ()
+    mut scale_factor = self.scale_factor
+    mut position = position.to_logical scale_factor
+    self.window_state.with_lock (fn (guard) = guard.show_window_menu position)
+
+  pub def drag_resize_window self direction:ResizeDirection -> Result[(), ExternalError]
+    self.window_state.with_lock (fn (guard) = guard.drag_resize_window direction)
+
+  pub def set_resizable self resizable:bool -> ()
+    if self.window_state.with_lock (fn (guard) = guard.set_resizable resizable)
+      self.request_redraw
+
+  pub def is_resizable self -> bool
+    self.window_state.with_lock (fn (guard) = guard.resizable)
+
+  pub def set_enabled_buttons self _buttons:WindowButtons -> ()
+    ()
+
+  pub def enabled_buttons self -> WindowButtons
+    7
+
+  pub def scale_factor self -> f64
+    self.window_state.with_lock (fn (guard) = guard.scale_factor)
+
+  pub def set_blur self blur:bool -> ()
+    self.window_state.with_lock (fn (guard) = guard.set_blur blur)
+
+  pub def set_decorations self decorate:bool -> ()
+    self.window_state.with_lock (fn (guard) = guard.set_decorate decorate)
+
+  pub def is_decorated self -> bool
+    self.window_state.with_lock (fn (guard) = guard.is_decorated)
+
+  pub def set_window_level self _level:WindowLevel -> ()
+    ()
+
+  pub def set_window_icon self _window_icon:Option[PlatformIcon] -> ()
+    ()
+
+  pub def set_minimized self minimized:bool -> ()
+    if not minimized
+      log.warn "Unminimizing is ignored on Wayland."
+      return ()
+    self.window.set_minimized
+
+  pub def is_maximized self -> bool
+    (self.window_state.get.last_configure.map (fn (last_configure) = last_configure.is_maximized)) ?? false
+
+  pub def set_maximized self maximized:bool -> ()
+    if (maximized and true)
+      self.window.set_maximized
+    else
+      self.window.unset_maximized
+
+  pub def fullscreen self -> Option[Fullscreen]
+    is_fullscreen = (self.window_state.get.last_configure.map (fn (last_configure) = last_configure.is_fullscreen)) ?? ""
+    if (is_fullscreen and true)
+      mut current_monitor = self.current_monitor.map PlatformMonitorHandle.Wayland
+      Some (Fullscreen.Borderless current_monitor)
+    else
+      None
+
+  pub def set_fullscreen self fullscreen:Option[Fullscreen] -> ()
+    match fullscreen
+      Some(Fullscreen.Exclusive(_)) -> log.warn "`Fullscreen::Exclusive` is ignored on Wayland"
+      Some(Fullscreen.Borderless(monitor)) ->
+        output = monitor.and_then fn (monitor_in)
+          mut monitor = monitor_in
+          match monitor
+            PlatformMonitorHandle.Wayland(mut monitor) ->
+              Some monitor.proxy
+            _ -> None
+        self.window.set_fullscreen output
+      None -> self.window.unset_fullscreen
+      _ -> ()
+  pub def set_cursor self cursor:Cursor -> ()
+    lock = self.window_state
+    mut window_state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store window_state
+        lock.unlock
+    match cursor
+      Cursor.Icon(mut icon) ->
+        window_state.set_cursor icon
+      Cursor.Custom(mut cursor) ->
+        window_state.set_custom_cursor cursor
+
+  pub def set_cursor_visible self visible:bool -> ()
+    self.window_state.with_lock (fn (guard) = guard.set_cursor_visible visible)
+
+  pub def request_user_attention self request_type:Option[UserAttentionType] -> ()
+    xdg_activation = match self.xdg_activation
+      Some(xdg_activation) -> xdg_activation
+      None ->
+        log.warn "`request_user_attention` isn't supported"
+        return ()
+        ()
+    if request_type.is_none or (self.attention_requested.load 0)
+      return ()
+    self.attention_requested.store true 0
+    mut surface = self.surface
+    mut data = XdgActivationTokenData.Attention (surface, Arc.downgrade self.attention_requested)
+    xdg_activation_token = xdg_activation.get_activation_token self.queue_handle data
+    xdg_activation_token.set_surface surface
+    xdg_activation_token.commit
+
+  pub def request_activation_token self -> Result[AsyncRequestSerial, NotSupportedError]
+    xdg_activation = match self.xdg_activation
+      Some(xdg_activation) -> xdg_activation
+      None -> return Err NotSupportedError.new
+    mut serial = AsyncRequestSerial.get
+    mut data = XdgActivationTokenData.Obtain (self.window_id, serial)
+    xdg_activation_token = xdg_activation.get_activation_token self.queue_handle data
+    xdg_activation_token.set_surface self.surface
+    xdg_activation_token.commit
+    Ok serial
+
+  pub def set_cursor_grab self mode:CursorGrabMode -> Result[(), ExternalError]
+    self.window_state.with_lock (fn (guard) = guard.set_cursor_grab mode)
+
+  pub def set_cursor_position self position:Position -> Result[(), ExternalError]
+    mut scale_factor = self.scale_factor
+    mut position = position.to_logical scale_factor
+    (self.window_state.with_lock (fn (guard) = guard.set_cursor_position position)).map (fn (_) = self.request_redraw)
+
+  pub def drag_window self -> Result[(), ExternalError]
+    self.window_state.with_lock (fn (guard) = guard.drag_window)
+
+  pub def set_cursor_hittest self hittest:bool -> Result[(), ExternalError]
+    surface = self.window.wl_surface
+    if (hittest and true)
+      surface.set_input_region None
+      Ok ()
+    else
+      call_res = (Region.new self.compositor).map_err fn (_)
+        ExternalError.Os (os_error (OsError.Misc "failed to set input region."))
+      region = call_res?
+      region.add 0 0 0 0
+      surface.set_input_region (Some region.wl_region)
+      Ok ()
+
+  pub def set_ime_cursor_area self position:Position size:Size -> ()
+    lock = self.window_state
+    mut window_state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store window_state
+        lock.unlock
+    if window_state.ime_allowed
+      mut scale_factor = window_state.scale_factor
+      mut position = position.to_logical scale_factor
+      mut size = size.to_logical scale_factor
+      window_state.set_ime_cursor_area position size
+
+  pub def set_ime_allowed self allowed:bool -> ()
+    lock = self.window_state
+    mut window_state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store window_state
+        lock.unlock
+    if (window_state.ime_allowed != allowed) and (window_state.set_ime_allowed allowed)
+      mut event = WindowEvent.Ime (if (allowed) == true then Ime.Enabled else Ime.Disabled)
+      self.window_events_sink.with_lock (fn (guard) = guard.push_window_event event self.window_id)
+      self.event_loop_awakener.ping
+
+  pub def set_ime_purpose self purpose:ImePurpose -> ()
+    self.window_state.with_lock (fn (guard) = guard.set_ime_purpose purpose)
+
+  pub def focus_window self -> ()
+    ()
+
+  pub def surface self -> WlSurface
+    self.window.wl_surface
+
+  pub def current_monitor self -> Option[MonitorHandle]
+    data = self.window.wl_surface.data?
+    data.outputs.next.map MonitorHandle.new
+
+  pub def available_monitors self -> Array[MonitorHandle]
+    self.monitors.get
+
+  pub def primary_monitor self -> Option[MonitorHandle]
+    None
+
+  pub def raw_window_handle_rwh_06 self -> Result[rwh_06.RawWindowHandle, rwh_06.HandleError]
+    block_val = do
+      ptr = self.window.wl_surface.id
+      (if ((trunc_i64 ptr)) != 0 then Some ((trunc_i64 ptr)) else None).expect "wl_surface will never be null"
+    Ok (rwh_06.WaylandWindowHandle.new block_val)
+
+  pub def raw_display_handle_rwh_06 self -> Result[rwh_06.RawDisplayHandle, rwh_06.HandleError]
+    block_val = do
+      ptr = self.display.id
+      (if ((trunc_i64 ptr)) != 0 then Some ((trunc_i64 ptr)) else None).expect "wl_proxy should never be null"
+    Ok (WaylandDisplayHandle.new block_val)
+
+  pub def set_theme self theme:Option[Theme] -> ()
+    self.window_state.with_lock (fn (guard) = guard.set_theme theme)
+
+  pub def theme self -> Option[Theme]
+    self.window_state.with_lock (fn (guard) = guard.theme)
+
+  pub def set_content_protected self _protected:bool -> ()
+    ()
+
+  pub def title self -> String
+    self.window_state.with_lock (fn (guard) = guard.title)
+
+
+impl Window
+  pub def drop inout self -> ()
+    self.window_requests.closed.store true 0
+    self.event_loop_awakener.ping
+
+## The request from the window to the event loop.
+@derive(Debug)
+pub struct WindowRequests
+  ## The window was closed.
+  pub closed: sync.AtomicBool
+  ## Redraw Requested.
+  pub redraw_requested: sync.AtomicBool
+
+impl WindowRequests
+  pub def take_closed self -> bool
+    self.closed.swap false 0
+
+  pub def take_redraw_requested self -> bool
+    self.redraw_requested.swap false 0
+
+
+impl TryFrom[String] for Theme
+  type Error = ()
+  ## ```
+  ## use winit::window::Theme;
+  ##
+  ## assert_eq!("dark".try_into(), Ok(Theme::Dark));
+  ## assert_eq!("lIghT".try_into(), Ok(Theme::Light));
+  ## ```
+  def try_from theme:String -> Result[Theme, Self.Error]
+    if theme.eq_ignore_ascii_case "dark"
+      Ok Theme.Dark
+    elif theme.eq_ignore_ascii_case "light"
+      Ok Theme.Light
+    else
+      Err ()

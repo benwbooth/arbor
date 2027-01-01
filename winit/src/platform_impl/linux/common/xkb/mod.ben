@@ -1,0 +1,309 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import xkbcommon_dl as xkb
+import xkbcommon_dl.x11 as x11
+pub from xkbcommon_dl.x11 import xkbcommon_x11_handle
+import xkb.compose as compose
+import xkb.keymap as keymap
+import xkb.state as state
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from winit.utils import Lazy
+pub from smol_str import SmolStr
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from xkbcommon_dl import xkb_compose_status
+pub from xkbcommon_dl import xkb_context
+pub from xkbcommon_dl import xkb_context_flags
+pub from xkbcommon_dl import xkbcommon_compose_handle
+pub from xkbcommon_dl import xkbcommon_handle
+pub from xkbcommon_dl import XkbCommon
+pub from xkbcommon_dl import XkbCommonCompose
+pub from winit.event import ElementState
+pub from winit.event import KeyEvent
+pub from winit.keyboard import Key
+pub from winit.keyboard import PhysicalKey
+pub from winit.keyboard import KeyLocation
+pub from winit.platform_impl import KeyEventExtra
+pub from xkb.compose  import ComposeStatus
+pub from xkb.compose  import XkbComposeState
+pub from xkb.compose  import XkbComposeTable
+pub from xkb.keymap  import XkbKeymap
+pub from xkb.keymap  import physicalkey_to_scancode
+pub from xkb.keymap  import scancode_to_physicalkey
+pub from xkb.state  import XkbState
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub static mut RESET_DEAD_KEYS: sync.AtomicBool = sync.AtomicBool.new false
+pub static mut XKBH: XkbCommon = xkbcommon_handle
+pub static mut XKBCH: XkbCommonCompose = xkbcommon_compose_handle
+pub static mut XKBXH: x11.XkbCommonX11 = xkbcommon_x11_handle
+pub def reset_dead_keys -> ()
+  RESET_DEAD_KEYS.store true 0
+
+@derive(Debug)
+pub enum Error
+  ## libxkbcommon is not available
+  XKBNotFound
+
+@derive(Debug)
+pub struct Context
+  pub core_keyboard_id: i32
+  pub state: Option[XkbState]
+  pub keymap: Option[XkbKeymap]
+  pub compose_state1: Option[XkbComposeState]
+  pub compose_state2: Option[XkbComposeState]
+  pub _compose_table: Option[XkbComposeTable]
+  pub context: XkbContext
+  pub scratch_buffer: Array[u8]
+
+impl Context
+  pub def new -> Result[Context, Error]
+    if xkb.xkbcommon_option.is_none
+      return Err Error.XKBNotFound
+    mut context = XkbContext.new?
+    mut compose_table = XkbComposeTable.new context
+    mut compose_state1 = compose_table.and_then (fn (table:XkbComposeTable) = table.new_state)
+    mut compose_state2 = compose_table.and_then (fn (table:XkbComposeTable) = table.new_state)
+    if (compose_table.is_none or compose_state1.is_none) or compose_state2.is_none
+      compose_state2 = None
+      compose_state1 = None
+      compose_table = None
+    Ok (Context { core_keyboard_id: 0, state: None, keymap: None, compose_state1: compose_state1, compose_state2: compose_state2, _compose_table: compose_table, context: context, scratch_buffer: [] })
+
+  pub def from_x11_xkb xcb:i64 -> Result[Context, Error]
+    result = XKBXH.xkb_x11_setup_xkb_extension xcb 1 2 x11.xkb_x11_setup_xkb_extension_flags.XKB_X11_SETUP_XKB_EXTENSION_NO_FLAGS 0 0 0 0
+    if result != 1
+      return Err Error.XKBNotFound
+    mut this = Context.new?
+    this.core_keyboard_id = XKBXH.xkb_x11_get_core_keyboard_device_id xcb
+    this.set_keymap_from_x11 xcb
+    Ok this
+
+  pub def state_mut inout self -> Option[XkbState]
+    self.state
+
+  pub def keymap_mut inout self -> Option[XkbKeymap]
+    self.keymap
+
+  pub def set_keymap_from_fd[F: AsRawFd] inout self fd:F size:i64 -> ()
+    keymap = XkbKeymap.from_fd self.context fd size
+    state = keymap.and_then (fn (k:XkbKeymap) = XkbState.new_wayland k)
+    if keymap.is_none or state.is_none
+      log.warn "failed to update xkb keymap"
+    self.state = state
+    self.keymap = keymap
+
+  pub def set_keymap_from_x11 inout self xcb:i64 -> ()
+    keymap = XkbKeymap.from_x11_keymap self.context xcb self.core_keyboard_id
+    state = keymap.and_then (fn (k:XkbKeymap) = XkbState.new_x11 xcb k)
+    if keymap.is_none or state.is_none
+      log.warn "failed to update xkb keymap"
+    self.state = state
+    self.keymap = keymap
+
+  ## Key builder context with the user provided xkb state.
+  pub def key_context inout self -> Option[KeyContext]
+    state = self.state?
+    keymap = self.keymap?
+    compose_state1 = self.compose_state1
+    compose_state2 = self.compose_state2
+    scratch_buffer = self.scratch_buffer
+    Some (KeyContext { state: state, keymap: keymap, compose_state1: compose_state1, compose_state2: compose_state2, scratch_buffer: scratch_buffer })
+
+  pub def key_context_with_state inout self inout state:XkbState -> Option[KeyContext]
+    keymap = self.keymap?
+    compose_state1 = self.compose_state1
+    compose_state2 = self.compose_state2
+    scratch_buffer = self.scratch_buffer
+    Some (KeyContext { state: state, keymap: keymap, compose_state1: compose_state1, compose_state2: compose_state2, scratch_buffer: scratch_buffer })
+
+
+pub struct KeyContext
+  pub state: XkbState
+  pub keymap: XkbKeymap
+  pub compose_state1: Option[XkbComposeState]
+  pub compose_state2: Option[XkbComposeState]
+  pub scratch_buffer: Array[u8]
+
+impl KeyContext
+  pub def process_key_event inout self keycode:u32 state:ElementState repeat:bool -> KeyEvent
+    mut event = KeyEventResults.new self keycode ((not repeat) and (state == ElementState.Pressed))
+    physical_key = keymap.raw_keycode_to_physicalkey keycode
+    (logical_key, location) = event.key
+    text = event.text
+    (key_without_modifiers, _) = event.key_without_modifiers
+    text_with_all_modifiers = event.text_with_all_modifiers
+    platform_specific = KeyEventExtra { text_with_all_modifiers: text_with_all_modifiers, key_without_modifiers: key_without_modifiers }
+    KeyEvent { physical_key: physical_key, logical_key: logical_key, text: text, location: location, state: state, repeat: repeat, platform_specific: platform_specific }
+
+  pub def keysym_to_utf8_raw inout self keysym:u32 -> Option[SmolStr]
+    self.scratch_buffer.clear
+    self.scratch_buffer.reserve 8
+    while true
+      bytes_written = XKBH.xkb_keysym_to_utf8 keysym (ffi.addr_of self.scratch_buffer) self.scratch_buffer.capacity
+      if bytes_written == 0
+        return None
+      elif bytes_written == -1
+        self.scratch_buffer.reserve 8
+      else
+        self.scratch_buffer.set_len bytes_written.try_into.unwrap
+        break
+    self.scratch_buffer.pop_opt
+    byte_slice_to_smol_str self.scratch_buffer
+
+
+pub struct KeyEventResults
+  pub context: KeyContext
+  pub keycode: u32
+  pub keysym: u32
+  pub compose: ComposeStatus
+
+impl KeyEventResults
+  pub def new inout context:KeyContext keycode:u32 compose:bool -> KeyEventResults
+    mut keysym = context.state.get_one_sym_raw keycode
+    compose_val = do
+      if let Some(mut state) = context.compose_state1.filter (fn (_) = compose)
+        if RESET_DEAD_KEYS.swap false 0
+          state.reset
+          context.compose_state2.unwrap.reset
+        state.feed keysym
+      else
+        ComposeStatus.None
+    KeyEventResults { context: context, keycode: keycode, keysym: keysym, compose: compose_val }
+
+  pub def key inout self -> (Key, KeyLocation)
+    match_val = match self.keysym_to_key self.keysym
+      Ok(known) -> return known
+      Err(undefined) -> undefined
+    mut (key, location) = match_val
+    if let ComposeStatus.Accepted(xkb_compose_status.XKB_COMPOSE_COMPOSING) = self.compose
+      mut _compose_state9 = self.context.compose_state2.unwrap
+      _compose_state9.feed self.keysym
+      if (_compose_state9.feed self.keysym is ComposeStatus.Accepted(_))
+        text = _compose_state9.get_string self.context.scratch_buffer
+        mut key = Key.Dead (text.and_then (fn (s) = (_ben_utf8_chars s).next))
+        (key, location)
+      else
+        (key, location)
+    else
+      mut key = (((self.composed_text) ?? (self.context.keysym_to_utf8_raw self.keysym)).map Key.Character) ?? key
+      (key, location)
+
+  pub def key_without_modifiers inout self -> (Key, KeyLocation)
+    mut layout = self.context.state.layout self.keycode
+    mut keysym = self.context.keymap.first_keysym_by_level layout self.keycode
+    match self.keysym_to_key keysym
+      Ok((mut key, mut location)) -> (key, location)
+      Err((mut key, mut location)) ->
+        mut key = ((self.context.keysym_to_utf8_raw keysym).map Key.Character) ?? key
+        (key, location)
+      _ -> panic "non-exhaustive match"
+
+  pub def keysym_to_key self keysym:u32 -> Result[(Key, KeyLocation), (Key, KeyLocation)]
+    location = keymap.keysym_location keysym
+    key = keymap.keysym_to_key keysym
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match key
+        Key.Unidentified(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    if match_result ?? false
+      Err (key, location)
+    else
+      Ok (key, location)
+
+  pub def text inout self -> Option[SmolStr]
+    (self.composed_text) ?? (self.context.keysym_to_utf8_raw self.keysym)
+
+  pub def text_with_all_modifiers inout self -> Option[SmolStr]
+    match self.composed_text
+      Ok(text) ->
+        text
+      Err(_) ->
+        self.context.state.get_utf8_raw self.keycode self.context.scratch_buffer
+
+  pub def composed_text inout self -> Result[Option[SmolStr], ()]
+    match self.compose
+      ComposeStatus.Accepted(status) ->
+        match status
+          xkb_compose_status.XKB_COMPOSE_COMPOSED ->
+            mut state = self.context.compose_state1.unwrap
+            Ok (state.get_string self.context.scratch_buffer)
+          xkb_compose_status.XKB_COMPOSE_COMPOSING -> Ok None
+          xkb_compose_status.XKB_COMPOSE_CANCELLED -> Ok None
+          xkb_compose_status.XKB_COMPOSE_NOTHING -> Err ()
+      _ ->
+        Err ()
+
+
+@derive(Debug)
+pub struct XkbContext
+  pub context: i64
+
+impl XkbContext
+  pub def new -> Result[XkbContext, Error]
+    mut context = XKBH.xkb_context_new xkb_context_flags.XKB_CONTEXT_NO_FLAGS
+    mut context = match if (context) != 0 then Some (context) else None
+      Some(context) -> context
+      None -> return Err Error.XKBNotFound
+    Ok (XkbContext { context: context })
+
+
+impl XkbContext
+  pub def as_ptr self -> i64
+    self.context
+
+  pub def drop inout self -> ()
+    XKBH.xkb_context_unref self.context
+
+impl Deref for XkbContext
+  type Target = i64
+  def deref self -> Self.Target
+    self.context
+
+## Shared logic for constructing a string with `xkb_compose_state_get_utf8` and
+## `xkb_state_key_get_utf8`.
+pub def make_string_with[F] inout scratch_buffer:Array[u8] f_in:F -> Option[SmolStr]
+  mut f = f_in
+  mut size = f 0 0
+  if size == 0
+    return None
+  mut size = (usize.try_from size).unwrap
+  scratch_buffer.clear
+  scratch_buffer.reserve (size + 1)
+  mut written = f (ffi.addr_of scratch_buffer) scratch_buffer.capacity
+  if (usize.try_from written).unwrap != size
+    return None
+  scratch_buffer.set_len size
+  byte_slice_to_smol_str scratch_buffer
+
+pub def byte_slice_to_smol_str bytes:Array[u8] -> Option[SmolStr]
+  call_res = ((Ok bytes).map SmolStr.new).map_err fn (e)
+    log.warn "UTF-8 received from libxkbcommon ($bytes) was invalid: $e"
+  call_res.ok
+
+pub def raw_keycode_to_physicalkey keycode:u32 -> PhysicalKey
+  keymap.raw_keycode_to_physicalkey keycode

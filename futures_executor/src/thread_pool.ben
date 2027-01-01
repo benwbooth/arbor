@@ -1,0 +1,281 @@
+## Auto-ported from thread_pool.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import futures_executor.enter as enter
+pub from futures_executor.unpark_mutex import UnparkMutex
+pub from futures_core.future import Future
+pub from futures_core.task import Context
+pub from futures_core.task import Poll
+pub from futures_task import waker_ref
+pub from futures_task import ArcWake
+pub from futures_task import FutureObj
+pub from futures_task import Spawn
+pub from futures_task import SpawnError
+pub from sync import AtomicUsize
+pub from sync import Ordering
+
+## A general-purpose thread pool for scheduling tasks that poll futures to
+## completion.
+##
+## The thread pool multiplexes any number of tasks onto a fixed number of
+## worker threads.
+##
+## This type is a clonable handle to the threadpool itself.
+## Cloning it will only create a new reference, not a new threadpool.
+##
+## This type is only available when the `thread-pool` feature of this
+## library is activated.
+pub struct ThreadPool
+  pub state: PoolState
+
+## Thread pool configuration object.
+##
+## This type is only available when the `thread-pool` feature of this
+## library is activated.
+pub struct ThreadPoolBuilder
+  pub pool_size: i64
+  pub stack_size: i64
+  pub name_prefix: Option[String]
+  pub after_start: Option[fn (i64) -> ()]
+  pub before_stop: Option[fn (i64) -> ()]
+
+pub protocol AssertSendSync
+
+impl AssertSendSync for ThreadPool
+
+pub struct PoolState
+  pub tx: Mutex[Channel[Message]]
+  pub rx: Mutex[Channel[Message]]
+  pub cnt: sync.AtomicUsize
+  pub size: i64
+
+impl fmt.Debug for ThreadPool
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_struct "ThreadPool").field "size" self.state.size).finish
+
+impl fmt.Debug for ThreadPoolBuilder
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "ThreadPoolBuilder").field "pool_size" self.pool_size).field "name_prefix" self.name_prefix).finish
+
+pub enum Message
+  Run(Task)
+  Close
+
+impl ThreadPool
+  ## Creates a new thread pool with the default configuration.
+  ##
+  ## See documentation for the methods in
+  ## [`ThreadPoolBuilder`](ThreadPoolBuilder) for details on the default
+  ## configuration.
+  pub def new -> Result[ThreadPool, String]
+    ThreadPoolBuilder.new.create
+
+  ## Create a default thread pool configuration, which can then be customized.
+  ##
+  ## See documentation for the methods in
+  ## [`ThreadPoolBuilder`](ThreadPoolBuilder) for details on the default
+  ## configuration.
+  pub def builder -> ThreadPoolBuilder
+    ThreadPoolBuilder.new
+
+  ## Spawns a future that will be run to completion.
+  ##
+  ## > **Note**: This method is similar to `Spawn::spawn_obj`, except that
+  ## >           it is guaranteed to always succeed.
+  pub def spawn_obj_ok self future:FutureObj[()] -> ()
+    mut task = Task { future: future, wake_handle: WakeHandle { exec: self, mutex: UnparkMutex.new }, exec: self }
+    self.state.send (Message.Run task)
+
+  ## Spawns a task that polls the given future with output `()` to
+  ## completion.
+  ##
+  ## ```
+  ## # {
+  ## use futures::executor::ThreadPool;
+  ##
+  ## let pool = ThreadPool::new().unwrap();
+  ##
+  ## let future = async { /* ... */ };
+  ## pool.spawn_ok(future);
+  ## # }
+  ## # std::thread::sleep(std::time::Duration::from_millis(500)); // wait for background threads closed: https://github.com/rust-lang/miri/issues/1371
+  ## ```
+  ##
+  ## > **Note**: This method is similar to `SpawnExt::spawn`, except that
+  ## >           it is guaranteed to always succeed.
+  pub def spawn_ok[Fut] self future:Fut -> ()
+    self.spawn_obj_ok (FutureObj.new future)
+
+
+impl Spawn for ThreadPool
+  def spawn_obj self future:FutureObj[()] -> Result[(), SpawnError]
+    self.spawn_obj_ok future
+    Ok ()
+
+impl PoolState
+  pub def send self msg:Message -> ()
+    (self.tx.with_lock (fn (guard) = guard.send msg)).unwrap
+
+  pub def work self idx:i64 after_start:Option[fn (i64) -> ()] before_stop:Option[fn (i64) -> ()] -> ()
+    _scope = enter.unwrap
+    if let Some(mut after_start) = after_start
+      after_start idx
+    while true
+      msg = (self.rx.with_lock (fn (guard) = guard.recv)).unwrap
+      match msg
+        Message.Run(task) ->
+          task.run
+        Message.Close ->
+          break
+    if let Some(mut before_stop) = before_stop
+      before_stop idx
+
+
+impl ThreadPool
+  pub def clone self -> ThreadPool
+    self.state.cnt.fetch_add 1 0
+    ThreadPool { state: self.state }
+
+impl ThreadPool
+  pub def drop inout self -> ()
+    if (self.state.cnt.fetch_sub 1 0) == 1
+      for _ in 0..self.state.size
+        self.state.send Message.Close
+
+impl ThreadPoolBuilder
+  ## Create a default thread pool configuration.
+  ##
+  ## See the other methods on this type for details on the defaults.
+  pub def new -> ThreadPoolBuilder
+    pool_size = thread.available_parallelism.map_or 1 (fn (p) = p.get)
+    ThreadPoolBuilder { pool_size: pool_size, stack_size: 0, name_prefix: None, after_start: None, before_stop: None }
+
+  ## Set size of a future ThreadPool
+  ##
+  ## The size of a thread pool is the number of worker threads spawned. By
+  ## default, this is equal to the number of CPU cores.
+  ##
+  ## # Panics
+  ##
+  ## Panics if `pool_size == 0`.
+  pub def pool_size inout self size:i64 -> ThreadPoolBuilder
+    assert (size > 0)
+    self.pool_size = size
+    self
+
+  ## Set stack size of threads in the pool, in bytes.
+  ##
+  ## By default, worker threads use Rust's standard stack size.
+  pub def stack_size inout self stack_size:i64 -> ThreadPoolBuilder
+    self.stack_size = stack_size
+    self
+
+  ## Set thread name prefix of a future ThreadPool.
+  ##
+  ## Thread name prefix is used for generating thread names. For example, if prefix is
+  ## `my-pool-`, then threads in the pool will get names like `my-pool-1` etc.
+  ##
+  ## By default, worker threads are assigned Rust's standard thread name.
+  pub def name_prefix[S] inout self name_prefix:S -> ThreadPoolBuilder
+    self.name_prefix = Some name_prefix
+    self
+
+  ## Execute the closure `f` immediately after each worker thread is started,
+  ## but before running any tasks on it.
+  ##
+  ## This hook is intended for bookkeeping and monitoring.
+  ## The closure `f` will be dropped after the `builder` is dropped
+  ## and all worker threads in the pool have executed it.
+  ##
+  ## The closure provided will receive an index corresponding to the worker
+  ## thread it's running on.
+  pub def after_start[F] inout self f:F -> ThreadPoolBuilder
+    self.after_start = Some f
+    self
+
+  ## Execute closure `f` just prior to shutting down each worker thread.
+  ##
+  ## This hook is intended for bookkeeping and monitoring.
+  ## The closure `f` will be dropped after the `builder` is dropped
+  ## and all threads in the pool have executed it.
+  ##
+  ## The closure provided will receive an index corresponding to the worker
+  ## thread it's running on.
+  pub def before_stop[F] inout self f:F -> ThreadPoolBuilder
+    self.before_stop = Some f
+    self
+
+  ## Create a [`ThreadPool`](ThreadPool) with the given configuration.
+  pub def create inout self -> Result[ThreadPool, String]
+    chan = make_chan[i64] 0
+    mut (tx, rx) = (chan, chan)
+    mut pool = ThreadPool { state: PoolState { tx: Mutex.new tx, rx: Mutex.new rx, cnt: sync.AtomicUsize.new 1, size: self.pool_size } }
+    for counter in 0..self.pool_size
+      state = pool.state
+      after_start = self.after_start
+      before_stop = self.before_stop
+      mut thread_builder = sync.ThreadBuilder.new
+      if let Some(name_prefix) = self.name_prefix
+        thread_builder = thread_builder.name "$name_prefix$counter"
+      if self.stack_size > 0
+        thread_builder = thread_builder.stack_size self.stack_size
+      (thread_builder.spawn (fn () = state.work counter after_start before_stop))?
+    Ok pool
+
+
+impl ThreadPoolBuilder
+  pub def default -> ThreadPoolBuilder
+    ThreadPoolBuilder.new
+
+  pub def default_val -> ThreadPoolBuilder = ThreadPoolBuilder.default
+
+## A task responsible for polling a future to completion.
+pub struct Task
+  pub future: FutureObj[()]
+  pub exec: ThreadPool
+  pub wake_handle: WakeHandle
+
+pub struct WakeHandle
+  pub mutex: UnparkMutex[Task]
+  pub exec: ThreadPool
+
+impl Task
+  ## Actually run the task (invoking `poll` on the future) on the current
+  ## thread.
+  pub def run self -> ()
+    unpacked = self
+    mut future = unpacked.future
+    mut wake_handle = unpacked.wake_handle
+    mut exec = unpacked.exec
+    mut waker = waker_ref wake_handle
+    mut cx = Context.from_waker waker
+    wake_handle.mutex.start_poll
+    while true
+      res = future.poll_unpin cx
+      mut matched = false
+      if not matched
+        if (res == Poll.Pending)
+          matched = true
+          ()
+      if not matched
+        match res
+          Poll.Ready(inner) ->
+            if (inner == ())
+              matched = true
+              return wake_handle.mutex.complete
+          _ -> ()
+      mut task = Task { future: future, wake_handle: wake_handle, exec: exec }
+      match wake_handle.mutex.wait task
+        Ok(()) -> return ()
+        Err(task) ->
+          future = task.future
+          exec = task.exec
+        _ -> ()
+impl fmt.Debug for Task
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_struct "Task").field "contents" ("...")).finish
+
+impl ArcWake for WakeHandle
+  def wake_by_ref arc_self:WakeHandle -> ()
+    if let Ok(mut task) = arc_self.mutex.notify
+      arc_self.exec.state.send (Message.Run task)

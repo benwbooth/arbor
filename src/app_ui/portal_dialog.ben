@@ -1,0 +1,579 @@
+## Auto-ported from portal_dialog.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import pangocairo.glib
+import tracing
+import pangocairo.functions
+import pangocairo.pango
+pub from pangocairo import cairo
+pub from pangocairo.cairo import ImageSurface
+pub from pangocairo.pango import FontDescription
+pub from pangocairo.pango import Weight
+pub from smithay.backend.renderer.element.utils import RescaleRenderElement
+pub from smithay.backend.renderer.element import Kind
+pub from smithay.output import Output
+pub from smithay.reexports.gbm import Format as Fourcc
+pub from smithay.utils import Logical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Size
+pub from smithay.utils import Transform
+pub from arbor.render_helpers.memory import MemoryBuffer
+pub from arbor.render_helpers.primary_gpu_texture import PrimaryGpuTextureRenderElement
+pub from arbor.render_helpers.renderer import ArborRenderer
+pub from arbor.render_helpers.solid_color import SolidColorBuffer
+pub from arbor.render_helpers.solid_color import SolidColorRenderElement
+pub from arbor.render_helpers.texture import TextureBuffer
+pub from arbor.render_helpers.texture import TextureRenderElement
+pub from arbor.app_ui.exit_confirm_dialog import ExitConfirmDialogRenderElement
+pub from arbor.utils import output_size
+pub from arbor.utils import to_physical_precise_round
+pub from smithay.input.keyboard import Keysym as K
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub const PADDING: f64 = 20.0
+pub const ROW_HEIGHT: f64 = 40.0
+pub const ROW_GAP: f64 = 8.0
+pub const MIN_WIDTH: f64 = 460.0
+pub const MAX_TEXT_WIDTH: f64 = 640.0
+pub const TITLE_FONT: String = "sans 17px"
+pub const FONT: String = "sans 14px"
+pub const BACKDROP_COLOR: Array[f32] = [0.0, 0.0, 0.0, 0.45]
+## What the user answered.
+@derive(Debug, Eq)
+pub enum DialogAnswer
+  ## Index into [`DialogRequest::choices`], and the state of the "remember" checkbox.
+  Chosen(index: i64, remember: bool)
+  Cancelled
+
+pub struct DialogRequest
+  pub title: String
+  pub body: String
+  pub choices: Array[String]
+  ## Label of the "remember" checkbox and its initial state, if it is shown.
+  pub remember: Option[(String, bool)]
+  pub reply: Channel[DialogAnswer]
+
+## A readable name for an app id: the last part of a reverse-DNS id, or "An app".
+pub def app_name app_id:String -> String
+  name = ((app_id.rsplit ".").next ?? "").trim
+  if name.is_empty
+    return "An app"
+  mut chars = _ben_utf8_chars name
+  match chars.next
+    Some(first) -> first.to_upper.chain chars
+    None -> "An app"
+
+@derive(Debug, Eq)
+pub enum Hit
+  Choice(i64)
+  Remember
+  Cancel
+
+pub struct Open
+  pub request: DialogRequest
+  pub selected: i64
+  pub remember: bool
+  ## Rendered texture for (scale) and hit rectangles in logical, dialog-local coordinates.
+  pub cache: Option[(f64, MemoryBuffer, Hits)]
+  ## Where the dialog was last drawn (global logical rectangle).
+  pub drawn_at: Option[Rectangle[f64, Logical]]
+
+@derive(Default)
+pub struct PortalDialog
+  pub open: Option[Open]
+  pub queue: Array[DialogRequest]
+  pub backdrop: Option[SolidColorBuffer]
+
+impl PortalDialog
+  pub def default -> PortalDialog
+    PortalDialog
+      open: None
+      queue: []
+      backdrop: None
+  pub def default_val -> PortalDialog = PortalDialog.default
+
+impl PortalDialog
+  pub def is_open self -> bool
+    self.open.is_some
+
+  ## Queues a dialog. Returns true if it is shown right away.
+  pub def show inout self request:DialogRequest -> bool
+    if self.open.is_some
+      self.queue.push_back request
+      return false
+    self.open_request request
+    true
+
+  pub def open_request inout self request:DialogRequest -> ()
+    remember = request.remember.is_some_and (fn ((_, on)) = on)
+    self.open = Some (Open { request: request, selected: 0, remember: remember, cache: None, drawn_at: None })
+
+  pub def finish inout self answer:DialogAnswer -> ()
+    if let Some(mut open) = self.open.take
+      open.request.reply.try_send answer
+    while let Some(mut next) = self.queue.pop_front
+      if not next.reply.is_closed
+        self.open_request next
+        break
+
+  ## Drops the open dialog (and queued ones) whose requester went away.
+  pub def prune inout self -> bool
+    before = self.queue.length
+    self.queue.retain (fn (mut r) = not r.reply.is_closed)
+    mut changed = before != self.queue.length
+    if self.open.is_some_and (fn (mut open: Open) = open.request.reply.is_closed)
+      self.finish DialogAnswer.Cancelled
+      changed = true
+    changed
+
+  pub def cancel inout self -> ()
+    self.finish DialogAnswer.Cancelled
+
+  pub def invalidate self -> ()
+    if let Some(mut open) = self.open
+      open.cache.take
+
+  ## Handles a key press (by keysym). Returns true if the dialog changed (needs a redraw).
+  pub def key inout self keysym:keyboard.Keysym -> bool
+    let Some(mut open) = self.open else
+      return false
+    n = open.request.choices.length
+    match keysym
+      K.Escape -> self.finish DialogAnswer.Cancelled
+      K.Return | K.KP_Enter | K.space ->
+        mut answer = DialogAnswer.Chosen open.selected open.remember
+        self.finish answer
+      K.Down | K.Tab | K.Right ->
+        _mx0 = 1
+        open.selected = (open.selected + 1) % (if (n > _mx0) == true then n else _mx0)
+        self.invalidate
+      K.Up | K.ISO_Left_Tab | K.Left ->
+        _mx1 = 1
+        _mx2 = 1
+        open.selected = ((open.selected + (if (n > _mx1) == true then n else _mx1)) - 1) % (if (n > _mx2) == true then n else _mx2)
+        self.invalidate
+      K.r | K.R if open.request.remember.is_some ->
+        open.remember = not open.remember
+        self.invalidate
+      _ ->
+        mut digit = match keysym.raw
+          k @ 0x31..=0x39 -> Some (trunc_i64 (k - 0x31))
+          k @ 0xffb1..=0xffb9 -> Some (trunc_i64 (k - 0xffb1))
+          _ -> None
+        let Some(index) = digit.filter (fn (i) = i < n) else
+          return false
+        remember = open.remember
+        self.finish (DialogAnswer.Chosen index remember)
+    true
+
+  ## Handles a left click at a global logical position. Returns true if consumed.
+  pub def click inout self pos:Point[f64, Logical] -> bool
+    let Some(mut open) = self.open else
+      return false
+    let Some(rect) = open.drawn_at else
+      return true
+    if not (rect.contains pos)
+      return true
+    local = pos - rect.loc
+    result = open.cache.and_then fn ((_, _, hits))
+      (hits.find (fn ((_, r)) = r.contains local)).map (fn ((hit, _)) = hit)
+    hit = result
+    match hit
+      Some(Hit.Choice(index)) ->
+        remember = open.remember
+        self.finish (DialogAnswer.Chosen index remember)
+      Some(Hit.Remember) ->
+        open.remember = not open.remember
+        self.invalidate
+      Some(Hit.Cancel) -> self.finish DialogAnswer.Cancelled
+      None -> ()
+    true
+
+  pub def render[R: ArborRenderer] self inout renderer:R output:Output output_loc:Point[i32, Logical] inout push:fn (ExitConfirmDialogRenderElement) -> () -> ()
+    let Some(mut open) = self.open else
+      return ()
+    mut scale = output.current_scale.fractional_scale
+    mut output_size = output_size output
+    mut cache = open.cache
+    if cache.is_none_or (fn ((s, _, _)) = s != scale)
+      match render open.request open.selected open.remember scale
+        Ok((buffer, hits)) -> cache = Some (scale, buffer, hits)
+        Err(err) ->
+          log.warn "error rendering the portal dialog: $err"
+          return ()
+    let (_, mut buffer, _) = cache.unwrap
+    mut size = buffer.logical_size
+    let Ok(mut texture) = TextureBuffer.from_memory_buffer renderer.as_gles_renderer buffer else
+      return ()
+    mut location = (output_size.to_point - size.to_point).downscale 2.0
+    mut location_2 = (location.to_physical_precise_round scale).to_logical scale
+    location_2.x = f64.max 0.0 location_2.x
+    location_2.y = f64.max 0.0 location_2.y
+    open.drawn_at = Some (Rectangle.new (location_2 + output_loc.to_f64) size)
+    mut elem = TextureRenderElement.from_texture_buffer texture location_2 1.0 None None Kind.Unspecified
+    mut elem_2 = PrimaryGpuTextureRenderElement elem
+    mut elem_3 = RescaleRenderElement.from_element elem_2 (location_2.to_physical_precise_round scale) 1.0
+    push (ExitConfirmDialogRenderElement.Texture elem_3)
+    mut backdrop = self.backdrop
+    mut backdrop_2 = backdrop.get_or_insert_with (fn () = SolidColorBuffer.new output_size BACKDROP_COLOR)
+    backdrop_2.resize output_size
+    mut elem_4 = SolidColorRenderElement.from_buffer backdrop_2 (Point.new 0.0 0.0) 1.0 Kind.Unspecified
+    push (ExitConfirmDialogRenderElement.SolidColor elem_4)
+
+
+pub def escape text:String -> String
+  "${pangocairo.glib.markup_escape_text text}"
+
+pub type Hits = Array[(Hit, Rectangle[f64, Logical])]
+pub def render request:DialogRequest selected:i64 remember:bool scale:f64 -> Result[(MemoryBuffer, Hits), String]
+  _span = tracing.span "portal_dialog::render"
+  mut title_font = FontDescription.from_string TITLE_FONT
+  title_font.set_weight Weight.Bold
+  title_font.set_absolute_size (to_physical_precise_round scale title_font.size)
+  mut font = FontDescription.from_string FONT
+  font.set_absolute_size (to_physical_precise_round scale font.size)
+  mut measure = (ImageSurface.create cairo.Format.ARgb32 0 0)?
+  mut cr = (cairo.Context.new measure)?
+  mut footer = "<span alpha='70%'>Click a choice or press its number · Enter chooses the highlighted one · Esc cancels</span>"
+  call_res_2 = do
+    mut cr_2: cairo.Context = cr
+    font_2: FontDescription = title_font
+    mut markup: String = escape request.title
+    wrap: bool = true
+    mut layout = pangocairo.functions.create_layout cr_2
+    layout.context.set_round_glyph_positions false
+    layout.set_font_description (Some font_2)
+    if (wrap and true)
+      call_res = do
+        v: f64 = MAX_TEXT_WIDTH
+        math_round (v * scale)
+      layout.set_width (trunc_i32 (call_res * (f64.r_from pangocairo.pango.SCALE)))
+      layout.set_wrap pangocairo.pango.WrapMode.WordChar
+    layout.set_markup markup
+    layout
+  mut title_l = call_res_2
+  call_res_4 = do
+    mut cr_3: cairo.Context = cr
+    font_3: FontDescription = font
+    mut markup: String = escape request.body
+    wrap: bool = true
+    mut layout = pangocairo.functions.create_layout cr_3
+    layout.context.set_round_glyph_positions false
+    layout.set_font_description (Some font_3)
+    if (wrap and true)
+      call_res_3 = do
+        v: f64 = MAX_TEXT_WIDTH
+        math_round (v * scale)
+      layout.set_width (trunc_i32 (call_res_3 * (f64.r_from pangocairo.pango.SCALE)))
+      layout.set_wrap pangocairo.pango.WrapMode.WordChar
+    layout.set_markup markup
+    layout
+  mut body_l = call_res_4
+  call_res_6 = do
+    mut cr_4: cairo.Context = cr
+    font_4: FontDescription = font
+    mut markup: String = footer
+    wrap: bool = true
+    mut layout = pangocairo.functions.create_layout cr_4
+    layout.context.set_round_glyph_positions false
+    layout.set_font_description (Some font_4)
+    if (wrap and true)
+      call_res_5 = do
+        v: f64 = MAX_TEXT_WIDTH
+        math_round (v * scale)
+      layout.set_width (trunc_i32 (call_res_5 * (f64.r_from pangocairo.pango.SCALE)))
+      layout.set_wrap pangocairo.pango.WrapMode.WordChar
+    layout.set_markup markup
+    layout
+  mut footer_l = call_res_6
+  call_res_7 = do
+    v: f64 = MIN_WIDTH
+    math_round (v * scale)
+  call_res_8 = do
+    v: f64 = PADDING
+    math_round (v * scale)
+  mut width = call_res_7 - (2.0 * call_res_8)
+  for l_item in [title_l, body_l, footer_l]
+    mut l = l_item
+    _mx3 = f64.r_from l.pixel_size.0
+    width = if (width > _mx3) == true then width else _mx3
+  for (mut i, mut label) in request.choices.enumerate
+    call_res_9 = do
+      i_2: i64 = i
+      mut label_2: String = label
+      "<b>${i_2 + 1}</b>   ${escape label_2}"
+    call_res_11 = do
+      mut cr_5: cairo.Context = cr
+      font_5: FontDescription = font
+      mut markup: String = call_res_9
+      wrap: bool = false
+      mut layout = pangocairo.functions.create_layout cr_5
+      layout.context.set_round_glyph_positions false
+      layout.set_font_description (Some font_5)
+      if (wrap and true)
+        call_res_10 = do
+          v: f64 = MAX_TEXT_WIDTH
+          math_round (v * scale)
+        layout.set_width (trunc_i32 (call_res_10 * (f64.r_from pangocairo.pango.SCALE)))
+        layout.set_wrap pangocairo.pango.WrapMode.WordChar
+      layout.set_markup markup
+      layout
+    mut l = call_res_11
+    call_res_12 = do
+      v: f64 = 16.0
+      math_round (v * scale)
+    _mx4 = (f64.r_from l.pixel_size.0) + (2.0 * call_res_12)
+    width = if (width > _mx4) == true then width else _mx4
+  if let Some((mut label, _)) = request.remember
+    call_res_13 = do
+      mut label_3: String = label
+      _fmt5 = if (remember) == true then "☑" else "☐"
+      "$_fmt5  ${escape label_3}   <span alpha='60%'>(R)</span>"
+    call_res_15 = do
+      mut cr_6: cairo.Context = cr
+      font_6: FontDescription = font
+      mut markup: String = call_res_13
+      wrap: bool = false
+      mut layout = pangocairo.functions.create_layout cr_6
+      layout.context.set_round_glyph_positions false
+      layout.set_font_description (Some font_6)
+      if (wrap and true)
+        call_res_14 = do
+          v: f64 = MAX_TEXT_WIDTH
+          math_round (v * scale)
+        layout.set_width (trunc_i32 (call_res_14 * (f64.r_from pangocairo.pango.SCALE)))
+        layout.set_wrap pangocairo.pango.WrapMode.WordChar
+      layout.set_markup markup
+      layout
+    mut l = call_res_15
+    _mx6 = f64.r_from l.pixel_size.0
+    width = if (width > _mx6) == true then width else _mx6
+  call_res_16 = do
+    v: f64 = PADDING
+    math_round (v * scale)
+  mut pad = call_res_16
+  call_res_17 = do
+    v: f64 = ROW_HEIGHT
+    math_round (v * scale)
+  mut row_h = call_res_17
+  call_res_18 = do
+    v: f64 = ROW_GAP
+    math_round (v * scale)
+  gap = call_res_18
+  title_h = f64.r_from title_l.pixel_size.1
+  body_h = f64.r_from body_l.pixel_size.1
+  footer_h = f64.r_from footer_l.pixel_size.1
+  n = request.choices.length as f64
+  remember_h = if (request.remember.is_some) == true then row_h else 0.0
+  mut total_w = math_ceil (width + (2.0 * pad))
+  mut total_h = (((pad + title_h) + gap) + body_h) + (2.0 * gap)
+  _mx7 = n - 1.0
+  _mx8 = 0.0
+  total_h += (n * row_h) + ((if (_mx7 > _mx8) == true then _mx7 else _mx8) * gap)
+  total_h += (((((gap + remember_h) + gap) + row_h) + gap) + footer_h) + pad
+  mut total_h_2 = math_ceil total_h
+  mut surface = (ImageSurface.create cairo.Format.ARgb32 (trunc_i32 total_w) (trunc_i32 total_h_2))?
+  mut cr_7 = (cairo.Context.new surface)?
+  call_res_19 = do
+    v: f64 = 14.0
+    math_round (v * scale)
+  rounded_rect cr_7 0.0 0.0 total_w total_h_2 call_res_19
+  cr_7.set_source_rgb 0.13 0.13 0.14
+  cr_7.fill_preserve?
+  cr_7.set_source_rgba 1.0 1.0 1.0 0.12
+  call_res_20 = do
+    v: f64 = 1.0
+    math_round (v * scale)
+  _mx9 = 1.0
+  cr_7.set_line_width (if (call_res_20 > _mx9) == true then call_res_20 else _mx9)
+  cr_7.stroke?
+  mut hits = []
+  mut y = pad
+  cr_7.set_source_rgb 1.0 1.0 1.0
+  cr_7.move_to pad y
+  call_res_22 = do
+    mut cr_8: cairo.Context = cr_7
+    font_7: FontDescription = title_font
+    mut markup: String = escape request.title
+    wrap: bool = true
+    mut layout = pangocairo.functions.create_layout cr_8
+    layout.context.set_round_glyph_positions false
+    layout.set_font_description (Some font_7)
+    if (wrap and true)
+      call_res_21 = do
+        v: f64 = MAX_TEXT_WIDTH
+        math_round (v * scale)
+      layout.set_width (trunc_i32 (call_res_21 * (f64.r_from pangocairo.pango.SCALE)))
+      layout.set_wrap pangocairo.pango.WrapMode.WordChar
+    layout.set_markup markup
+    layout
+  mut l = call_res_22
+  pangocairo.functions.show_layout cr_7 l
+  y += title_h + gap
+  cr_7.set_source_rgba 1.0 1.0 1.0 0.85
+  cr_7.move_to pad y
+  call_res_24 = do
+    mut cr_9: cairo.Context = cr_7
+    font_8: FontDescription = font
+    mut markup: String = escape request.body
+    wrap: bool = true
+    mut layout = pangocairo.functions.create_layout cr_9
+    layout.context.set_round_glyph_positions false
+    layout.set_font_description (Some font_8)
+    if (wrap and true)
+      call_res_23 = do
+        v: f64 = MAX_TEXT_WIDTH
+        math_round (v * scale)
+      layout.set_width (trunc_i32 (call_res_23 * (f64.r_from pangocairo.pango.SCALE)))
+      layout.set_wrap pangocairo.pango.WrapMode.WordChar
+    layout.set_markup markup
+    layout
+  mut l_2 = call_res_24
+  pangocairo.functions.show_layout cr_7 l_2
+  y += body_h + (2.0 * gap)
+  value = fn (mut cr: cairo.Context, mut y: f64, mut markup: String, highlighted: bool, accent: bool) -> Result[(), String]
+    call_res_25 = do
+      v: f64 = 8.0
+      math_round (v * scale)
+    rounded_rect cr pad y width row_h call_res_25
+    if accent and highlighted
+      cr.set_source_rgb 0.21 0.47 0.93
+    elif (highlighted and true)
+      cr.set_source_rgba 1.0 1.0 1.0 0.18
+    else
+      cr.set_source_rgba 1.0 1.0 1.0 0.07
+    cr.fill?
+    call_res_27 = do
+      mut cr_10: cairo.Context = cr
+      font_9: FontDescription = font
+      mut markup_2: String = markup
+      wrap: bool = false
+      mut layout = pangocairo.functions.create_layout cr_10
+      layout.context.set_round_glyph_positions false
+      layout.set_font_description (Some font_9)
+      if (wrap and true)
+        call_res_26 = do
+          v: f64 = MAX_TEXT_WIDTH
+          math_round (v * scale)
+        layout.set_width (trunc_i32 (call_res_26 * (f64.r_from pangocairo.pango.SCALE)))
+        layout.set_wrap pangocairo.pango.WrapMode.WordChar
+      layout.set_markup markup_2
+      layout
+    mut l_3 = call_res_27
+    th = f64.r_from l_3.pixel_size.1
+    cr.set_source_rgb 1.0 1.0 1.0
+    call_res_28 = do
+      v: f64 = 16.0
+      math_round (v * scale)
+    cr.move_to (pad + call_res_28) (y + ((row_h - th) / 2.0))
+    pangocairo.functions.show_layout cr l_3
+    Ok ()
+  button = value
+  for (mut i, mut label) in request.choices.enumerate
+    call_res_29 = do
+      i_3: i64 = i
+      mut label_4: String = label
+      "<b>${i_3 + 1}</b>   ${escape label_4}"
+    (button cr_7 y call_res_29 (i == selected) true)?
+    call_res_30 = do
+      x: f64 = pad
+      y_2: f64 = y
+      w: f64 = width
+      h: f64 = row_h
+      Rectangle.new (Point.r_from (x / scale, y_2 / scale)) (Size.r_from (w / scale, h / scale))
+    hits.push (Hit.Choice i, call_res_30)
+    y += row_h + gap
+  y += gap - (if (gap < gap) == true then gap else gap)
+  if let Some((mut label, _)) = request.remember
+    call_res_31 = do
+      mut label_5: String = label
+      _fmt10 = if (remember) == true then "☑" else "☐"
+      "$_fmt10  ${escape label_5}   <span alpha='60%'>(R)</span>"
+    call_res_33 = do
+      mut cr_11: cairo.Context = cr_7
+      font_10: FontDescription = font
+      mut markup: String = call_res_31
+      wrap: bool = false
+      mut layout = pangocairo.functions.create_layout cr_11
+      layout.context.set_round_glyph_positions false
+      layout.set_font_description (Some font_10)
+      if (wrap and true)
+        call_res_32 = do
+          v: f64 = MAX_TEXT_WIDTH
+          math_round (v * scale)
+        layout.set_width (trunc_i32 (call_res_32 * (f64.r_from pangocairo.pango.SCALE)))
+        layout.set_wrap pangocairo.pango.WrapMode.WordChar
+      layout.set_markup markup
+      layout
+    mut l_4 = call_res_33
+    th = f64.r_from l_4.pixel_size.1
+    cr_7.set_source_rgba 1.0 1.0 1.0 0.9
+    cr_7.move_to pad (y + ((row_h - th) / 2.0))
+    pangocairo.functions.show_layout cr_7 l_4
+    call_res_34 = do
+      x: f64 = pad
+      y_3: f64 = y
+      w: f64 = width
+      h: f64 = row_h
+      Rectangle.new (Point.r_from (x / scale, y_3 / scale)) (Size.r_from (w / scale, h / scale))
+    hits.push (Hit.Remember, call_res_34)
+    y += row_h
+  y += gap
+  (button cr_7 y "Cancel   <span alpha='60%'>(Esc)</span>" false false)?
+  call_res_35 = do
+    x: f64 = pad
+    y_4: f64 = y
+    w: f64 = width
+    h: f64 = row_h
+    Rectangle.new (Point.r_from (x / scale, y_4 / scale)) (Size.r_from (w / scale, h / scale))
+  hits.push (Hit.Cancel, call_res_35)
+  y += row_h + gap
+  cr_7.move_to pad y
+  call_res_37 = do
+    mut cr_12: cairo.Context = cr_7
+    font_11: FontDescription = font
+    mut markup: String = footer
+    wrap: bool = true
+    mut layout = pangocairo.functions.create_layout cr_12
+    layout.context.set_round_glyph_positions false
+    layout.set_font_description (Some font_11)
+    if (wrap and true)
+      call_res_36 = do
+        v: f64 = MAX_TEXT_WIDTH
+        math_round (v * scale)
+      layout.set_width (trunc_i32 (call_res_36 * (f64.r_from pangocairo.pango.SCALE)))
+      layout.set_wrap pangocairo.pango.WrapMode.WordChar
+    layout.set_markup markup
+    layout
+  mut l_5 = call_res_37
+  pangocairo.functions.show_layout cr_7 l_5
+  data = surface.take_data.unwrap
+  buffer = MemoryBuffer.new data.to_vec Fourcc.Argb8888 (trunc_i32 total_w, trunc_i32 total_h_2) scale Transform.Normal
+  Ok (buffer, hits)
+
+pub def rounded_rect cr:cairo.Context x:f64 y:f64 w:f64 h:f64 r:f64 -> ()
+  cr.new_sub_path
+  cr.arc ((x + w) - r) (y + r) r (-FRAC_PI_2) 0.0
+  cr.arc ((x + w) - r) ((y + h) - r) r 0.0 FRAC_PI_2
+  cr.arc (x + r) ((y + h) - r) r FRAC_PI_2 PI
+  cr.arc (x + r) (y + r) r PI (3.0 * FRAC_PI_2)
+  cr.close_path

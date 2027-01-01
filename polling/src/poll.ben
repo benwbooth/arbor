@@ -1,0 +1,281 @@
+## Auto-ported from poll.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import lib
+import poll.notify as notify
+pub from sync import AtomicBool
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from rustix.fd import AsFd
+pub from rustix.fd import AsRawFd
+pub from rustix.fd import BorrowedFd
+pub from poll.syscall  import poll
+pub from poll.syscall  import PollFd
+pub from poll.syscall  import PollFlags
+pub from lib import Event
+pub from lib import PollMode
+
+pub type RawFd = i32
+## Interface to poll.
+@derive(Debug)
+pub struct Poller
+  ## File descriptors to poll.
+  pub fds: Mutex[Fds]
+  ## Notification pipe for waking up the poller.
+  ##
+  ## On all platforms except ESP IDF, the `pipe` syscall is used.
+  ## On ESP IDF, the `eventfd` syscall is used instead.
+  pub notify: notify.Notify
+  ## The number of operations (`add`, `modify` or `delete`) that are currently waiting on the
+  ## mutex to become free. When this is nonzero, `wait` must be suspended until it reaches zero
+  ## again.
+  pub waiting_operations: sync.AtomicUsize
+  ## Whether `wait` has been notified by the user.
+  pub notified: sync.AtomicBool
+  ## The condition variable that gets notified when `waiting_operations` reaches zero or
+  ## `notified` becomes true.
+  ##
+  ## This is used with the `fds` mutex.
+  pub operations_complete: Condvar
+
+## The file descriptors to poll in a `Poller`.
+@derive(Debug)
+pub struct Fds
+  ## The list of `pollfds` taken by poll.
+  ##
+  ## The first file descriptor is always present and is used to notify the poller. It is also
+  ## stored in `notify_read`.
+  pub poll_fds: Array[PollFd]
+  ## The map of each file descriptor to data associated with it. This does not include the file
+  ## descriptors `notify_read` or `notify_write`.
+  pub fd_data: Dict[RawFd, FdData]
+
+## Data associated with a file descriptor in a poller.
+@derive(Debug)
+pub struct FdData
+  ## The index into `poll_fds` this file descriptor is.
+  pub poll_fds_index: i64
+  ## The key of the `Event` associated with this file descriptor.
+  pub key: i64
+  ## Whether to remove this file descriptor from the poller on the next call to `wait`.
+  pub remove: bool
+
+impl Poller
+  ## Creates a new poller.
+  pub def new -> Result[Poller, String]
+    notify = notify.Notify.new?
+    Ok (Poller { fds: Mutex.new (Fds { poll_fds: [PollFd.from_borrowed_fd (BorrowedFd.borrow_raw 0) notify.poll_flags], fd_data: Dict {} }), notify: notify, waiting_operations: sync.AtomicUsize.new 0, operations_complete: Condvar.new, notified: sync.AtomicBool.new false })
+
+  ## Whether this poller supports level-triggered events.
+  pub def supports_level self -> bool
+    true
+
+  ## Whether the poller supports edge-triggered events.
+  pub def supports_edge self -> bool
+    false
+
+  ## Adds a new file descriptor.
+  pub def add self fd:RawFd ev:Event mode:PollMode -> Result[(), String]
+    if self.notify.has_fd fd
+      return Err (io.Error.app_from "InvalidInput")
+    helper = fn (fds_in)
+      mut fds = fds_in
+      if fds.fd_data.contains_key fd
+        return Err (io.Error.app_from "AlreadyExists")
+      poll_fds_index = fds.poll_fds.length
+      fds.fd_data.insert fd (FdData { poll_fds_index: poll_fds_index, key: ev.key, remove: (cvt_mode_as_remove mode)? })
+      fds.poll_fds.push (PollFd.from_borrowed_fd (BorrowedFd.borrow_raw fd) (poll_events ev))
+      Ok ()
+    self.modify_fds fn (fds_in)
+      mut fds = fds_in
+      if fds.fd_data.contains_key fd
+        return Err (io.Error.app_from "AlreadyExists")
+      poll_fds_index = fds.poll_fds.length
+      fds.fd_data.insert fd (FdData { poll_fds_index: poll_fds_index, key: ev.key, remove: (cvt_mode_as_remove mode)? })
+      fds.poll_fds.push (PollFd.from_borrowed_fd (BorrowedFd.borrow_raw fd) (poll_events ev))
+      Ok ()
+
+  ## Modifies an existing file descriptor.
+  pub def modify self fd:BorrowedFd ev:Event mode:PollMode -> Result[(), String]
+    if self.notify.has_fd 0
+      return Err (io.Error.app_from "InvalidInput")
+    helper = fn (fds_in)
+      mut fds = fds_in
+      let Some(data) = fds.fd_data.get_mut 0 else
+        return Err "NotFound"
+      data.key = ev.key
+      poll_fds_index = data.poll_fds_index
+      fds.poll_fds[poll_fds_index] = PollFd.from_borrowed_fd (BorrowedFd.borrow_raw 0) (poll_events ev)
+      data.remove = (cvt_mode_as_remove mode)?
+      Ok ()
+    self.modify_fds fn (fds_in)
+      mut fds = fds_in
+      let Some(data) = fds.fd_data.get_mut 0 else
+        return Err "NotFound"
+      data.key = ev.key
+      poll_fds_index = data.poll_fds_index
+      fds.poll_fds[poll_fds_index] = PollFd.from_borrowed_fd (BorrowedFd.borrow_raw 0) (poll_events ev)
+      data.remove = (cvt_mode_as_remove mode)?
+      Ok ()
+
+  ## Deletes a file descriptor.
+  pub def delete self fd:BorrowedFd -> Result[(), String]
+    if self.notify.has_fd 0
+      return Err (io.Error.app_from "InvalidInput")
+    helper = fn (fds_in)
+      mut fds = fds_in
+      let Some(data) = fds.fd_data.remove 0 else
+        return Err "NotFound"
+      fds.poll_fds.swap_remove data.poll_fds_index
+      if let Some(swapped_pollfd) = fds.poll_fds.get data.poll_fds_index
+        (fds.fd_data.get_mut 0).unwrap.poll_fds_index = data.poll_fds_index
+      Ok ()
+    self.modify_fds fn (fds_in)
+      mut fds = fds_in
+      let Some(data) = fds.fd_data.remove 0 else
+        return Err "NotFound"
+      fds.poll_fds.swap_remove data.poll_fds_index
+      if let Some(swapped_pollfd) = fds.poll_fds.get data.poll_fds_index
+        (fds.fd_data.get_mut 0).unwrap.poll_fds_index = data.poll_fds_index
+      Ok ()
+
+  ## Waits for I/O events with an optional deadline.
+  pub def wait_deadline self inout events:Events deadline:Option[i64] -> Result[(), String]
+    lock = self.fds
+    mut fds = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store fds
+        lock.unlock
+    while true
+      while true
+        if self.notified.swap false 0
+          return self.notify.pop_notification
+        elif (self.waiting_operations.load 0) == 0
+          break
+        fds = (self.operations_complete.wait fds).unwrap
+      mut timeout = deadline.map (fn (deadline) = if (deadline > os_monotonic_ms) == true then (deadline - os_monotonic_ms) else 0)
+      num_events = (poll fds.poll_fds timeout)?
+      notified = not fds.poll_fds[0].revents.is_empty
+      mut num_fd_events = if (notified) == true then (num_events - 1) else num_events
+      if (notified and true)
+        self.notify.pop_all_notifications?
+      if ((not (self.notified.swap false 0)) and (num_fd_events == 0)) and notified
+        continue
+      if num_fd_events > 0
+        events.inner.reserve num_fd_events
+        for fd_data in fds.fd_data.values_mut
+          mut poll_fd = fds.poll_fds[fd_data.poll_fds_index]
+          if not poll_fd.revents.is_empty
+            revents = poll_fd.revents
+            events.inner.push (Event { key: fd_data.key, readable: revents.intersects read_events, writable: revents.intersects write_events, extra: EventExtra { flags: revents } })
+            if fd_data.remove
+              poll_fd = PollFd.from_borrowed_fd (BorrowedFd.borrow_raw 0) PollFlags.empty
+            if events.inner.length == num_fd_events
+              break
+      break
+    Ok ()
+
+  ## Sends a notification to wake up the current or next `wait()` call.
+  pub def notify self -> Result[(), String]
+    if not (self.notified.swap true 0)
+      self.notify.notify?
+      self.operations_complete.notify_one
+    Ok ()
+
+  ## Perform a modification on `fds`, interrupting the current caller of `wait` if it's running.
+  pub def modify_fds self f:fn (inout Fds) -> Result[(), String] -> Result[(), String]
+    self.waiting_operations.fetch_add 1 0
+    sent_notification = self.notify.notify.is_ok
+    lock = self.fds
+    mut fds = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store fds
+        lock.unlock
+    if (sent_notification and true)
+      self.notify.pop_notification
+    res = f fds
+    if (self.waiting_operations.fetch_sub 1 0) == 1
+      self.operations_complete.notify_one
+    res
+
+
+## Get the input poll events for the given event.
+pub def poll_events ev:Event -> PollFlags
+  (if (ev.readable) == true then (PollFlags.IN | PollFlags.PRI) else PollFlags.empty) | (if (ev.writable) == true then (PollFlags.OUT | PollFlags.WRBAND) else PollFlags.empty)
+
+## Returned poll events for reading.
+pub def read_events -> PollFlags
+  ((PollFlags.IN | PollFlags.PRI) | PollFlags.HUP) | PollFlags.ERR
+
+## Returned poll events for writing.
+pub def write_events -> PollFlags
+  ((PollFlags.OUT | PollFlags.WRBAND) | PollFlags.HUP) | PollFlags.ERR
+
+## A list of reported I/O events.
+pub struct Events
+  pub inner: Array[Event]
+
+impl Events
+  ## Creates an empty list.
+  pub def with_capacity cap:i64 -> Events
+    Events { inner: [] }
+
+  ## Iterates over I/O events.
+  pub def iter self -> Iterator
+    self.inner
+
+  ## Clear the list.
+  pub def clear inout self -> ()
+    self.inner.clear
+
+  ## Get the capacity of the list.
+  pub def capacity self -> i64
+    self.inner.capacity
+
+
+## Extra information associated with an event.
+@derive(Debug, Eq)
+pub struct EventExtra
+  ## Flags associated with this event.
+  pub flags: PollFlags
+
+impl EventExtra
+  ## Creates an empty set of extra information.
+  pub def empty -> EventExtra
+    EventExtra { flags: PollFlags.empty }
+
+  ## Set the interrupt flag.
+  pub def set_hup inout self value:bool -> ()
+    self.flags.set PollFlags.HUP value
+
+  ## Set the priority flag.
+  pub def set_pri inout self value:bool -> ()
+    self.flags.set PollFlags.PRI value
+
+  ## Is this an interrupt event?
+  pub def is_hup self -> bool
+    self.flags.contains PollFlags.HUP
+
+  ## Is this a priority event?
+  pub def is_pri self -> bool
+    self.flags.contains PollFlags.PRI
+
+  pub def is_connect_failed self -> Option[bool]
+    Some ((self.flags.contains PollFlags.ERR) or (self.flags.contains PollFlags.HUP))
+
+  pub def is_err self -> Option[bool]
+    Some (self.flags.contains PollFlags.ERR)
+
+
+pub def cvt_mode_as_remove mode:PollMode -> Result[bool, String]
+  match mode
+    PollMode.Oneshot ->
+      Ok true
+    PollMode.Level ->
+      Ok false
+    _ ->
+      Err (lib.unsupported_error "edge-triggered I/O events are not supported in poll()")

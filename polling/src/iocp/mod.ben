@@ -1,0 +1,847 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import libc
+import sync
+import process
+import iocp.afd as afd
+import iocp.port as port
+pub from iocp.afd  import base_socket
+pub from iocp.afd  import Afd
+pub from iocp.afd  import AfdPollInfo
+pub from iocp.afd  import AfdPollMask
+pub from iocp.afd  import HasAfdInfo
+pub from iocp.afd  import IoStatusBlock
+pub from iocp.port  import IoCompletionPort
+pub from iocp.port  import OverlappedEntry
+pub from windows_sys.Win32.Foundation import ERROR_INVALID_HANDLE
+pub from windows_sys.Win32.Foundation import ERROR_IO_PENDING
+pub from windows_sys.Win32.Foundation import STATUS_CANCELLED
+pub from windows_sys.Win32.System.Threading import RegisterWaitForSingleObject
+pub from windows_sys.Win32.System.Threading import UnregisterWait
+pub from windows_sys.Win32.System.Threading import INFINITE
+pub from windows_sys.Win32.System.Threading import WT_EXECUTELONGFUNCTION
+pub from windows_sys.Win32.System.Threading import WT_EXECUTEONLYONCE
+pub from lib import Event
+pub from lib import PollMode
+pub from concurrent_queue import ConcurrentQueue
+pub from pin_project_lite import pin_project
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from iocp.afd  import AfdPollMask as AfdPoll
+
+pub struct AbortOnDrop
+
+
+impl AbortOnDrop
+  pub def drop inout self -> ()
+    process.abort
+
+
+pub def wait_callback[F] context:i64 _timer_fired:bool -> ()
+  mut _guard = AbortOnDrop
+  callback_val = Box.from_raw (context as Ptr[F])
+  callback_val ()
+  forget _guard
+
+
+## Bindings to Windows I/O Completion Ports.
+##
+## I/O Completion Ports is a completion-based API rather than a polling-based API, like
+## epoll or kqueue. Therefore, we have to adapt the IOCP API to the crate's API.
+##
+## WinSock is powered by the Auxiliary Function Driver (AFD) subsystem, which can be
+## accessed directly by using unstable `ntdll` functions. AFD exposes features that are not
+## available through the normal WinSock interface, such as IOCTL_AFD_POLL. This function is
+## similar to the exposed `WSAPoll` method. However, once the targeted socket is "ready",
+## a completion packet is queued to an I/O completion port.
+##
+## We take advantage of IOCTL_AFD_POLL to "translate" this crate's polling-based API
+## to the one Windows expects. When a device is added to the `Poller`, an IOCTL_AFD_POLL
+## operation is started and queued to the IOCP. To modify a currently registered device
+## (e.g. with `modify()` or `delete()`), the ongoing POLL is cancelled and then restarted
+## with new parameters. When the POLL eventually completes, the packet is posted to the IOCP.
+## From here it's a simple matter of using `GetQueuedCompletionStatusEx` to read the packets
+## from the IOCP and react accordingly. Notifying the poller is trivial, because we can
+## simply post a packet to the IOCP to wake it up.
+##
+## The main disadvantage of this strategy is that it relies on unstable Windows APIs.
+## However, as `libuv` (the backing I/O library for Node.JS) relies on the same unstable
+## AFD strategy, it is unlikely to be broken without plenty of advanced warning.
+##
+## Previously, this crate used the `wepoll` library for polling. `wepoll` uses a similar
+## AFD-based strategy for polling.
+## Interface to I/O completion ports.
+@derive(Debug)
+pub struct Poller
+  ## The I/O completion port.
+  pub port: IoCompletionPort[Packet]
+  ## List of currently active AFD instances.
+  ##
+  ## AFD acts as the actual source of the socket events. It's essentially running `WSAPoll` on
+  ## the sockets and then posting the events to the IOCP.
+  ##
+  ## AFD instances can be keyed to an unlimited number of sockets. However, each AFD instance
+  ## polls their sockets linearly. Therefore, it is best to limit the number of sockets each AFD
+  ## instance is responsible for. The limit of 32 is chosen because that's what `wepoll` uses.
+  ##
+  ## Weak references are kept here so that the AFD handle is automatically dropped when the last
+  ## associated socket is dropped.
+  pub afd: Mutex[Array[Weak[Afd[Packet]]]]
+  ## The state of the sources registered with this poller.
+  ##
+  ## Each source is keyed by its raw socket ID.
+  pub sources: Mutex[Dict[RawSocket, Packet]]
+  ## The state of the waitable handles registered with this poller.
+  pub waitables: Mutex[Dict[RawHandle, Packet]]
+  ## Sockets with pending updates.
+  ##
+  ## This list contains packets with sockets that need to have their AFD state adjusted by
+  ## calling the `update()` function on them. It's best to queue up packets as they need to
+  ## be updated and then run all of the updates before we start waiting on the IOCP, rather than
+  ## updating them as we come. If we're waiting on the IOCP updates should be run immediately.
+  pub pending_updates: ConcurrentQueue[Packet]
+  ## Are we currently polling?
+  ##
+  ## This indicates whether or not we are blocking on the IOCP, and is used to determine
+  ## whether pending updates should be run immediately or queued.
+  pub polling: sync.AtomicBool
+  ## The packet used to notify the poller.
+  ##
+  ## This is a special-case packet that is used to wake up the poller when it is waiting.
+  pub notifier: Packet
+
+impl Send for Poller
+
+impl Sync for Poller
+
+impl Poller
+  ## Creates a new poller.
+  pub def new -> Result[Poller, String]
+    if let Err(mut e) = afd.NtdllImports.force_load
+      return Err ("${AfdError.new "failed to initialize unstable Windows functions" e}")
+    call_res = Afd__new[Packet].map_err fn (e_in)
+      mut e = e_in
+      "${AfdError.new "failed to initialize \\Device\\Afd" e}"
+    call_res?
+    mut port = (IoCompletionPort.new 0)?
+    Ok (Poller { port: port, afd: Mutex.new [], sources: Mutex.new (Dict {}), waitables: Mutex.new (Dict {}), pending_updates: ConcurrentQueue.bounded 1024, polling: sync.AtomicBool.new false, notifier: PacketInner.Wakeup { _pinned: PhantomPinned } })
+
+  ## Whether this poller supports level-triggered events.
+  pub def supports_level self -> bool
+    true
+
+  ## Whether this poller supports edge-triggered events.
+  pub def supports_edge self -> bool
+    false
+
+  ## Add a new source to the poller.
+  ##
+  ## # Safety
+  ##
+  ## The socket must be a valid socket and must last until it is deleted.
+  pub def add self socket:RawSocket interest:Event mode:PollMode -> Result[(), String]
+    if (mode == PollMode.Edge) or (mode == PollMode.EdgeOneshot)
+      return Err "edge-triggered events are not supported"
+    mut socket_state = do
+      mut state = SocketState { socket: socket, base_socket: (base_socket socket)?, interest: interest, interest_error: true, afd: self.afd_handle?, mode: mode, waiting_on_delete: false, status: SocketStatus.Idle }
+      IoStatusBlock.r_from (PacketInner.Socket { packet: UnsafeCell.new AfdPollInfo.default_val, socket: Mutex.new state })
+    mut sources = self.sources.with_lock (fn (guard) = guard)
+    ek_val = socket
+    if sources.contains_key ek_val
+      return Err (io.Error.app_from "AlreadyExists")
+    else
+      sources[ek_val] = Pin.clone socket_state
+      sources[ek_val]
+    self.update_packet socket_state
+
+  ## Update a source in the poller.
+  pub def modify self socket:BorrowedSocket interest:Event mode:PollMode -> Result[(), String]
+    if (mode == PollMode.Edge) or (mode == PollMode.EdgeOneshot)
+      return Err "edge-triggered events are not supported"
+    mut source = do
+      sources = self.sources.with_lock (fn (guard) = guard)
+      let Some(val) = sources.get socket.as_raw_socket else
+        return Err (io.Error.app_from "NotFound")
+      val
+    if source.set_events interest mode
+      (self.update_packet source)?
+    Ok ()
+
+  ## Delete a source from the poller.
+  pub def delete self socket:BorrowedSocket -> Result[(), String]
+    source = do
+      mut sources = self.sources.with_lock (fn (guard) = guard)
+      match sources.remove socket.as_raw_socket
+        Some(s) ->
+          s
+        None ->
+          return Ok ()
+          ()
+    source.begin_delete
+
+  ## Add a new waitable to the poller.
+  pub def add_waitable self handle:RawHandle interest:Event mode:PollMode -> Result[(), String]
+    if (mode == PollMode.Edge) or (mode == PollMode.EdgeOneshot)
+      return Err "edge-triggered events are not supported"
+    mut handle_state = do
+      mut state = WaitableState { handle: handle, port: Arc.downgrade self.port, interest: interest, mode: mode, status: WaitableStatus.Idle }
+      IoStatusBlock.r_from (PacketInner.Waitable { handle: Mutex.new state })
+    mut sources = self.waitables.with_lock (fn (guard) = guard)
+    ek_val = handle
+    if sources.contains_key ek_val
+      return Err (io.Error.app_from "AlreadyExists")
+    else
+      sources[ek_val] = Pin.clone handle_state
+      sources[ek_val]
+    self.update_packet handle_state
+
+  ## Update a waitable in the poller.
+  pub def modify_waitable self waitable:RawHandle interest:Event mode:PollMode -> Result[(), String]
+    if (mode == PollMode.Edge) or (mode == PollMode.EdgeOneshot)
+      return Err "edge-triggered events are not supported"
+    mut source = do
+      sources = self.waitables.with_lock (fn (guard) = guard)
+      let Some(val) = sources.get waitable else
+        return Err (io.Error.app_from "NotFound")
+      val
+    if source.set_events interest mode
+      (self.update_packet source)?
+    Ok ()
+
+  ## Delete a waitable from the poller.
+  pub def remove_waitable self waitable:RawHandle -> Result[(), String]
+    source = do
+      mut sources = self.waitables.with_lock (fn (guard) = guard)
+      match sources.remove waitable
+        Some(s) ->
+          s
+        None ->
+          return Ok ()
+          ()
+    source.begin_delete
+
+  ## Wait for events.
+  pub def wait_deadline self inout events:Events deadline:Option[i64] -> Result[(), String]
+    mut notified = false
+    while true
+      mut new_events = 0
+      was_polling = self.polling.swap true 0
+      assert (not was_polling)
+      mut guard = CallOnDrop fn ()
+        _was_polling24 = self.polling.swap false 0
+        assert _was_polling24
+        ()
+      (self.drain_update_queue false)?
+      mut timeout = deadline.map (fn (t) = if (t > os_monotonic_ms) == true then (t - os_monotonic_ms) else 0)
+      _len = (self.port.wait events.completions timeout)?
+      for entry in events.completions.drain (0..9223372036854775807)
+        packet = entry.into_packet
+        match (packet.feed_event self)?
+          FeedEventResult.NoEvent ->
+            ()
+          FeedEventResult.Event(mut event) ->
+            events.packets.push event
+            new_events += 1
+          FeedEventResult.Notified ->
+            notified = true
+      timeout_is_empty = timeout.is_some_and (fn (t) = t.is_zero)
+      if (notified or (new_events > 0)) or timeout_is_empty
+        break
+    Ok ()
+
+  ## Notify this poller.
+  pub def notify self -> Result[(), String]
+    self.port.post 0 0 self.notifier
+
+  ## Push an IOCP packet into the queue.
+  pub def post self packet:CompletionPacket -> Result[(), String]
+    self.port.post 0 0 packet._0
+
+  ## Run an update on a packet.
+  pub def update_packet self packet_in:Packet -> Result[(), String]
+    mut packet = packet_in
+    while true
+      if self.polling.load 0
+        packet.update?
+        return Ok ()
+      match self.pending_updates.push packet
+        Ok(()) -> return Ok ()
+        Err(p) -> packet = p.into_inner
+        _ -> ()
+      (self.drain_update_queue true)?
+    ()
+
+  ## Drain the update queue.
+  pub def drain_update_queue self limit:bool -> Result[(), String]
+    mut max = if (limit) == true then self.pending_updates.capacity.unwrap else 9223372036854775807
+    (self.pending_updates.try_drain.take max).try_for_each (fn (packet) = packet.update)
+
+  ## Get a handle to the AFD reference.
+  ##
+  ## This finds an AFD handle with less than 32 associated sockets, or creates a new one if
+  ## one does not exist.
+  pub def afd_handle self -> Result[Afd[Packet], String]
+    AFD_MAX_SIZE: i64 = 32
+    mut afd_handles = self.afd.with_lock (fn (guard) = guard)
+    mut i = 0
+    while i < afd_handles.length
+      refcount = Weak.strong_count afd_handles[i]
+      mut matched = false
+      if not matched
+        if (refcount == 0)
+          matched = true
+          afd_handles.swap_remove i
+      if not matched
+        mut refcount = refcount
+        if (refcount >= AFD_MAX_SIZE)
+          matched = true
+          i += 1
+      if not matched
+        matched = true
+        match afd_handles[i].upgrade
+          Some(mut afd) ->
+            return Ok afd
+          None ->
+            afd_handles.swap_remove i
+    mut afd = Afd.new?
+    (self.port.register afd true)?
+    afd_handles.push (Arc.downgrade afd)
+    Ok afd
+
+
+impl AsRawHandle for Poller
+  def as_raw_handle self -> RawHandle
+    self.port.as_raw_handle
+
+impl AsHandle for Poller
+  def as_handle self -> BorrowedHandle
+    BorrowedHandle.borrow_raw self.as_raw_handle
+
+## The container for events.
+pub struct Events
+  ## List of IOCP packets.
+  pub packets: Array[Event]
+  ## Buffer for completion packets.
+  pub completions: Array[OverlappedEntry[Packet]]
+
+impl Send for Events
+
+impl Events
+  ## Creates an empty list of events.
+  pub def with_capacity cap:i64 -> Events
+    Events { packets: [], completions: [] }
+
+  ## Iterate over I/O events.
+  pub def iter self -> Iterator
+    self.packets
+
+  ## Clear the list of events.
+  pub def clear inout self -> ()
+    self.packets.clear
+
+  ## The capacity of the list of events.
+  pub def capacity self -> i64
+    self.packets.capacity
+
+
+## Extra information about an event.
+@derive(Debug, Eq)
+pub struct EventExtra
+  ## Flags associated with this event.
+  pub flags: AfdPollMask
+
+impl EventExtra
+  ## Create a new, empty version of this struct.
+  pub def empty -> EventExtra
+    EventExtra { flags: AfdPollMask.empty }
+
+  ## Is this a HUP event?
+  pub def is_hup self -> bool
+    self.flags.intersects AfdPollMask.ABORT
+
+  ## Is this a PRI event?
+  pub def is_pri self -> bool
+    self.flags.intersects AfdPollMask.RECEIVE_EXPEDITED
+
+  ## Set up a listener for HUP events.
+  pub def set_hup inout self active:bool -> ()
+    self.flags.set AfdPollMask.ABORT active
+
+  ## Set up a listener for PRI events.
+  pub def set_pri inout self active:bool -> ()
+    self.flags.set AfdPollMask.RECEIVE_EXPEDITED active
+
+  ## Check if TCP connect failed. Deprecated.
+  pub def is_connect_failed self -> Option[bool]
+    Some (self.flags.intersects AfdPollMask.CONNECT_FAIL)
+
+  ## Check if TCP connect failed.
+  pub def is_err self -> Option[bool]
+    Some (self.flags.intersects AfdPollMask.CONNECT_FAIL)
+
+
+## A packet used to wake up the poller with an event.
+@derive(Debug)
+pub struct CompletionPacket
+  pub _0: Packet
+
+pub def CompletionPacket _0:Packet -> CompletionPacket
+  CompletionPacket { _0 }
+
+impl CompletionPacket
+  ## Create a new completion packet with a custom event.
+  pub def new event:Event -> CompletionPacket
+    CompletionPacket (IoStatusBlock.r_from (PacketInner.Custom { event: event }))
+
+  ## Get the event associated with this packet.
+  pub def event self -> Event
+    data = self._0.data.project_ref
+    scrutinee = data
+    mut matched = false
+    mut match_result: Option[Event] = None
+    if not matched
+      mut event = scrutinee.event
+      matched = true
+      match_result = Some (event)
+    if not matched
+      matched = true
+      panic "unreachable"
+    match_result.unwrap
+
+
+## The type of our completion packet.
+##
+## It needs to be pinned, since it contains data that is expected by IOCP not to be moved.
+pub type Packet = PacketUnwrapped
+pub type PacketUnwrapped = IoStatusBlock[PacketInner]
+impl Send for PacketInner
+
+impl Sync for PacketInner
+
+impl fmt.Debug for PacketInner
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      PacketInner.Wakeup(_) -> f.write_str ("Wakeup { .. }")
+      PacketInner.Custom(mut event) -> ((f.debug_struct "Custom").field "event" event).finish
+      PacketInner.Socket(_, mut socket) ->
+        ((((f.debug_struct "Socket").field "packet" ("..")).field) "socket" socket).finish
+      PacketInner.Waitable(mut handle) -> ((f.debug_struct "Waitable").field "handle" handle).finish
+      _ -> panic "non-exhaustive match"
+
+impl HasAfdInfo for PacketInner
+  def afd_info self -> AfdPollInfo
+    scrutinee = self.project_ref
+    mut matched = false
+    mut match_result: Option[AfdPollInfo] = None
+    if not matched
+      mut packet = scrutinee.packet
+      matched = true
+      match_result = Some (packet)
+    if not matched
+      matched = true
+      panic "unreachable"
+    match_result.unwrap
+
+impl PacketUnwrapped
+  ## Set the new events that this socket is waiting on.
+  ##
+  ## Returns `true` if we need to be updated.
+  pub def set_events self interest:Event mode:PollMode -> bool
+    scrutinee = self.data.project_ref
+    mut matched = false
+    mut match_result: Option[bool] = None
+    if not matched
+      mut socket = scrutinee.socket
+      matched = true
+      mut socket = socket.with_lock (fn (guard) = guard)
+      socket.interest = interest
+      socket.mode = mode
+      socket.interest_error = true
+      match_val = match socket.status
+        SocketStatus.Polling(flags) ->
+          _our_flags52 = event_to_afd_mask socket.interest socket.interest_error
+          _our_flags52 != flags
+        _ -> true
+      match_result = Some (match_val)
+    if not matched
+      mut handle = scrutinee.handle
+      matched = true
+      mut handle = handle.with_lock (fn (guard_2) = guard_2)
+      handle.interest = interest
+      handle.mode = mode
+      match_result = Some (handle.status.is_idle)
+    if not matched
+      matched = true
+      match_result = Some (true)
+    match_result.unwrap
+
+  ## Update the socket and install the new status in AFD.
+  ##
+  ## This function does one of the following:
+  ##
+  ## - Nothing, if the packet is waiting on being dropped anyways.
+  ## - Cancels the ongoing poll, if we want to poll for different events than we are currently
+  ## polling for.
+  ## - Starts a new AFD_POLL operation, if we are not currently polling.
+  pub def update self -> Result[(), String]
+    mut socket = do
+      scrutinee = self.data.project_ref
+      mut matched = false
+      mut match_result = None
+      if not matched
+        mut socket = scrutinee.socket
+        matched = true
+        match_result = Some (socket.with_lock (fn (guard) = guard))
+      if not matched
+        mut handle = scrutinee.handle
+        matched = true
+        mut handle = handle.with_lock (fn (guard_2) = guard_2)
+        if (not handle.interest.readable) and (not handle.interest.writable)
+          return Ok ()
+        if not handle.status.is_idle
+          return Ok ()
+        packet_val = self
+        callback = fn ()
+          mut handle = do
+            scrutinee_2 = packet_val.data.project_ref
+            mut matched_2 = false
+            mut match_result_2 = None
+            if not matched_2
+              mut handle = scrutinee_2.handle
+              matched_2 = true
+              match_result_2 = Some (handle.with_lock (fn (guard_3) = guard_3))
+            if not matched_2
+              matched_2 = true
+              panic "unreachable"
+            match_result_2.unwrap
+          iocp = match handle.port.upgrade
+            Some(iocp) -> iocp
+            None -> return ()
+          handle.status = WaitableStatus.Idle
+          if let Err(_e) = iocp.post 0 0 packet_val
+            ()
+          else
+            ()
+        mut wait_handle = (WaitHandle.new handle.handle callback None false)?
+        handle.status = WaitableStatus.Waiting wait_handle
+        return Ok ()
+        match_result = Some ()
+      if not matched
+        matched = true
+        return Err "invalid socket state"
+      match_result.unwrap
+    if socket.waiting_on_delete
+      return Ok ()
+    match socket.status
+      SocketStatus.Polling(flags) ->
+        our_flags = event_to_afd_mask socket.interest socket.interest_error
+        if our_flags != flags
+          return self.cancel socket
+        Ok ()
+      SocketStatus.Cancelled ->
+        Ok ()
+      SocketStatus.Idle ->
+        mut mask = event_to_afd_mask socket.interest socket.interest_error
+        result = socket.afd.poll self socket.base_socket mask
+        mut matched_3 = false
+        if not matched_3
+          if ((result.is_ok) and ((result.unwrap) == ()))
+            matched_3 = true
+            ()
+        if not matched_3
+          match result
+            Err(err) ->
+              if (((Some libc.errno) == (Some (trunc_i32 ERROR_IO_PENDING))) or (err.kind == "WouldBlock"))
+                matched_3 = true
+                ()
+            _ -> ()
+        if not matched_3
+          match result
+            Err(err) ->
+              if ((Some libc.errno) == (Some (trunc_i32 ERROR_INVALID_HANDLE)))
+                matched_3 = true
+                ()
+            _ -> ()
+        if not matched_3
+          match result
+            Err(inner) ->
+              mut err = inner
+              matched_3 = true
+              return Err err
+            _ -> ()
+        socket.status = SocketStatus.Polling mask
+        Ok ()
+
+  ## This socket state was notified; see if we need to update it.
+  ##
+  ## This indicates that this packet was indicated as "ready" by the IOCP and needs to be
+  ## processed.
+  pub def feed_event self poller:Poller -> Result[FeedEventResult, String]
+    inner = self.data.project_ref
+    match_val = do
+      scrutinee = inner
+      mut matched = false
+      mut match_result = None
+      if not matched
+        mut packet = scrutinee.packet
+        mut socket = scrutinee.socket
+        matched = true
+        match_result = Some ((packet, socket))
+      if not matched
+        mut event = scrutinee.event
+        matched = true
+        return Ok (FeedEventResult.Event event)
+        match_result = Some ()
+      if not matched
+        matched = true
+        return Ok FeedEventResult.Notified
+        match_result = Some ()
+      if not matched
+        mut handle = scrutinee.handle
+        matched = true
+        mut handle = handle.with_lock (fn (guard) = guard)
+        mut event = handle.interest
+        if handle.mode is PollMode.Oneshot
+          handle.interest = Event.none handle.interest.key
+        (poller.update_packet self)?
+        return Ok (FeedEventResult.Event event)
+        match_result = Some ()
+      match_result.unwrap
+    (afd_info, socket) = match_val
+    mut socket_state = socket.with_lock (fn (guard_2) = guard_2)
+    mut event = Event.none socket_state.interest.key
+    socket_state.status = SocketStatus.Idle
+    if socket_state.waiting_on_delete
+      return Ok FeedEventResult.NoEvent
+    iosb = self.iosb.get
+    match iosb.Anonymous.Status
+      STATUS_CANCELLED -> ()
+      mut status if status < 0 ->
+        event.readable = true
+        event.writable = true
+      _ ->
+        afd_data = afd_info.get
+        if afd_data.handle_count >= 1
+          mut events = afd_data.events
+          if events.intersects AfdPollMask.LOCAL_CLOSE
+            source = ((poller.sources.with_lock (fn (guard_3) = guard_3)).remove socket_state.socket).unwrap
+            return source.begin_delete.map (fn (pair) = FeedEventResult.NoEvent)
+          (readable, writable) = afd_mask_to_event events
+          event.readable = readable
+          event.writable = writable
+          event.extra.flags = events
+    event.readable = (event.readable & socket_state.interest.readable)
+    event.writable = (event.writable & socket_state.interest.writable)
+    mut return_value = do
+      if (event.readable or event.writable) or (event.extra.flags.intersects socket_state.interest.extra.flags)
+        if socket_state.mode is PollMode.Oneshot
+          socket_state.interest = Event.none socket_state.interest.key
+          socket_state.interest_error = false
+        FeedEventResult.Event event
+      else
+        FeedEventResult.NoEvent
+    (poller.update_packet self)?
+    Ok return_value
+
+  ## Begin deleting this socket.
+  pub def begin_delete self -> Result[(), String]
+    mut socket = do
+      scrutinee = self.data.project_ref
+      mut matched = false
+      mut match_result = None
+      if not matched
+        mut socket = scrutinee.socket
+        matched = true
+        match_result = Some (socket.with_lock (fn (guard) = guard))
+      if not matched
+        mut handle = scrutinee.handle
+        matched = true
+        mut handle = handle.with_lock (fn (guard_2) = guard_2)
+        handle.status = WaitableStatus.Cancelled
+        return Ok ()
+        match_result = Some ()
+      if not matched
+        matched = true
+        panic "can't delete packet that doesn't belong to a socket"
+      match_result.unwrap
+    if not socket.waiting_on_delete
+      socket.waiting_on_delete = true
+      if (socket.status is SocketStatus.Polling(_))
+        (self.cancel socket)?
+    Ok ()
+
+  pub def cancel self socket_in:MutexGuard[SocketState] -> Result[(), String]
+    mut socket = socket_in
+    assert (socket.status is SocketStatus.Polling(_))
+    (socket.afd.cancel self)?
+    socket.status = SocketStatus.Cancelled
+    Ok ()
+
+
+## Per-socket state.
+@derive(Debug)
+pub struct SocketState
+  ## The raw socket handle.
+  pub socket: RawSocket
+  ## The base socket handle.
+  pub base_socket: RawSocket
+  ## The event that this socket is currently waiting on.
+  pub interest: Event
+  ## Whether to listen for error events.
+  pub interest_error: bool
+  ## The current poll mode.
+  pub mode: PollMode
+  ## The AFD instance that this socket is registered with.
+  pub afd: Afd[Packet]
+  ## Whether this socket is waiting to be deleted.
+  pub waiting_on_delete: bool
+  ## The current status of the socket.
+  pub status: SocketStatus
+
+## The mode that a socket can be in.
+@derive(Debug, Eq)
+pub enum SocketStatus
+  ## We are currently not polling.
+  Idle
+  ## We are currently polling these events.
+  Polling(flags: AfdPollMask)
+  ## The last poll operation was cancelled, and we're waiting for it to
+  ## complete.
+  Cancelled
+
+## Per-waitable handle state.
+@derive(Debug)
+pub struct WaitableState
+  ## The handle that this state is for.
+  pub handle: RawHandle
+  ## The IO completion port that this handle is registered with.
+  pub port: Weak[IoCompletionPort[Packet]]
+  ## The event that this handle will report.
+  pub interest: Event
+  ## The current poll mode.
+  pub mode: PollMode
+  ## The status of this waitable.
+  pub status: WaitableStatus
+
+@derive(Debug)
+pub enum WaitableStatus
+  ## We are not polling.
+  Idle
+  ## We are waiting on this handle to become signaled.
+  Waiting(WaitHandle)
+  ## This handle has been cancelled.
+  Cancelled
+
+impl WaitableStatus
+  pub def is_idle self -> bool
+    self == WaitableStatus.Idle
+
+
+## The result of calling `feed_event`.
+@derive(Debug)
+pub enum FeedEventResult
+  ## No event was yielded.
+  NoEvent
+  ## An event was yielded.
+  Event(Event)
+  ## The poller has been notified.
+  Notified
+
+## A handle for an ongoing wait operation.
+@derive(Debug)
+pub struct WaitHandle
+  pub _0: RawHandle
+
+pub def WaitHandle _0:RawHandle -> WaitHandle
+  WaitHandle { _0 }
+
+impl WaitHandle
+  pub def drop inout self -> ()
+    UnregisterWait self._0
+
+impl WaitHandle
+  ## Wait for a waitable handle to become signaled.
+  pub def new[F] handle:RawHandle callback:F timeout:Option[i64] long_wait:bool -> Result[WaitHandle, String]
+    mut wait_handle = RawHandle.default_val
+    mut flags = WT_EXECUTEONLYONCE
+    if (long_wait and true)
+      flags = (flags | WT_EXECUTELONGFUNCTION)
+    res = RegisterWaitForSingleObject (ffi.addr_of wait_handle) handle (Some wait_callback) 0 (timeout.map_or INFINITE dur2timeout) flags
+    if res == 0
+      return Err (libc.strerror libc.errno)
+    Ok (WaitHandle wait_handle)
+
+
+## Translate an event to the mask expected by AFD.
+pub def event_to_afd_mask event:Event error:bool -> afd.AfdPollMask
+  (event_properties_to_afd_mask event.readable event.writable error) | event.extra.flags
+
+## Translate an event to the mask expected by AFD.
+pub def event_properties_to_afd_mask readable:bool writable:bool error:bool -> afd.AfdPollMask
+  mut mask = AfdPoll.empty
+  if (error or readable) or writable
+    mask = (mask | (AfdPoll.ABORT | AfdPoll.CONNECT_FAIL))
+  if (readable and true)
+    mask = (mask | (((AfdPoll.RECEIVE | AfdPoll.ACCEPT) | AfdPoll.DISCONNECT) | AfdPoll.RECEIVE_EXPEDITED))
+  if (writable and true)
+    mask = (mask | AfdPoll.SEND)
+  mask
+
+## Convert the mask reported by AFD to an event.
+pub def afd_mask_to_event mask:afd.AfdPollMask -> (bool, bool)
+  mut readable = false
+  mut writable = false
+  if mask.intersects (((AfdPoll.RECEIVE | AfdPoll.ACCEPT) | AfdPoll.DISCONNECT) | AfdPoll.RECEIVE_EXPEDITED)
+    readable = true
+  if mask.intersects AfdPoll.SEND
+    writable = true
+  if mask.intersects (AfdPoll.ABORT | AfdPoll.CONNECT_FAIL)
+    readable = true
+    writable = true
+  (readable, writable)
+
+pub def dur2timeout dur:i64 -> u32
+  call_res = (((dur / 1000).checked_mul 1000).and_then (fn (ms) = ms.checked_add ((trunc_u64 ((dur % 1000) * 1000000)) / 1000000))).and_then fn (ms_in)
+    mut ms = ms_in
+    if (((dur % 1000) * 1000000) % 1000000) > 0
+      ms.checked_add 1
+    else
+      Some ms
+  call_res_2 = call_res.and_then fn (x_in)
+    mut x = x_in
+    (u32.try_from x).ok
+  call_res_2 ?? INFINITE
+
+## An error type that wraps around failing to open AFD.
+pub struct AfdError
+  ## String description of what happened.
+  pub description: String
+  ## The underlying system error.
+  pub system: String
+
+impl AfdError
+  pub def new description:String system:String -> AfdError
+    AfdError { description: description, system: system }
+
+
+impl fmt.Debug for AfdError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((((f.debug_struct "AfdError").field "description" self.description).field "system" self.system).field "note" "probably caused by old Windows or Wine").finish
+
+impl fmt.Display for AfdError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "${self.description}: ${self.system}\nThis error is usually caused by running on old Windows or Wine"
+
+impl AfdError
+  pub def source self -> Option[String]
+    Some self.system
+
+pub struct CallOnDrop[F]
+  pub _0: F
+
+pub def CallOnDrop[F] _0:F -> CallOnDrop[F]
+  CallOnDrop { _0 }
+
+impl[F] CallOnDrop[F]
+  pub def drop inout self -> ()
+    self._0

@@ -1,0 +1,583 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import dbus
+import screencasting.pw_utils as pw_utils
+import calloop.channel
+import tracing
+pub from screencasting.pw_utils import StreamReady
+pub from calloop import LoopHandle
+pub from smithay.backend.allocator.format import FormatSet
+pub from smithay.backend.allocator.gbm import GbmDevice
+pub from smithay.backend.drm import DrmDeviceFd
+pub from smithay.backend.renderer.element.utils import Relocate
+pub from smithay.backend.renderer.element.utils import RelocateRenderElement
+pub from smithay.backend.renderer.gles import GlesRenderer
+pub from smithay.desktop import Window
+pub from smithay.output import Output
+pub from smithay.reexports.gbm import Modifier
+pub from smithay.utils import Physical
+pub from smithay.utils import Point
+pub from smithay.utils import Scale
+pub from smithay.utils import Size
+pub from arbor.arbor import Arbor
+pub from arbor.arbor import CastTarget
+pub from arbor.arbor import OutputRenderElements
+pub from arbor.arbor import PointerRenderElements
+pub from arbor.arbor import State
+pub from lib import arbor_render_elements
+pub from arbor.app_dbus import mutter_screen_cast
+pub from arbor.app_dbus.mutter_screen_cast import CursorMode
+pub from arbor.app_dbus.mutter_screen_cast import ScreenCastToArbor
+pub from arbor.app_dbus.mutter_screen_cast import StreamTargetId
+pub from arbor.render_helpers import RenderCtx
+pub from arbor.render_helpers import RenderTarget
+pub from arbor.utils import get_monotonic_time
+pub from arbor.utils import CastSessionId
+pub from arbor.utils import CastStreamId
+pub from arbor.window.mapped import MappedId
+pub from arbor.window.mapped import WindowCastRenderElements
+pub from screencasting.pw_utils import Cast
+pub from screencasting.pw_utils import CastSizeChange
+pub from screencasting.pw_utils import CursorData
+pub from screencasting.pw_utils import PipeWire
+pub from screencasting.pw_utils import PwToArbor
+
+pub struct Screencasting
+  pub casts: Array[Cast]
+  ## Dynamic-target casts waiting for their first target to start.
+  pub pending_dynamic_casts: Array[PendingCast]
+  pub pw_to_arbor: Channel[PwToArbor]
+  ## Screencast output for each mapped window.
+  pub mapped_cast_output: Dict[Window, Output]
+  ## Window ID for the "dynamic cast" special window for the xdp-gnome picker.
+  pub dynamic_cast_id_for_portal: MappedId
+  ## Told about every stopped cast session, for arbor's own portal backend.
+  pub portal_cast_stopped: Option[Channel[CastSessionId]]
+  pub pipewire: Option[PipeWire]
+
+## A screencast request that hasn't been started yet.
+pub struct PendingCast
+  pub session_id: CastSessionId
+  pub stream_id: CastStreamId
+  pub cursor_mode: CursorMode
+  pub ready: StreamReady
+
+impl Screencasting
+  pub def new event_loop:LoopHandle[State] -> Screencasting
+    mut block_val = do
+      let (pw_to_arbor, mut from_pipewire) = calloop.channel.channel
+      result = event_loop.insert_source from_pipewire fn (event, _, mut state)
+        match event
+          calloop.channel.Event.Msg(mut msg) -> state.on_pw_msg msg
+          calloop.channel.Event.Closed -> ()
+      result.unwrap
+      pw_to_arbor
+    pw_to_arbor = block_val
+    Screencasting { casts: [], pending_dynamic_casts: [], pw_to_arbor: pw_to_arbor, mapped_cast_output: Dict {}, dynamic_cast_id_for_portal: MappedId.next, portal_cast_stopped: None, pipewire: None }
+
+
+impl State
+  pub def prepare_pw_cast inout self -> Result[(GbmDevice[DrmDeviceFd], FormatSet), String]
+    _ctx0 = self.backend.gbm_device
+    gbm = (if (_ctx0.is_ok) == true then Ok (_ctx0.unwrap) else Err "no GBM device available")?
+    if self.arbor.casting.pipewire.is_none
+      pw = ((PipeWire.new self.arbor.event_loop self.arbor.casting.pw_to_arbor).context "error initializing PipeWire")?
+      self.arbor.casting.pipewire = Some pw
+    value = fn (mut renderer)
+      renderer.egl_context.dmabuf_render_formats
+    result = self.backend.with_primary_renderer fn (mut renderer)
+      renderer.egl_context.dmabuf_render_formats
+    mut render_formats = result ?? ""
+    config = self.arbor.config
+    if config.debug.force_pipewire_invalid_modifier
+      render_formats = render_formats.filter (fn (f) = f.modifier == Modifier.Invalid)
+    Ok (gbm, render_formats)
+
+  pub def on_pw_msg inout self msg:PwToArbor -> ()
+    match msg
+      PwToArbor.StopCast { mut session_id } -> self.arbor.stop_cast session_id
+      PwToArbor.Redraw { mut stream_id } -> self.redraw_cast stream_id
+      PwToArbor.FatalError ->
+        log.warn "stopping PipeWire due to fatal error"
+        mut casting = self.arbor.casting
+        if let Some(mut pw) = casting.pipewire.take
+          mut ids = Set {}
+          for cast_item in casting.pending_dynamic_casts
+            mut cast = cast_item
+            ids.insert cast.session_id
+          for cast_item_2 in casting.casts
+            mut cast = cast_item_2
+            ids.insert cast.session_id
+          for id_item in ids
+            mut id = id_item
+            self.arbor.stop_cast id
+          self.arbor.event_loop.remove pw.token
+
+  pub def redraw_cast inout self stream_id:CastStreamId -> ()
+    _span = tracing.span "State::redraw_cast"
+    casts = self.arbor.casting.casts
+    let Some(idx) = casts.position (fn (cast) = cast.stream_id == stream_id) else
+      log.warn "cast to redraw is missing"
+      return ()
+    mut cast = casts[idx]
+    id = match cast.target
+      CastTarget.Nothing ->
+        value = fn (mut renderer)
+          if cast.dequeue_buffer_and_clear renderer
+            cast.last_frame_time = get_monotonic_time
+            ()
+          else
+            ()
+        self.backend.with_primary_renderer fn (mut renderer)
+          if cast.dequeue_buffer_and_clear renderer
+            cast.last_frame_time = get_monotonic_time
+            ()
+          else
+            ()
+        return ()
+      CastTarget.Output { mut output, .. } ->
+        if let Some(mut output) = output.upgrade
+          self.arbor.queue_redraw output
+        return ()
+      CastTarget.Window { id } -> id
+    mut casts_2 = self.arbor.casting.casts
+    mut cast_2 = casts_2[idx]
+    mut stop = false
+    while true
+      mut windows = self.arbor.layout.windows
+      let Some((_, mut mapped)) = windows.find (fn ((_, mut mapped)) = mapped.id.get == id) else
+        break
+      let Some(mut output) = self.arbor.casting.mapped_cast_output.get mapped.window else
+        break
+      mut scale = Scale.r_from output.current_scale.fractional_scale
+      mut bbox = mapped.window.bbox_with_popups.to_physical_precise_up scale
+      match cast_2.ensure_size bbox.size
+        Ok(CastSizeChange.Ready) -> ()
+        Ok(CastSizeChange.Pending) -> break
+        Err(err) ->
+          log.warn "error updating stream size, stopping screencast: $err"
+          stop = true
+          break
+      value_2 = fn (mut renderer)
+        mut elements = []
+        mut pointer_location = Point.default_val
+        if self.arbor.pointer_visibility.is_visible
+          if let Some((pointer_pos, win_pos)) = self.arbor.pointer_pos_for_window_cast mapped
+            mut buf_pos = win_pos + (bbox.loc.to_f64.to_logical scale)
+            mut output_pos = (self.arbor.global_space.output_geometry output).unwrap.loc
+            pointer_location = (pointer_pos - output_pos.to_f64) - buf_pos
+            mut pos = (buf_pos.to_physical_precise_round scale).upscale -1
+            self.arbor.render_pointer renderer output fn (mut elem)
+              elem_2 = RelocateRenderElement.from_element elem pos Relocate.Relative
+              elements.push (CastRenderElement.r_from elem_2)
+              ()
+        mut main_start = elements.length
+        mapped.render_for_screen_cast renderer scale fn (elem)
+          elements.push (CastRenderElement.r_from elem)
+        mut cursor_data = CursorData.compute elements main_start pointer_location scale
+        if cast_2.dequeue_buffer_and_render renderer elements cursor_data bbox.size scale
+          cast_2.last_frame_time = get_monotonic_time
+          ()
+        else
+          ()
+      self.backend.with_primary_renderer fn (mut renderer)
+        mut elements = []
+        mut pointer_location = Point.default_val
+        if self.arbor.pointer_visibility.is_visible
+          if let Some((pointer_pos, win_pos)) = self.arbor.pointer_pos_for_window_cast mapped
+            mut buf_pos = win_pos + (bbox.loc.to_f64.to_logical scale)
+            mut output_pos = (self.arbor.global_space.output_geometry output).unwrap.loc
+            pointer_location = (pointer_pos - output_pos.to_f64) - buf_pos
+            mut pos = (buf_pos.to_physical_precise_round scale).upscale -1
+            self.arbor.render_pointer renderer output fn (mut elem)
+              elem_2 = RelocateRenderElement.from_element elem pos Relocate.Relative
+              elements.push (CastRenderElement.r_from elem_2)
+              ()
+        mut main_start = elements.length
+        mapped.render_for_screen_cast renderer scale fn (elem)
+          elements.push (CastRenderElement.r_from elem)
+        mut cursor_data = CursorData.compute elements main_start pointer_location scale
+        if cast_2.dequeue_buffer_and_render renderer elements cursor_data bbox.size scale
+          cast_2.last_frame_time = get_monotonic_time
+          ()
+        else
+          ()
+      break
+    mut session_id = cast_2.session_id
+    self.arbor.casting.casts = casts_2
+    if (stop and true)
+      self.arbor.stop_cast session_id
+
+  pub def set_dynamic_cast_target inout self target:CastTarget -> ()
+    _span = tracing.span "State::set_dynamic_cast_target"
+    mut refresh = None
+    match target
+      CastTarget.Nothing -> ()
+      CastTarget.Output { mut output, .. } ->
+        if let Some(mut output) = output.upgrade
+          refresh = Some (trunc_u32 output.current_mode.unwrap.refresh)
+      CastTarget.Window { id } ->
+        mut windows = self.arbor.layout.windows
+        if let Some((_, mut mapped)) = windows.find (fn ((_, mut mapped)) = mapped.id.get == id)
+          if let Some(mut output) = self.arbor.casting.mapped_cast_output.get mapped.window
+            refresh = Some (trunc_u32 output.current_mode.unwrap.refresh)
+    mut to_redraw = []
+    mut to_stop = []
+    for cast_item in self.arbor.casting.casts
+      mut cast = cast_item
+      if not cast.dynamic_target
+        continue
+      if let Some(mut refresh) = refresh
+        if let Err(err) = cast.set_refresh refresh
+          log.warn "error changing cast FPS: $err"
+          to_stop.push cast.session_id
+          continue
+      cast.target = target
+      to_redraw.push cast.stream_id
+    for id_item in to_redraw
+      mut id = id_item
+      self.redraw_cast id
+    if not (target is CastTarget.Nothing)
+      self.start_pending_dynamic_casts target
+
+  pub def start_pending_dynamic_casts inout self target:CastTarget -> ()
+    mut pending = self.arbor.casting.pending_dynamic_casts
+    if pending.is_empty
+      return ()
+    log.debug "starting ${pending.length} pending dynamic cast(s)"
+    _span = tracing.span "State::start_pending_dynamic_casts"
+    matched = match target
+      CastTarget.Nothing -> panic "dynamic cast starting target must not be Nothing"
+      CastTarget.Output { mut output, .. } ->
+        let Some(mut output) = output.upgrade else
+          return ()
+        cast_params_for_output output
+      CastTarget.Window { mut id } ->
+        let Some((mut size, mut refresh)) = self.arbor.cast_params_for_window id else
+          return ()
+        (size, refresh)
+    let (mut size, mut refresh) = matched
+    matched_2 = match self.prepare_pw_cast
+      Ok(x) -> x
+      Err(err) ->
+        log.warn "error starting pending screencasts: $err"
+        mut ids = Set {}
+        for pending_item in self.arbor.casting.pending_dynamic_casts.drain (0..9223372036854775807)
+          mut pending = pending_item
+          ids.insert pending.session_id
+        for id_item in ids
+          mut id = id_item
+          self.arbor.stop_cast id
+        return ()
+    let (gbm, render_formats) = matched_2
+    mut pw = self.arbor.casting.pipewire.unwrap
+    mut alpha = true
+    mut to_stop = Set {}
+    for pending_item_2 in self.arbor.casting.pending_dynamic_casts.drain (0..9223372036854775807)
+      mut pending = pending_item_2
+      res = pw.start_cast gbm render_formats pending.session_id pending.stream_id target size refresh alpha pending.cursor_mode pending.ready
+      match res
+        Ok(mut cast) ->
+          cast.dynamic_target = true
+          self.arbor.casting.casts.push cast
+        Err(err) ->
+          log.warn "error starting pending screencast: $err"
+          to_stop.insert pending.session_id
+    for session_id_item in to_stop
+      mut session_id = session_id_item
+      self.arbor.stop_cast session_id
+
+  pub def on_screen_cast_msg inout self msg:ScreenCastToArbor -> ()
+    match msg
+      ScreenCastToArbor.StartCast { mut session_id, mut stream_id, mut target, mut cursor_mode, signal_ctx } ->
+        _span = tracing.span "StartCast"
+        _span_2 = (tracing.span "StartCast").entered
+        matched = match target
+          StreamTargetId.Output { name } ->
+            mut global_space = self.arbor.global_space
+            mut output = global_space.outputs.find (fn (mut out) = out.name == name)
+            let Some(mut output) = output else
+              log.warn "error starting screencast: requested output is missing"
+              self.arbor.stop_cast session_id
+              return ()
+            let (mut size, mut refresh) = cast_params_for_output output
+            (CastTarget.output output, size, refresh, false)
+          StreamTargetId.Window { id } if id == self.arbor.casting.dynamic_cast_id_for_portal.get ->
+            log.debug "delaying dynamic cast until target is set"
+            self.arbor.casting.pending_dynamic_casts.push (PendingCast { session_id: session_id, stream_id: stream_id, cursor_mode: cursor_mode, ready: StreamReady.Mutter signal_ctx })
+            return ()
+          StreamTargetId.Window { mut id } ->
+            let Some((mut size, mut refresh)) = self.arbor.cast_params_for_window id else
+              log.warn "error starting screencast: requested window is missing"
+              self.arbor.stop_cast session_id
+              return ()
+            (CastTarget.Window { id: id }, size, refresh, true)
+        let (mut target, mut size, mut refresh, mut alpha) = matched
+        matched_2 = match self.prepare_pw_cast
+          Ok(x) -> x
+          Err(err) ->
+            log.warn "error starting screencast: $err"
+            self.arbor.stop_cast session_id
+            return ()
+        let (mut gbm, mut render_formats) = matched_2
+        mut pw = self.arbor.casting.pipewire.unwrap
+        res = pw.start_cast gbm render_formats session_id stream_id target size refresh alpha cursor_mode (StreamReady.Mutter signal_ctx)
+        match res
+          Ok(mut cast) ->
+            self.arbor.casting.casts.push cast
+          Err(err) ->
+            log.warn "error starting screencast: $err"
+            self.arbor.stop_cast session_id
+      ScreenCastToArbor.StopCast { mut session_id } -> self.arbor.stop_cast session_id
+
+
+## What a portal cast shows.
+@derive(Debug, Eq)
+pub enum PortalCastTarget
+  Output(String)
+  Window(u64)
+
+## Stream properties reported to portal clients (logical coordinates).
+@derive(Debug, Eq)
+pub struct PortalStreamMeta
+  pub position: (i32, i32)
+  pub size: (i32, i32)
+  ## Portal source type: 1 monitor, 2 window.
+  pub source_type: u32
+
+impl State
+  ## Starts a PipeWire cast for arbor's portal backend. The node id goes to `ready` once the
+  ## stream is set up.
+  pub def start_portal_cast inout self session_id:CastSessionId target:PortalCastTarget cursor_mode:CursorMode ready:Channel[u32] -> Result[PortalStreamMeta, String]
+    matched = match target
+      PortalCastTarget.Output(name) ->
+        _ctx1 = (self.arbor.global_space.outputs.find (fn (mut out) = out.name == name))
+        mut output = (if (_ctx1.is_ok) == true then Ok (_ctx1.unwrap) else Err "the screen is gone")?
+        _ctx2 = (self.arbor.global_space.output_geometry output)
+        geo = (if (_ctx2.is_ok) == true then Ok (_ctx2.unwrap) else Err "the screen is disabled")?
+        let (mut size, mut refresh) = cast_params_for_output output
+        meta = PortalStreamMeta { position: (geo.loc.x, geo.loc.y), size: (geo.size.w, geo.size.h), source_type: 1 }
+        (CastTarget.output output, size, refresh, false, meta)
+      PortalCastTarget.Window(mut id) ->
+        _ctx3 = (self.arbor.cast_params_for_window id)
+        let (mut size, mut refresh) = (if (_ctx3.is_ok) == true then Ok (_ctx3.unwrap) else Err "the window is gone")?
+        logical = ((self.arbor.layout.windows.find (fn ((_, mut m)) = m.id.get == id)).map (fn ((_, mut m)) = m.window.bbox_with_popups.size)) ?? ""
+        meta = PortalStreamMeta { position: (0, 0), size: (logical.w, logical.h), source_type: 2 }
+        (CastTarget.Window { id: id }, size, refresh, true, meta)
+    let (mut cast_target, mut size, mut refresh, mut alpha, meta) = matched
+    let (mut gbm, mut render_formats) = self.prepare_pw_cast?
+    mut pw = self.arbor.casting.pipewire.unwrap
+    mut cast = (pw.start_cast gbm render_formats session_id CastStreamId.next cast_target size refresh alpha cursor_mode (StreamReady.Channel ready))?
+    self.arbor.casting.casts.push cast
+    self.arbor.refresh_mapped_cast_window_rules
+    Ok meta
+
+
+impl Arbor
+  pub def refresh_mapped_cast_window_rules inout self -> ()
+    value_2 = fn (mut mapped, _)
+      id = mapped.id.get
+      mut value = self.casting.casts.any (fn (cast) = cast.target == (CastTarget.Window { id: id }))
+      mapped.set_is_window_cast_target value
+      ()
+    self.layout.with_windows_mut fn (mut mapped, _)
+      id = mapped.id.get
+      mut value = self.casting.casts.any (fn (cast) = cast.target == (CastTarget.Window { id: id }))
+      mapped.set_is_window_cast_target value
+      ()
+
+  pub def refresh_mapped_cast_outputs inout self -> ()
+    mut seen = Set {}
+    mut output_changed = []
+    value = fn (mut mapped, output, _, _)
+      seen.insert mapped.window
+      let Some(output) = output else
+        return ()
+      match self.casting.mapped_cast_output.entry mapped.window
+        Entry.Occupied(mut entry) ->
+          if entry.get != output
+            entry.insert output
+            output_changed.push (mapped.id, output)
+            ()
+          else
+            ()
+        Entry.Vacant(mut entry) ->
+          entry.insert output
+          ()
+    self.layout.with_windows fn (mut mapped, output, _, _)
+      seen.insert mapped.window
+      let Some(output) = output else
+        return ()
+      match self.casting.mapped_cast_output.entry mapped.window
+        Entry.Occupied(mut entry) ->
+          if entry.get != output
+            entry.insert output
+            output_changed.push (mapped.id, output)
+            ()
+          else
+            ()
+        Entry.Vacant(mut entry) ->
+          entry.insert output
+          ()
+    self.casting.mapped_cast_output.retain (fn (win, _) = seen.contains win)
+    mut to_stop = []
+    for (mut id, mut out) in output_changed
+      mut refresh = trunc_u32 out.current_mode.unwrap.refresh
+      target = CastTarget.Window { id: id.get }
+      for cast_item in self.casting.casts.filter (fn (cast) = cast.target == target)
+        mut cast = cast_item
+        if let Err(err) = cast.set_refresh refresh
+          log.warn "error changing cast FPS: $err"
+          to_stop.push cast.session_id
+    for session_id_item in to_stop
+      mut session_id = session_id_item
+      self.stop_cast session_id
+
+  pub def render_for_screen_cast inout self inout renderer:GlesRenderer output:Output target_presentation_time:i64 -> ()
+    _span = tracing.span "Arbor::render_for_screen_cast"
+    mut r_weak = output.downgrade
+    mut size = output.current_mode.unwrap.size
+    mut transform = output.current_transform
+    mut size_2 = transform.transform_size size
+    mut scale = Scale.r_from output.current_scale.fractional_scale
+    mut elements = []
+    mut cursor_data = None
+    mut casts_to_stop = []
+    mut casts = self.casting.casts
+    for cast_item in casts
+      mut cast = cast_item
+      if not cast.is_active
+        continue
+      if not (cast.target.matches_output r_weak)
+        continue
+      match cast.ensure_size size_2
+        Ok(CastSizeChange.Ready) -> ()
+        Ok(CastSizeChange.Pending) -> continue
+        Err(err) ->
+          log.warn "error updating stream size, stopping screencast: $err"
+          casts_to_stop.push cast.session_id
+      if cast.check_time_and_schedule output target_presentation_time
+        continue
+      if cursor_data.is_none
+        mut pointer_pos = Point.default_val
+        if self.pointer_visibility.is_visible
+          output_geo = (self.global_space.output_geometry output).unwrap.to_f64
+          pointer_loc = self.tablet_cursor_location ?? self.seat.get_pointer.unwrap.current_location
+          if output_geo.contains pointer_loc
+            pointer_pos = pointer_loc - output_geo.loc
+            self.render_pointer renderer output fn (elem)
+              elements.push elem
+        mut main_start = elements.length
+        mut ctx = RenderCtx { renderer: renderer, target: RenderTarget.Screencast, xray: None }
+        self.render ctx output false (fn (elem) = elements.push elem)
+        cursor_data = Some (CursorData.compute elements main_start pointer_pos scale)
+      mut cursor_data_2 = cursor_data.unwrap
+      if cast.dequeue_buffer_and_render renderer elements cursor_data_2 size_2 scale
+        cast.last_frame_time = target_presentation_time
+    self.casting.casts = casts
+    for id_item in casts_to_stop
+      mut id = id_item
+      self.stop_cast id
+
+  pub def render_windows_for_screen_cast inout self inout renderer:GlesRenderer output:Output target_presentation_time:i64 -> ()
+    _span = tracing.span "Arbor::render_windows_for_screen_cast"
+    mut scale = Scale.r_from output.current_scale.fractional_scale
+    mut casts_to_stop = []
+    mut casts = self.casting.casts
+    for cast_item in casts
+      mut cast = cast_item
+      if not cast.is_active
+        continue
+      let CastTarget.Window { mut id } = cast.target else
+        continue
+      mut windows = self.layout.windows_for_output output
+      let Some(mut mapped) = windows.find (fn (mut win) = win.id.get == id) else
+        continue
+      mut bbox = mapped.window.bbox_with_popups.to_physical_precise_up scale
+      match cast.ensure_size bbox.size
+        Ok(CastSizeChange.Ready) -> ()
+        Ok(CastSizeChange.Pending) -> continue
+        Err(err) ->
+          log.warn "error updating stream size, stopping screencast: $err"
+          casts_to_stop.push cast.session_id
+      if cast.check_time_and_schedule output target_presentation_time
+        continue
+      mut elements = []
+      mut pointer_location = Point.default_val
+      if self.pointer_visibility.is_visible
+        if let Some((pointer_pos, win_pos)) = self.pointer_pos_for_window_cast mapped
+          mut buf_pos = win_pos + (bbox.loc.to_f64.to_logical scale)
+          mut output_pos = (self.global_space.output_geometry output).unwrap.loc
+          pointer_location = (pointer_pos - output_pos.to_f64) - buf_pos
+          mut pos = (buf_pos.to_physical_precise_round scale).upscale -1
+          self.render_pointer renderer output fn (mut elem)
+            elem_2 = RelocateRenderElement.from_element elem pos Relocate.Relative
+            elements.push (CastRenderElement.r_from elem_2)
+            ()
+      mut main_start = elements.length
+      mapped.render_for_screen_cast renderer scale fn (elem)
+        elements.push (CastRenderElement.r_from elem)
+      mut cursor_data = CursorData.compute elements main_start pointer_location scale
+      if cast.dequeue_buffer_and_render renderer elements cursor_data bbox.size scale
+        cast.last_frame_time = target_presentation_time
+    self.casting.casts = casts
+    for id_item in casts_to_stop
+      mut id = id_item
+      self.stop_cast id
+
+  pub def stop_cast inout self session_id:CastSessionId -> ()
+    _span = tracing.span "Arbor::stop_cast"
+    _span_2 = (tracing.span "stop_cast").entered
+    self.casting.pending_dynamic_casts.retain (fn (p) = p.session_id != session_id)
+    for i_item in (0..self.casting.casts.length).rev
+      mut i = i_item
+      mut cast = self.casting.casts[i]
+      if cast.session_id != session_id
+        continue
+      mut cast_2 = self.casting.casts.swap_remove i
+      if let Err(err) = cast_2.stream.disconnect
+        log.warn "error disconnecting stream: $err"
+    if let Some(mut tx) = self.casting.portal_cast_stopped
+      tx.try_send session_id
+    let Some(mut conn) = self.dbus.and_then (fn (d) = d.conn_screen_cast) else
+      return ()
+    mut server = conn.object_server
+    mut path = "/org/gnome/Mutter/ScreenCast/Session/u${session_id.get}"
+    if let Ok(mut iface) = server.interface path
+      _span_3 = tracing.span "invoking Session::stop"
+      async_io.block_on (iface.get.stop server.inner iface.signal_emitter)
+
+  pub def stop_casts_for_target inout self target:CastTarget -> ()
+    _span = tracing.span "Arbor::stop_casts_for_target"
+    mut saw_dynamic = false
+    mut ids = []
+    for cast_item in self.casting.casts
+      mut cast = cast_item
+      if cast.target != target
+        continue
+      if cast.dynamic_target
+        saw_dynamic = true
+        continue
+      ids.push cast.session_id
+    for id_item in ids
+      mut id = id_item
+      self.stop_cast id
+    if (saw_dynamic and true)
+      self.event_loop.insert_idle (fn (mut state) = state.set_dynamic_cast_target CastTarget.Nothing)
+
+  pub def cast_params_for_window self window_id:u64 -> Option[(Size[i32, Physical], u32)]
+    let (_, mut mapped) = (self.layout.windows.find (fn ((_, mut m)) = m.id.get == window_id))?
+    mut output = (self.casting.mapped_cast_output.get mapped.window)?
+    mut scale = Scale.r_from output.current_scale.fractional_scale
+    bbox = mapped.window.bbox_with_popups.to_physical_precise_up scale
+    refresh = trunc_u32 output.current_mode.unwrap.refresh
+    Some (bbox.size, refresh)
+
+
+pub def cast_params_for_output output:Output -> (Size[i32, Physical], u32)
+  mut r_mode = output.current_mode.unwrap
+  mut transform = output.current_transform
+  size = transform.transform_size r_mode.size
+  refresh = trunc_u32 r_mode.refresh
+  (size, refresh)

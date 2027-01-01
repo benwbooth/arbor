@@ -1,0 +1,339 @@
+## Auto-ported from expand.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+pub from lib import Affine
+pub from lib import Arc
+pub from lib import BezPath
+pub from lib import CubicBez
+pub from lib import Join
+pub from lib import ParamCurve
+pub from lib import ParamCurveDeriv
+pub from lib import PathEl
+pub from lib import PathSeg
+pub from lib import Point
+pub from lib import QuadBez
+pub from lib import Shape
+pub from lib import Vec2
+pub from kurbo.bezpath import close_subpaths
+pub from lib import segments
+
+## A diagonal matrix, suitable for representing anisotropic scaling.
+@derive(Debug, Eq)
+pub struct Diagonal2
+  ## The horizontal expansion factor.
+  pub xx: f64
+  ## The vertical expansion factor.
+  pub yy: f64
+
+pub struct ExpandCtx
+  pub expand: Diagonal2
+  pub join: Join
+  pub miter_limit: f64
+  pub tolerance: f64
+  pub result: BezPath
+  pub first_n: Option[Vec2]
+  pub first_tan: Vec2
+  pub last_pt: Point
+  pub last_n: Option[Vec2]
+  pub last_tan: Vec2
+
+pub struct CubicCtx
+  pub q: QuadBez
+  pub utan0: Vec2
+  pub utan1: Vec2
+
+pub struct TwoPointSample
+  pub a_n: f64
+  pub b_n: f64
+  pub c_n: f64
+
+impl Diagonal2
+  ## Create a diagonal matrix.
+  pub def new xx:f64 yy:f64 -> Diagonal2
+    Diagonal2 { xx: xx, yy: yy }
+
+  ## Matrix inverse.
+  ##
+  ## Will of course produce infinities if a component is zero.
+  pub def inv self -> Diagonal2
+    Diagonal2.new (1.0 / self.xx) (1.0 / self.yy)
+
+  ## Absolute value of transform components.
+  pub def abs self -> Diagonal2
+    Diagonal2.new (math_fabs self.xx) (math_fabs self.yy)
+
+  ## Scale a normal vector.
+  ##
+  ## This is mathematically equivalent to `self * (self * n).normalize()`
+  ## for positive transforms, but handles zeros and gets the sign correct
+  ## when negative.
+  ##
+  ## Note that `n` need not be unit length.
+  pub def scale_normal self n:Vec2 -> Vec2
+    z = self * n
+    z_hypot2 = z.hypot2
+    if z_hypot2 == 0.0
+      Vec2.ZERO
+    else
+      inv_scale = 1.0 / (math_sqrt z_hypot2)
+      ((if (self < 0) == true then -self else self) * z) * inv_scale
+
+
+impl Neg for Diagonal2
+  type Output = Diagonal2
+  def neg self -> Diagonal2
+    Diagonal2.new (-self.xx) (-self.yy)
+
+impl Mul[Vec2] for Diagonal2
+  type Output = Vec2
+  def mul self rhs:Vec2 -> Vec2
+    Vec2.new (self.xx * rhs.x) (self.yy * rhs.y)
+
+impl Mul[Point] for Diagonal2
+  type Output = Point
+  def mul self rhs:Point -> Point
+    Point.new (self.xx * rhs.x) (self.yy * rhs.y)
+
+## Expand a path.
+##
+## Expands a filled path by the expansion, which allows separate x and y factors. The
+## path (and the result) is interpreted according to the nonzero winding rule. Both
+## factors should be positive. A negative expansion will shrink the path but is also
+## likely to leave intersection artifacts at corners.
+##
+## The direction of the expansion is based on the signed area of the overall path.
+## This should give expected results most of the time, but there are exceptions. For a
+## figure-eight path, one lobe will be expanded and the other shrunk. Similarly if
+## there are two disjoint subpaths with opposite winding.
+##
+## The tolerance is mostly for joins and robustness; it is not used to guide
+## subdivision. Rather, each Bézier segment in the input generally results in one
+## cubic Bézier in the output. Thus, it is not expected to work well when the
+## expansion factor is large compared with the radius of curvature on the input.
+pub def expand_path path:Shape expand_in:Diagonal2 join:Join miter_limit:f64 tolerance:f64 -> BezPath
+  mut expand = expand_in
+  if (segments (close_subpaths (path.path_elements tolerance))).area >= 0.0
+    expand = -expand
+  expand_path_signed path expand join miter_limit tolerance
+
+## Expand a path when the sign is known.
+##
+## Applies the expansion based on the path orientation, so that expansion happens
+## with positive `expand` values on subpaths with negative area, or vice versa. This
+## is backwards from the intuitive sign convention, but results from the choice of
+## convention for the offset primitives.
+pub def expand_path_signed path:Shape expand:Diagonal2 join:Join miter_limit:f64 tolerance:f64 -> BezPath
+  result = BezPath.new
+  mut ctx = ExpandCtx { expand: expand, join: join, miter_limit: miter_limit, tolerance: tolerance, result: result, first_n: None, first_tan: Vec2.default_val, last_pt: Point.default_val, last_n: None, last_tan: Vec2.default_val }
+  mut first_pt = Point.default_val
+  for el in path.path_elements tolerance
+    match el
+      PathEl.MoveTo(point) ->
+        ctx.do_close_path first_pt
+        first_pt = point
+        ctx.last_pt = point
+      PathEl.LineTo(mut p1) ->
+        ctx.do_line p1
+      PathEl.QuadTo(mut p1, mut p2) ->
+        ctx.do_quad p1 p2
+      PathEl.CurveTo(mut p1, mut p2, mut p3) ->
+        ctx.do_cubic p1 p2 p3
+      PathEl.ClosePath ->
+        ctx.do_close_path first_pt
+  ctx.do_close_path first_pt
+  ctx.result
+
+impl ExpandCtx
+  ## Helper function to determine if a distance is within tolerance.
+  pub def in_tolerance self v:Vec2 -> bool
+    v.hypot2 < (self.tolerance * self.tolerance)
+
+  ## Process a line segment. Includes initial join.
+  pub def do_line inout self p1:Point -> ()
+    if p1 == self.last_pt
+      return ()
+    mut tan = p1 - self.last_pt
+    mut n = self.expand.scale_normal tan.turn_90
+    self.do_join n tan true
+    mut out_p1 = p1 + n
+    self.result.line_to out_p1
+    self.last_n = Some n
+    self.last_tan = tan
+    self.last_pt = p1
+
+  ## Process a quadratic Bézier segment. Includes initial join.
+  pub def do_quad inout self p1:Point p2:Point -> ()
+    mut q0 = p1 - self.last_pt
+    mut q1 = p2 - p1
+    if (self.in_tolerance q0) or (self.in_tolerance q1)
+      self.do_line p2
+      return ()
+    einv = self.expand.inv
+    mut utan0 = (einv * q0).normalize
+    utan1 = (einv * q1).normalize
+    det = utan1.cross utan0
+    if (if (det < 0) == true then -det else det) < 1.0e-10
+      self.do_line p2
+      return ()
+    utanm = (einv * (p2 - self.last_pt)).normalize
+    abs_val = self.expand
+    mut n0 = (if (abs_val < 0) == true then -abs_val else abs_val) * utan0.turn_90
+    abs_val_2 = self.expand
+    mut n1 = (if (abs_val_2 < 0) == true then -abs_val_2 else abs_val_2) * utan1.turn_90
+    mid_chord = self.last_pt.midpoint p2
+    abs_val_3 = self.expand
+    m = (mid_chord.midpoint p1) + ((if (abs_val_3 < 0) == true then -abs_val_3 else abs_val_3) * utanm.turn_90)
+    out_p0 = self.last_pt + n0
+    mut out_p3 = p2 + n1
+    mut rhs = einv * (m - (out_p0.midpoint out_p3))
+    idet = (8.0 / 3.0) / det
+    max_val = (utan1.cross rhs) * idet
+    max_val_2 = 0.0
+    a = if (max_val > max_val_2) == true then max_val else max_val_2
+    max_val_3 = (utan0.cross rhs) * idet
+    max_val_4 = 0.0
+    b = if (max_val_3 > max_val_4) == true then max_val_3 else max_val_4
+    self.do_join n0 q0 false
+    mut out_p1 = out_p0 + (self.expand * (a * utan0))
+    mut out_p2 = out_p3 - (self.expand * (b * utan1))
+    self.result.curve_to out_p1 out_p2 out_p3
+    self.last_n = Some n1
+    self.last_tan = q1
+    self.last_pt = p2
+
+  ## Process a cubic segment. Includes initial join.
+  pub def do_cubic inout self p1:Point p2:Point p3:Point -> ()
+    einv = self.expand.inv
+    mut c = CubicBez.new (einv * self.last_pt) (einv * p1) (einv * p2) (einv * p3)
+    (tan0, tan1) = (PathSeg.Cubic c).tangents
+    utan0 = tan0.normalize
+    utan1 = tan1.normalize
+    q = c.deriv
+    p1xp0 = q.p1.to_vec2.cross q.p0.to_vec2
+    p2xp1 = q.p2.to_vec2.cross q.p1.to_vec2
+    mut cx = CubicCtx { q: q, utan0: utan0, utan1: utan1 }
+    mut soln = if ((p1xp0 * p2xp1) >= 0.0) == true then (try_one_point cx) else None
+    if soln.is_none
+      soln = two_point_linear cx
+    if let Some((mut a, mut b)) = soln
+      abs_val = self.expand
+      mut n0 = (if (abs_val < 0) == true then -abs_val else abs_val) * utan0.turn_90
+      abs_val_2 = self.expand
+      mut n1 = (if (abs_val_2 < 0) == true then -abs_val_2 else abs_val_2) * utan1.turn_90
+      self.do_join n0 (self.expand * utan0) false
+      mut out_p3 = p3 + n1
+      abs_val_3 = self.expand
+      mut out_p1 = (p1 + n0) + ((if (abs_val_3 < 0) == true then -abs_val_3 else abs_val_3) * (a * utan0))
+      abs_val_4 = self.expand
+      mut out_p2 = (p2 + n1) + ((if (abs_val_4 < 0) == true then -abs_val_4 else abs_val_4) * (b * utan1))
+      self.result.curve_to out_p1 out_p2 out_p3
+      self.last_n = Some n1
+      self.last_tan = self.expand * utan1
+      self.last_pt = p3
+    else
+      self.do_line p3
+
+  ## Do a join.
+  ##
+  ## The `tan` parameter is a vector tangent to the start of the new segment.
+  ## The `n` parameter is the normal vector (turned tangent) scaled by the expansion.
+  pub def do_join inout self n:Vec2 tan:Vec2 is_line:bool -> ()
+    if let Some(last_n) = self.last_n
+      mut p = self.last_pt + n
+      if not (self.in_tolerance (n - last_n))
+        if self.join != Join.Bevel
+          cross = self.last_tan.cross tan
+          if (cross * self.expand.xx) < 0.0
+            match self.join
+              Join.Bevel ->
+                panic "unreachable"
+              Join.Miter ->
+                mut dot = self.last_tan.dot tan
+                hypot = cross.hypot dot
+                if (2.0 * hypot) < (((hypot + dot) * self.miter_limit) * self.miter_limit)
+                  h = ((n - last_n).cross tan) / (self.last_tan.cross tan)
+                  mut miter_pt = (self.last_pt + last_n) + (h * self.last_tan)
+                  if let Some(PathEl.LineTo(mut p)) = self.result.elements_mut.last_mut
+                    p = miter_pt
+                  else
+                    self.result.line_to miter_pt
+                  if (is_line and true)
+                    return ()
+              Join.Round ->
+                einv = Diagonal2.new self.expand.yy self.expand.xx
+                last_tann = einv * self.last_tan
+                mut tann = einv * tan
+                crossn = last_tann.cross tann
+                mut dotn = last_tann.dot tann
+                abs_val = crossn.atan2 dotn
+                mut angle = if (abs_val < 0) == true then -abs_val else abs_val
+                nt = self.expand * tann.normalize
+                a = Affine.new [n.x, n.y, nt.x, nt.y, self.last_pt.x, self.last_pt.y]
+                arc: Arc = Arc.new Point.ORIGIN (1.0, 1.0) (-angle) angle 0.0
+                max_val = math_fabs einv.xx
+                max_val_2 = math_fabs einv.yy
+                mut tolerance = self.tolerance / (if (max_val > max_val_2) == true then max_val else max_val_2)
+                arc.to_cubic_beziers tolerance fn (p1, p2, p3)
+                  self.result.curve_to (a * p1) (a * p2) (a * p3)
+                  ()
+                return ()
+        self.result.line_to p
+    else
+      self.result.move_to (self.last_pt + n)
+      self.first_n = Some n
+      self.first_tan = tan
+
+  ## Close an open subpath if there is one; no-op if already closed.
+  pub def do_close_path inout self first_pt:Point -> ()
+    if let Some(mut first_n) = self.first_n.take
+      if (first_pt.distance_squared self.last_pt) > (self.tolerance * self.tolerance)
+        self.do_line first_pt
+      self.do_join first_n self.first_tan true
+      self.result.close_path
+    self.last_n = None
+
+
+## Try to compute one-point shape control for a cubic.
+##
+## Result is (a, b) parameters.
+pub def try_one_point cx:CubicCtx -> Option[(f64, f64)]
+  tan = (cx.q.eval 0.5).to_vec2
+  tan_hypot2 = tan.hypot2
+  if tan_hypot2 < 1.0e-12
+    return None
+  utan = tan / (math_sqrt tan_hypot2)
+  mut z = (utan - (0.5 * (cx.utan0 + cx.utan1))).turn_90
+  cross = cx.utan0.cross cx.utan1
+  if (if (cross < 0) == true then -cross else cross) < 1.0e-12
+    return None
+  idet = (8.0 / 3.0) / cross
+  a = (z.cross cx.utan1) * idet
+  b = (cx.utan0.cross z) * idet
+  Some (a, b)
+
+pub def two_point_linear cx:CubicCtx -> Option[(f64, f64)]
+  T0: f64 = 0.35
+  s = [T0, 1.0 - T0].map fn (t_in)
+    mut t = t_in
+    utan = (cx.q.eval t).to_vec2.normalize
+    n = utan.turn_90
+    utan0_n = cx.utan0.dot n
+    utan1_n = cx.utan1.dot n
+    utan0xn = cx.utan0.dot utan
+    utan1xn = cx.utan1.dot utan
+    mt = 1.0 - t
+    b0 = (mt * mt) * mt
+    b1 = ((3.0 * mt) * t) * mt
+    b2 = ((3.0 * mt) * t) * t
+    b3 = (t * t) * t
+    a_n = b1 * utan0_n
+    b_n = b2 * utan1_n
+    c_n = (((b0 + b1) * utan0xn) + ((b2 + b3) * utan1xn)) - 1.0
+    TwoPointSample { a_n: a_n, b_n: b_n, c_n: c_n }
+  det = (s[0].a_n * s[1].b_n) - (s[1].a_n * s[0].b_n)
+  if (Some (if ((if (det < 0) == true then -det else det) < 1.0e-12) == true then -1 else (if ((if (det < 0) == true then -det else det) > 1.0e-12) == true then 1 else 0))) != (Some 1)
+    return None
+  idet = -1.0 / det
+  a = idet * ((s[0].c_n * s[1].b_n) - (s[1].c_n * s[0].b_n))
+  b = idet * ((s[0].a_n * s[1].c_n) - (s[1].a_n * s[0].c_n))
+  Some (a, b)

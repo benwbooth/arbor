@@ -1,0 +1,237 @@
+## Auto-ported from stream.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+pub from miniz_oxide.inflate.app_core import decompress
+import miniz_oxide.inflate.app_core.inflate_flags as inflate_flags
+pub from miniz_oxide.inflate.app_core import DecompressorOxide
+pub from miniz_oxide.inflate.app_core import TINFL_LZ_DICT_SIZE
+pub from miniz_oxide.inflate import TINFLStatus
+pub from lib import DataFormat
+pub from lib import MZError
+pub from lib import MZFlush
+pub from lib import MZResult
+pub from lib import MZStatus
+pub from lib import StreamResult
+
+## Tag that determines reset policy of [InflateState](struct.InflateState.html)
+pub protocol ResetPolicy
+  ## Performs reset
+  def reset self inout state:InflateState -> ()
+
+## Resets state, without performing expensive ops (e.g. zeroing buffer)
+##
+## Note that not zeroing buffer can lead to security issues when dealing with untrusted input.
+pub struct MinReset
+
+impl ResetPolicy for MinReset
+  def reset self inout state:InflateState -> ()
+    state.decomp.init
+    state.dict_ofs = 0
+    state.dict_avail = 0
+    state.first_call = true
+    state.has_flushed = false
+    state.last_status = TINFLStatus.NeedsMoreInput
+
+## Resets state and zero memory, continuing to use the same data format.
+pub struct ZeroReset
+
+impl ResetPolicy for ZeroReset
+  def reset self inout state:InflateState -> ()
+    (MinReset {}).reset state
+    state.dict = [0; TINFL_LZ_DICT_SIZE]
+
+## Full reset of the state, including zeroing memory.
+##
+## Requires to provide new data format.
+pub struct FullReset
+  pub _0: DataFormat
+
+pub def FullReset _0:DataFormat -> FullReset
+  FullReset { _0 }
+
+impl ResetPolicy for FullReset
+  def reset self inout state:InflateState -> ()
+    (ZeroReset {}).reset state
+    state.data_format = self._0
+
+## A struct that compbines a decompressor with extra data for streaming decompression.
+##
+pub struct InflateState
+  ## Inner decompressor struct
+  pub decomp: DecompressorOxide
+  ## Buffer of input bytes for matches.
+  ## TODO: Could probably do this a bit cleaner with some
+  ## Cursor-like class.
+  ## We may also look into whether we need to keep a buffer here, or just one in the
+  ## decompressor struct.
+  pub dict: Array[u8]
+  ## Where in the buffer are we currently at?
+  pub dict_ofs: i64
+  ## How many bytes of data to be flushed is there currently in the buffer?
+  pub dict_avail: i64
+  pub first_call: bool
+  pub has_flushed: bool
+  ## Whether the input data is wrapped in a zlib header and checksum.
+  ## TODO: This should be stored in the decompressor.
+  pub data_format: DataFormat
+  pub last_status: TINFLStatus
+
+impl InflateState
+  pub def default -> InflateState
+    InflateState { decomp: DecompressorOxide.default_val, dict: [0; TINFL_LZ_DICT_SIZE], dict_ofs: 0, dict_avail: 0, first_call: true, has_flushed: false, data_format: DataFormat.Raw, last_status: TINFLStatus.NeedsMoreInput }
+
+  pub def default_val -> InflateState = InflateState.default
+
+impl InflateState
+  ## Create a new state.
+  ##
+  ## Note that this struct is quite large due to internal buffers, and as such storing it on
+  ## the stack is not recommended.
+  ##
+  ## # Parameters
+  ## `data_format`: Determines whether the compressed data is assumed to wrapped with zlib
+  ## metadata.
+  pub def new data_format:DataFormat -> InflateState
+    InflateState { decomp: DecompressorOxide.default_val, dict: [], dict_ofs: 0, dict_avail: 0, first_call: false, has_flushed: false, data_format: data_format, last_status: TINFLStatus.default_val }
+
+  ## Create a new state on the heap.
+  ##
+  ## # Parameters
+  ## `data_format`: Determines whether the compressed data is assumed to wrapped with zlib
+  ## metadata.
+  pub def new_boxed data_format:DataFormat -> InflateState
+    mut b: InflateState = InflateState.default_val
+    b.data_format = data_format
+    b
+
+  ## Access the innner decompressor.
+  pub def decompressor inout self -> DecompressorOxide
+    self.decomp
+
+  ## Return the status of the last call to `inflate` with this `InflateState`.
+  pub def last_status self -> TINFLStatus
+    self.last_status
+
+  ## Create a new state using miniz/zlib style window bits parameter.
+  ##
+  ## The decompressor does not support different window sizes. As such,
+  ## any positive (>0) value will set the zlib header flag, while a negative one
+  ## will not.
+  pub def new_boxed_with_window_bits window_bits:i32 -> InflateState
+    mut b: InflateState = InflateState.default_val
+    b.data_format = DataFormat.from_window_bits window_bits
+    b
+
+  pub def reset inout self data_format:DataFormat -> ()
+    self.reset_as (FullReset data_format)
+
+  pub def reset_as[T: ResetPolicy] inout self policy:T -> ()
+    policy.reset self
+
+
+## Try to decompress from `input` to `output` with the given [`InflateState`]
+##
+## # `flush`
+##
+## Generally, the various [`MZFlush`] flags have meaning only on the compression side.  They can be
+## supplied here, but the only one that has any semantic meaning is [`MZFlush::Finish`], which is a
+## signal that the stream is expected to finish, and failing to do so is an error.  It isn't
+## necessary to specify it when the stream ends; you'll still get returned a
+## [`MZStatus::StreamEnd`] anyway.  Other values either have no effect or cause errors.  It's
+## likely that you'll almost always just want to use [`MZFlush::None`].
+##
+## # Errors
+##
+## Returns [`MZError::Buf`] if the size of the `output` slice is empty or no progress was made due
+## to lack of expected input data, or if called with [`MZFlush::Finish`] and input wasn't all
+## consumed.
+##
+## Returns [`MZError::Data`] if this or a a previous call failed with an error return from
+## [`TINFLStatus`]; probably indicates corrupted data.
+##
+## Returns [`MZError::Stream`] when called with [`MZFlush::Full`] (meaningless on
+## decompression), or when called without [`MZFlush::Finish`] after an earlier call with
+## [`MZFlush::Finish`] has been made.
+pub def inflate inout state:InflateState input:Array[u8] inout output:Array[u8] flush:MZFlush -> StreamResult
+  mut bytes_consumed = 0
+  mut bytes_written = 0
+  mut next_in = input
+  mut next_out = output
+  if flush == MZFlush.Full
+    return StreamResult.error MZError.Stream
+  mut decomp_flags = if (state.data_format == DataFormat.Zlib) == true then inflate_flags.TINFL_FLAG_COMPUTE_ADLER32 else inflate_flags.TINFL_FLAG_IGNORE_ADLER32
+  if (state.data_format == DataFormat.Zlib) | (state.data_format == DataFormat.ZLibIgnoreChecksum)
+    decomp_flags = (decomp_flags | inflate_flags.TINFL_FLAG_PARSE_ZLIB_HEADER)
+  first_call = state.first_call
+  state.first_call = false
+  if state.last_status == TINFLStatus.FailedCannotMakeProgress
+    return StreamResult.error MZError.Buf
+  if (trunc_i32 state.last_status) < 0
+    return StreamResult.error MZError.Data
+  if state.has_flushed and (flush != MZFlush.Finish)
+    return StreamResult.error MZError.Stream
+  state.has_flushed = (state.has_flushed | (flush == MZFlush.Finish))
+  if (flush == MZFlush.Finish) and first_call
+    decomp_flags = (decomp_flags | inflate_flags.TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF)
+    status = decompress state.decomp next_in next_out 0 decomp_flags
+    in_bytes = status.1
+    out_bytes = status.2
+    status_val = status.0
+    state.last_status = status_val
+    bytes_consumed += in_bytes
+    bytes_written += out_bytes
+    ret_status = do
+      if status_val == TINFLStatus.FailedCannotMakeProgress
+        Err MZError.Buf
+      elif (trunc_i32 status_val) < 0
+        Err MZError.Data
+      elif status_val != TINFLStatus.Done
+        state.last_status = TINFLStatus.Failed
+        Err MZError.Buf
+      else
+        Ok MZStatus.StreamEnd
+    return StreamResult { bytes_consumed: bytes_consumed, bytes_written: bytes_written, status: ret_status }
+  if flush != MZFlush.Finish
+    decomp_flags = (decomp_flags | inflate_flags.TINFL_FLAG_HAS_MORE_INPUT)
+  if state.dict_avail != 0
+    bytes_written += push_dict_out state next_out
+    return StreamResult { bytes_consumed: bytes_consumed, bytes_written: bytes_written, status: Ok (if ((state.last_status == TINFLStatus.Done) and (state.dict_avail == 0)) == true then MZStatus.StreamEnd else MZStatus.Ok) }
+  status = inflate_loop state next_in next_out bytes_consumed bytes_written decomp_flags flush
+  StreamResult { bytes_consumed: bytes_consumed, bytes_written: bytes_written, status: status }
+
+pub def inflate_loop inout state:InflateState inout next_in:Array[u8] inout next_out:Array[u8] inout total_in:i64 inout total_out:i64 decomp_flags:u32 flush:MZFlush -> MZResult
+  orig_in_len = next_in.length
+  while true
+    status = decompress state.decomp next_in state.dict state.dict_ofs decomp_flags
+    in_bytes = status.1
+    out_bytes = status.2
+    status_val = status.0
+    state.last_status = status_val
+    next_in = next_in[in_bytes:]
+    total_in += in_bytes
+    state.dict_avail = out_bytes
+    total_out += push_dict_out state next_out
+    if status_val == TINFLStatus.FailedCannotMakeProgress
+      return Err MZError.Buf
+    elif (trunc_i32 status_val) < 0
+      return Err MZError.Data
+    if (status_val == TINFLStatus.NeedsMoreInput) and (orig_in_len == 0)
+      return Err MZError.Buf
+    if flush == MZFlush.Finish
+      if status_val == TINFLStatus.Done
+        return if (state.dict_avail != 0) == true then (Err MZError.Buf) else (Ok MZStatus.StreamEnd)
+      elif next_out.is_empty
+        return Err MZError.Buf
+    else
+      empty_buf = next_in.is_empty or next_out.is_empty
+      if ((status_val == TINFLStatus.Done) or empty_buf) or (state.dict_avail != 0)
+        return if ((status_val == TINFLStatus.Done) and (state.dict_avail == 0)) == true then (Ok MZStatus.StreamEnd) else (Ok MZStatus.Ok)
+  ()
+
+pub def push_dict_out inout state:InflateState inout next_out:Array[u8] -> i64
+  n = cmp.min state.dict_avail next_out.length
+  next_out[:n].copy_from_slice state.dict[state.dict_ofs:(state.dict_ofs + n)]
+  next_out = next_out[n:]
+  state.dict_avail -= n
+  state.dict_ofs = (state.dict_ofs + n) & (TINFL_LZ_DICT_SIZE - 1)
+  n

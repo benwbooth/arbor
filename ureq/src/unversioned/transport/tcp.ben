@@ -1,0 +1,249 @@
+## Auto-ported from tcp.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import net
+import tcp.read as read
+pub from net import Shutdown
+pub from net import SocketAddr
+pub from net import TcpStream
+pub from ureq.config import Config
+pub from ureq.unversioned.transport.app_time import Instant
+pub from ureq.util import IoResultExt
+pub from lib import Error
+pub from lib import Timeout
+pub from unversioned.transport.tcp.read import read_retrying_interrupts
+pub from unversioned.transport import ResolvedSocketAddrs
+pub from unversioned.transport.chain import Either
+pub from unversioned.transport.app_time import Duration
+pub from unversioned.transport import Buffers
+pub from unversioned.transport import ConnectionDetails
+pub from unversioned.transport import Connector
+pub from unversioned.transport import LazyBuffers
+pub from unversioned.transport import NextTimeout
+pub from unversioned.transport import ShutdownHandle
+pub from unversioned.transport import Transport
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub def _ben_powi base:f64 exp:i64 -> f64
+  mut res: f64 = 1.0
+  mut e = if exp < 0 then -exp else exp
+  mut i: i64 = 0
+  while i < e
+    res = res * base
+    i += 1
+  if exp < 0
+    return 1.0 / res
+  res
+@derive(Default)
+pub struct TcpConnector
+  pub _0: ()
+
+pub def TcpConnector _0:() -> TcpConnector
+  TcpConnector { _0 }
+
+impl TcpConnector
+  pub def default -> TcpConnector
+    TcpConnector
+      _0: ()
+  pub def default_val -> TcpConnector = TcpConnector.default
+
+impl[In: Transport] Connector[In] for TcpConnector
+  type Out = Either[In, TcpTransport]
+  def connect self details:ConnectionDetails chained:Option[In] -> Result[Option[Self.Out], Error]
+    if chained.is_some
+      log.trace "Skip"
+      return Ok (chained.map Either.A)
+    mut config = details.config
+    mut stream = (try_connect details.addrs details.now details.timeout details.current_time config)?
+    mut buffers = LazyBuffers.new config.input_buffer_size config.output_buffer_size
+    mut transport = TcpTransport.new stream buffers
+    (details.register_shutdown transport.shutdown_handle)?
+    Ok (Some (Either.B transport))
+
+impl ShutdownHandle for TcpStream
+  def shutdown self -> ()
+    log.debug "Shutdown: ${self.peer_addr.ok}"
+    TcpStream.shutdown self Shutdown.Both
+
+pub def try_connect addrs:ResolvedSocketAddrs start:i64 timeout:NextTimeout current_time:fn () -> i64 config:Config -> Result[TcpStream, Error]
+  try_connect_with addrs start timeout current_time fn (addr_in, per_addr_in)
+    mut addr = addr_in
+    mut per_addr = per_addr_in
+    try_connect_single addr per_addr config
+
+pub def try_connect_with[T] addrs:ResolvedSocketAddrs start:i64 timeout:NextTimeout current_time:fn () -> i64 connect_in:fn (SocketAddr, Option[i64]) -> Result[T, Error] -> Result[T, Error]
+  mut connect = connect_in
+  MIN_PER_ADDRESS_TIMEOUT: i64 = 10
+  num_addrs = addrs.length
+  total_weight = 2.0 * (1.0 - (_ben_powi (0.5 as f64) ((trunc_i32 num_addrs) as i64)))
+  mut weight = 1.0
+  mut last_err: Option[Error] = None
+  for _addr in addrs
+    mut addr = _addr
+    mut per_addr = timeout.not_zero.map fn (t)
+      secs = ((((trunc_i64 t) as f64) / 1000.0) * weight) / total_weight
+      mut timeout = trunc_u64 (trunc_i32 (secs * 1000.0))
+      if (timeout > MIN_PER_ADDRESS_TIMEOUT) == true then timeout else MIN_PER_ADDRESS_TIMEOUT
+    scrutinee = connect addr per_addr
+    mut matched = false
+    if not matched
+      if (scrutinee.is_ok)
+        mut v = (scrutinee.unwrap)
+        matched = true
+        return Ok v
+    if not matched
+      match scrutinee
+        Err(inner) ->
+          match inner
+            Error.Io(inner_2) ->
+              mut e = inner_2
+              if (is_addr_specific_error e)
+                matched = true
+                log.trace "$addr failed: $e"
+                last_err = Some (Error.Io e)
+                continue
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Err(inner_3) ->
+          mut e = inner_3
+          match inner_3
+            Error.Timeout(_) ->
+              matched = true
+              elapsed = Ok ((current_time ()) - start)
+              if elapsed > timeout.after
+                return Err (Error.Timeout timeout.reason)
+              last_err = Some e
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Err(inner_4) ->
+          mut e = inner_4
+          matched = true
+          return Err e
+        _ -> ()
+    weight /= 2.0
+  log.debug "Failed to connect to any resolved address"
+  helper = fn ()
+    Error.Io "Connection refused"
+  Err (last_err ?? (Error.Io "Connection refused"))
+
+## Whether a failed connect concerns only the address tried, meaning the next
+## resolved address might still succeed.
+##
+## `ConnectionRefused` means this address answered and said no. The
+## unreachable/unavailable kinds mean the local network stack rejected this
+## address at routing level without asking anything: the typical case is a
+## host whose resolver returns IPv6 addresses first but which has no IPv6
+## route, where the AAAA connect fails instantly while the A record would
+## have worked (#1184). Browsers and curl mask that condition by moving on to
+## the next address, which is the behavior matched here.
+pub def is_addr_specific_error e:String -> bool
+  e.kind is io.ErrorKind.ConnectionRefused | io.ErrorKind.HostUnreachable | io.ErrorKind.NetworkUnreachable | io.ErrorKind.NetworkDown | io.ErrorKind.AddrNotAvailable
+
+pub def try_connect_single addr:SocketAddr per_addr:Option[i64] config:Config -> Result[TcpStream, Error]
+  log.trace "Try connect TcpStream to $addr"
+  branch_val = do
+    if let Some(mut when) = per_addr
+      TcpStream.connect_timeout addr when
+    else
+      TcpStream.connect addr
+  maybe_stream = branch_val.normalize_would_block
+  mut stream = match maybe_stream
+    Ok(mut v) -> v
+    Err(e) if e.kind == "TimedOut" ->
+      return Err (Error.Timeout Timeout.Connect)
+      ()
+    Err(e) -> return Err e
+  if config.no_delay
+    (stream.set_nodelay true)?
+  log.debug "Connected TcpStream to $addr"
+  Ok stream
+
+pub struct TcpTransport
+  ## In an `Arc` so that the [`ShutdownHandle`] can share it (weakly) and shut the
+  ## socket down while this transport is in use. All I/O goes via `&TcpStream`.
+  pub stream: TcpStream
+  pub buffers: LazyBuffers
+  pub timeout_write: Option[i64]
+  pub timeout_read: Option[i64]
+
+impl TcpTransport
+  pub def new stream:TcpStream buffers:LazyBuffers -> TcpTransport
+    TcpTransport { stream: stream, buffers: buffers, timeout_read: None, timeout_write: None }
+
+  ## A handle to shut down the socket while this transport is in use.
+  pub def shutdown_handle self -> Weak[dyn ShutdownHandle]
+    (Arc.downgrade self.stream) as Weak[dyn ShutdownHandle]
+
+
+pub def maybe_update_timeout timeout:NextTimeout inout previous:Option[i64] stream:TcpStream f:fn (TcpStream, Option[i64]) -> Result[(), String] -> Result[(), String]
+  mut maybe_timeout = timeout.not_zero
+  if maybe_timeout != previous
+    call_res = update_timeout previous maybe_timeout fn ()
+      f stream (maybe_timeout.map (fn (t) = t))
+    call_res?
+  Ok ()
+
+pub def update_timeout inout previous:Option[i64] timeout:Option[i64] set_timeout:fn () -> Result[(), String] -> Result[(), String]
+  match set_timeout ()
+    Ok(()) -> previous = timeout
+    Err(e) if false and e.kind == "InvalidInput" -> ()
+    Err(mut e) -> return Err e
+    _ -> ()
+  Ok ()
+
+impl Transport for TcpTransport
+  def buffers inout self -> dyn Buffers
+    self.buffers
+  def transmit_output inout self amount:i64 timeout:NextTimeout -> Result[(), Error]
+    mut timeout = timeout.for_write.check?
+    (maybe_update_timeout timeout self.timeout_write self.stream TcpStream.set_write_timeout)?
+    mut output = self.buffers.output[:amount]
+    match_val = match (self.stream.write_all output).normalize_would_block
+      Ok(mut v) -> Ok v
+      Err(e) if e.kind == "TimedOut" -> Err (Error.Timeout timeout.reason)
+      Err(e) -> Err e
+    match_val?
+    Ok ()
+  def await_input inout self timeout:NextTimeout -> Result[bool, Error]
+    mut timeout = timeout.for_read.check?
+    (maybe_update_timeout timeout self.timeout_read self.stream TcpStream.set_read_timeout)?
+    mut input = self.buffers.input_append_buf
+    started = os_monotonic_ms
+    mut stream = self.stream
+    result = read_retrying_interrupts stream input (timeout.not_zero.map (fn (t) = t)) (fn () = os_monotonic_ms - started) fn (stream, left)
+      update_timeout self.timeout_read (Some left) fn ()
+        stream.set_read_timeout (Some left)
+    match_val = match result.normalize_would_block
+      Ok(mut v) -> Ok v
+      Err(e) if e.kind == "TimedOut" -> Err (Error.Timeout timeout.reason)
+      Err(e) -> Err e
+    mut amount = match_val?
+    self.buffers.input_appended amount
+    Ok (amount > 0)
+  def is_open inout self -> bool
+    (probe_tcp_stream self.stream) ?? false
+
+pub def probe_tcp_stream stream_in:TcpStream -> Result[bool, Error]
+  mut stream = stream_in
+  (stream.set_nonblocking true)?
+  mut buf = [0]
+  match stream.read buf
+    Err(e) if e.kind == "WouldBlock" -> ()
+    Ok(_) ->
+      log.debug "Unexpected bytes from server. Closing connection"
+      return Ok false
+    Err(_) -> return Ok false
+  (stream.set_nonblocking false)?
+  Ok true
+
+impl fmt.Debug for TcpConnector
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "TcpConnector").finish
+
+impl fmt.Debug for TcpTransport
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_struct "TcpTransport").field "addr" self.stream.peer_addr.ok).finish

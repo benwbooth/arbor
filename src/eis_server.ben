@@ -1,0 +1,283 @@
+## Auto-ported from eis_server.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import libc
+import log
+import net
+import calloop
+pub from net import UnixStream
+pub from reis.calloop import EisRequestSource
+pub from reis.calloop import EisRequestSourceEvent
+pub from reis import eis
+pub from reis.enumflags2 import BitFlags
+pub from reis.request import Connection
+pub from reis.request import Device
+pub from reis.request import DeviceCapability
+pub from reis.request import EisRequest
+pub from reis.request import Seat
+pub from smithay.input.keyboard import xkb
+pub from smithay.reexports import rustix
+pub from arbor.arbor import State
+pub from arbor.remote_input import AbsTarget
+pub from arbor.remote_input import RemoteInput
+pub from arbor.remote_input import RemoteSourceId
+pub from arbor.remote_input import ScrollSource
+pub from reis.eis.button import ButtonState
+pub from reis.eis.keyboard import KeyState
+pub from calloop import PostAction
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+## RemoteDesktop device type bits.
+pub const DEVICE_KEYBOARD: u32 = 1
+pub const DEVICE_POINTER: u32 = 2
+pub const DEVICE_TOUCHSCREEN: u32 = 4
+## X keysym for a character (Latin-1 keysyms equal the code point; the rest use the Unicode
+## keysym range).
+pub def keysym_for_char c:String -> u32
+  match c
+    "\n" | "\r" -> 0xff0d
+    "\t" -> 0xff09
+    "\u{8}" -> 0xff08
+    c if (((trunc_u32 c) >= 0x20) and ((trunc_u32 c) <= 0x7e)) or (((trunc_u32 c) >= 0xa0) and ((trunc_u32 c) <= 0xff)) -> trunc_u32 c
+    c -> 0x01000000 | (trunc_u32 c)
+
+## Seat capabilities for the allowed RemoteDesktop device types.
+pub def capabilities_for devices:u32 -> BitFlags[DeviceCapability]
+  mut caps = BitFlags.empty
+  if (devices & DEVICE_KEYBOARD) != 0
+    caps = (caps | (DeviceCapability.Keyboard | DeviceCapability.Text))
+  if (devices & DEVICE_POINTER) != 0
+    caps = (caps | (((DeviceCapability.Pointer | DeviceCapability.PointerAbsolute) | DeviceCapability.Button) | DeviceCapability.Scroll))
+  if (devices & DEVICE_TOUCHSCREEN) != 0
+    caps = (caps | DeviceCapability.Touch)
+  caps
+
+## Splits accumulated 120ths of a wheel click into whole clicks.
+@derive(Debug, Default)
+pub struct DiscreteAccumulator
+  pub _0: i32
+
+pub def DiscreteAccumulator _0:i32 -> DiscreteAccumulator
+  DiscreteAccumulator { _0 }
+
+impl DiscreteAccumulator
+  pub def default -> DiscreteAccumulator
+    DiscreteAccumulator
+      _0: 0
+  pub def default_val -> DiscreteAccumulator = DiscreteAccumulator.default
+
+impl DiscreteAccumulator
+  pub def add inout self v120:i32 -> i32
+    self._0 += v120
+    steps = self._0 / 120
+    self._0 -= steps * 120
+    steps
+
+
+pub struct ConnState
+  pub source: RemoteSourceId
+  pub devices: u32
+  pub seat: Option[Seat]
+  pub added: Array[Device]
+  pub bound: BitFlags[DeviceCapability]
+  pub scroll_x: DiscreteAccumulator
+  pub scroll_y: DiscreteAccumulator
+
+pub def keymap_fd inout state:State -> Option[(OwnedFd, u32)]
+  mut keyboard = state.arbor.seat.get_keyboard?
+  result = keyboard.with_xkb_state state fn (mut ctx)
+    lock_mtx = ctx.xkb
+    mut xkb = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store xkb
+        lock_mtx.unlock
+    unsafe_val = unsafe
+      xkb.keymap
+    unsafe_val.get_as_string xkb.KEYMAP_FORMAT_TEXT_V1
+  mut text = result
+  mut fd = (libc.memfd_create "arbor-eis-keymap" libc.CLOEXEC).ok?
+  mut bytes = text.into_bytes
+  bytes.push 0
+  mut written = 0
+  while written < bytes.length
+    match libc.write_fd fd bytes[written:]
+      Ok(n) -> written += n
+      Err(_) -> return None
+  Some (fd, trunc_u32 bytes.length)
+
+pub def output_regions state:State -> Array[(u32, u32, u32, u32, f32)]
+  result = state.arbor.global_space.outputs.filter_map fn (mut o)
+    geo = (state.arbor.global_space.output_geometry o)?
+    _mx0 = geo.loc.x
+    _mx1 = 0
+    _mx2 = geo.loc.y
+    _mx3 = 0
+    _mx4 = geo.size.w
+    _mx5 = 0
+    _mx6 = geo.size.h
+    _mx7 = 0
+    Some (trunc_u32 (if (_mx0 > _mx1) == true then _mx0 else _mx1), trunc_u32 (if (_mx2 > _mx3) == true then _mx2 else _mx3), trunc_u32 (if (_mx4 > _mx5) == true then _mx4 else _mx5), trunc_u32 (if (_mx6 > _mx7) == true then _mx6 else _mx7), o.current_scale.fractional_scale as f32)
+  result
+
+impl ConnState
+  pub def add_devices inout self inout state:State conn:Connection wanted:BitFlags[DeviceCapability] -> ()
+    let Some(mut seat) = self.seat else
+      return ()
+    allowed = capabilities_for self.devices
+    wanted_2 = (wanted & allowed) & (~self.bound)
+    if wanted_2.contains DeviceCapability.Keyboard
+      keymap = keymap_fd state
+      result = seat.add_device (Some "arbor remote keyboard") eis.device.DeviceType.Virtual DeviceCapability.Keyboard fn (mut device)
+        if let (Some((fd, mut size)), Some(mut kb)) = (keymap, device.interface)
+          kb.keymap eis.keyboard.KeymapType.Xkb size fd.as_fd
+          ()
+        else
+          ()
+      mut device = result
+      device.resumed
+      self.added.push device
+      self.bound = (self.bound | DeviceCapability.Keyboard)
+    if wanted_2.contains DeviceCapability.Text
+      mut device = seat.add_device (Some "arbor remote text") eis.device.DeviceType.Virtual DeviceCapability.Text (fn (_) = ())
+      device.resumed
+      self.added.push device
+      self.bound = (self.bound | DeviceCapability.Text)
+    mut pointer_caps = (DeviceCapability.Pointer | DeviceCapability.Button) | DeviceCapability.Scroll
+    if wanted_2.contains DeviceCapability.Pointer
+      mut device = seat.add_device (Some "arbor remote pointer") eis.device.DeviceType.Virtual pointer_caps (fn (_) = ())
+      device.resumed
+      self.added.push device
+      self.bound = (self.bound | pointer_caps)
+    regions = output_regions state
+    mut abs_caps = (DeviceCapability.PointerAbsolute | DeviceCapability.Button) | DeviceCapability.Scroll
+    if wanted_2.contains DeviceCapability.PointerAbsolute
+      result_2 = seat.add_device (Some "arbor remote absolute pointer") eis.device.DeviceType.Virtual abs_caps fn (mut device)
+        for (mut x, mut y, mut w, mut h, mut scale) in regions
+          device.device.region x y w h scale
+        ()
+      mut device = result_2
+      device.resumed
+      self.added.push device
+      self.bound = (self.bound | DeviceCapability.PointerAbsolute)
+    if wanted_2.contains DeviceCapability.Touch
+      result_3 = seat.add_device (Some "arbor remote touchscreen") eis.device.DeviceType.Virtual DeviceCapability.Touch fn (mut device)
+        for (mut x, mut y, mut w, mut h, mut scale) in regions
+          device.device.region x y w h scale
+        ()
+      mut device = result_3
+      device.resumed
+      self.added.push device
+      self.bound = (self.bound | DeviceCapability.Touch)
+    conn.flush
+
+  ## Translates a sender-context request into remote input.
+  pub def input inout self request:EisRequest -> Array[RemoteInput]
+    devices = self.devices
+    keyboard = (devices & DEVICE_KEYBOARD) != 0
+    pointer = (devices & DEVICE_POINTER) != 0
+    touch = (devices & DEVICE_TOUCHSCREEN) != 0
+    match request
+      EisRequest.KeyboardKey(e) if keyboard -> [RemoteInput.Key { keycode: e.key, pressed: e.state == KeyState.Press }]
+      EisRequest.TextKeysym(e) if keyboard -> [RemoteInput.Keysym { keysym: e.keysym, pressed: e.state == KeyState.Press }]
+      EisRequest.TextUtf8(e) if keyboard ->
+        result = (_ben_utf8_chars e.text).flat_map fn (mut c: String)
+          keysym = keysym_for_char c
+          [RemoteInput.Keysym { keysym: keysym, pressed: true }, RemoteInput.Keysym { keysym: keysym, pressed: false }]
+        result
+      EisRequest.PointerMotion(e) if pointer -> [RemoteInput.PointerMotion { dx: f64.r_from e.dx, dy: f64.r_from e.dy }]
+      EisRequest.PointerMotionAbsolute(e) if pointer ->
+        [RemoteInput.PointerMotionAbsolute { target: AbsTarget.Global, x: f64.r_from e.dx_absolute, y: f64.r_from e.dy_absolute }]
+      EisRequest.Button(e) if pointer -> [RemoteInput.PointerButton { button: e.button, pressed: e.state == ButtonState.Press }]
+      EisRequest.ScrollDelta(e) if pointer -> [RemoteInput.PointerAxis { dx: f64.r_from e.dx, dy: f64.r_from e.dy, source: ScrollSource.Continuous, finish: false }]
+      EisRequest.ScrollDiscrete(mut e) if pointer ->
+        mut out: Array[RemoteInput.PointerAxisDiscrete] = []
+        sx = self.scroll_x.add e.discrete_dx
+        if sx != 0
+          out.push (RemoteInput.PointerAxisDiscrete { horizontal: true, steps: sx })
+        sy = self.scroll_y.add e.discrete_dy
+        if sy != 0
+          out.push (RemoteInput.PointerAxisDiscrete { horizontal: false, steps: sy })
+        out
+      EisRequest.TouchDown(e) if touch -> [RemoteInput.TouchDown { target: AbsTarget.Global, slot: e.touch_id, x: f64.r_from e.x, y: f64.r_from e.y }]
+      EisRequest.TouchMotion(e) if touch -> [RemoteInput.TouchMotion { target: AbsTarget.Global, slot: e.touch_id, x: f64.r_from e.x, y: f64.r_from e.y }]
+      EisRequest.TouchUp(e) if touch -> [RemoteInput.TouchUp { slot: e.touch_id }]
+      EisRequest.TouchCancel(e) if touch -> [RemoteInput.TouchUp { slot: e.touch_id }]
+      _ -> []
+
+
+## EIS connections by input source, to close them with their session.
+@derive(Default)
+pub struct EisConnections
+  pub tokens: Dict[RemoteSourceId, Array[calloop.RegistrationToken]]
+
+impl EisConnections
+  pub def default -> EisConnections
+    EisConnections
+      tokens: Dict {}
+  pub def default_val -> EisConnections = EisConnections.default
+
+impl State
+  ## Serves a new EIS sender connection for `source`, allowing `devices` (RemoteDesktop device
+  ## type bits). Returns the client's end of the socket.
+  pub def start_eis_sender inout self source:RemoteSourceId devices:u32 -> Result[OwnedFd, String]
+    let (mut ours, theirs) = UnixStream.pair?
+    (ours.set_nonblocking true)?
+    mut context = (eis.Context.new ours)?
+    mut request_source = EisRequestSource.new context 1
+    mut conn_state = ConnState { source: source, devices: devices, seat: None, added: [], bound: BitFlags.empty, scroll_x: DiscreteAccumulator.default_val, scroll_y: DiscreteAccumulator.default_val }
+    result = self.arbor.event_loop.insert_source request_source fn (event, mut conn, mut state)
+      event_2 = match event
+        Ok(event) -> event
+        Err(err) ->
+          log.debug "EIS client error: $err"
+          state.remote_input_source_gone conn_state.source
+          return Ok calloop.PostAction.Remove
+      match event_2
+        EisRequestSourceEvent.Connected ->
+          if conn.context_type != eis.handshake.ContextType.Sender
+            conn.disconnected eis.connection.DisconnectReason.Protocol (Some "arbor's RemoteDesktop EIS only accepts sender contexts")
+            conn.flush
+            return Ok PostAction.Remove
+          seat = conn.add_seat (Some "default") (capabilities_for conn_state.devices)
+          conn_state.seat = Some seat
+        EisRequestSourceEvent.Request(EisRequest.Disconnect) ->
+          state.remote_input_source_gone conn_state.source
+          return Ok PostAction.Remove
+        EisRequestSourceEvent.Request(EisRequest.Bind(mut bind)) ->
+          conn_state.add_devices state conn bind.capabilities
+        EisRequestSourceEvent.Request(mut request) ->
+          for input_item in conn_state.input request
+            mut input = input_item
+            state.remote_input conn_state.source input
+      conn.flush
+      Ok PostAction.Continue
+    mut token = (result.map_err (fn (err) = "${err}"))?
+    (self.arbor.eis_connections.tokens.entry source).or_default.push token
+    Ok (OwnedFd.r_from theirs)
+
+  ## Closes the EIS connections of `source`.
+  pub def close_eis inout self source:RemoteSourceId -> ()
+    if let Some(tokens) = self.arbor.eis_connections.tokens.remove source
+      for token_item in tokens
+        mut token = token_item
+        self.arbor.event_loop.remove token

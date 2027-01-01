@@ -1,0 +1,135 @@
+## Auto-ported from glass.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import tracing
+pub from arbor_config import GlassLook
+pub from glam import Mat3
+pub from glam import Vec2
+pub from smithay.backend.renderer.element import Element
+pub from smithay.backend.renderer.element import Id
+pub from smithay.backend.renderer.element import RenderElement
+pub from smithay.backend.renderer.gles import GlesError
+pub from smithay.backend.renderer.gles import GlesFrame
+pub from smithay.backend.renderer.gles import GlesRenderer
+pub from smithay.backend.renderer.gles import Uniform
+pub from smithay.backend.renderer.utils import CommitCounter
+pub from smithay.backend.renderer import Frame
+pub from smithay.backend.renderer import Texture
+pub from smithay.utils.user_data import UserDataMap
+pub from smithay.utils import Buffer
+pub from smithay.utils import Logical
+pub from smithay.utils import Physical
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Scale
+pub from smithay.utils import Transform
+pub from arbor.backend.tty import TtyFrame
+pub from arbor.backend.tty import TtyRenderer
+pub from arbor.backend.tty import TtyRendererError
+pub from arbor.render_helpers.blur import BlurOptions
+pub from arbor.render_helpers.framebuffer_effect import capture_backdrop
+pub from arbor.render_helpers.framebuffer_effect import captured_backdrop
+pub from arbor.render_helpers.renderer import AsGlesFrame
+pub from arbor.render_helpers.shaders import mat3_uniform
+pub from arbor.render_helpers.shaders import Shaders
+
+@derive(Debug)
+pub struct GlassElement
+  pub id: Id
+  pub commit: CommitCounter
+  ## Logical geometry on the output, snapped to physical pixels.
+  pub geometry: Rectangle[f64, Logical]
+  pub radius: f64
+  pub look: GlassLook
+  pub scale: f64
+
+impl GlassElement
+  pub def new id:Id commit:CommitCounter geometry:Rectangle[f64, Logical] radius:f64 look:GlassLook scale:f64 -> GlassElement
+    GlassElement { id: id, commit: commit, geometry: geometry, radius: radius, look: look, scale: scale }
+
+  pub def blur_options self -> Option[BlurOptions]
+    blur_options_for_radius (self.look.blur_radius * self.scale)
+
+  pub def uniforms self crop:Rectangle[f64, Logical] transform:Transform -> Array[Uniform]
+    mut input_to_geo = input_to_geo crop self.geometry.size transform
+    mut geo_to_tex = input_to_geo.inverse
+    mut size = (self.geometry.size.w as f32, self.geometry.size.h as f32)
+    mut look = self.look
+    [Uniform.new "niri_scale" (self.scale as f32), Uniform.new "geo_size" size, Uniform.new "radius" (self.radius as f32), mat3_uniform "input_to_geo" input_to_geo, mat3_uniform "geo_to_tex" geo_to_tex, Uniform.new "refraction" (look.refraction_px as f32), Uniform.new "bezel" (look.bezel as f32), Uniform.new "dispersion" (look.dispersion as f32), Uniform.new "saturation" (look.saturation as f32), Uniform.new "glass_tint" look.tint, Uniform.new "rim" (look.rim as f32)]
+
+
+## Dual-kawase passes and offset that blur by roughly `radius` physical px (each pass halves the
+## resolution, so the reach doubles per pass).
+pub def blur_options_for_radius radius:f64 -> Option[BlurOptions]
+  if (radius != radius) or (radius < 0.5)
+    return None
+  _cl0 = math_ceil (radius / 2.0).log2
+  passes = if (_cl0 < 1.0) == true then 1.0 else (if (_cl0 > 6.0) == true then 6.0 else _cl0)
+  _cl1 = radius / (math_exp ((math_log 2.0) * passes))
+  offset = if (_cl1 < 0.5) == true then 0.5 else (if (_cl1 > 8.0) == true then 8.0 else _cl1)
+  Some (BlurOptions { passes: trunc_u8 passes, offset: offset })
+
+## Maps the shader's `v_coords` (texture coordinates of the captured backdrop, cropped to `crop`
+## in geometry-local logical px) to [0, 1] across the shape of `size`.
+pub def input_to_geo crop:Rectangle[f64, Logical] size:Size[f64, Logical] transform:Transform -> Mat3
+  offset = Vec2.new (crop.loc.x as f32) (crop.loc.y as f32)
+  crop_size = Vec2.new (crop.size.w as f32) (crop.size.h as f32)
+  size_2 = Vec2.new (size.w as f32) (size.h as f32)
+  m = (Mat3.from_scale (crop_size / size_2)) * (Mat3.from_translation (offset / crop_size))
+  transform_mat = ((Mat3.from_translation (Vec2.new 0.5 0.5)) * (Mat3.from_cols_array transform.matrix)) * (Mat3.from_translation (Vec2.new -0.5 -0.5))
+  m * transform_mat
+
+impl Element for GlassElement
+  def id self -> Id
+    self.id
+  def current_commit self -> CommitCounter
+    self.commit
+  def src self -> Rectangle[f64, Buffer]
+    mut size = self.geometry.size.to_buffer 1.0 Transform.Normal
+    Rectangle.from_size size
+  def geometry self scale:Scale[f64] -> Rectangle[i32, Physical]
+    self.geometry.to_physical_precise_round scale
+  def alpha self -> f32
+    self.look.opacity as f32
+  def is_framebuffer_effect self -> bool
+    true
+
+impl RenderElement[GlesRenderer] for GlassElement
+  def capture_framebuffer self inout frame:GlesFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] cache:UserDataMap -> Result[(), GlesError]
+    _span = tracing.span "GlassElement::capture_framebuffer"
+    capture_backdrop frame src dst cache (self.scale as f32) self.blur_options
+  def draw self inout frame:GlesFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] damage:Array[Rectangle[i32, Physical]] _opaque_regions:Array[Rectangle[i32, Physical]] cache:Option[UserDataMap] -> Result[(), GlesError]
+    _span = tracing.span "GlassElement::draw"
+    let Some(mut texture) = cache.and_then captured_backdrop else
+      return Ok ()
+    let Some(program) = (Shaders.get_from_frame frame).glass else
+      return Ok ()
+    mut output_rect = Rectangle.from_size frame.output_size
+    let Some(mut clamped_dst) = dst.intersection output_rect else
+      return Ok ()
+    mut clamp_offset = clamped_dst.loc - dst.loc
+    mut damage_2 = if clamped_dst == dst
+      damage.to_vec
+    else
+      mut r = Rectangle.new clamp_offset clamped_dst.size
+      result = damage.filter_map fn (mut d: Rectangle[i32, Physical])
+        mut crop = (d.intersection r)?
+        crop.loc -= clamp_offset
+        Some crop
+      result
+    if damage_2.is_empty
+      return Ok ()
+    src_loc = src.loc.to_logical 1.0 Transform.Normal src.size
+    mut dst_to_src_sz = src.size / dst.size.to_f64
+    mut dst_to_src = Scale { x: dst_to_src_sz.w, y: dst_to_src_sz.h }
+    mut crop = Rectangle.new (src_loc + ((clamp_offset.to_f64.upscale dst_to_src).to_logical 1.0)) ((clamped_dst.size.to_f64.upscale dst_to_src).to_logical 1.0)
+    mut uniforms = self.uniforms crop frame.transformation
+    frame.render_texture_from_to texture (Rectangle.from_size texture.size.to_f64) clamped_dst damage_2 [] frame.transformation.invert (self.look.opacity as f32) (Some program) uniforms
+
+impl RenderElement[TtyRenderer] for GlassElement
+  def capture_framebuffer self inout frame:TtyFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] cache:UserDataMap -> Result[(), TtyRendererError]
+    mut gles_frame = frame.as_gles_frame
+    (RenderElement__capture_framebuffer[GlesRenderer] self gles_frame src dst cache)?
+    Ok ()
+  def draw self inout frame:TtyFrame src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] damage:Array[Rectangle[i32, Physical]] opaque_regions:Array[Rectangle[i32, Physical]] cache:Option[UserDataMap] -> Result[(), TtyRendererError]
+    mut gles_frame = frame.as_gles_frame
+    (RenderElement__draw[GlesRenderer] self gles_frame src dst damage opaque_regions cache)?
+    Ok ()

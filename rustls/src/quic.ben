@@ -1,0 +1,427 @@
+## Auto-ported from quic.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import quic.connection as connection
+pub from rustls.common_state import Side
+pub from rustls.app_crypto.cipher import AeadKey
+pub from rustls.app_crypto.cipher import Iv
+pub from rustls.app_crypto.tls13 import Hkdf
+pub from rustls.app_crypto.tls13 import HkdfExpander
+pub from rustls.app_crypto.tls13 import OkmBlock
+pub from rustls.enums import AlertDescription
+pub from rustls.app_error import Error
+pub from rustls.tls13 import Tls13CipherSuite
+pub from rustls.tls13.key_schedule import hkdf_expand_label
+pub from rustls.tls13.key_schedule import hkdf_expand_label_aead_key
+pub from rustls.tls13.key_schedule import hkdf_expand_label_block
+pub from quic.connection  import ClientConnection
+pub from quic.connection  import Connection
+pub from quic.connection  import ConnectionCommon
+pub from quic.connection  import ServerConnection
+
+@derive(Default)
+pub struct Quic
+  ## QUIC transport parameters received from the peer during the handshake
+  pub params: Option[Array[u8]]
+  pub alert: Option[AlertDescription]
+  pub hs_queue: Array[(bool, Array[u8])]
+  pub early_secret: Option[OkmBlock]
+  pub hs_secrets: Option[Secrets]
+  pub traffic_secrets: Option[Secrets]
+  ## Whether keys derived from traffic_secrets have been passed to the QUIC implementation
+  pub returned_traffic_keys: bool
+  pub version: Version
+
+impl Quic
+  pub def default -> Quic
+    Quic
+      params: None
+      alert: None
+      hs_queue: []
+      early_secret: None
+      hs_secrets: None
+      traffic_secrets: None
+      returned_traffic_keys: false
+      version: Version.default_val
+  pub def default_val -> Quic = Quic.default
+
+impl Quic
+  pub def write_hs inout self inout buf:Array[u8] -> Option[KeyChange]
+    while true
+      next_item = self.hs_queue.pop_front
+      if not ((next_item.is_some))
+        break
+      mut msg = ((next_item.unwrap)).1
+      buf.extend_from_slice msg
+      target = self.hs_queue.front
+      if ((target.is_some) and ((((target.unwrap)).0 == true)))
+        if self.hs_secrets.is_some
+          break
+    if let Some(mut secrets) = self.hs_secrets.take
+      return Some (KeyChange.Handshake (Keys.new secrets))
+    if let Some(mut secrets) = self.traffic_secrets.take
+      if not self.returned_traffic_keys
+        self.returned_traffic_keys = true
+        keys = Keys.new secrets
+        secrets.update
+        return Some (KeyChange.OneRtt keys secrets)
+    None
+
+
+## Secrets used to encrypt/decrypt traffic
+pub struct Secrets
+  ## Secret used to encrypt packets transmitted by the client
+  pub client: OkmBlock
+  ## Secret used to encrypt packets transmitted by the server
+  pub server: OkmBlock
+  ## Cipher suite used with these secrets
+  pub suite: Tls13CipherSuite
+  pub quic: dyn Algorithm
+  pub side: Side
+  pub version: Version
+
+impl Secrets
+  pub def new client:OkmBlock server:OkmBlock suite:Tls13CipherSuite quic:dyn Algorithm side:Side version:Version -> Secrets
+    Secrets { client: client, server: server, suite: suite, quic: quic, side: side, version: version }
+
+  ## Derive the next set of packet keys
+  pub def next_packet_keys inout self -> PacketKeySet
+    keys = PacketKeySet.new self
+    self.update
+    keys
+
+  pub def update inout self -> ()
+    self.client = hkdf_expand_label_block (self.suite.hkdf_provider.expander_for_okm self.client) self.version.key_update_label []
+    self.server = hkdf_expand_label_block (self.suite.hkdf_provider.expander_for_okm self.server) self.version.key_update_label []
+
+  pub def local_remote self -> (OkmBlock, OkmBlock)
+    match self.side
+      Side.Client ->
+        (self.client, self.server)
+      Side.Server ->
+        (self.server, self.client)
+
+
+## Keys used to communicate in a single direction
+pub struct DirectionalKeys
+  ## Encrypts or decrypts a packet's headers
+  pub r_header: dyn HeaderProtectionKey
+  ## Encrypts or decrypts the payload of a packet
+  pub packet: dyn PacketKey
+
+impl DirectionalKeys
+  pub def new suite:Tls13CipherSuite quic:dyn Algorithm secret:OkmBlock version:Version -> DirectionalKeys
+    builder = KeyBuilder.new secret version quic suite.hkdf_provider
+    DirectionalKeys { r_header: builder.header_protection_key, packet: builder.packet_key }
+
+
+## All AEADs we support have 16-byte tags.
+pub const TAG_LEN: i64 = 16
+## Authentication tag from an AEAD seal operation.
+pub struct Tag
+  pub _0: Array[u8]
+
+pub def Tag _0:Array[u8] -> Tag
+  Tag { _0 }
+
+impl From[Array[u8]] for Tag
+  def r_from value:Array[u8] -> Tag
+    mut array = [0; TAG_LEN]
+    array.copy_from_slice value
+    Tag array
+
+impl AsRef[Array[u8]] for Tag
+  def as_ref self -> Array[u8]
+    self._0
+
+## How a `Tls13CipherSuite` generates `PacketKey`s and `HeaderProtectionKey`s.
+pub protocol Algorithm
+  ## Produce a `PacketKey` encrypter/decrypter for this suite.
+  ##
+  ## `suite` is the entire suite this `Algorithm` appeared in.
+  ## `key` and `iv` is the key material to use.
+  def packet_key self key:AeadKey iv:Iv -> dyn PacketKey
+  ## Produce a `HeaderProtectionKey` encrypter/decrypter for this suite.
+  ##
+  ## `key` is the key material, which is `aead_key_len()` bytes in length.
+  def header_protection_key self key:AeadKey -> dyn HeaderProtectionKey
+  ## The length in bytes of keys for this Algorithm.
+  ##
+  ## This controls the size of `AeadKey`s presented to `packet_key()` and `header_protection_key()`.
+  def aead_key_len self -> i64
+  ## Whether this algorithm is FIPS-approved.
+  def fips self -> bool
+    false
+
+## A QUIC header protection key
+pub protocol HeaderProtectionKey
+  ## Adds QUIC Header Protection.
+  ##
+  ## `sample` must contain the sample of encrypted payload; see
+  ## [Header Protection Sample].
+  ##
+  ## `first` must reference the first byte of the header, referred to as
+  ## `packet[0]` in [Header Protection Application].
+  ##
+  ## `packet_number` must reference the Packet Number field; this is
+  ## `packet[pn_offset:pn_offset+pn_length]` in [Header Protection Application].
+  ##
+  ## Returns an error without modifying anything if `sample` is not
+  ## the correct length (see [Header Protection Sample] and [`Self::sample_len()`]),
+  ## or `packet_number` is longer than allowed (see [Packet Number Encoding and Decoding]).
+  ##
+  ## Otherwise, `first` and `packet_number` will have the header protection added.
+  ##
+  ## [Header Protection Application]: https://datatracker.ietf.org/doc/html/rfc9001#section-5.4.1
+  ## [Header Protection Sample]: https://datatracker.ietf.org/doc/html/rfc9001#section-5.4.2
+  ## [Packet Number Encoding and Decoding]: https://datatracker.ietf.org/doc/html/rfc9000#section-17.1
+  def encrypt_in_place self sample:Array[u8] inout first:u8 inout packet_number:Array[u8] -> Result[(), Error]
+  ## Removes QUIC Header Protection.
+  ##
+  ## `sample` must contain the sample of encrypted payload; see
+  ## [Header Protection Sample].
+  ##
+  ## `first` must reference the first byte of the header, referred to as
+  ## `packet[0]` in [Header Protection Application].
+  ##
+  ## `packet_number` must reference the Packet Number field; this is
+  ## `packet[pn_offset:pn_offset+pn_length]` in [Header Protection Application].
+  ##
+  ## Returns an error without modifying anything if `sample` is not
+  ## the correct length (see [Header Protection Sample] and [`Self::sample_len()`]),
+  ## or `packet_number` is longer than allowed (see
+  ## [Packet Number Encoding and Decoding]).
+  ##
+  ## Otherwise, `first` and `packet_number` will have the header protection removed.
+  ##
+  ## [Header Protection Application]: https://datatracker.ietf.org/doc/html/rfc9001#section-5.4.1
+  ## [Header Protection Sample]: https://datatracker.ietf.org/doc/html/rfc9001#section-5.4.2
+  ## [Packet Number Encoding and Decoding]: https://datatracker.ietf.org/doc/html/rfc9000#section-17.1
+  def decrypt_in_place self sample:Array[u8] inout first:u8 inout packet_number:Array[u8] -> Result[(), Error]
+  ## Expected sample length for the key's algorithm
+  def sample_len self -> i64
+
+## Keys to encrypt or decrypt the payload of a packet
+pub protocol PacketKey
+  ## Encrypt a QUIC packet
+  ##
+  ## Takes a `packet_number`, used to derive the nonce; the packet `header`, which is used as
+  ## the additional authenticated data; and the `payload`. The authentication tag is returned if
+  ## encryption succeeds.
+  ##
+  ## Fails if and only if the payload is longer than allowed by the cipher suite's AEAD algorithm.
+  def encrypt_in_place self packet_number:u64 r_header:Array[u8] inout payload:Array[u8] -> Result[Tag, Error]
+  ## Encrypts a multipath QUIC packet
+  ##
+  ## Takes a `path_id` and `packet_number`, used to derive the nonce; the packet `header`, which is used as
+  ## the additional authenticated data; and the `payload`. The authentication tag is returned if
+  ## encryption succeeds.
+  ##
+  ## Fails if and only if the payload is longer than allowed by the cipher suite's AEAD algorithm.
+  ##
+  ## See <https://www.ietf.org/archive/id/draft-ietf-quic-multipath-11.html#name-nonce-calculation>.
+  def encrypt_in_place_for_path self _path_id:u32 _packet_number:u64 _header:Array[u8] inout _payload:Array[u8] -> Result[Tag, Error]
+    Err Error.EncryptError
+  ## Decrypt a QUIC packet
+  ##
+  ## Takes the packet `header`, which is used as the additional authenticated data, and the
+  ## `payload`, which includes the authentication tag.
+  ##
+  ## If the return value is `Ok`, the decrypted payload can be found in `payload`, up to the
+  ## length found in the return value.
+  def decrypt_in_place self packet_number:u64 r_header:Array[u8] inout payload:Array[u8] -> Result[Array[u8], Error]
+  ## Decrypt a multipath QUIC packet
+  ##
+  ## Takes a `path_id` and `packet_number`, used to derive the nonce; the packet `header`, which is used as
+  ## the additional authenticated data; and the `payload`. The authentication tag is returned if
+  ## encryption succeeds.
+  ##
+  ## If the return value is `Ok`, the decrypted payload can be found in `payload`, up to the
+  ## length found in the return value.
+  ##
+  ## See <https://www.ietf.org/archive/id/draft-ietf-quic-multipath-11.html#name-nonce-calculation>.
+  def decrypt_in_place_for_path self _path_id:u32 _packet_number:u64 _header:Array[u8] inout _payload:Array[u8] -> Result[Array[u8], Error]
+    Err Error.DecryptError
+  ## Tag length for the underlying AEAD algorithm
+  def tag_len self -> i64
+  ## Number of QUIC messages that can be safely encrypted with a single key of this type.
+  ##
+  ## Once a `MessageEncrypter` produced for this suite has encrypted more than
+  ## `confidentiality_limit` messages, an attacker gains an advantage in distinguishing it
+  ## from an ideal pseudorandom permutation (PRP).
+  ##
+  ## This is to be set on the assumption that messages are maximally sized --
+  ## 2 ** 16. For non-QUIC TCP connections see [`CipherSuiteCommon::confidentiality_limit`][csc-limit].
+  ##
+  ## [csc-limit]: crate::crypto::CipherSuiteCommon::confidentiality_limit
+  def confidentiality_limit self -> u64
+  ## Number of QUIC messages that can be safely decrypted with a single key of this type
+  ##
+  ## Once a `MessageDecrypter` produced for this suite has failed to decrypt `integrity_limit`
+  ## messages, an attacker gains an advantage in forging messages.
+  ##
+  ## This is not relevant for TLS over TCP (which is also implemented in this crate)
+  ## because a single failed decryption is fatal to the connection.
+  ## However, this quantity is used by QUIC.
+  def integrity_limit self -> u64
+
+## Packet protection keys for bidirectional 1-RTT communication
+pub struct PacketKeySet
+  ## Encrypts outgoing packets
+  pub local: dyn PacketKey
+  ## Decrypts incoming packets
+  pub remote: dyn PacketKey
+
+impl PacketKeySet
+  pub def new secrets:Secrets -> PacketKeySet
+    mut (local, remote) = secrets.local_remote
+    mut (version, alg, hkdf) = (secrets.version, secrets.quic, secrets.suite.hkdf_provider)
+    PacketKeySet { local: (KeyBuilder.new local version alg hkdf).packet_key, remote: (KeyBuilder.new remote version alg hkdf).packet_key }
+
+
+pub struct KeyBuilder
+  pub expander: dyn HkdfExpander
+  pub version: Version
+  pub alg: dyn Algorithm
+
+impl KeyBuilder
+  pub def new secret:OkmBlock version:Version alg:dyn Algorithm hkdf:dyn Hkdf -> KeyBuilder
+    KeyBuilder { expander: hkdf.expander_for_okm secret, version: version, alg: alg }
+
+  ## Derive packet keys
+  pub def packet_key self -> dyn PacketKey
+    mut aead_key_len = self.alg.aead_key_len
+    mut packet_key = hkdf_expand_label_aead_key self.expander aead_key_len self.version.packet_key_label []
+    mut packet_iv = hkdf_expand_label self.expander self.version.packet_iv_label []
+    self.alg.packet_key packet_key packet_iv
+
+  ## Derive header protection keys
+  pub def header_protection_key self -> dyn HeaderProtectionKey
+    mut header_key = hkdf_expand_label_aead_key self.expander self.alg.aead_key_len self.version.header_key_label []
+    self.alg.header_protection_key header_key
+
+
+## Produces QUIC initial keys from a TLS 1.3 ciphersuite and a QUIC key generation algorithm.
+pub struct Suite
+  ## The TLS 1.3 ciphersuite used to derive keys.
+  pub suite: Tls13CipherSuite
+  ## The QUIC key generation algorithm used to derive keys.
+  pub quic: dyn Algorithm
+
+impl Suite
+  ## Produce a set of initial keys given the connection ID, side and version
+  pub def keys self client_dst_connection_id:Array[u8] side:Side version:Version -> Keys
+    Keys.initial version self.suite self.quic client_dst_connection_id side
+
+
+## Complete set of keys used to communicate with the peer
+pub struct Keys
+  ## Encrypts outgoing packets
+  pub local: DirectionalKeys
+  ## Decrypts incoming packets
+  pub remote: DirectionalKeys
+
+impl Keys
+  ## Construct keys for use with initial packets
+  pub def initial version:Version suite:Tls13CipherSuite quic:dyn Algorithm client_dst_connection_id:Array[u8] side:Side -> Keys
+    CLIENT_LABEL: Array[u8] = [99, 108, 105, 101, 110, 116, 32, 105, 110]
+    SERVER_LABEL: Array[u8] = [115, 101, 114, 118, 101, 114, 32, 105, 110]
+    mut salt = version.initial_salt
+    hs_secret = suite.hkdf_provider.extract_from_secret (Some salt) client_dst_connection_id
+    mut secrets = Secrets { version: version, client: hkdf_expand_label_block hs_secret CLIENT_LABEL [], server: hkdf_expand_label_block hs_secret SERVER_LABEL [], suite: suite, quic: quic, side: side }
+    Keys.new secrets
+
+  pub def new secrets:Secrets -> Keys
+    mut (local, remote) = secrets.local_remote
+    Keys { local: DirectionalKeys.new secrets.suite secrets.quic local secrets.version, remote: DirectionalKeys.new secrets.suite secrets.quic remote secrets.version }
+
+
+## Key material for use in QUIC packet spaces
+##
+## QUIC uses 4 different sets of keys (and progressive key updates for long-running connections):
+##
+## * Initial: these can be created from [`Keys::initial()`]
+## * 0-RTT keys: can be retrieved from [`ConnectionCommon::zero_rtt_keys()`]
+## * Handshake: these are returned from [`ConnectionCommon::write_hs()`] after `ClientHello` and
+## `ServerHello` messages have been exchanged
+## * 1-RTT keys: these are returned from [`ConnectionCommon::write_hs()`] after the handshake is done
+##
+## Once the 1-RTT keys have been exchanged, either side may initiate a key update. Progressive
+## update keys can be obtained from the [`Secrets`] returned in [`KeyChange::OneRtt`]. Note that
+## only packet keys are updated by key updates; header protection keys remain the same.
+pub enum KeyChange
+  ## Keys for the handshake space
+  Handshake(keys: Keys)
+  ## Keys for 1-RTT data
+  OneRtt(keys: Keys, next: Secrets)
+
+## QUIC protocol version
+##
+## Governs version-specific behavior in the TLS layer
+@derive(Debug, Default)
+pub enum Version
+  ## Draft versions 29, 30, 31 and 32
+  V1Draft
+  ## First stable RFC
+  V1
+  ## Anti-ossification variant of V1
+  V2
+
+impl Version
+  pub def initial_salt self -> Array[u8]
+    match self
+      Version.V1Draft ->
+        [0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61, 0x11, 0xe0, 0x43, 0x90, 0xa8, 0x99]
+      Version.V1 ->
+        [0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a]
+      Version.V2 ->
+        [0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9]
+
+  ## Key derivation label for packet keys.
+  pub def packet_key_label self -> Array[u8]
+    match self
+      Version.V1Draft ->
+        [113, 117, 105, 99, 32, 107, 101, 121]
+      Version.V1 ->
+        [113, 117, 105, 99, 32, 107, 101, 121]
+      Version.V2 ->
+        [113, 117, 105, 99, 118, 50, 32, 107, 101, 121]
+
+  ## Key derivation label for packet "IV"s.
+  pub def packet_iv_label self -> Array[u8]
+    match self
+      Version.V1Draft ->
+        [113, 117, 105, 99, 32, 105, 118]
+      Version.V1 ->
+        [113, 117, 105, 99, 32, 105, 118]
+      Version.V2 ->
+        [113, 117, 105, 99, 118, 50, 32, 105, 118]
+
+  ## Key derivation for header keys.
+  pub def header_key_label self -> Array[u8]
+    match self
+      Version.V1Draft ->
+        [113, 117, 105, 99, 32, 104, 112]
+      Version.V1 ->
+        [113, 117, 105, 99, 32, 104, 112]
+      Version.V2 ->
+        [113, 117, 105, 99, 118, 50, 32, 104, 112]
+
+  pub def key_update_label self -> Array[u8]
+    match self
+      Version.V1Draft ->
+        [113, 117, 105, 99, 32, 107, 117]
+      Version.V1 ->
+        [113, 117, 105, 99, 32, 107, 117]
+      Version.V2 ->
+        [113, 117, 105, 99, 118, 50, 32, 107, 117]
+
+
+## QUIC packet number space.
+@derive(Debug, Default, Eq)
+pub enum Space
+  ## Initial packets
+  Initial
+  ## Handshake packets
+  Handshake
+  ## 0-RTT and 1-RTT packets
+  ApplicationData

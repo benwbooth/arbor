@@ -1,0 +1,291 @@
+## Auto-ported from satellite.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import libc
+import sync
+import process
+import log
+import net
+import supervisor
+import calloop.channel
+import tracing
+import utils
+pub from net import UnixListener
+pub from sync import Ordering
+pub from calloop.channel import Sender
+pub from calloop.generic import Generic
+pub from calloop import Interest
+pub from calloop import Mode
+pub from calloop import PostAction
+pub from calloop import RegistrationToken
+pub from smithay.reexports.rustix.io import fcntl_setfd
+pub from smithay.reexports.rustix.io import FdFlags
+pub from arbor.arbor import State
+pub from arbor.utils import expand_home
+pub from arbor.utils.xwayland import X11Connection
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub struct Satellite
+  pub x11: X11Connection
+  pub abstract_token: Option[RegistrationToken]
+  pub unix_token: Option[RegistrationToken]
+  pub to_main: Channel[ToMain]
+
+pub enum ToMain
+  SetupWatch
+
+impl Satellite
+  pub def display_name self -> String
+    self.x11.display_name
+
+
+pub def setup inout state:State -> ()
+  if state.arbor.satellite.is_some
+    return ()
+  if supervisor.x11_by_supervisor.is_some
+    return ()
+  mut config = state.arbor.config
+  mut xwls_config = config.xwayland_satellite
+  if xwls_config.off
+    return ()
+  if not (test_ondemand xwls_config.path)
+    return ()
+  mut x11 = match supervisor.take_x11
+    Some(mut x11) -> Ok (X11Connection.inherited x11)
+    None -> setup_connection
+  mut x11_2 = match x11
+    Ok(x11) -> x11
+    Err(err) ->
+      log.warn "error opening X11 sockets, disabling xwayland-satellite integration: $err"
+      return ()
+  mut event_loop = state.arbor.event_loop
+  let (to_main, mut rx) = calloop.channel.channel
+  result = event_loop.insert_source rx fn (event, _, mut state)
+    match event
+      calloop.channel.Event.Msg(msg) ->
+        match msg
+          ToMain.SetupWatch -> setup_watch state
+      calloop.channel.Event.Closed -> ()
+  result.unwrap
+  state.arbor.satellite = Some (Satellite { x11: x11_2, abstract_token: None, unix_token: None, to_main: to_main })
+  setup_watch state
+
+pub def test_ondemand path:String -> bool
+  _span = tracing.span "satellite::test_ondemand"
+  mut path_2 = Path path
+  expanded = expand_home path_2
+  match expanded
+    Ok(Some(expanded)) -> path_2 = expanded
+    Ok(None) -> ()
+    Err(err) ->
+      log.warn "error expanding ~: $err"
+  mut _process_l0 = process.Command.new path_2
+  ((((((_process_l0.args [":0", "--test-listenfd-support"]).stdin 2).stdout 2).stderr 2).env_remove "DISPLAY").env_remove "RUST_BACKTRACE").env_remove "RUST_LIB_BACKTRACE"
+  mut child = match _process_l0.spawn
+    Ok(child) -> child
+    Err(err) ->
+      log.warn "error spawning xwayland-satellite at $path_2, disabling integration: $err"
+      return false
+  mut status = child.wait
+  RUNNING_PID.store 0 0
+  mut status_2 = match status
+    Ok(status) -> status
+    Err(err) ->
+      log.warn "error waiting for xwayland-satellite, disabling integration: $err"
+      return false
+  if not status_2.success
+    log.warn "xwayland-satellite doesn't support on-demand activation, disabling integration"
+    return false
+  true
+
+pub def clear_out_pending_connections fd:OwnedFd -> OwnedFd
+  mut listener = UnixListener.r_from fd
+  if let Err(err) = listener.set_nonblocking true
+    log.warn "error setting X11 socket to nonblocking: $err"
+    return OwnedFd.r_from listener
+  while listener.accept.is_ok
+    ()
+  if let Err(err) = listener.set_nonblocking false
+    log.warn "error setting X11 socket to blocking: $err"
+  OwnedFd.r_from listener
+
+pub def setup_watch inout state:State -> ()
+  let Some(mut satellite) = state.arbor.satellite else
+    return ()
+  mut event_loop = state.arbor.event_loop
+  if let Some(mut token) = satellite.abstract_token.take
+    log.error "abstract_token must be None in setup_watch()"
+    event_loop.remove token
+  if let Some(mut token) = satellite.unix_token.take
+    log.error "unix_token must be None in setup_watch()"
+    event_loop.remove token
+  if let Some(mut fd) = satellite.x11.abstract_fd
+    mut fd_2 = fd.try_clone.unwrap
+    mut fd_3 = clear_out_pending_connections fd_2
+    mut source = Generic.new fd_3 Interest.READ Mode.Level
+    result = event_loop.insert_source source fn (_, _, mut state)
+      if let Some(mut satellite) = state.arbor.satellite
+        if let Some(mut token) = satellite.unix_token.take
+          state.arbor.event_loop.remove token
+        satellite.abstract_token = None
+        log.debug "connection to X11 abstract socket; spawning xwayland-satellite"
+        mut path = state.arbor.config.xwayland_satellite.path
+        r_spawn path satellite
+      Ok PostAction.Remove
+    mut token = result.unwrap
+    satellite.abstract_token = Some token
+  mut fd = satellite.x11.unix_fd.try_clone.unwrap
+  mut fd_4 = clear_out_pending_connections fd
+  mut source = Generic.new fd_4 Interest.READ Mode.Level
+  result_2 = event_loop.insert_source source fn (_, _, mut state)
+    if let Some(mut satellite) = state.arbor.satellite
+      if let Some(mut token) = satellite.abstract_token.take
+        state.arbor.event_loop.remove token
+      satellite.unix_token = None
+      log.debug "connection to X11 unix socket; spawning xwayland-satellite"
+      mut path = state.arbor.config.xwayland_satellite.path
+      r_spawn path satellite
+    Ok PostAction.Remove
+  mut token = result_2.unwrap
+  satellite.unix_token = Some token
+
+pub def r_spawn path:String xwl:Satellite -> ()
+  _span = tracing.span "satellite::spawn"
+  mut abstract_fd = xwl.x11.abstract_fd.map (fn (mut fd) = fd.try_clone.unwrap)
+  mut unix_fd = xwl.x11.unix_fd.try_clone.unwrap
+  mut to_main = xwl.to_main
+  mut path_2 = Path path
+  expanded = expand_home path_2
+  match expanded
+    Ok(Some(expanded)) -> path_2 = expanded
+    Ok(None) -> ()
+    Err(err) ->
+      log.warn "error expanding ~: $err"
+  mut _process_l1 = process.Command.new path_2
+  (_process_l1.arg xwl.x11.display_name).env_remove "DISPLAY"
+  (_process_l1.env_remove "RUST_BACKTRACE").env_remove "RUST_LIB_BACKTRACE"
+  ((_process_l1.stdin 2).stdout 2).stderr 2
+  _process_l1.pre_exec utils.signals.unblock_all
+  value = fn ()
+    spawn_and_wait path_2 _process_l1 abstract_fd unix_fd
+    if (to_main.send ToMain.SetupWatch) == true then Ok () else Err "closed"
+    ()
+  result = (sync.ThreadBuilder.new.name "Xwl-s Spawner").spawn fn ()
+    spawn_and_wait path_2 _process_l1 abstract_fd unix_fd
+    if (to_main.send ToMain.SetupWatch) == true then Ok () else Err "closed"
+    ()
+  res = result
+  if let Err(err) = res
+    log.warn "error spawning a thread to spawn xwayland-satellite: $err"
+    if (xwl.to_main.send ToMain.SetupWatch) == true then Ok () else Err "closed"
+
+## Pid of the running xwayland-satellite, 0 if none.
+pub static mut RUNNING_PID: sync.AtomicUsize = sync.AtomicUsize.new 0
+## Ends xwayland-satellite before arbor exits for an in-place restart (supervisor.rs): it can't
+## outlive the compositor, and losing the Wayland connection mid-write made it panic. The X11
+## sockets stay with the supervisor, so the next compositor starts a new one on demand.
+pub def stop_for_restart -> ()
+  mut pid = RUNNING_PID.load 0
+  if pid <= 0
+    return ()
+  libc.kill pid libc.SIGTERM
+  deadline = os_monotonic_ms + 300
+  while ((RUNNING_PID.load 0) == pid) and (os_monotonic_ms < deadline)
+    sync.sleep_ms 10
+
+pub def spawn_and_wait path:Path process_in:Command abstract_fd:Option[OwnedFd] unix_fd:OwnedFd -> ()
+  mut process = process_in
+  mut abstract_raw = abstract_fd.map (fn (fd: OwnedFd) = fd.as_raw_fd)
+  mut unix_raw = unix_fd.as_raw_fd
+  (process.arg "-listenfd").arg "$unix_raw"
+  if let Some(abstract_raw) = abstract_raw
+    (process.arg "-listenfd").arg "$abstract_raw"
+  value = fn ()
+    mut unix_fd_2 = BorrowedFd.borrow_raw unix_raw
+    (fcntl_setfd unix_fd_2 FdFlags.empty)?
+    if let Some(mut abstract_raw) = abstract_raw
+      mut abstract_fd_2 = BorrowedFd.borrow_raw abstract_raw
+      (fcntl_setfd abstract_fd_2 FdFlags.empty)?
+    Ok ()
+  process.pre_exec fn ()
+    mut unix_fd_2 = BorrowedFd.borrow_raw unix_raw
+    (fcntl_setfd unix_fd_2 FdFlags.empty)?
+    if let Some(mut abstract_raw) = abstract_raw
+      mut abstract_fd_2 = BorrowedFd.borrow_raw abstract_raw
+      (fcntl_setfd abstract_fd_2 FdFlags.empty)?
+    Ok ()
+  mut block_val = do
+    _span = tracing.span ""
+    match process.spawn
+      Ok(child) -> child
+      Err(err) ->
+        log.warn "error spawning $path: $err"
+        return ()
+  mut child = block_val
+  RUNNING_PID.store (trunc_i32 child.id) 0
+  status = match child.wait
+    Ok(status) -> status
+    Err(err) ->
+      log.warn "error waiting for xwayland-satellite: $err"
+      return ()
+  log.warn "xwayland-satellite exited with: $status"
+
+## Under the supervisor with its Wayland proxy (supervisor.rs, wl_proxy), the supervisor runs
+## xwayland-satellite itself: then it, its Xwayland and the X11 apps on it outlive compositors
+## (it's a Wayland client of the proxy like any other app). Started on demand like the
+## compositor does it: when an X11 client connects. False if this satellite can't do on-demand
+## starts (the compositor then manages it as before).
+pub def run_in_supervisor path:String x11:X11Connection wayland_display:String -> bool
+  if not (test_ondemand path)
+    return false
+  let (Ok(mut unix_fd), abstract_fd) = (x11.unix_fd.try_clone, x11.abstract_fd.and_then (fn (mut fd) = fd.try_clone.ok)) else
+    return false
+  mut display_name = x11.display_name
+  value = fn ()
+    mut loop_res = None
+    while true
+      mut unix = clear_out_pending_connections unix_fd.try_clone.unwrap
+      mut abs = abstract_fd.map (fn (mut fd) = clear_out_pending_connections fd.try_clone.unwrap)
+      mut pfds = [libc.pollfd { fd: unix.as_raw_fd, events: libc.POLLIN, revents: 0 }]
+      if let Some(abs) = abs
+        pfds.push (libc.pollfd { fd: abs.as_raw_fd, events: libc.POLLIN, revents: 0 })
+      ret = unsafe
+        libc.poll (ffi.array_data_ptr pfds) pfds.length -1
+      if ret <= 0
+        sync.sleep_ms 100
+        continue
+      mut exe = Path path
+      if let Ok(Some(expanded)) = expand_home exe
+        exe = expanded
+      mut _process_l2 = process.Command.new exe
+      (((((((_process_l2.arg display_name).env_remove "DISPLAY").env "WAYLAND_DISPLAY" wayland_display).env_remove "RUST_BACKTRACE").env_remove "RUST_LIB_BACKTRACE").stdin 2).stdout 2).stderr 2
+      _process_l2.pre_exec utils.signals.unblock_all
+      log.info "supervisor: X11 client connecting; starting xwayland-satellite"
+      spawn_and_wait exe _process_l2 abs unix
+      sync.sleep_ms (1 * 1000)
+    loop_res.unwrap
+  result = (sync.ThreadBuilder.new.name "xwayland-satellite").spawn fn ()
+    mut loop_res = None
+    while true
+      mut unix = clear_out_pending_connections unix_fd.try_clone.unwrap
+      mut abs = abstract_fd.map (fn (mut fd) = clear_out_pending_connections fd.try_clone.unwrap)
+      mut pfds = [libc.pollfd { fd: unix.as_raw_fd, events: libc.POLLIN, revents: 0 }]
+      if let Some(abs) = abs
+        pfds.push (libc.pollfd { fd: abs.as_raw_fd, events: libc.POLLIN, revents: 0 })
+      ret = unsafe
+        libc.poll (ffi.array_data_ptr pfds) pfds.length -1
+      if ret <= 0
+        sync.sleep_ms 100
+        continue
+      mut exe = Path path
+      if let Ok(Some(expanded)) = expand_home exe
+        exe = expanded
+      mut _process_l2 = process.Command.new exe
+      (((((((_process_l2.arg display_name).env_remove "DISPLAY").env "WAYLAND_DISPLAY" wayland_display).env_remove "RUST_BACKTRACE").env_remove "RUST_LIB_BACKTRACE").stdin 2).stdout 2).stderr 2
+      _process_l2.pre_exec utils.signals.unblock_all
+      log.info "supervisor: X11 client connecting; starting xwayland-satellite"
+      spawn_and_wait exe _process_l2 abs unix
+      sync.sleep_ms (1 * 1000)
+    loop_res.unwrap
+  res = result
+  res.is_ok

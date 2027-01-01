@@ -1,0 +1,903 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import libc
+import sync
+import net
+import wayland_sys.common
+import wayland_sys.server
+import wayland_sys.server.signal as signal
+import server_api
+pub from server_api import ObjectData
+pub from net import UnixStream
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from wayland_backend.r_protocol import check_for_signature
+pub from wayland_backend.r_protocol import same_interface
+pub from wayland_backend.r_protocol import AllowNull
+pub from wayland_backend.r_protocol import Argument
+pub from wayland_backend.r_protocol import ArgumentType
+pub from wayland_backend.r_protocol import Interface
+pub from wayland_backend.r_protocol import Message
+pub from wayland_backend.r_protocol import ObjectInfo
+pub from wayland_backend.r_protocol import ANONYMOUS_INTERFACE
+pub from scoped_tls import ScopedKey
+pub from smallvec import SmallVec
+pub from wayland_sys import sys import free_arrays
+pub from sys import RUST_MANAGED
+pub from wayland_backend.types.server import Credentials
+pub from wayland_backend.types.server import DisconnectReason
+pub from wayland_backend.types.server import GlobalInfo
+pub from wayland_backend.types.server import InitError
+pub from wayland_backend.types.server import InvalidId
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub static mut HANDLE: ScopedKey[(Mutex[dyn ErasedState], i64)] = ScopedKey { slot: Mutex.new None }
+pub static mut PENDING_DESTRUCTORS: ScopedKey[i64] = ScopedKey { slot: Mutex.new None }
+
+pub def timer_noop_cb unused:i64 -> i32
+  0
+
+
+pub def iterator_func resource:i64 user_data:i64 -> i32
+  closure = trunc_i64 user_data
+  if let Ok(id) = InnerObjectId.from_ptr None resource
+    closure (ObjectId { id: id })
+  1
+
+
+pub type PendingDestructor[D] = (dyn ObjectData, ClientId, ObjectId)
+## An id of an object on a wayland server.
+pub struct InnerObjectId
+  pub id: u32
+  pub ptr: i64
+  pub alive: sync.AtomicBool
+  pub interface: Interface
+
+impl Send for InnerObjectId
+
+impl Sync for InnerObjectId
+
+impl PartialEq for InnerObjectId
+  def eq self other:InnerObjectId -> bool
+    Arc.ptr_eq self.alive other.alive
+
+impl Eq for InnerObjectId
+
+impl Hash for InnerObjectId
+  def hash[H] self inout state:H -> ()
+    self.id.hash state
+    self.ptr.hash state
+    (trunc_i64 self.alive).hash state
+
+impl Display for InnerObjectId
+  def fmt self inout f:Formatter -> Result
+    f += "${self.interface.name}@${self.id}"
+
+impl Debug for InnerObjectId
+  def fmt self inout f:Formatter -> Result
+    f += "ObjectId($self)"
+
+impl InnerObjectId
+  pub def is_null self -> bool
+    self.ptr == 0
+
+  pub def interface self -> Interface
+    self.interface
+
+  pub def same_client_as self other:InnerObjectId -> bool
+    if (not (self.alive.load 0)) or (not (other.alive.load 0))
+      return false
+    my_client_ptr = wl_resource_get_client self.ptr
+    other_client_ptr = wl_resource_get_client other.ptr
+    my_client_ptr == other_client_ptr
+
+  pub def protocol_id self -> u32
+    self.id
+
+  pub def from_ptr interface:Option[Interface] ptr:i64 -> Result[InnerObjectId, InvalidId]
+    id = wl_resource_get_id ptr
+    is_rust_managed = do
+      iface_name = wl_resource_get_class ptr
+      dummy_iface = wl_interface { name: iface_name, version: 0, request_count: 0, event_count: 0, requests: 0, events: 0 }
+      (wl_resource_instance_of ptr dummy_iface (trunc_i64 (trunc_i64 RUST_MANAGED))) != 0
+    if (is_rust_managed and true)
+      udata = (wl_resource_get_user_data ptr) as Ptr[ResourceUserData[()]]
+      alive = udata.alive
+      mut udata_iface = udata.interface
+      if let Some(mut iface) = interface
+        if not (same_interface iface udata_iface)
+          return Err InvalidId
+      Ok (InnerObjectId { id: id, ptr: ptr, alive: alive, interface: udata_iface })
+    elif let Some(mut interface) = interface
+      mut iface_c_ptr = interface.c_ptr.expect "[wayland-backend-sys] Cannot use Interface without c_ptr!"
+      c_str = do
+        unsafe
+          ffi.read_cstr (wl_resource_get_class ptr)
+      ptr_iface_name = c_str
+      c_str_2 = do
+        unsafe
+          ffi.read_cstr iface_c_ptr.name
+      provided_iface_name = c_str_2
+      if ptr_iface_name != provided_iface_name
+        return Err InvalidId
+      mut listener = wl_resource_get_destroy_listener ptr external_resource_destroy_notify
+      alive_val = do
+        if listener == 0
+          alive = sync.AtomicBool.new true
+          data = 0
+          mut listener = signal.rust_listener_create external_resource_destroy_notify
+          signal.rust_listener_set_user_data listener (trunc_i64 data)
+          wl_resource_add_destroy_listener ptr listener
+          alive
+        else
+          data = (signal.rust_listener_get_user_data listener) as Ptr[ExternalResourceData]
+          data.alive
+      Ok (InnerObjectId { id: id, ptr: ptr, alive: alive_val, interface: interface })
+    else
+      Err InvalidId
+
+  pub def as_ptr self -> Result[i64, InvalidId]
+    if self.alive.load 0
+      match if (self.ptr) != 0 then Some (self.ptr) else None
+        Some(val) -> Ok val
+        None -> Err InvalidId
+    else
+      Err InvalidId
+
+
+pub struct ExternalResourceData
+  pub alive: sync.AtomicBool
+
+pub def external_resource_destroy_notify listener:i64 unused:i64 -> ()
+  data = Box.from_raw ((signal.rust_listener_get_user_data listener) as Ptr[ExternalResourceData])
+  signal.rust_listener_destroy listener
+  data.alive.store false 0
+
+## An id of a client connected to the server.
+@derive(Debug)
+pub struct InnerClientId
+  pub ptr: i64
+  pub alive: sync.AtomicBool
+
+impl Send for InnerClientId
+
+impl Sync for InnerClientId
+
+impl PartialEq for InnerClientId
+  def eq self other:InnerClientId -> bool
+    Arc.ptr_eq self.alive other.alive
+
+impl Eq for InnerClientId
+
+impl Hash for InnerClientId
+  def hash[H] self inout state:H -> ()
+    (trunc_i64 self.alive).hash state
+
+## The ID of a global
+@derive(Debug)
+pub struct InnerGlobalId
+  pub ptr: i64
+  pub alive: sync.AtomicBool
+
+impl Send for InnerGlobalId
+
+impl Sync for InnerGlobalId
+
+impl PartialEq for InnerGlobalId
+  def eq self other:InnerGlobalId -> bool
+    Arc.ptr_eq self.alive other.alive
+
+impl Eq for InnerGlobalId
+
+impl Hash for InnerGlobalId
+  def hash[H] self inout state:H -> ()
+    (trunc_i64 self.alive).hash state
+
+@repr(C)
+pub struct ResourceUserData[D]
+  pub alive: sync.AtomicBool
+  pub data: dyn ObjectData
+  pub interface: Interface
+
+pub struct ClientUserData
+  pub data: dyn ClientData
+  pub alive: sync.AtomicBool
+
+pub struct GlobalUserData[D]
+  pub handler: dyn GlobalHandler
+  pub interface: Interface
+  pub version: u32
+  pub disabled: bool
+  pub alive: sync.AtomicBool
+  pub ptr: i64
+
+@derive(Debug)
+pub struct State[D]
+  pub display: i64
+  pub pending_destructors: Array[PendingDestructor[D]]
+  pub timer_source: i64
+  pub _data: ()
+  pub known_globals: Array[InnerGlobalId]
+
+impl[D] Send for State[D]
+
+@derive(Debug)
+pub struct ServerInnerBackend[D]
+  pub state: Mutex[State[D]]
+  pub display_ptr: i64
+
+impl[D] Send for ServerInnerBackend[D]
+
+impl[D] Sync for ServerInnerBackend[D]
+
+impl[D] ServerInnerBackend[D]
+  pub def new -> Result[ServerInnerBackend[D], InitError]
+    if not is_lib_available
+      return Err InitError.NoWaylandLib
+    display = wl_display_create
+    if display == 0
+      panic "[wayland-backend-sys] libwayland reported an allocation failure."
+    wl_display_set_global_filter display global_filter 0
+    timer_source = do
+      evl = wl_display_get_event_loop display
+      wl_event_loop_add_timer evl timer_noop_cb 0
+    Ok (ServerInnerBackend { state: Mutex.new (State { display: display, pending_destructors: [], timer_source: timer_source, _data: (), known_globals: [] }), display_ptr: display })
+
+  pub def flush inout self client:Option[ClientId] -> Result[(), String]
+    self.state.with_lock (fn (guard) = guard.flush client)
+
+  pub def handle self -> Handle
+    Handle { handle: InnerHandle { state: self.state } }
+
+  pub def poll_fd self -> BorrowedFd
+    evl_ptr = wl_display_get_event_loop self.display_ptr
+    BorrowedFd.borrow_raw (wl_event_loop_get_fd evl_ptr)
+
+  pub def dispatch_client inout self inout data:D _client_id:InnerClientId -> Result[i64, String]
+    self.dispatch_all_clients data
+
+  pub def dispatch_all_clients inout self inout data:D -> Result[i64, String]
+    state = self.state as Mutex[dyn ErasedState]
+    display = self.display_ptr
+    ret = HANDLE.set (state, trunc_i64 (trunc_i64 data)) fn ()
+      evl_ptr = wl_display_get_event_loop display
+      wl_event_loop_dispatch evl_ptr 0
+    pending_destructors = self.state.get.pending_destructors
+    for (mut object, mut client_id, mut object_id) in pending_destructors
+      mut handle = self.handle
+      object.destroyed handle data client_id object_id
+    if ret < 0
+      Err (libc.strerror libc.errno)
+    else
+      Ok (trunc_i64 ret)
+
+
+impl[D] State[D]
+  pub def drop inout self -> ()
+    PENDING_DESTRUCTORS.set (trunc_i64 (trunc_i64 self.pending_destructors)) fn ()
+      wl_display_destroy_clients self.display
+      ()
+    known_globals = self.known_globals
+    for global in known_globals
+      Box.from_raw ((wl_global_get_user_data global.ptr) as Ptr[GlobalUserData[D]])
+      wl_global_destroy global.ptr
+    wl_display_destroy self.display
+
+pub struct InnerHandle
+  pub state: Mutex[dyn ErasedState]
+
+impl Debug for InnerHandle
+  def fmt self inout fmt:Formatter -> Result
+    (fmt.debug_struct "InnerHandle[sys]").finish_non_exhaustive
+
+pub struct WeakInnerHandle
+  pub state: Weak[Mutex[dyn ErasedState]]
+
+impl Debug for WeakInnerHandle
+  def fmt self inout fmt:Formatter -> Result
+    (fmt.debug_struct "WeakInnerHandle[sys]").finish_non_exhaustive
+
+impl WeakInnerHandle
+  pub def upgrade self -> Option[InnerHandle]
+    self.state.upgrade.map (fn (state) = InnerHandle { state: state })
+
+
+impl InnerHandle
+  pub def downgrade self -> WeakInnerHandle
+    WeakInnerHandle { state: Arc.downgrade self.state }
+
+  pub def object_info self id:InnerObjectId -> Result[ObjectInfo, InvalidId]
+    self.state.with_lock (fn (guard) = guard.object_info id)
+
+  pub def insert_client self stream:UnixStream data:dyn ClientData -> Result[InnerClientId, String]
+    self.state.with_lock (fn (guard) = guard.insert_client stream data)
+
+  pub def get_client self id:InnerObjectId -> Result[ClientId, InvalidId]
+    self.state.with_lock (fn (guard) = guard.get_client id)
+
+  pub def get_client_data self id:InnerClientId -> Result[dyn ClientData, InvalidId]
+    self.state.with_lock (fn (guard) = guard.get_client_data id)
+
+  pub def get_client_credentials self id:InnerClientId -> Result[Credentials, InvalidId]
+    self.state.with_lock (fn (guard) = guard.get_client_credentials id)
+
+  pub def with_all_clients self f_in:fn (ClientId) -> () -> ()
+    mut f = f_in
+    self.state.with_lock (fn (guard) = guard.with_all_clients f)
+
+  pub def with_all_objects_for self client_id:InnerClientId f_in:fn (ObjectId) -> () -> Result[(), InvalidId]
+    mut f = f_in
+    self.state.with_lock (fn (guard) = guard.with_all_objects_for client_id f)
+
+  pub def object_for_protocol_id self client_id:InnerClientId interface:Interface protocol_id:u32 -> Result[ObjectId, InvalidId]
+    self.state.with_lock (fn (guard) = guard.object_for_protocol_id client_id interface protocol_id)
+
+  pub def create_object[D] self client:InnerClientId interface:Interface version:u32 data:dyn ObjectData -> Result[ObjectId, InvalidId]
+    lock = self.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    _state = (downcast_mut[State[D]] state).expect "Wrong type parameter passed to Handle::create_object()."
+    if not (client.alive.load 0)
+      return Err InvalidId
+    interface_ptr = interface.c_ptr.expect "Interface without c_ptr are unsupported by the sys backend."
+    mut resource = wl_resource_create client.ptr interface_ptr (trunc_i32 version) 0
+    Ok (ObjectId { id: (init_resource resource interface (Some data)).0 })
+
+  pub def destroy_object[D] self id:ObjectId -> Result[(), InvalidId]
+    lock = self.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    state_val = (downcast_mut[State[D]] state).expect "Wrong type parameter passed to Handle::destroy_object()."
+    if not (id.id.alive.load 0)
+      return Err InvalidId
+    PENDING_DESTRUCTORS.set (trunc_i64 (trunc_i64 state_val.pending_destructors)) fn ()
+      wl_resource_destroy id.id.ptr
+      ()
+    Ok ()
+
+  pub def null_id -> ObjectId
+    ObjectId { id: InnerObjectId { ptr: 0, id: 0, alive: sync.AtomicBool.new false, interface: ANONYMOUS_INTERFACE } }
+
+  pub def send_event self msg:Message[ObjectId, RawFd] -> Result[(), InvalidId]
+    self.state.with_lock (fn (guard) = guard.send_event msg)
+
+  pub def get_object_data[D] self id:InnerObjectId -> Result[dyn ObjectData, InvalidId]
+    lock = self.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    _state = (downcast_mut[State[D]] state).expect "Wrong type parameter passed to Handle::get_object_data()."
+    if not (id.alive.load 0)
+      return Err InvalidId
+    iface_c_ptr = id.interface.c_ptr.expect "[wayland-backend-sys] Cannot use Interface without c_ptr!"
+    is_managed = (wl_resource_instance_of id.ptr iface_c_ptr (trunc_i64 (trunc_i64 RUST_MANAGED))) != 0
+    if not is_managed
+      return Err InvalidId
+    udata = (wl_resource_get_user_data id.ptr) as Ptr[ResourceUserData[D]]
+    Ok udata.data
+
+  pub def get_object_data_any self id:InnerObjectId -> Result[dyn Any, InvalidId]
+    self.state.with_lock (fn (guard) = guard.get_object_data_any id)
+
+  pub def set_object_data[D] self id:InnerObjectId data:dyn ObjectData -> Result[(), InvalidId]
+    lock = self.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    _state = (downcast_mut[State[D]] state).expect "Wrong type parameter passed to Handle::set_object_data()."
+    if not (id.alive.load 0)
+      return Err InvalidId
+    iface_c_ptr = id.interface.c_ptr.expect "[wayland-backend-sys] Cannot use Interface without c_ptr!"
+    is_managed = (wl_resource_instance_of id.ptr iface_c_ptr (trunc_i64 (trunc_i64 RUST_MANAGED))) != 0
+    if not is_managed
+      return Err InvalidId
+    mut udata = (wl_resource_get_user_data id.ptr) as Ptr[ResourceUserData[D]]
+    udata.data = data
+    Ok ()
+
+  pub def post_error self object_id:InnerObjectId error_code:u32 message:String -> ()
+    self.state.with_lock (fn (guard) = guard.post_error object_id error_code message)
+
+  pub def kill_client self client_id:InnerClientId reason:DisconnectReason -> ()
+    self.state.with_lock (fn (guard) = guard.kill_client client_id reason)
+
+  pub def create_global[D] self interface:Interface version:u32 handler:dyn GlobalHandler -> InnerGlobalId
+    display = do
+      lock = self.state
+      mut state = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store state
+          lock.unlock
+      mut state = (downcast_mut[State[D]] state).expect "Wrong type parameter passed to Handle::create_global()."
+      state.display
+    alive = sync.AtomicBool.new true
+    interface_ptr = interface.c_ptr.expect "Interface without c_ptr are unsupported by the sys backend."
+    mut udata = 0
+    ret = HANDLE.set (self.state, 0) fn ()
+      wl_global_create display interface_ptr (trunc_i32 version) (trunc_i64 udata) global_bind
+    if ret == 0
+      Box.from_raw udata
+      panic "[wayland-backend-sys] Invalid global specification or memory allocation failure."
+    udata.ptr = ret
+    lock_2 = self.state
+    mut state = lock_2.raw_lock
+    mut lock_held_2 = true
+    defer
+      if lock_held_2
+        lock_2.raw_store state
+        lock_2.unlock
+    mut state = (downcast_mut[State[D]] state).expect "Wrong type parameter passed to Handle::create_global()."
+    id = InnerGlobalId { ptr: ret, alive: alive }
+    state.known_globals.push id
+    id
+
+  pub def disable_global[D] self id:InnerGlobalId -> ()
+    lock = self.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    _state = (downcast_mut[State[D]] state).expect "Wrong type parameter passed to Handle::disable_global()."
+    if not (id.alive.load 0)
+      return ()
+    mut udata = (wl_global_get_user_data id.ptr) as Ptr[GlobalUserData[D]]
+    if not udata.disabled
+      udata.disabled = true
+      HANDLE.set (self.state, 0) fn ()
+        wl_global_remove id.ptr
+        ()
+
+  pub def remove_global[D] self id:InnerGlobalId -> ()
+    lock = self.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    mut state = (downcast_mut[State[D]] state).expect "Wrong type parameter passed to Handle::remove_global()."
+    state.known_globals.retain (fn (g) = g != id)
+    if not (id.alive.load 0)
+      return ()
+    udata = Box.from_raw ((wl_global_get_user_data id.ptr) as Ptr[GlobalUserData[D]])
+    udata.alive.store false 0
+    HANDLE.set (self.state, 0) fn ()
+      wl_global_destroy id.ptr
+      ()
+
+  pub def global_info self id:InnerGlobalId -> Result[GlobalInfo, InvalidId]
+    self.state.with_lock (fn (guard) = guard.global_info id)
+
+  ## Returns the handler which manages the visibility and notifies when a client has bound the global.
+  pub def get_global_handler[D] self id:InnerGlobalId -> Result[dyn GlobalHandler, InvalidId]
+    lock = self.state
+    mut state = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+    _state = (downcast_mut[State[D]] state).expect "Wrong type parameter passed to Handle::set_object_data()."
+    if not (id.alive.load 0)
+      return Err InvalidId
+    udata = Box.from_raw ((wl_global_get_user_data id.ptr) as Ptr[GlobalUserData[D]])
+    Ok udata.handler
+
+  pub def flush inout self client:Option[ClientId] -> Result[(), String]
+    self.state.with_lock (fn (guard) = guard.flush client)
+
+  pub def display_ptr self -> i64
+    self.state.with_lock (fn (guard) = guard.display_ptr)
+
+
+## Supertraits: Downcast
+pub protocol ErasedState
+  def downcast_ref[T] self -> Option[T]
+    None
+  def downcast_mut[T] inout self -> Option[T]
+    None
+  def is[T] self -> bool
+    false
+  def object_info self id:InnerObjectId -> Result[ObjectInfo, InvalidId]
+  def insert_client self stream:UnixStream data:dyn ClientData -> Result[InnerClientId, String]
+  def get_client self id:InnerObjectId -> Result[ClientId, InvalidId]
+  def get_client_credentials self id:InnerClientId -> Result[Credentials, InvalidId]
+  def get_client_data self id:InnerClientId -> Result[dyn ClientData, InvalidId]
+  def with_all_clients self inout f:fn (ClientId) -> () -> ()
+  def with_all_objects_for self client_id:InnerClientId inout f:fn (ObjectId) -> () -> Result[(), InvalidId]
+  def object_for_protocol_id self client_id:InnerClientId interface:Interface protocol_id:u32 -> Result[ObjectId, InvalidId]
+  def get_object_data_any self id:InnerObjectId -> Result[dyn Any, InvalidId]
+  def send_event inout self msg:Message[ObjectId, RawFd] -> Result[(), InvalidId]
+  def post_error inout self object_id:InnerObjectId error_code:u32 message:String -> ()
+  def kill_client inout self client_id:InnerClientId reason:DisconnectReason -> ()
+  def global_info self id:InnerGlobalId -> Result[GlobalInfo, InvalidId]
+  def is_known_global self global_ptr:i64 -> bool
+  def flush inout self client:Option[ClientId] -> Result[(), String]
+  def display_ptr self -> i64
+
+impl[D] ErasedState for State[D]
+  def object_info self id:InnerObjectId -> Result[ObjectInfo, InvalidId]
+    if not (id.alive.load 0)
+      return Err InvalidId
+    version = trunc_u32 (wl_resource_get_version id.ptr)
+    Ok (ObjectInfo { id: id.id, version: version, interface: id.interface })
+  def insert_client self stream:UnixStream data:dyn ClientData -> Result[InnerClientId, String]
+    mut ret = wl_client_create self.display stream.into_raw_fd
+    if ret == 0
+      return Err (libc.strerror libc.errno)
+    Ok (init_client ret data)
+  def get_client self id:InnerObjectId -> Result[ClientId, InvalidId]
+    if not (id.alive.load 0)
+      return Err InvalidId
+    mut client_ptr = wl_resource_get_client id.ptr
+    match client_id_from_ptr client_ptr
+      Some(id) -> Ok (ClientId { id: id })
+      None -> Err InvalidId
+  def get_client_data self id:InnerClientId -> Result[dyn ClientData, InvalidId]
+    if not (id.alive.load 0)
+      return Err InvalidId
+    data = match client_user_data id.ptr
+      Some(ptr) -> ptr
+      None -> return Err InvalidId
+    Ok data.data
+  def get_client_credentials self id:InnerClientId -> Result[Credentials, InvalidId]
+    if not (id.alive.load 0)
+      return Err InvalidId
+    mut creds = Credentials { pid: 0, uid: 0, gid: 0 }
+    wl_client_get_credentials id.ptr creds.pid creds.uid creds.gid
+    Ok creds
+  def with_all_clients self inout f:fn (ClientId) -> () -> ()
+    mut client_list = wl_display_get_client_list self.display
+    while client_list.next != client_list
+      mut client = wl_client_from_link client_list
+      if let Some(id) = client_id_from_ptr client
+        f (ClientId { id: id })
+      client_list = client_list.next
+  def with_all_objects_for self client_id:InnerClientId inout f:fn (ObjectId) -> () -> Result[(), InvalidId]
+    if not (client_id.alive.load 0)
+      return Err InvalidId
+    wl_client_for_each_resource client_id.ptr iterator_func (trunc_i64 (trunc_i64 f))
+    Ok ()
+  def object_for_protocol_id self client_id:InnerClientId interface:Interface protocol_id:u32 -> Result[ObjectId, InvalidId]
+    if not (client_id.alive.load 0)
+      return Err InvalidId
+    mut resource = wl_client_get_object client_id.ptr protocol_id
+    if resource == 0
+      Err InvalidId
+    else
+      ObjectId.from_ptr interface resource
+  def get_object_data_any self id:InnerObjectId -> Result[dyn Any, InvalidId]
+    if not (id.alive.load 0)
+      return Err InvalidId
+    iface_c_ptr = id.interface.c_ptr.expect "[wayland-backend-sys] Cannot use Interface without c_ptr!"
+    is_managed = (wl_resource_instance_of id.ptr iface_c_ptr (trunc_i64 (trunc_i64 RUST_MANAGED))) != 0
+    if not is_managed
+      return Err InvalidId
+    udata = (wl_resource_get_user_data id.ptr) as Ptr[ResourceUserData[D]]
+    Ok udata.data.into_any_arc
+  def send_event inout self arg_2:Message[ObjectId, RawFd] -> Result[(), InvalidId]
+    mut id = arg_2.sender_id.id
+    mut opcode = arg_2.opcode
+    mut args = arg_2.args
+    if (not (id.alive.load 0)) or (id.ptr == 0)
+      return Err InvalidId
+    mut message_desc = match id.interface.events.get (trunc_i64 opcode)
+      Some(msg) -> msg
+      None ->
+        panic "Unknown opcode $opcode for object ${id.interface.name}@${id.id}."
+        ()
+    if not (check_for_signature message_desc.signature args)
+      panic "Unexpected signature for request ${id.interface.name}@${id.id}.${message_desc.name}: expected ${message_desc.signature}, got $args."
+    mut argument_list = SmallVec__with_capacity[Array[wl_argument]] args.length
+    mut arg_interfaces = message_desc.arg_interfaces
+    for (mut i, mut arg) in args.enumerate
+      match arg
+        Argument.Uint(u) ->
+          argument_list.push (wl_argument { raw: trunc_i64 u })
+        Argument.Int(i) ->
+          argument_list.push (wl_argument { raw: trunc_i64 i })
+        Argument.Fixed(f) ->
+          argument_list.push (wl_argument { raw: trunc_i64 f })
+        Argument.Fd(h) ->
+          argument_list.push (wl_argument { raw: trunc_i64 h })
+        Argument.Array(a) ->
+          mut arr = wl_array { size: a.length, alloc: a.length, data: if a.is_empty then 0 else ffi.addr_of a[0] }
+          argument_list.push (wl_argument { raw: ffi.addr_of arr })
+        Argument.Str(msg) ->
+          match msg
+            Some(s) ->
+              argument_list.push (wl_argument { raw: ffi.addr_of s })
+            None ->
+              argument_list.push (wl_argument { raw: 0 })
+        Argument.Object(o) ->
+          mut next_interface = arg_interfaces.next.unwrap
+          if not (o.id.ptr == 0)
+            if not (o.id.alive.load 0)
+              free_arrays message_desc.signature argument_list
+              return Err InvalidId
+            if (self.get_client id).unwrap.id.ptr != (self.get_client o.id).unwrap.id.ptr
+              panic "Attempting to send an event with objects from wrong client."
+            if not (same_interface next_interface o.id.interface)
+              panic "Event ${id.interface.name}@${id.id}.${message_desc.name} expects an argument of interface ${next_interface.name} but ${o.id.interface.name} was provided instead."
+          else
+            if not (message_desc.signature[i] is ArgumentType.Object(AllowNull.Yes))
+              panic "Event ${id.interface.name}@${id.id}.${message_desc.name} expects an non-null object argument."
+          argument_list.push (wl_argument { raw: trunc_i64 o.id.ptr })
+        Argument.NewId(o) ->
+          if not (o.id.ptr == 0)
+            if not (id.alive.load 0)
+              free_arrays message_desc.signature argument_list
+              return Err InvalidId
+            if (self.get_client id).unwrap.id.ptr != (self.get_client o.id).unwrap.id.ptr
+              panic "Attempting to send an event with objects from wrong client."
+            mut child_interface = match message_desc.child_interface
+              Some(iface) -> iface
+              None -> panic "Trying to send event ${id.interface.name}@${id.id}.${message_desc.name} which creates an object without specifying its interface, this is unsupported."
+            if not (same_interface child_interface o.id.interface)
+              panic "Event ${id.interface.name}@${id.id}.${message_desc.name} expects an argument of interface ${child_interface.name} but ${o.id.interface.name} was provided instead."
+          else
+            scrutinee = message_desc.signature[i]
+            if not (scrutinee == ArgumentType.NewId)
+              panic "Event ${id.interface.name}@${id.id}.${message_desc.name} expects an non-null object argument."
+          argument_list.push (wl_argument { raw: trunc_i64 o.id.ptr })
+    ()
+
+  def post_error inout self id:InnerObjectId error_code:u32 message:String -> ()
+    if not (id.alive.load 0)
+      return ()
+    mut client = wl_resource_get_client id.ptr
+    client_id = (client_id_from_ptr client).unwrap
+    client_id.alive.store false 0
+    wl_resource_post_error id.ptr error_code message
+
+  def kill_client inout self client_id:InnerClientId reason:DisconnectReason -> ()
+    if not (client_id.alive.load 0)
+      return ()
+    if let Some(udata) = client_user_data client_id.ptr
+      udata.alive.store false 0
+      udata.data.disconnected (ClientId { id: client_id }) reason
+    PENDING_DESTRUCTORS.set (trunc_i64 (trunc_i64 self.pending_destructors)) fn ()
+      wl_client_destroy client_id.ptr
+      ()
+
+  def global_info self id:InnerGlobalId -> Result[GlobalInfo, InvalidId]
+    if not (id.alive.load 0)
+      return Err InvalidId
+    udata = (wl_global_get_user_data id.ptr) as Ptr[GlobalUserData[D]]
+    Ok (GlobalInfo { interface: udata.interface, version: udata.version, disabled: udata.disabled })
+
+  def is_known_global self global_ptr:i64 -> bool
+    self.known_globals.any fn (ginfo_in)
+      mut ginfo = ginfo_in
+      ptr.eq ginfo.ptr global_ptr
+
+  def flush inout self client:Option[ClientId] -> Result[(), String]
+    if let Some(entry) = client
+      mut client_id = entry.id
+      if client_id.alive.load 0
+        wl_client_flush client_id.ptr
+    else
+      PENDING_DESTRUCTORS.set (trunc_i64 (trunc_i64 self.pending_destructors)) fn ()
+        wl_display_flush_clients self.display
+        ()
+    if not self.pending_destructors.is_empty
+      wl_event_source_timer_update self.timer_source 1
+    Ok ()
+
+  def display_ptr self -> i64
+    self.display
+
+pub def init_client client:i64 data:dyn ClientData -> InnerClientId
+  alive = sync.AtomicBool.new true
+  client_data = 0
+  mut listener = signal.rust_listener_create client_destroy_notify
+  signal.rust_listener_set_user_data listener (trunc_i64 client_data)
+  wl_client_add_destroy_listener client listener
+  InnerClientId { ptr: client, alive: alive }
+
+pub def client_id_from_ptr client:i64 -> Option[InnerClientId]
+  match client_user_data client
+    Some(udata) -> Some (InnerClientId { ptr: client, alive: udata.alive })
+    None -> None
+
+pub def client_user_data client:i64 -> Option[Ptr[ClientUserData]]
+  if client == 0
+    return None
+  mut listener = wl_client_get_destroy_listener client client_destroy_notify
+  if not (listener == 0)
+    Some ((signal.rust_listener_get_user_data listener) as Ptr[ClientUserData])
+  else
+    None
+
+pub def client_destroy_notify listener:i64 client_ptr:i64 -> ()
+  data = Box.from_raw ((signal.rust_listener_get_user_data listener) as Ptr[ClientUserData])
+  signal.rust_listener_destroy listener
+  if data.alive.load 0
+    data.alive.store false 0
+    data.data.disconnected (ClientId { id: InnerClientId { ptr: trunc_i64 client_ptr, alive: data.alive } }) DisconnectReason.ConnectionClosed
+
+pub def global_bind[D] client:i64 data:i64 version:u32 id:u32 -> ()
+  global_udata = data as Ptr[GlobalUserData[D]]
+  global_id = InnerGlobalId { alive: global_udata.alive, ptr: global_udata.ptr }
+  client_id = match client_id_from_ptr client
+    Some(id) -> id
+    None -> return ()
+  interface_ptr = global_udata.interface.c_ptr.unwrap
+  callback = fn ((mut state_arc, mut data_ptr))
+    data_val = data_ptr as Ptr[D]
+    resource = wl_resource_create client interface_ptr (trunc_i32 version) id
+    (object_id, udata) = init_resource resource global_udata.interface None
+    obj_data = global_udata.handler.bind (Handle { handle: InnerHandle { state: state_arc } }) data_val (ClientId { id: client_id }) (GlobalId { id: global_id }) (ObjectId { id: object_id })
+    udata.data = obj_data
+    ()
+  HANDLE.with callback
+
+pub def global_filter[D] client:i64 global:i64 unused:i64 -> bool
+  if not HANDLE.is_set
+    return false
+  callback = fn (pair)
+    mut state_arc = pair.0
+    lock = state_arc
+    mut guard = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store guard
+        lock.unlock
+    guard.is_known_global global
+  is_known_global = HANDLE.with callback
+  if not is_known_global
+    return true
+  mut client_udata = match client_user_data (trunc_i64 client)
+    Some(id) -> id
+    None -> return false
+  client_id = InnerClientId { ptr: trunc_i64 client, alive: client_udata.alive }
+  global_udata = (wl_global_get_user_data global) as Ptr[GlobalUserData[D]]
+  global_id = InnerGlobalId { ptr: trunc_i64 global, alive: global_udata.alive }
+  global_udata.handler.can_view (ClientId { id: client_id }) client_udata.data (GlobalId { id: global_id })
+
+pub def init_resource[D] resource:i64 interface:Interface data:Option[dyn ObjectData] -> (InnerObjectId, Ptr[ResourceUserData[D]])
+  alive = sync.AtomicBool.new true
+  udata = 0
+  id = wl_resource_get_id resource
+  wl_resource_set_dispatcher resource resource_dispatcher (trunc_i64 (trunc_i64 RUST_MANAGED)) (trunc_i64 udata) resource_destructor
+  (InnerObjectId { interface: interface, alive: alive, id: id, ptr: resource }, udata)
+
+pub def resource_dispatcher[D] unused:i64 resource:i64 opcode:u32 unused_2:i64 args:Ptr[wl_argument] -> i32
+  mut resource = trunc_i64 resource
+  udata_ptr = (wl_resource_get_user_data resource) as Ptr[ResourceUserData[D]]
+  udata = udata_ptr
+  mut client = wl_resource_get_client resource
+  resource_id = wl_resource_get_id resource
+  version = wl_resource_get_version resource
+  interface = udata.interface
+  message_desc = match interface.requests.get (trunc_i64 opcode)
+    Some(desc) -> desc
+    None ->
+      crate.log_error "Unknown event opcode {} for interface {}." opcode interface.name
+      return -1
+      ()
+  mut parsed_args = SmallVec__with_capacity[Array[Argument[ObjectId, OwnedFd]]] message_desc.signature.length
+  mut arg_interfaces = message_desc.arg_interfaces
+  mut created = None
+  for (mut i, mut typ) in message_desc.signature.enumerate
+    match typ
+      ArgumentType.Uint ->
+        parsed_args.push (Argument.Uint (args.add i).u)
+      ArgumentType.Int ->
+        parsed_args.push (Argument.Int (args.add i).i)
+      ArgumentType.Fixed ->
+        parsed_args.push (Argument.Fixed (args.add i).f)
+      ArgumentType.Fd ->
+        parsed_args.push (Argument.Fd (OwnedFd.from_raw_fd (args.add i).h))
+      ArgumentType.Array ->
+        mut array = (args.add i).a
+        content = slice.from_raw_parts (trunc_i64 array.data) array.size
+        parsed_args.push (Argument.Array content)
+      ArgumentType.Str(_) ->
+        mut ptr = (args.add i).s
+        if not (ptr == 0)
+          c_str = do
+            unsafe
+              ffi.read_cstr ptr
+          cstr = c_str
+          parsed_args.push (Argument.Str (Some cstr))
+        else
+          parsed_args.push (Argument.Str None)
+      ArgumentType.Object(_) ->
+        mut obj = trunc_i64 (args.add i).o
+        mut next_interface = arg_interfaces.next ?? ANONYMOUS_INTERFACE
+        mut id = if (not (obj == 0)) == true then (ObjectId { id: (InnerObjectId.from_ptr (Some next_interface) obj).expect "Received an invalid ID when parsing a message." }) else InnerHandle.null_id
+        parsed_args.push (Argument.Object id)
+      ArgumentType.NewId ->
+        new_id = (args.add i).n
+        if new_id != 0
+          mut child_interface = match message_desc.child_interface
+            Some(iface) -> iface
+            None -> panic "Received request ${udata.interface.name}@$resource_id.${message_desc.name} which creates an object without specifying its interface, this is unsupported."
+          mut resource = wl_resource_create client child_interface.c_ptr.unwrap version new_id
+          (child_id, child_data_ptr) = init_resource[D] resource child_interface None
+          created = Some (child_id, child_data_ptr)
+          parsed_args.push (Argument.NewId (ObjectId { id: child_id }))
+        else
+          parsed_args.push (Argument.NewId InnerHandle.null_id)
+  object_id = ObjectId { id: InnerObjectId { ptr: resource, id: resource_id, interface: udata.interface, alive: udata.alive } }
+  client_id = (client_id_from_ptr client).unwrap
+  callback = fn ((mut state_arc, mut data_ptr))
+    data = data_ptr as Ptr[D]
+    udata.data.request (Handle { handle: InnerHandle { state: state_arc } }) data (ClientId { id: client_id }) (Message { sender_id: object_id, opcode: trunc_u16 opcode, args: parsed_args })
+  ret = HANDLE.with callback
+  if message_desc.is_destructor
+    wl_resource_destroy resource
+  scrutinee = (created, ret)
+  mut matched = false
+  if not matched
+    if ((scrutinee.0.is_some) and (scrutinee.1.is_some))
+      mut child_udata_ptr = ((scrutinee.0.unwrap)).1
+      mut child_data = (scrutinee.1.unwrap)
+      matched = true
+      child_udata_ptr.data = child_data
+  if not matched
+    if ((scrutinee.0.is_some) and (scrutinee.1.is_none))
+      mut child_id = ((scrutinee.0.unwrap)).0
+      matched = true
+      if client_id.alive.load 0
+        panic "Callback creating object $child_id did not provide any object data."
+  if not matched
+    if ((scrutinee.0.is_none) and (scrutinee.1.is_some))
+      matched = true
+      panic "An object data was returned from a callback not creating any object"
+  if not matched
+    if ((scrutinee.0.is_none) and (scrutinee.1.is_none))
+      matched = true
+      ()
+  0
+
+pub def resource_destructor[D] resource:i64 -> ()
+  udata = Box.from_raw ((wl_resource_get_user_data resource) as Ptr[ResourceUserData[D]])
+  id = wl_resource_get_id resource
+  mut client = wl_resource_get_client resource
+  client_id = (client_id_from_ptr client) ?? (InnerClientId { ptr: 0, alive: sync.AtomicBool.new false })
+  udata.alive.store false 0
+  object_id = InnerObjectId { interface: udata.interface, ptr: resource, alive: udata.alive, id: id }
+  if not PENDING_DESTRUCTORS.is_set
+    callback = fn ((mut state_arc, mut data_ptr))
+      data = data_ptr as Ptr[D]
+      udata.data.destroyed (Handle { handle: InnerHandle { state: state_arc } }) data (ClientId { id: client_id }) (ObjectId { id: object_id })
+      ()
+    HANDLE.with callback
+  else
+    callback_2 = fn (pending_ptr)
+      pending = trunc_i64 pending_ptr
+      pending.push (udata.data, ClientId { id: client_id }, ObjectId { id: object_id })
+      ()
+    PENDING_DESTRUCTORS.with callback_2
+
+pub struct UninitObjectData
+
+impl[D] ObjectData[D] for UninitObjectData
+  def request self unused:Handle inout unused_2:D unused_3:ClientId msg:Message[ObjectId, OwnedFd] -> Option[dyn ObjectData]
+    panic "Received a message on an uninitialized object: $msg"
+    ()
+  def destroyed self unused:Handle inout unused_2:D unused_3:ClientId unused_4:ObjectId -> ()
+    ()
+  def debug self inout f:Formatter -> Result
+    (f.debug_struct "UninitObjectData").finish

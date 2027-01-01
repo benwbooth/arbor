@@ -1,0 +1,957 @@
+## Auto-ported from image_copy_capture.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import utils
+import tracing.__macro_support
+pub from wayland_protocols.ext.image_copy_capture.v1.server.ext_image_copy_capture_frame_v1 import FailureReason as CaptureFailureReason
+pub from wayland_protocols.ext.image_copy_capture.v1.server import ext_image_copy_capture_cursor_session_v1
+pub from wayland_protocols.ext.image_copy_capture.v1.server.ext_image_copy_capture_cursor_session_v1 import ExtImageCopyCaptureCursorSessionV1
+pub from wayland_protocols.ext.image_copy_capture.v1.server import ext_image_copy_capture_frame_v1
+pub from wayland_protocols.ext.image_copy_capture.v1.server.ext_image_copy_capture_frame_v1 import ExtImageCopyCaptureFrameV1
+pub from wayland_protocols.ext.image_copy_capture.v1.server.ext_image_copy_capture_frame_v1 import FailureReason
+pub from wayland_protocols.ext.image_copy_capture.v1.server import ext_image_copy_capture_manager_v1
+pub from wayland_protocols.ext.image_copy_capture.v1.server.ext_image_copy_capture_manager_v1 import ExtImageCopyCaptureManagerV1
+pub from wayland_protocols.ext.image_copy_capture.v1.server import ext_image_copy_capture_session_v1
+pub from wayland_protocols.ext.image_copy_capture.v1.server.ext_image_copy_capture_session_v1 import ExtImageCopyCaptureSessionV1
+pub from wayland_server import Client
+pub from wayland_server import DataInit
+pub from wayland_server import Dispatch
+pub from wayland_server import DisplayHandle
+pub from wayland_server import GlobalDispatch
+pub from wayland_server import New
+pub from wayland_server import Resource
+pub from wayland_server import Weak
+pub from wayland_server.backend import GlobalId
+pub from wayland_server.r_protocol.wl_buffer import WlBuffer
+pub from wayland_server.r_protocol.wl_pointer import WlPointer
+pub from wayland_server.r_protocol import wl_shm
+pub from smithay.backend.allocator import Buffer as AllocBuffer
+pub from smithay.backend.allocator import Fourcc
+pub from smithay.backend.allocator import Modifier
+pub from smithay.backend.drm import DrmNode
+pub from smithay.utils import Buffer as BufferCoords
+pub from smithay.utils import IsAlive
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Size
+pub from smithay.utils import Transform
+pub from smithay.utils.user_data import UserDataMap
+pub from smithay.app_wayland.image_capture_source import ImageCaptureSource
+pub from smithay.backend.renderer import BufferType
+pub from smithay.backend.renderer import buffer_type
+pub from smithay.app_wayland.dmabuf import get_dmabuf
+pub from smithay.app_wayland.shm import with_buffer_contents
+pub from utils import Point
+
+## Buffer constraints that the compositor requires for capture.
+##
+## Clients must allocate buffers matching these constraints.
+pub struct BufferConstraints
+  ## Required buffer size in pixels.
+  pub size: Size[i32, BufferCoords]
+  ## Supported SHM buffer formats.
+  pub shm: Array[wl_shm.Format]
+  ## DMA-BUF constraints, if DMA-BUF capture is supported.
+  pub dma: Option[DmabufConstraints]
+
+impl Debug for BufferConstraints
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field3_finish f "BufferConstraints" "size" self.size "shm" self.shm "dma" self.dma
+
+impl BufferConstraints
+  pub def clone self -> BufferConstraints
+    BufferConstraints { size: Clone.clone self.size, shm: Clone.clone self.shm, dma: Clone.clone self.dma }
+
+## DMA-BUF specific constraints.
+pub struct DmabufConstraints
+  ## The DRM render node for buffer allocation.
+  pub node: DrmNode
+  ## Supported format/modifier combinations.
+  pub formats: Array[(Fourcc, Array[Modifier])]
+
+impl Debug for DmabufConstraints
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "DmabufConstraints" "node" self.node "formats" self.formats
+
+impl DmabufConstraints
+  pub def clone self -> DmabufConstraints
+    DmabufConstraints { node: Clone.clone self.node, formats: Clone.clone self.formats }
+
+## Validate that a buffer meets the capture constraints.
+##
+## Returns `Ok(())` if the buffer is valid, or a `FailureReason` if not.
+pub def validate_buffer buffer:WlBuffer constraints:BufferConstraints -> Result[(), FailureReason]
+  match buffer_type buffer
+    Some(BufferType.Shm) -> validate_shm_buffer buffer constraints
+    Some(BufferType.Dma) -> validate_dmabuf buffer constraints
+    _ -> Err FailureReason.BufferConstraints
+
+## Validate an SHM buffer against constraints.
+pub def validate_shm_buffer buffer:WlBuffer constraints:BufferConstraints -> Result[(), FailureReason]
+  call_res = with_buffer_contents buffer fn (_, _, data_in)
+    mut data = data_in
+    if (data.width < constraints.size.w) or (data.height < constraints.size.h)
+      return Err FailureReason.BufferConstraints
+    if not (constraints.shm.contains data.format)
+      return Err FailureReason.BufferConstraints
+    Ok ()
+  (call_res.map_err (fn (_) = FailureReason.BufferConstraints))?
+
+## Validate a DMA-BUF against constraints.
+pub def validate_dmabuf buffer:WlBuffer constraints:BufferConstraints -> Result[(), FailureReason]
+  dmabuf = ((get_dmabuf buffer).map_err (fn (_) = FailureReason.BufferConstraints))?
+  let Some(dma_constraints) = constraints.dma else
+    return Err FailureReason.BufferConstraints
+  size = dmabuf.size
+  if (size.w < constraints.size.w) or (size.h < constraints.size.h)
+    return Err FailureReason.BufferConstraints
+  format = dmabuf.format
+  format_valid = dma_constraints.formats.any (fn ((a, b)) = (a == format.code) and (b.contains format.modifier))
+  if not format_valid
+    return Err FailureReason.BufferConstraints
+  Ok ()
+
+## Inner state for a capture session.
+pub struct SessionInner
+  pub stopped: bool
+  pub constraints: Option[BufferConstraints]
+  pub draw_cursors: bool
+  pub source: ImageCaptureSource
+  pub active_frames: Array[FrameRef]
+
+impl Debug for SessionInner
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field5_finish f "SessionInner" "stopped" self.stopped "constraints" self.constraints "draw_cursors" self.draw_cursors "source" self.source "active_frames" self.active_frames
+
+impl SessionInner
+  pub def new source:ImageCaptureSource draw_cursors:bool -> SessionInner
+    SessionInner { stopped: false, constraints: None, draw_cursors: draw_cursors, source: source, active_frames: [] }
+
+
+## A cloneable reference to a capture session.
+##
+## Use this to check session state or access the capture source.
+## For methods that might stop the session, use the owned [`Session`].
+pub struct SessionRef
+  pub obj: ExtImageCopyCaptureSessionV1
+  pub inner: Mutex[SessionInner]
+  pub user_data: UserDataMap
+
+impl Debug for SessionRef
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field3_finish f "SessionRef" "obj" self.obj "inner" self.inner "user_data" self.user_data
+
+impl SessionRef
+  pub def clone self -> SessionRef
+    SessionRef { obj: Clone.clone self.obj, inner: Clone.clone self.inner, user_data: Clone.clone self.user_data }
+
+impl PartialEq for SessionRef
+  def eq self other:SessionRef -> bool
+    self.obj == other.obj
+
+impl IsAlive for SessionRef
+  def alive self -> bool
+    self.obj.is_alive and (not self.inner.get.stopped)
+
+impl SessionRef
+  ## Update the buffer constraints for this session.
+  ##
+  ## This sends the constraint events to the client and stores them
+  ## for frame validation.
+  pub def update_constraints self constraints:BufferConstraints -> ()
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    if (not self.obj.is_alive) or inner.stopped
+      return ()
+    self.obj.buffer_size (trunc_u32 constraints.size.w) (trunc_u32 constraints.size.h)
+    for _fmt in constraints.shm
+      mut fmt = _fmt
+      self.obj.shm_format fmt
+    if let Some(dma) = constraints.dma
+      mut node = Vec.r_from dma.node.dev_id.to_ne_bytes
+      self.obj.dmabuf_device node
+      for (mut fmt, mut modifiers) in dma.formats
+        mut modifiers = modifiers.flat_map fn (modifier_in)
+          mut modifier = modifier_in
+          (u64.r_from modifier).to_ne_bytes
+        self.obj.dmabuf_format (trunc_u32 fmt) modifiers
+    self.obj.done
+    inner.constraints = Some constraints
+
+  ## Get the current buffer constraints, if set.
+  pub def current_constraints self -> Option[BufferConstraints]
+    self.inner.get.constraints
+
+  ## Get the capture source for this session.
+  pub def source self -> ImageCaptureSource
+    self.inner.get.source
+
+  ## Whether the compositor should draw cursors in the captured content.
+  pub def draw_cursor self -> bool
+    self.inner.get.draw_cursors
+
+  ## Access the [`UserDataMap`] for storing compositor-specific session data.
+  pub def user_data self -> UserDataMap
+    self.user_data
+
+
+## An owned capture session.
+##
+## When dropped, this session will be stopped and all pending frames will be failed.
+## The compositor receives sessions via [`ImageCopyCaptureHandler::new_session`] and
+## should store them for the duration of the capture.
+pub struct Session
+  pub _0: SessionRef
+
+pub def Session _0:SessionRef -> Session
+  Session { _0 }
+
+impl Debug for Session
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_tuple_field1_finish f "Session" self._0
+
+impl ops.Deref for Session
+  type Target = SessionRef
+  def deref self -> Self.Target
+    self._0
+
+impl PartialEq[SessionRef] for Session
+  def eq self other:SessionRef -> bool
+    self._0 == other
+
+impl Session
+  pub def drop inout self -> ()
+    lock = self._0.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    if (not self._0.obj.is_alive) or inner.stopped
+      return ()
+    for _frame in inner.active_frames.drain (0..9223372036854775807)
+      mut frame = _frame
+      frame.inner.with_lock (fn (guard) = guard.r_fail frame.obj FailureReason.Stopped)
+    self._0.obj.stopped
+    inner.constraints.take
+    inner.stopped = true
+
+impl Session
+  ## Explicitly stop this session.
+  ##
+  ## This is equivalent to dropping the session.
+  pub def stop self -> ()
+
+  ## Get a cloneable reference to this session.
+  pub def as_ref self -> SessionRef
+    self._0
+
+
+## Inner state for a cursor capture session.
+pub struct CursorSessionInner
+  pub session_obj: Option[ExtImageCopyCaptureSessionV1]
+  pub stopped: bool
+  pub constraints: Option[BufferConstraints]
+  pub source: ImageCaptureSource
+  pub position: Option[Point[i32, BufferCoords]]
+  pub hotspot: Point[i32, BufferCoords]
+  pub active_frames: Array[FrameRef]
+  pub pointer: WlPointer
+
+impl Debug for CursorSessionInner
+  def fmt self inout f:Formatter -> Result
+    mut names = ["session_obj", "stopped", "constraints", "source", "position", "hotspot", "active_frames", "pointer"]
+    mut values: Array[dyn Debug] = [self.session_obj, self.stopped, self.constraints, self.source, self.position, self.hotspot, self.active_frames, self.pointer]
+    Formatter.debug_struct_fields_finish f "CursorSessionInner" names values
+
+impl CursorSessionInner
+  pub def new source:ImageCaptureSource pointer:WlPointer -> CursorSessionInner
+    CursorSessionInner { session_obj: None, stopped: false, constraints: None, source: source, position: None, hotspot: Point.app_from (0, 0), active_frames: [], pointer: pointer }
+
+
+## A cloneable reference to a cursor capture session.
+pub struct CursorSessionRef
+  pub obj: ExtImageCopyCaptureCursorSessionV1
+  pub inner: Mutex[CursorSessionInner]
+  pub user_data: UserDataMap
+
+impl Debug for CursorSessionRef
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field3_finish f "CursorSessionRef" "obj" self.obj "inner" self.inner "user_data" self.user_data
+
+impl CursorSessionRef
+  pub def clone self -> CursorSessionRef
+    CursorSessionRef { obj: Clone.clone self.obj, inner: Clone.clone self.inner, user_data: Clone.clone self.user_data }
+
+impl PartialEq for CursorSessionRef
+  def eq self other:CursorSessionRef -> bool
+    self.obj == other.obj
+
+impl IsAlive for CursorSessionRef
+  def alive self -> bool
+    self.obj.is_alive and (not self.inner.get.stopped)
+
+impl CursorSessionRef
+  ## Update the buffer constraints for cursor capture.
+  pub def update_constraints self constraints:BufferConstraints -> ()
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    if (not self.obj.is_alive) or inner.stopped
+      return ()
+    if let Some(session_obj) = inner.session_obj
+      session_obj.buffer_size (trunc_u32 constraints.size.w) (trunc_u32 constraints.size.h)
+      for _fmt in constraints.shm
+        mut fmt = _fmt
+        session_obj.shm_format fmt
+      if let Some(dma) = constraints.dma
+        mut node = Vec.r_from dma.node.dev_id.to_ne_bytes
+        session_obj.dmabuf_device node
+        for (mut fmt, mut modifiers) in dma.formats
+          mut modifiers = modifiers.flat_map fn (modifier_in)
+            mut modifier = modifier_in
+            (u64.r_from modifier).to_ne_bytes
+          session_obj.dmabuf_format (trunc_u32 fmt) modifiers
+      session_obj.done
+    inner.constraints = Some constraints
+
+  ## Get the current buffer constraints, if set.
+  pub def current_constraints self -> Option[BufferConstraints]
+    self.inner.get.constraints
+
+  ## Get the capture source for this session.
+  pub def source self -> ImageCaptureSource
+    self.inner.get.source
+
+  ## Get the pointer for the session.
+  pub def pointer self -> WlPointer
+    self.inner.get.pointer
+
+  ## Whether the cursor is currently on this capture source.
+  pub def has_cursor self -> bool
+    self.inner.get.position.is_some
+
+  ## Update the cursor position on this capture source.
+  ##
+  ## Pass `None` when the cursor leaves the capture source.
+  pub def set_cursor_pos self position:Option[Point[i32, BufferCoords]] -> ()
+    if not self.obj.is_alive
+      return ()
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    if inner.position == position
+      return ()
+    if inner.position.is_none and position.is_some
+      self.obj.enter
+      self.obj.hotspot inner.hotspot.x inner.hotspot.y
+    if let Some(mut new_pos) = position
+      self.obj.position new_pos.x new_pos.y
+    elif inner.position.is_some
+      self.obj.leave
+    inner.position = position
+
+  ## Update the cursor hotspot.
+  pub def set_cursor_hotspot self hotspot:Point[i32, BufferCoords] -> ()
+    if not self.obj.is_alive
+      return ()
+    lock = self.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    if inner.hotspot == hotspot
+      return ()
+    inner.hotspot = hotspot
+    if inner.position.is_some
+      self.obj.hotspot hotspot.x hotspot.y
+
+  ## Access the [`UserDataMap`] for storing compositor-specific session data.
+  pub def user_data self -> UserDataMap
+    self.user_data
+
+
+## An owned cursor capture session.
+pub struct CursorSession
+  pub _0: CursorSessionRef
+
+pub def CursorSession _0:CursorSessionRef -> CursorSession
+  CursorSession { _0 }
+
+impl Debug for CursorSession
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_tuple_field1_finish f "CursorSession" self._0
+
+impl ops.Deref for CursorSession
+  type Target = CursorSessionRef
+  def deref self -> Self.Target
+    self._0
+
+impl PartialEq[CursorSessionRef] for CursorSession
+  def eq self other:CursorSessionRef -> bool
+    self._0 == other
+
+impl CursorSession
+  pub def drop inout self -> ()
+    lock = self._0.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    if (not self._0.obj.is_alive) or inner.stopped
+      return ()
+    if let Some(session_obj) = inner.session_obj
+      session_obj.stopped
+    inner.constraints.take
+    for _frame in inner.active_frames.drain (0..9223372036854775807)
+      mut frame = _frame
+      frame.inner.with_lock (fn (guard) = guard.r_fail frame.obj FailureReason.Stopped)
+    inner.stopped = true
+
+impl CursorSession
+  ## Explicitly stop this session.
+  pub def stop self -> ()
+
+  ## Get a cloneable reference to this session.
+  pub def as_ref self -> CursorSessionRef
+    self._0
+
+
+## Inner state for a capture frame.
+pub struct FrameInner
+  ## Buffer constraints for validation.
+  pub constraints: Option[BufferConstraints]
+  pub buffer: Option[WlBuffer]
+  pub damage: Array[Rectangle[i32, BufferCoords]]
+  ## Reference to parent session (stored for future use).
+  pub session_obj: Weak[ExtImageCopyCaptureSessionV1]
+  pub capture_requested: bool
+  pub failed: Option[FailureReason]
+  pub ready: bool
+
+impl Debug for FrameInner
+  def fmt self inout f:Formatter -> Result
+    mut names = ["constraints", "buffer", "damage", "session_obj", "capture_requested", "failed", "ready"]
+    mut values: Array[dyn Debug] = [self.constraints, self.buffer, self.damage, self.session_obj, self.capture_requested, self.failed, self.ready]
+    Formatter.debug_struct_fields_finish f "FrameInner" names values
+
+impl FrameInner
+  pub def new session_obj:ExtImageCopyCaptureSessionV1 constraints:Option[BufferConstraints] -> FrameInner
+    FrameInner { constraints: constraints, buffer: None, damage: [], session_obj: session_obj.downgrade, capture_requested: false, failed: None, ready: false }
+
+  pub def r_fail inout self frame:ExtImageCopyCaptureFrameV1 reason:FailureReason -> ()
+    if self.ready or self.failed.is_some
+      return ()
+    self.failed = Some reason
+    if self.capture_requested
+      frame.failed reason
+
+
+## A cloneable reference to a capture frame.
+##
+## Used for tracking active frames within a session.
+pub struct FrameRef
+  pub obj: ExtImageCopyCaptureFrameV1
+  pub inner: Mutex[FrameInner]
+
+impl FrameRef
+  pub def clone self -> FrameRef
+    FrameRef { obj: Clone.clone self.obj, inner: Clone.clone self.inner }
+
+impl Debug for FrameRef
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "FrameRef" "obj" self.obj "inner" self.inner
+
+impl PartialEq for FrameRef
+  def eq self other:FrameRef -> bool
+    self.obj == other.obj
+
+impl FrameRef
+  ## Get the buffer attached to this frame.
+  ##
+  ## # Panics
+  ##
+  ## Panics if no buffer has been attached (should only be called after
+  ## the capture request has been received).
+  pub def buffer self -> WlBuffer
+    self.inner.get.buffer.expect "no buffer attached"
+
+  ## Get the damage regions for this frame.
+  pub def damage self -> Array[Rectangle[i32, BufferCoords]]
+    self.inner.get.damage
+
+  ## Check if this frame has already failed.
+  pub def has_failed self -> bool
+    self.inner.get.failed.is_some
+
+
+## An owned capture frame.
+##
+## The compositor receives frames via [`ImageCopyCaptureHandler::frame`] and
+## must call either [`Frame::success`] or [`Frame::fail`] to complete the capture.
+##
+## If the frame is dropped without calling either method, it will automatically fail.
+pub struct Frame
+  pub frame: FrameRef
+  pub completed: bool
+
+impl Debug for Frame
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "Frame" "frame" self.frame "completed" self.completed
+
+impl ops.Deref for Frame
+  type Target = FrameRef
+  def deref self -> FrameRef
+    self.frame
+
+impl PartialEq[FrameRef] for Frame
+  def eq self other:FrameRef -> bool
+    self.frame == other
+
+impl Frame
+  ## Signal successful capture.
+  ##
+  ## # Arguments
+  ##
+  ## * `transform` - The transform applied to the captured content
+  ## * `damage` - Optional damage regions, or `None` for full damage
+  ## * `presented` - The presentation timestamp
+  pub def success self_in:Frame transform:Transform damage:Option[Array[Rectangle[i32, BufferCoords]]] presented:i64 -> ()
+    mut self = self_in
+    lock = self.frame.inner
+    mut inner = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store inner
+        lock.unlock
+    if (not inner.capture_requested) or inner.failed.is_some
+      return ()
+    self.frame.obj.transform transform
+    for _damage in damage.flatten
+      mut damage = _damage
+      self.frame.obj.damage damage.loc.x damage.loc.y damage.size.w damage.size.h
+    time = presented
+    mut tv_sec_hi = trunc_u32 ((time / 1000) >> 32)
+    mut tv_sec_lo = trunc_u32 ((time / 1000) & 0xFFFFFFFF)
+    mut tv_nsec = (time % 1000) * 1000000
+    self.frame.obj.presentation_time tv_sec_hi tv_sec_lo tv_nsec
+    self.frame.inner.get.ready = true
+    self.frame.obj.ready
+    self.completed = true
+
+  ## Signal failed capture.
+  pub def r_fail self_in:Frame reason:FailureReason -> ()
+    mut self = self_in
+    self.frame.inner.with_lock (fn (guard) = guard.r_fail self.frame.obj reason)
+    self.completed = true
+
+
+impl Frame
+  pub def drop inout self -> ()
+    if not self.completed
+      self.frame.inner.with_lock (fn (guard) = guard.r_fail self.frame.obj FailureReason.Unknown)
+
+## Handler trait for the image copy capture protocol.
+##
+## Implement this on your compositor's state type to handle capture requests.
+## Supertraits: GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch + Dispatch
+pub protocol ImageCopyCaptureHandler
+  ## Returns a mutable reference to the [`ImageCopyCaptureState`] delegate type.
+  def image_copy_capture_state inout self -> ImageCopyCaptureState
+  ## Return buffer constraints for capturing the given source.
+  ##
+  ## Return `None` to reject capture of this source (e.g., if permissions
+  ## are not granted or the source is invalid).
+  def capture_constraints inout self source:ImageCaptureSource -> Option[BufferConstraints]
+  ## Return buffer constraints for capturing the cursor on the given source.
+  ##
+  ## Return `None` if cursor capture is not supported for this source.
+  def cursor_capture_constraints inout self source:ImageCaptureSource pointer:WlPointer -> Option[BufferConstraints]
+    source
+    pointer
+    None
+  ## Called when a new capture session is created.
+  ##
+  ## The compositor should store this session and call
+  ## [`SessionRef::update_constraints`] when the capture constraints change.
+  def new_session inout self session:Session -> ()
+  ## Called when a new cursor capture session is created.
+  def new_cursor_session inout self session:CursorSession -> ()
+    session
+  ## Called when a frame capture is requested.
+  ##
+  ## The compositor should render the captured content to the frame's buffer
+  ## and call either [`Frame::success`] or [`Frame::fail`].
+  def frame inout self session:SessionRef frame:Frame -> ()
+  ## Called when a cursor frame capture is requested.
+  def cursor_frame inout self session:CursorSessionRef frame:Frame -> ()
+    session
+    frame.r_fail FailureReason.Unknown
+  ## Called when a frame is aborted (e.g., buffer destroyed before capture)
+  ## or the client disconnects.
+  ##
+  ## Note: In case of implicit destruction the order is undefined and might
+  ## not follow explicit protocol definitions.
+  def frame_aborted inout self frame:FrameRef -> ()
+    frame
+  ## Called when a session is destroyed.
+  ##
+  ## Note: Destruction might happen explicitly by the client, or implicitly
+  ## when the client quits. In case of implicit destruction the order the
+  ## callbacks are called in is undefined.
+  def session_destroyed inout self session:SessionRef -> ()
+    session
+  ## Called when a cursor session is destroyed.
+  ##
+  ## Note: Destruction might happen explicitly by the client, or implicitly
+  ## when the client quits. In case of implicit destruction the order the
+  ## callbacks are called in is undefined.
+  def cursor_session_destroyed inout self session:CursorSessionRef -> ()
+    session
+
+## Data associated with the image copy capture manager global.
+pub struct ImageCopyCaptureGlobalData
+  pub filter: fn (Client) -> bool
+
+impl Debug for ImageCopyCaptureGlobalData
+  def fmt self inout f:Formatter -> Result
+    (f.debug_struct "ImageCopyCaptureGlobalData").finish_non_exhaustive
+
+## User data for session protocol resources.
+pub struct SessionData
+  pub inner: Mutex[SessionInner]
+  pub user_data: UserDataMap
+
+impl Debug for SessionData
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "SessionData" "inner" self.inner "user_data" self.user_data
+
+## User data for cursor session protocol resources.
+pub struct CursorSessionData
+  pub inner: Mutex[CursorSessionInner]
+  pub user_data: UserDataMap
+
+impl Debug for CursorSessionData
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "CursorSessionData" "inner" self.inner "user_data" self.user_data
+
+## User data for frame protocol resources.
+pub struct FrameData
+  pub inner: Mutex[FrameInner]
+
+impl Debug for FrameData
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field1_finish f "FrameData" "inner" self.inner
+
+## State of the image copy capture protocol.
+pub struct ImageCopyCaptureState
+  pub global: GlobalId
+  pub sessions: Array[SessionRef]
+  pub cursor_sessions: Array[CursorSessionRef]
+
+impl Debug for ImageCopyCaptureState
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field3_finish f "ImageCopyCaptureState" "global" self.global "sessions" self.sessions "cursor_sessions" self.cursor_sessions
+
+impl ImageCopyCaptureState
+  ## Register a new [`ExtImageCopyCaptureManagerV1`] global.
+  pub def new[D] display:DisplayHandle -> ImageCopyCaptureState where D: ImageCopyCaptureHandler
+    Self__new_with_filter[D] display (fn (_) = true)
+
+  ## Register a new [`ExtImageCopyCaptureManagerV1`] global with a client filter.
+  pub def new_with_filter[D, F] display:DisplayHandle filter:F -> ImageCopyCaptureState where D: ImageCopyCaptureHandler
+    global = display.create_global 1 (ImageCopyCaptureGlobalData { filter: filter })
+    ImageCopyCaptureState { global: global, sessions: [], cursor_sessions: [] }
+
+  ## Get the [`GlobalId`] of the image copy capture manager.
+  pub def global self -> GlobalId
+    self.global
+
+  ## Get all active sessions.
+  pub def sessions self -> Array[SessionRef]
+    self.sessions
+
+  ## Get all active cursor sessions.
+  pub def cursor_sessions self -> Array[CursorSessionRef]
+    self.cursor_sessions
+
+  ## Clean up dead sessions.
+  pub def cleanup inout self -> ()
+    self.sessions.retain (fn (s) = s.alive)
+    self.cursor_sessions.retain (fn (s) = s.alive)
+
+
+impl[D] GlobalDispatch[ExtImageCopyCaptureManagerV1, ImageCopyCaptureGlobalData, D] for ImageCopyCaptureState where D: ImageCopyCaptureHandler
+  def bind inout _state:D _dh:DisplayHandle _client:Client resource:New[ExtImageCopyCaptureManagerV1] _global_data:ImageCopyCaptureGlobalData inout data_init:DataInit[D] -> ()
+    data_init.init resource ()
+  def can_view client:Client global_data:ImageCopyCaptureGlobalData -> bool
+    global_data.filter client
+
+impl[D] Dispatch[ExtImageCopyCaptureManagerV1, (), D] for ImageCopyCaptureState where D: ImageCopyCaptureHandler
+  def request inout state:D _client:Client _resource:ExtImageCopyCaptureManagerV1 request:ext_image_copy_capture_manager_v1.Request _data:() _dh:DisplayHandle inout data_init:DataInit[D] -> ()
+    mut matched = false
+    if not matched
+      mut session = request.session
+      mut source = request.source
+      mut options = request.options
+      matched = true
+      let Some(mut capture_source) = ImageCaptureSource.from_resource source else
+        inner = Mutex.new (SessionInner { stopped: true, constraints: None, draw_cursors: false, source: ImageCaptureSource.new, active_frames: [] })
+        user_data = UserDataMap.new
+        obj = data_init.init session (SessionData { inner: inner, user_data: user_data })
+        obj.stopped
+        return ()
+      mut draw_cursors = (options.into_result.map (fn (o) = o.contains ext_image_copy_capture_manager_v1.Options.PaintCursors)) ?? false
+      inner = Mutex.new (SessionInner.new capture_source draw_cursors)
+      user_data = UserDataMap.new
+      obj = data_init.init session (SessionData { inner: inner, user_data: user_data })
+      mut session_ref = SessionRef { obj: obj, inner: inner, user_data: user_data }
+      if let Some(mut constraints) = state.capture_constraints capture_source
+        session_ref.update_constraints constraints
+        state.image_copy_capture_state.sessions.push session_ref
+        state.new_session (Session session_ref)
+      else
+        session_ref.obj.stopped
+        session_ref.inner.get.stopped = true
+    if not matched
+      mut session = request.session
+      mut source = request.source
+      mut pointer = request.pointer
+      matched = true
+      let Some(mut capture_source) = ImageCaptureSource.from_resource source else
+        inner = Mutex.new (CursorSessionInner.new ImageCaptureSource.new pointer)
+        inner.get.stopped = true
+        user_data = UserDataMap.new
+        obj = data_init.init session (CursorSessionData { inner: inner, user_data: user_data })
+        obj
+        return ()
+      inner = Mutex.new (CursorSessionInner.new capture_source pointer)
+      user_data = UserDataMap.new
+      obj = data_init.init session (CursorSessionData { inner: inner, user_data: user_data })
+      mut session_ref = CursorSessionRef { obj: obj, inner: inner, user_data: user_data }
+      if let Some(mut constraints) = state.cursor_capture_constraints capture_source pointer
+        session_ref.update_constraints constraints
+        state.image_copy_capture_state.cursor_sessions.push session_ref
+        state.new_cursor_session (CursorSession session_ref)
+      else
+        session_ref.inner.get.stopped = true
+    if not matched
+      if (request == ext_image_copy_capture_manager_v1.Request.Destroy)
+        matched = true
+        ()
+    if not matched
+      matched = true
+      panic "internal error: entered unreachable code"
+
+impl[D] Dispatch[ExtImageCopyCaptureSessionV1, SessionData, D] for ImageCopyCaptureState where D: ImageCopyCaptureHandler
+  def request inout _state:D _client:Client resource:ExtImageCopyCaptureSessionV1 request:ext_image_copy_capture_session_v1.Request data:SessionData _dh:DisplayHandle inout data_init:DataInit[D] -> ()
+    mut matched = false
+    if not matched
+      mut frame = request.frame
+      matched = true
+      mut constraints = data.inner.get.constraints
+      inner = Mutex.new (FrameInner.new resource constraints)
+      obj = data_init.init frame (FrameData { inner: inner })
+      data.inner.get.active_frames.push (FrameRef { obj: obj, inner: inner })
+    if not matched
+      if (request == ext_image_copy_capture_session_v1.Request.Destroy)
+        matched = true
+        ()
+    if not matched
+      matched = true
+      panic "internal error: entered unreachable code"
+  def destroyed inout state:D _client:backend.ClientId resource:ExtImageCopyCaptureSessionV1 data:SessionData -> ()
+    mut session_ref = SessionRef { obj: resource, inner: data.inner, user_data: data.user_data }
+    state.session_destroyed session_ref
+
+impl[D] Dispatch[ExtImageCopyCaptureSessionV1, CursorSessionData, D] for ImageCopyCaptureState where D: ImageCopyCaptureHandler
+  def request inout _state:D _client:Client resource:ExtImageCopyCaptureSessionV1 request:ext_image_copy_capture_session_v1.Request data:CursorSessionData _dh:DisplayHandle inout data_init:DataInit[D] -> ()
+    mut matched = false
+    if not matched
+      mut frame = request.frame
+      matched = true
+      mut constraints = data.inner.get.constraints
+      inner = Mutex.new (FrameInner.new resource constraints)
+      obj = data_init.init frame (FrameData { inner: inner })
+      data.inner.get.active_frames.push (FrameRef { obj: obj, inner: inner })
+    if not matched
+      if (request == ext_image_copy_capture_session_v1.Request.Destroy)
+        matched = true
+        ()
+    if not matched
+      matched = true
+      panic "internal error: entered unreachable code"
+
+impl[D] Dispatch[ExtImageCopyCaptureCursorSessionV1, CursorSessionData, D] for ImageCopyCaptureState where D: ImageCopyCaptureHandler
+  def request inout _state:D _client:Client _resource:ExtImageCopyCaptureCursorSessionV1 request:ext_image_copy_capture_cursor_session_v1.Request data:CursorSessionData _dh:DisplayHandle inout data_init:DataInit[D] -> ()
+    mut matched = false
+    if not matched
+      mut session = request.session
+      matched = true
+      lock = data.inner
+      mut inner = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store inner
+          lock.unlock
+      if inner.session_obj.is_some
+        return ()
+      mut obj = data_init.init session (CursorSessionData { inner: data.inner, user_data: data.user_data })
+      if inner.stopped
+        obj.stopped
+      elif let Some(constraints) = inner.constraints
+        obj.buffer_size (trunc_u32 constraints.size.w) (trunc_u32 constraints.size.h)
+        for _fmt in constraints.shm
+          mut fmt = _fmt
+          obj.shm_format fmt
+        if let Some(dma) = constraints.dma
+          mut node = Vec.r_from dma.node.dev_id.to_ne_bytes
+          obj.dmabuf_device node
+          for (mut fmt, mut modifiers) in dma.formats
+            mut modifiers = modifiers.flat_map fn (modifier_in)
+              mut modifier = modifier_in
+              (u64.r_from modifier).to_ne_bytes
+            obj.dmabuf_format (trunc_u32 fmt) modifiers
+        obj.done
+      inner.session_obj = Some obj
+    if not matched
+      if (request == ext_image_copy_capture_cursor_session_v1.Request.Destroy)
+        matched = true
+        ()
+    if not matched
+      matched = true
+      panic "internal error: entered unreachable code"
+  def destroyed inout state:D _client:backend.ClientId resource:ExtImageCopyCaptureCursorSessionV1 data:CursorSessionData -> ()
+    mut session_ref = CursorSessionRef { obj: resource, inner: data.inner, user_data: data.user_data }
+    state.cursor_session_destroyed session_ref
+
+impl[D] Dispatch[ExtImageCopyCaptureFrameV1, FrameData, D] for ImageCopyCaptureState where D: ImageCopyCaptureHandler
+  def request inout state:D _client:Client resource:ExtImageCopyCaptureFrameV1 request:ext_image_copy_capture_frame_v1.Request data:FrameData _dh:DisplayHandle inout _data_init:DataInit[D] -> ()
+    mut matched = false
+    if not matched
+      mut buffer = request.buffer
+      matched = true
+      lock = data.inner
+      mut inner = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store inner
+          lock.unlock
+      if inner.capture_requested
+        return ()
+      inner.buffer = Some buffer
+    if not matched
+      mut x = request.x
+      mut y = request.y
+      mut width = request.width
+      mut height = request.height
+      matched = true
+      lock_2 = data.inner
+      mut inner = lock_2.raw_lock
+      mut lock_held_2 = true
+      defer
+        if lock_held_2
+          lock_2.raw_store inner
+          lock_2.unlock
+      if inner.capture_requested
+        return ()
+      if (((x < 0) or (y < 0)) or (width <= 0)) or (height <= 0)
+        return ()
+      inner.damage.push (Rectangle { loc: (x, y), size: (width, height) })
+    if not matched
+      if (request == ext_image_copy_capture_frame_v1.Request.Capture)
+        matched = true
+        frame_ref = FrameRef { obj: resource, inner: data.inner }
+        lock_3 = data.inner
+        mut inner = lock_3.raw_lock
+        mut lock_held_3 = true
+        defer
+          if lock_held_3
+            lock_3.raw_store inner
+            lock_3.unlock
+        if inner.capture_requested or inner.failed.is_some
+          return ()
+        inner.capture_requested = true
+        mut buffer = match inner.buffer
+          Some(b) -> b
+          None ->
+            inner.r_fail resource FailureReason.BufferConstraints
+            return ()
+            ()
+        match inner.constraints
+          Some(mut constraints) ->
+            if let Err(mut reason) = validate_buffer buffer constraints
+              inner.r_fail resource reason
+              return ()
+          None ->
+            inner.r_fail resource FailureReason.BufferConstraints
+            return ()
+        copy_capture_state = state.image_copy_capture_state
+        for session in copy_capture_state.sessions
+          lock_4 = session.inner
+          mut session_inner = lock_4.raw_lock
+          mut lock_held_4 = true
+          defer
+            if lock_held_4
+              lock_4.raw_store session_inner
+              lock_4.unlock
+          if session_inner.active_frames.any (fn (f) = f == frame_ref)
+            if lock_held_4
+              lock_4.raw_store session_inner
+              lock_4.unlock
+              lock_held_4 = false
+            mut session_ref = session
+            mut frame = Frame ""
+            state.frame session_ref frame
+            return ()
+        for session in copy_capture_state.cursor_sessions
+          lock_5 = session.inner
+          mut session_inner = lock_5.raw_lock
+          mut lock_held_5 = true
+          defer
+            if lock_held_5
+              lock_5.raw_store session_inner
+              lock_5.unlock
+          if session_inner.active_frames.any (fn (f) = f == frame_ref)
+            if lock_held_5
+              lock_5.raw_store session_inner
+              lock_5.unlock
+              lock_held_5 = false
+            mut session_ref = session
+            mut frame = Frame ""
+            state.cursor_frame session_ref frame
+            return ()
+        data.inner.with_lock (fn (guard) = guard.r_fail resource FailureReason.Unknown)
+    if not matched
+      if (request == ext_image_copy_capture_frame_v1.Request.Destroy)
+        matched = true
+        ()
+    if not matched
+      matched = true
+      panic "internal error: entered unreachable code"
+  def destroyed inout state:D _client:backend.ClientId resource:ExtImageCopyCaptureFrameV1 data:FrameData -> ()
+    mut frame_ref = FrameRef { obj: resource, inner: data.inner }
+    for session in state.image_copy_capture_state.sessions
+      session.inner.get.active_frames.retain (fn (f) = f != frame_ref)
+    for session in state.image_copy_capture_state.cursor_sessions
+      session.inner.get.active_frames.retain (fn (f) = f != frame_ref)
+    state.frame_aborted frame_ref

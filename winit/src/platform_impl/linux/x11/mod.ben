@@ -1,0 +1,729 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+pub from winit.platform_impl.linux.x11.atoms import AtomName
+pub from x11_dl.xinput2 import XIDeviceInfo
+import ffi as ben_ffi
+import rs_compat
+pub from winit.app_error import os_error
+import string
+import libc
+import log
+import x11.activation as activation
+import x11.atoms as atoms
+import x11.dnd as dnd
+import x11.event_processor as event_processor
+import x11.app_ffi as ffi
+import x11.ime as ime
+import x11.monitor as monitor
+import x11.util as util
+import x11.window as window
+import x11.xdisplay as xdisplay
+import x11.xsettings as xsettings
+import rwh_06
+import platform_impl
+import event
+pub from calloop.generic import Generic
+pub from calloop.ping import Ping
+pub from calloop import EventLoop as Loop
+pub from calloop import Readiness
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from x11rb.connection import RequestConnection
+pub from x11rb.errors import ConnectError
+pub from x11rb.errors import ConnectionError
+pub from x11rb.errors import IdsExhausted
+pub from x11rb.errors import ReplyError
+import x11rb.r_protocol.xinput as xinput
+pub from x11rb.r_protocol.xinput import ConnectionExt
+import x11rb.r_protocol.xkb as xkb
+import x11rb.r_protocol.xproto as xproto
+pub from x11rb.r_protocol.xproto import ConnectionExt
+pub from x11rb.x11_utils import X11Error as LogicalError
+pub from x11rb.xcb_ffi import ReplyOrIdError
+pub from winit.app_error import EventLoopError
+pub from winit.app_error import OsError as RootOsError
+pub from winit.event import Event
+pub from winit.event import StartCause
+pub from winit.event import WindowEvent
+pub from winit.event_loop import ActiveEventLoop as RootAEL
+pub from winit.event_loop import ControlFlow
+pub from winit.event_loop import DeviceEvents
+pub from winit.event_loop import EventLoopClosed
+pub from winit.platform.pump_events import PumpStatus
+pub from winit.platform_impl.linux.common.xkb import Context
+pub from winit.platform_impl.platform import min_timeout
+pub from winit.platform_impl.platform import WindowId
+pub from winit.platform_impl import ActiveEventLoop as PlatformActiveEventLoop
+pub from winit.platform_impl import OsError
+pub from winit.platform_impl import PlatformCustomCursor
+pub from winit.window import CustomCursor as RootCustomCursor
+pub from winit.window import CustomCursorSource
+pub from winit.window import WindowAttributes
+pub from x11.util  import CustomCursor
+pub from x11.dnd  import Dnd
+pub from x11.dnd  import DndState
+pub from x11.event_processor  import EventProcessor
+pub from x11.event_processor  import MAX_MOD_REPLAY_LEN
+pub from x11.ime  import Ime
+pub from x11.ime  import ImeCreationError
+pub from x11.ime  import ImeReceiver
+pub from x11.ime  import ImeRequest
+pub from x11.ime  import ImeSender
+pub from x11.monitor  import MonitorHandle
+pub from x11.monitor  import VideoModeHandle
+pub from x11.window  import UnownedWindow
+pub from x11.xdisplay  import XConnection
+pub from x11.xdisplay  import XError
+pub from x11.xdisplay  import XNotSupported
+pub from x11.window  import ActivationToken
+pub from platform_impl import DeviceId
+
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+pub const ALL_DEVICES: u16 = 0
+pub const ALL_MASTER_DEVICES: u16 = 1
+pub const ICONIC_STATE: u32 = 3
+## The underlying x11rb connection that we are using.
+pub type X11rbConnection = xcb_ffi.XCBConnection
+pub type X11Source = Generic[BorrowedFd]
+pub struct WakeSender[T]
+  pub sender: Channel[T]
+  pub waker: Ping
+
+impl[T] WakeSender[T]
+  pub def clone self -> WakeSender[T]
+    WakeSender { sender: self.sender, waker: self.waker }
+
+impl[T] WakeSender[T]
+  pub def send self t:T -> Result[(), EventLoopClosed[T]]
+    res = (if (self.sender.send t) == true then Ok () else Err "closed").map_err fn (e_in)
+      mut e = e_in
+      EventLoopClosed e.0
+    if res.is_ok
+      self.waker.ping
+    res
+
+
+pub struct PeekableReceiver[T]
+  pub recv: Channel[T]
+  pub first: Option[T]
+
+impl[T] PeekableReceiver[T]
+  pub def from_recv recv:Channel[T] -> PeekableReceiver[T]
+    PeekableReceiver { recv: recv, first: None }
+
+  pub def has_incoming inout self -> bool
+    if self.first.is_some
+      return true
+    received = self.recv.try_recv
+    match if (received.is_some) == true then Ok (received.unwrap) else Err "empty"
+      Ok(mut v) ->
+        self.first = Some v
+        true
+      Err(TryRecvError.Empty) -> false
+      Err(TryRecvError.Disconnected) ->
+        log.warn "Channel was disconnected when checking incoming"
+        false
+      _ -> panic "non-exhaustive match"
+
+  pub def try_recv inout self -> Result[T, TryRecvError]
+    if let Some(mut first) = self.first.take
+      return Ok first
+    received = self.recv.try_recv
+    if (received.is_some) == true then Ok (received.unwrap) else Err "empty"
+
+
+pub struct ActiveEventLoop
+  pub xconn: XConnection
+  pub wm_delete_window: xproto.Atom
+  pub net_wm_ping: xproto.Atom
+  pub ime_sender: ImeSender
+  pub control_flow: Mutex[ControlFlow]
+  pub exit: Mutex[Option[i32]]
+  pub root: xproto.Window
+  pub ime: Option[Ime]
+  pub windows: Dict[WindowId, Weak[UnownedWindow]]
+  pub redraw_sender: WakeSender[WindowId]
+  pub activation_sender: WakeSender[ActivationToken]
+  pub device_events: Mutex[DeviceEvents]
+
+pub struct EventLoop[T]
+  pub loop_running: bool
+  pub event_loop: Loop[EventLoopState]
+  pub waker: ping.Ping
+  pub event_processor: EventProcessor
+  pub redraw_receiver: PeekableReceiver[WindowId]
+  pub user_receiver: PeekableReceiver[T]
+  pub activation_receiver: PeekableReceiver[ActivationToken]
+  pub user_sender: Channel[T]
+  ## The current state of the event loop.
+  pub state: EventLoopState
+
+pub type ActivationToken = (WindowId, AsyncRequestSerial)
+pub struct EventLoopState
+  ## The latest readiness state for the x11 file descriptor
+  pub x11_readiness: Readiness
+
+pub struct EventLoopProxy[T]
+  pub user_sender: WakeSender[T]
+
+impl[T] EventLoopProxy[T]
+  pub def clone self -> EventLoopProxy[T]
+    EventLoopProxy { user_sender: self.user_sender }
+
+impl[T] EventLoop[T]
+  pub def new xconn:XConnection -> EventLoop[T]
+    mut root = xconn.default_root.root
+    atoms = xconn.atoms
+    wm_delete_window = atoms[AtomName.WM_DELETE_WINDOW]
+    net_wm_ping = atoms[AtomName._NET_WM_PING]
+    dnd = (Dnd.new (Arc.clone xconn)).expect "Failed to call XInternAtoms when initializing drag and drop"
+    chan = make_chan[i64] 0
+    (ime_sender, ime_receiver) = (chan, chan)
+    chan_2 = make_chan[i64] 0
+    mut (ime_event_sender, ime_event_receiver) = (chan_2, chan_2)
+    mut default_locale = setlocale LC_CTYPE "C"
+    setlocale LC_CTYPE ""
+    locale_supported = (xconn.xlib.XSupportsLocale ()) == 1
+    if not locale_supported
+      mut unsupported_locale = setlocale LC_CTYPE ""
+      log.warn "Unsupported locale \"$unsupported_locale\". Restoring default locale \"$default_locale\"."
+      setlocale LC_CTYPE default_locale
+    ime = Ime.new (Arc.clone xconn) ime_event_sender
+    if let Err(ImeCreationError.OpenFailure(state)) = ime
+      log.warn "Failed to open input method: $state"
+    else
+      if let Err(err) = ime
+        log.warn "Failed to set input method destruction callback: $err"
+    ime_val = ime.ok.map (fn (_x) = _x)
+    randr_event_offset = (xconn.select_xrandr_input root).expect "Failed to query XRandR extension"
+    xi2ext = ((xconn.xcb_connection.extension_information xinput.X11_EXTENSION_NAME).expect "Failed to query XInput extension").expect "X server missing XInput extension"
+    xkbext = ((xconn.xcb_connection.extension_information xkb.X11_EXTENSION_NAME).expect "Failed to query XKB extension").expect "X server missing XKB extension"
+    ((xconn.xcb_connection.xinput_xi_query_version 2 3).expect "Failed to send XInput2 query version request").reply.expect "Error while checking for XInput2 query version reply"
+    xconn.update_cached_wm_info root
+    event_loop = Loop.try_new[EventLoopState].expect "Failed to initialize the event loop"
+    handle = event_loop.handle
+    mut source = X11Source.new (BorrowedFd.borrow_raw 0) calloop.Interest.READ calloop.Mode.Level
+    call_res = handle.insert_source source fn (readiness, _, state_in)
+      mut state = state_in
+      state.x11_readiness = readiness
+      Ok calloop.PostAction.Continue
+    call_res.expect "Failed to register the X11 event dispatcher"
+    mut (waker, waker_source) = calloop.ping.make_ping.expect "Failed to create event loop waker"
+    (event_loop.handle.insert_source waker_source (fn (_, _, _) = ())).expect "Failed to register the event loop waker source"
+    chan_3 = make_chan[i64] 0
+    mut (redraw_sender, redraw_channel) = (chan_3, chan_3)
+    chan_4 = make_chan[i64] 0
+    mut (activation_token_sender, activation_token_channel) = (chan_4, chan_4)
+    chan_5 = make_chan[i64] 0
+    mut (user_sender, user_channel) = (chan_5, chan_5)
+    xkb_context = (Context.from_x11_xkb xconn.xcb_connection.get_raw_xcb_connection).unwrap
+    mut xmodmap = util.ModifierKeymap.new
+    xmodmap.reload_from_x_connection xconn
+    mut window_target = ActiveEventLoop { ime: ime_val, root: root, control_flow: Mutex.new ControlFlow.default_val, exit: Mutex.new None, windows: Dict {}, ime_sender: ime_sender, xconn: xconn, wm_delete_window: wm_delete_window, net_wm_ping: net_wm_ping, redraw_sender: WakeSender { sender: redraw_sender, waker: waker }, activation_sender: WakeSender { sender: activation_token_sender, waker: waker }, device_events: Mutex.new (DeviceEvents.default_val) }
+    window_target.update_listen_device_events true
+    root_window_target = RootAEL { p: PlatformActiveEventLoop.X window_target, _marker: () }
+    mut event_processor = EventProcessor { target: root_window_target, dnd: dnd, devices: (), randr_event_offset: randr_event_offset, ime_receiver: ime_receiver, ime_event_receiver: ime_event_receiver, xi2ext: xi2ext, xfiltered_modifiers: [], xmodmap: xmodmap, xkbext: xkbext, xkb_context: xkb_context, num_touch: 0, held_key_press: None, first_touch: None, active_window: None, modifiers: (), is_composing: false }
+    mut xconn = (EventProcessor.window_target event_processor.target).xconn
+    (xconn.select_xinput_events root ALL_DEVICES x11rb.r_protocol.xinput.XIEventMask.HIERARCHY).expect_then_ignore_error "Failed to register for XInput2 device hotplug events"
+    (xconn.select_xkb_events 0x100 ((xkb.EventType.NEW_KEYBOARD_NOTIFY | xkb.EventType.MAP_NOTIFY) | xkb.EventType.STATE_NOTIFY)).unwrap
+    event_processor.init_device ALL_DEVICES
+    EventLoop { loop_running: false, event_loop: event_loop, waker: waker, event_processor: event_processor, redraw_receiver: PeekableReceiver.from_recv redraw_channel, activation_receiver: PeekableReceiver.from_recv activation_token_channel, user_receiver: PeekableReceiver.from_recv user_channel, user_sender: user_sender, state: EventLoopState { x11_readiness: Readiness.EMPTY } }
+
+  pub def create_proxy self -> EventLoopProxy[T]
+    EventLoopProxy { user_sender: WakeSender { sender: self.user_sender, waker: self.waker } }
+
+  pub def window_target self -> RootAEL
+    self.event_processor.target
+
+  pub def run_on_demand[F] inout self event_handler_in:F -> Result[(), EventLoopError]
+    mut event_handler = event_handler_in
+    mut match_result: Option[Result[(), String]] = None
+    while true
+      match self.pump_events None event_handler
+        PumpStatus.Exit(0) ->
+          match_result = Some (Ok ())
+          break
+        PumpStatus.Exit(mut code) ->
+          match_result = Some (Err (EventLoopError.ExitFailure code))
+          break
+        _ -> continue
+    exit = match_result.unwrap
+    wt = EventProcessor.window_target self.event_processor.target
+    call_res = wt.x_connection.sync_with_server.map_err fn (x_err_in)
+      mut x_err = x_err_in
+      EventLoopError.Os (os_error (OsError.XError (X11Error.Xlib x_err)))
+    call_res?
+    exit
+
+  pub def pump_events[F] inout self timeout:Option[i64] callback_in:F -> PumpStatus
+    mut callback = callback_in
+    if not self.loop_running
+      self.loop_running = true
+      self.single_iteration callback StartCause.Init
+    if not self.exiting
+      self.poll_events_with_timeout timeout callback
+    if let Some(mut code) = self.exit_code
+      self.loop_running = false
+      callback Event.LoopExiting self.window_target
+      PumpStatus.Exit code
+    else
+      PumpStatus.Continue
+
+  pub def has_pending inout self -> bool
+    (self.event_processor.poll or self.user_receiver.has_incoming) or self.redraw_receiver.has_incoming
+
+  pub def poll_events_with_timeout[F] inout self timeout_in:Option[i64] callback_in:F -> ()
+    mut timeout = timeout_in
+    mut callback = callback_in
+    mut start = os_monotonic_ms
+    has_pending = self.has_pending
+    timeout = do
+      if (has_pending and true)
+        Some 0
+      else
+        mut control_flow_timeout = match self.control_flow
+          ControlFlow.Wait -> None
+          ControlFlow.Poll -> Some 0
+          ControlFlow.WaitUntil(wait_deadline) ->
+            Some (if (wait_deadline > start) == true then (wait_deadline - start) else 0)
+        min_timeout control_flow_timeout timeout
+    self.state.x11_readiness = Readiness.EMPTY
+    if let Err(error) = (self.event_loop.dispatch timeout self.state).map_err Error.r_from
+      log.error "Failed to poll for events: $error"
+      mut exit_code = (Some libc.errno) ?? 1
+      self.set_exit_code exit_code
+      return ()
+    mut cause = match self.control_flow
+      ControlFlow.Poll -> StartCause.Poll
+      ControlFlow.Wait -> StartCause.WaitCancelled { start: start, requested_resume: None }
+      ControlFlow.WaitUntil(mut deadline) ->
+        if os_monotonic_ms < deadline
+          StartCause.WaitCancelled { start: start, requested_resume: Some deadline }
+        else
+          StartCause.ResumeTimeReached { start: start, requested_resume: deadline }
+    mut cond = (not self.has_pending)
+    if cond
+      mut match_result: Option[bool] = Some false
+      mut matched = false
+      if not matched
+        match cause
+          StartCause.ResumeTimeReached(_, _) ->
+            matched = true
+            match_result = Some (true)
+          _ -> ()
+      if not matched
+        if (cause == StartCause.Poll)
+          matched = true
+          match_result = Some (true)
+      cond = (not (match_result ?? false))
+    if cond and timeout.is_none
+      return ()
+    self.single_iteration callback cause
+
+  pub def single_iteration[F] inout self inout callback:F cause:StartCause -> ()
+    callback (Event.NewEvents cause) self.event_processor.target
+    if cause == StartCause.Init
+      callback Event.Resumed self.event_processor.target
+    self.drain_events callback
+    while let Some((mut window_id, mut serial)) = self.activation_receiver.try_recv
+      mut token = self.event_processor.with_window (window_id.0 as xproto.Window) fn (window)
+        window.generate_activation_token
+      mut matched = false
+      if not matched
+        if ((token.is_some) and ((token.unwrap).is_ok))
+          mut token = ((token.unwrap).unwrap)
+          matched = true
+          mut event = Event.WindowEvent { window_id: window.WindowId window_id, event: WindowEvent.ActivationTokenDone { serial: serial, token: ActivationToken.from_raw token } }
+          callback event self.event_processor.target
+      if not matched
+        match token
+          Some(inner) ->
+            match inner
+              Err(e) ->
+                matched = true
+                log.error "Failed to get activation token: $e"
+              _ -> ()
+          _ -> ()
+      if not matched
+        if (token.is_none)
+          matched = true
+          ()
+    while let Some(mut event) = self.user_receiver.try_recv
+      callback (Event.UserEvent event) self.event_processor.target
+    mut windows: Set[u64] = Set {}
+    while let Some(mut window_id) = self.redraw_receiver.try_recv
+      windows.insert window_id
+    for _window_id in windows
+      mut window_id = _window_id
+      mut window_id = window.WindowId window_id
+      callback (Event.WindowEvent { window_id: window_id, event: WindowEvent.RedrawRequested }) self.event_processor.target
+    callback Event.AboutToWait self.event_processor.target
+
+  pub def drain_events[F] inout self inout callback:F -> ()
+    mut xev = panic "MaybeUninit without type"
+    while self.event_processor.poll_one_event 0
+      mut xev = xev
+      self.event_processor.process_event xev fn (window_target_in, event_in)
+        mut window_target = window_target_in
+        mut event = event_in
+        if let Event.WindowEvent(window.WindowId(mut wid), WindowEvent.RedrawRequested) = event
+          _window_target55 = EventProcessor.window_target window_target
+          (_window_target55.redraw_sender.send wid).unwrap
+          ()
+        else
+          callback event window_target
+          ()
+
+  pub def control_flow self -> ControlFlow
+    window_target = EventProcessor.window_target self.event_processor.target
+    window_target.control_flow
+
+  pub def exiting self -> bool
+    window_target = EventProcessor.window_target self.event_processor.target
+    window_target.exiting
+
+  pub def set_exit_code self code:i32 -> ()
+    window_target = EventProcessor.window_target self.event_processor.target
+    window_target.set_exit_code code
+
+  pub def exit_code self -> Option[i32]
+    window_target = EventProcessor.window_target self.event_processor.target
+    window_target.exit_code
+
+
+impl[T] AsFd for EventLoop[T]
+  def as_fd self -> BorrowedFd
+    self.event_loop.as_fd
+
+impl[T] AsRawFd for EventLoop[T]
+  def as_raw_fd self -> RawFd
+    0
+
+impl ActiveEventLoop
+  ## Returns the `XConnection` of this events loop.
+  pub def x_connection self -> XConnection
+    self.xconn
+
+  pub def available_monitors self -> Iterator
+    self.xconn.available_monitors.flatten
+
+  pub def primary_monitor self -> Option[MonitorHandle]
+    self.xconn.primary_monitor.ok
+
+  pub def create_custom_cursor self cursor:CustomCursorSource -> RootCustomCursor
+    RootCustomCursor { inner: PlatformCustomCursor.X (CustomCursor.new self cursor.inner) }
+
+  pub def listen_device_events self allowed:DeviceEvents -> ()
+    self.device_events.set allowed
+
+  ## Update the device event based on window focus.
+  pub def update_listen_device_events self focus:bool -> ()
+    device_events = (self.device_events.get == DeviceEvents.Always) or (focus and (self.device_events.get == DeviceEvents.WhenFocused))
+    mut mask = xinput.XIEventMask.app_from 0
+    if (device_events and true)
+      mask = (((xinput.XIEventMask.RAW_MOTION | xinput.XIEventMask.RAW_BUTTON_PRESS) | xinput.XIEventMask.RAW_BUTTON_RELEASE) | xinput.XIEventMask.RAW_KEY_PRESS) | xinput.XIEventMask.RAW_KEY_RELEASE
+    (self.xconn.select_xinput_events self.root ALL_MASTER_DEVICES mask).expect_then_ignore_error "Failed to update device event filter"
+
+  pub def raw_display_handle_rwh_06 self -> Result[rwh_06.RawDisplayHandle, rwh_06.HandleError]
+    display_handle = rwh_06.XlibDisplayHandle.new (Some ((if ((trunc_i64 self.xconn.display)) != 0 then Some ((trunc_i64 self.xconn.display)) else None).expect "X11 display should never be null")) (trunc_i32 self.xconn.default_screen_index)
+    Ok display_handle
+
+  pub def set_control_flow self control_flow:ControlFlow -> ()
+    self.control_flow.set control_flow
+
+  pub def control_flow self -> ControlFlow
+    self.control_flow.get
+
+  pub def exit self -> ()
+    self.exit.set (Some 0)
+
+  pub def clear_exit self -> ()
+    self.exit.set None
+
+  pub def exiting self -> bool
+    self.exit.get.is_some
+
+  pub def set_exit_code self code:i32 -> ()
+    self.exit.set (Some code)
+
+  pub def exit_code self -> Option[i32]
+    self.exit.get
+
+
+impl[T] EventLoopProxy[T]
+  pub def send_event self event:T -> Result[(), EventLoopClosed[T]]
+    (self.user_sender.send event).map_err fn (e_in)
+      mut e = e_in
+      EventLoopClosed e.0
+
+
+pub struct DeviceInfo
+  pub xconn: XConnection
+  pub info: Ptr[XIDeviceInfo]
+  pub count: i64
+
+impl DeviceInfo
+  pub def get xconn:XConnection device:i32 -> Option[DeviceInfo]
+    mut count = 0
+    info = xconn.xinput2.XIQueryDevice xconn.display device count
+    xconn.check_errors.ok?
+    if (info == 0) or (count == 0)
+      None
+    else
+      Some (DeviceInfo { xconn: xconn, info: info, count: trunc_i64 count })
+
+
+impl DeviceInfo
+  pub def drop inout self -> ()
+    assert (not (self.info == 0))
+    self.xconn.xinput2.XIFreeDeviceInfo (trunc_i64 self.info)
+
+impl Deref for DeviceInfo
+  type Target = Array[XIDeviceInfo]
+  def deref self -> Self.Target
+    slice.from_raw_parts self.info self.count
+
+@derive(Debug, Eq, Ord, Hash)
+pub struct DeviceId
+  pub _0: xinput.DeviceId
+
+pub def DeviceId _0:xinput.DeviceId -> DeviceId
+  DeviceId { _0 }
+
+impl DeviceId
+  pub def dummy -> DeviceId
+    DeviceId 0
+
+
+pub struct Window
+  pub _0: UnownedWindow
+
+pub def Window _0:UnownedWindow -> Window
+  Window { _0 }
+
+impl Deref for Window
+  type Target = UnownedWindow
+  def deref self -> UnownedWindow
+    self._0
+
+impl Window
+  pub def new event_loop:ActiveEventLoop attribs:WindowAttributes -> Result[Window, RootOsError]
+    mut window = (UnownedWindow.new event_loop attribs)?
+    event_loop.windows.insert window.id (Arc.downgrade window)
+    Ok (Window window)
+
+
+impl Window
+  pub def drop inout self -> ()
+    window = self._0
+    xconn = window.xconn
+    if let Ok(c) = xconn.xcb_connection.destroy_window (window.id.0 as xproto.Window)
+      c.ignore_error
+
+## Generic sum error type for X11 errors.
+@derive(Debug)
+pub enum X11Error
+  ## An error from the Xlib library.
+  Xlib(XError)
+  ## An error that occurred while trying to connect to the X server.
+  Connect(ConnectError)
+  ## An error that occurred over the connection medium.
+  Connection(ConnectionError)
+  ## An error that occurred logically on the X11 end.
+  X11(LogicalError)
+  ## The XID range has been exhausted.
+  XidsExhausted(IdsExhausted)
+  ## Got `null` from an Xlib function without a reason.
+  UnexpectedNull(String)
+  ## Got an invalid activation token.
+  InvalidActivationToken(Array[u8])
+  ## An extension that we rely on is not available.
+  MissingExtension(String)
+  ## Could not find a matching X11 visual for this visualid
+  NoSuchVisual(xproto.Visualid)
+  ## Unable to parse xsettings.
+  XsettingsParse(xsettings.ParserError)
+  ## Failed to get property.
+  GetProperty(util.GetPropertyError)
+
+impl fmt.Display for X11Error
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      X11Error.Xlib(e) ->
+        f += "Xlib error: $e"
+      X11Error.Connect(e) ->
+        f += "X11 connection error: $e"
+      X11Error.Connection(e) ->
+        f += "X11 connection error: $e"
+      X11Error.XidsExhausted(e) ->
+        f += "XID range exhausted: $e"
+      X11Error.GetProperty(e) ->
+        f += "Failed to get X property $e"
+      X11Error.X11(e) ->
+        f += "X11 error: $e"
+      X11Error.UnexpectedNull(s) ->
+        f += "Xlib function returned null: $s"
+      X11Error.InvalidActivationToken(mut s) ->
+        formatted = (Ok s) ?? "<invalid utf8>"
+        f += "Invalid activation token: $formatted"
+      X11Error.MissingExtension(s) ->
+        f += "Missing X11 extension: $s"
+      X11Error.NoSuchVisual(visualid) ->
+        f += "Could not find a matching X11 visual for ID `${_ben_fmt_hex (visualid as i64) 0 false}`"
+      X11Error.XsettingsParse(err) ->
+        f += "Failed to parse xsettings: $err"
+
+impl X11Error
+  pub def source self -> Option[String]
+    match self
+      X11Error.Xlib(mut e) ->
+        Some e
+      X11Error.Connect(mut e) ->
+        Some e
+      X11Error.Connection(mut e) ->
+        Some e
+      X11Error.XidsExhausted(mut e) ->
+        Some e
+      _ ->
+        None
+
+impl From[XError] for X11Error
+  def r_from e:XError -> X11Error
+    X11Error.Xlib e
+
+impl From[ConnectError] for X11Error
+  def r_from e:ConnectError -> X11Error
+    X11Error.Connect e
+
+impl From[ConnectionError] for X11Error
+  def r_from e:ConnectionError -> X11Error
+    X11Error.Connection e
+
+impl From[LogicalError] for X11Error
+  def r_from e:LogicalError -> X11Error
+    X11Error.X11 e
+
+impl From[ReplyError] for X11Error
+  def r_from value:ReplyError -> X11Error
+    match value
+      ReplyError.ConnectionError(e) ->
+        e
+      ReplyError.X11Error(e) ->
+        e
+
+impl From[ime.ImeContextCreationError] for X11Error
+  def r_from value:ime.ImeContextCreationError -> X11Error
+    match value
+      ime.ImeContextCreationError.XError(e) ->
+        e
+      ime.ImeContextCreationError.Null ->
+        X11Error.UnexpectedNull "XOpenIM"
+
+impl From[ReplyOrIdError] for X11Error
+  def r_from value:ReplyOrIdError -> X11Error
+    match value
+      ReplyOrIdError.ConnectionError(e) ->
+        e
+      ReplyOrIdError.X11Error(e) ->
+        e
+      ReplyOrIdError.IdsExhausted ->
+        X11Error.XidsExhausted IdsExhausted
+
+impl From[xsettings.ParserError] for X11Error
+  def r_from value:xsettings.ParserError -> X11Error
+    X11Error.XsettingsParse value
+
+impl From[util.GetPropertyError] for X11Error
+  def r_from value:util.GetPropertyError -> X11Error
+    X11Error.GetProperty value
+
+## Type alias for a void cookie.
+pub type VoidCookie = VoidCookie[X11rbConnection]
+## Extension trait for `Result<VoidCookie, E>`.
+pub protocol CookieResultExt
+  ## Unwrap the send error and ignore the result.
+  def expect_then_ignore_error self msg:String -> ()
+
+impl[E] CookieResultExt for Result[VoidCookie, E]
+  def expect_then_ignore_error self msg:String -> ()
+    (self.expect msg).ignore_error
+
+pub def mkwid w:xproto.Window -> WindowId
+  window.WindowId (platform_impl.platform.WindowId w)
+
+pub def mkdid w:xinput.DeviceId -> DeviceId
+  event.DeviceId (DeviceId.X (DeviceId w))
+
+@derive(Debug)
+pub struct Device
+  pub _name: String
+  pub scroll_axes: Array[(i32, ScrollAxis)]
+  pub attachment: i32
+
+@derive(Debug)
+pub struct ScrollAxis
+  pub increment: f64
+  pub orientation: ScrollOrientation
+  pub position: f64
+
+@derive(Debug)
+pub enum ScrollOrientation
+  Vertical
+  Horizontal
+
+impl Device
+  pub def new info:XIDeviceInfo -> Device
+    c_str = do
+      unsafe
+        ben_ffi.read_cstr info.name
+    name = c_str
+    mut scroll_axes = []
+    if Device.physical_device info
+      for class_ptr in Device.classes info
+        ty = class_ptr._type
+        if ty == ffi.XIScrollClass
+          mut info = class_ptr as Ptr[ffi.XIScrollClassInfo]
+          match_val = match info.scroll_type
+            ffi.XIScrollTypeHorizontal -> ScrollOrientation.Horizontal
+            ffi.XIScrollTypeVertical -> ScrollOrientation.Vertical
+            _ -> panic "unreachable"
+          scroll_axes.push (info.number, ScrollAxis { increment: info.increment, orientation: match_val, position: 0.0 })
+    mut device = Device { _name: name, scroll_axes: scroll_axes, attachment: info.attachment }
+    device.reset_scroll_position info
+    device
+
+  pub def reset_scroll_position inout self info:XIDeviceInfo -> ()
+    if Device.physical_device info
+      for class_ptr in Device.classes info
+        ty = class_ptr._type
+        if ty == ffi.XIValuatorClass
+          mut info = class_ptr as Ptr[ffi.XIValuatorClassInfo]
+          if let Some(entry) = self.scroll_axes.find (fn (pair) = pair.0 == info.number)
+            mut axis = entry.1
+            axis.position = info.value
+
+  pub def physical_device info:XIDeviceInfo -> bool
+    ((info._use == ffi.XISlaveKeyboard) or (info._use == ffi.XISlavePointer)) or (info._use == ffi.XIFloatingSlave)
+
+  pub def classes info:XIDeviceInfo -> Array[Ptr[ffi.XIAnyClassInfo]]
+    slice.from_raw_parts (ben_ffi.addr_of info.classes) (trunc_i64 info.num_classes)
+
+
+## Convert the raw X11 representation for a 32-bit floating point to a double.
+pub def xinput_fp1616_to_float fp:xinput.Fp1616 -> f64
+  ((trunc_i64 fp) as f64) / ((trunc_i64 (1 << 16)) as f64)

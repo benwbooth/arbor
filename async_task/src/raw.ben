@@ -1,0 +1,368 @@
+## Auto-ported from raw.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import async_task.state
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from async_task.r_header import Header
+pub from async_task.runnable import Schedule
+pub from async_task.runnable import ScheduleInfo
+pub from async_task.utils import abort
+pub from async_task.utils import abort_on_panic
+pub from async_task.utils import max
+pub from async_task.utils import Layout
+pub from lib import Runnable
+
+pub struct Guard[F, T, S, M]
+  pub _0: RawTask[F, T, S, M]
+
+pub def Guard[F, T, S, M] _0:RawTask[F, T, S, M] -> Guard[F, T, S, M]
+  Guard { _0 }
+
+
+impl[F, T, S, M] Guard[F, T, S, M] where S: Schedule
+  pub def drop inout self -> ()
+    raw_val = self._0
+    mut ptr = trunc_i64 raw_val.r_header
+    mut state = raw_val.r_header.state.load 0
+    while true
+      if (state & CLOSED) != 0
+        RawTask__drop_future[F, T, S, M] ptr
+        raw_val.r_header.state.fetch_and ((not RUNNING) & (not SCHEDULED)) 0
+        mut awaiter = None
+        if (state & AWAITER) != 0
+          awaiter = raw_val.r_header.take None
+        RawTask__drop_ref[F, T, S, M] ptr
+        if let Some(w) = awaiter
+          abort_on_panic (fn () = w.wake)
+        break
+      match raw_val.r_header.state.compare_exchange_weak state (((state & (not RUNNING)) & (not SCHEDULED)) | CLOSED) 0 0
+        Ok(state) ->
+          RawTask__drop_future[F, T, S, M] ptr
+          mut awaiter = None
+          if (state & AWAITER) != 0
+            awaiter = raw_val.r_header.take None
+          RawTask__drop_ref[F, T, S, M] ptr
+          if let Some(w) = awaiter
+            abort_on_panic (fn () = w.wake)
+          break
+        Err(s) ->
+          state = s
+
+
+pub type Panic = dyn Any
+## The vtable for a task.
+pub struct TaskVTable
+  ## Schedules the task.
+  pub schedule: fn (i64, ScheduleInfo) -> ()
+  ## Drops the future inside the task.
+  pub drop_future: fn (i64) -> ()
+  ## Returns a pointer to the output stored after completion.
+  pub get_output: fn (i64) -> i64
+  ## Drops the task reference (`Runnable` or `Waker`).
+  pub drop_ref: fn (i64) -> ()
+  ## Destroys the task.
+  pub destroy: fn (i64) -> ()
+  ## Runs the task.
+  pub run: fn (i64) -> bool
+  ## Creates a new waker associated with the task.
+  pub clone_waker: fn (i64) -> RawWaker
+  ## The memory layout of the task. This information enables
+  ## debuggers to decode raw task memory blobs. Do not remove
+  ## the field, even if it appears to be unused.
+  pub layout_info: TaskLayout
+
+## Memory layout of a task.
+##
+## This struct contains the following information:
+##
+## 1. How to allocate and deallocate the task.
+## 2. How to access the fields inside the task.
+pub struct TaskLayout
+  ## Memory layout of the whole task.
+  pub layout: StdLayout
+  ## Offset into the task at which the schedule function is stored.
+  pub offset_s: i64
+  ## Offset into the task at which the future is stored.
+  pub offset_f: i64
+  ## Offset into the task at which the output is stored.
+  pub offset_r: i64
+
+## Raw pointers to the fields inside a task.
+pub struct RawTask[F, T, S, M]
+  ## The task header.
+  pub r_header: Ptr[Header[M]]
+  ## The schedule function.
+  pub schedule: Ptr[S]
+  ## The future.
+  pub future: Ptr[F]
+  ## The output of the future.
+  pub output: Ptr[Result[T, Panic]]
+
+impl[F, T, S, M] Copy for RawTask[F, T, S, M]
+
+impl[F, T, S, M] RawTask[F, T, S, M]
+  pub def clone self -> RawTask[F, T, S, M]
+    self
+
+impl[F, T, S, M] RawTask[F, T, S, M]
+  pub def TASK_LAYOUT -> TaskLayout
+    return RawTask.eval_task_layout
+  ## Computes the memory layout for a task.
+  pub def eval_task_layout -> TaskLayout
+    layout_header = Layout__new[Header[M]]
+    mut layout_s = Layout__new[S]
+    layout_f = Layout__new[F]
+    layout_r = Layout__new[Result[T, Panic]]
+    mut size_union = max layout_f.size layout_r.size
+    mut align_union = max layout_f.align layout_r.align
+    mut layout_union = Layout.from_size_align size_union align_union
+    mut layout = layout_header
+    mut _ext_s = layout.extend layout_s
+    mut (layout, offset_s) = _ext_s.unwrap
+    mut _ext_union = layout.extend layout_union
+    mut (layout, offset_union) = _ext_union.unwrap
+    offset_f = offset_union
+    offset_r = offset_union
+    TaskLayout { layout: layout.into_std, offset_s: offset_s, offset_f: offset_f, offset_r: offset_r }
+
+
+impl[F, T, S, M] RawTask[F, T, S, M] where S: Schedule, F: Future
+  pub def RAW_WAKER_VTABLE -> RawWakerVTable
+    return RawWakerVTable.new RawTask.clone_waker RawTask.wake RawTask.wake_by_ref RawTask.drop_waker
+  ## Allocates a task with the given `future` and `schedule` function.
+  ##
+  ## It is assumed that initially only the `Runnable` and the `Task` exist.
+  pub def allocate[Gen] future:Gen schedule:S builder:Builder[M] -> i64
+    mut task_layout = RawTask.task_layout
+    ptr = match if ((trunc_i64 (alloc.alloc task_layout.layout))) != 0 then Some ((trunc_i64 (alloc.alloc task_layout.layout))) else None
+      None -> abort
+      Some(p) -> p
+    mut raw = RawTask.from_ptr ptr
+    unpacked = builder
+    mut metadata = unpacked.metadata
+    mut propagate_panic = unpacked.propagate_panic
+    (ffi.addr_of raw.r_header).write (Header { state: sync.AtomicUsize.new ((SCHEDULED | TASK) | REFERENCE), awaiter: UnsafeCell.new None, vtable: TaskVTable { schedule: RawTask.schedule, drop_future: RawTask.drop_future, get_output: RawTask.get_output, drop_ref: RawTask.drop_ref, destroy: RawTask.destroy, run: RawTask.run, clone_waker: RawTask.clone_waker, layout_info: RawTask.TASK_LAYOUT }, metadata: metadata, propagate_panic: propagate_panic })
+    (ffi.addr_of raw.schedule).write schedule
+    mut future = abort_on_panic (fn () = future raw.r_header.metadata)
+    raw.future.write future
+    ptr
+
+  ## Creates a `RawTask` from a raw task pointer.
+  pub def from_ptr ptr:i64 -> RawTask[F, T, S, M]
+    mut task_layout = RawTask.task_layout
+    p = trunc_i64 ptr
+    RawTask { r_header: p as Ptr[Header[M]], schedule: (p.add task_layout.offset_s) as Ptr[S], future: (p.add task_layout.offset_f) as Ptr[F], output: ((p.add task_layout.offset_r) as Ptr[Result[T, Panic]]) }
+
+  ## Returns the layout of the task.
+  pub def task_layout -> TaskLayout
+    RawTask.TASK_LAYOUT
+
+  ## Wakes a waker.
+  pub def wake ptr:i64 -> ()
+    if (sizeof S) > 0
+      RawTask.wake_by_ref ptr
+      RawTask.drop_waker ptr
+      return ()
+    raw = RawTask.from_ptr ptr
+    mut state = raw.r_header.state.load 0
+    while true
+      if (state & (COMPLETED | CLOSED)) != 0
+        RawTask.drop_waker ptr
+        break
+      if (state & SCHEDULED) != 0
+        match raw.r_header.state.compare_exchange_weak state state 0 0
+          Ok(_) ->
+            RawTask.drop_waker ptr
+            break
+          Err(s) ->
+            state = s
+      else
+        match raw.r_header.state.compare_exchange_weak state (state | SCHEDULED) 0 0
+          Ok(_) ->
+            if (state & RUNNING) == 0
+              RawTask.schedule ptr (ScheduleInfo.new false)
+            else
+              RawTask.drop_waker ptr
+            break
+          Err(s) ->
+            state = s
+
+  ## Wakes a waker by reference.
+  pub def wake_by_ref ptr:i64 -> ()
+    raw = RawTask.from_ptr ptr
+    mut state = raw.r_header.state.load 0
+    while true
+      if (state & (COMPLETED | CLOSED)) != 0
+        break
+      if (state & SCHEDULED) != 0
+        match raw.r_header.state.compare_exchange_weak state state 0 0
+          Ok(_) ->
+            break
+          Err(s) ->
+            state = s
+      else
+        mut new = if ((state & RUNNING) == 0) == true then ((state | SCHEDULED) + REFERENCE) else (state | SCHEDULED)
+        match raw.r_header.state.compare_exchange_weak state new 0 0
+          Ok(_) ->
+            if (state & RUNNING) == 0
+              if state > (trunc_i64 9223372036854775807)
+                abort
+              mut task = Runnable.from_raw (trunc_i64 ptr)
+              raw.schedule.schedule task (ScheduleInfo.new false)
+            break
+          Err(s) ->
+            state = s
+
+  ## Clones a waker.
+  pub def clone_waker ptr:i64 -> RawWaker
+    raw = RawTask.from_ptr ptr
+    state = raw.r_header.state.fetch_add REFERENCE 0
+    if state > (trunc_i64 9223372036854775807)
+      abort
+    RawWaker.new ptr RawTask.RAW_WAKER_VTABLE
+
+  ## Drops a waker.
+  ##
+  ## This function will decrement the reference count. If it drops down to zero, the associated
+  ## `Task` has been dropped too, and the task has not been completed, then it will get
+  ## scheduled one more time so that its future gets dropped by the executor.
+  pub def drop_waker ptr:i64 -> ()
+    raw = RawTask.from_ptr ptr
+    new = (raw.r_header.state.fetch_sub REFERENCE 0) - REFERENCE
+    if ((new & (~(REFERENCE - 1))) == 0) and ((new & TASK) == 0)
+      if (new & (COMPLETED | CLOSED)) == 0
+        raw.r_header.state.store ((SCHEDULED | CLOSED) | REFERENCE) 0
+        RawTask.schedule ptr (ScheduleInfo.new false)
+      else
+        RawTask.destroy ptr
+
+  ## Drops a task reference (`Runnable` or `Waker`).
+  ##
+  ## This function will decrement the reference count. If it drops down to zero and the
+  ## associated `Task` handle has been dropped too, then the task gets destroyed.
+  pub def drop_ref ptr:i64 -> ()
+    raw = RawTask.from_ptr ptr
+    new = (raw.r_header.state.fetch_sub REFERENCE 0) - REFERENCE
+    if ((new & (~(REFERENCE - 1))) == 0) and ((new & TASK) == 0)
+      RawTask.destroy ptr
+
+  ## Schedules a task for running.
+  ##
+  ## This function doesn't modify the state of the task. It only passes the task reference to
+  ## its schedule function.
+  pub def schedule ptr:i64 info:ScheduleInfo -> ()
+    raw = RawTask.from_ptr ptr
+    mut _waker = 0
+    if (sizeof S) > 0
+      _waker = Waker.from_raw (RawTask.clone_waker ptr)
+    mut task = Runnable.from_raw (trunc_i64 ptr)
+    raw.schedule.schedule task info
+
+  ## Drops the future inside a task.
+  pub def drop_future ptr:i64 -> ()
+    raw = RawTask.from_ptr ptr
+    abort_on_panic fn ()
+      raw.future.drop_in_place
+      ()
+
+  ## Returns a pointer to the output inside a task.
+  pub def get_output ptr:i64 -> i64
+    raw = RawTask.from_ptr ptr
+    trunc_i64 raw.output
+
+  ## Cleans up task's resources and deallocates it.
+  ##
+  ## The schedule function will be dropped, and the task will then get deallocated.
+  ## The task must be closed before this function is called.
+  pub def destroy ptr:i64 -> ()
+    raw = RawTask.from_ptr ptr
+    mut task_layout = RawTask.task_layout
+    abort_on_panic fn ()
+      (ffi.addr_of raw.r_header).drop_in_place
+      (ffi.addr_of raw.schedule).drop_in_place
+      ()
+    alloc.dealloc (trunc_i64 ptr) task_layout.layout
+
+  ## Runs a task.
+  ##
+  ## If polling its future panics, the task will be closed and the panic will be propagated into
+  ## the caller.
+  pub def run ptr:i64 -> bool
+    mut raw = RawTask.from_ptr ptr
+    mut waker = ManuallyDrop.new (Waker.from_raw (RawWaker.new ptr RawTask.RAW_WAKER_VTABLE))
+    mut cx = Context.from_waker waker
+    mut state = raw.r_header.state.load 0
+    while true
+      if (state & CLOSED) != 0
+        RawTask.drop_future ptr
+        mut state = raw.r_header.state.fetch_and (not SCHEDULED) 0
+        mut awaiter = None
+        if (state & AWAITER) != 0
+          awaiter = raw.r_header.take None
+        RawTask.drop_ref ptr
+        if let Some(w) = awaiter
+          abort_on_panic (fn () = w.wake)
+        return false
+      match raw.r_header.state.compare_exchange_weak state ((state & (not SCHEDULED)) | RUNNING) 0 0
+        Ok(_) ->
+          state = (state & (not SCHEDULED)) | RUNNING
+          break
+        Err(s) ->
+          state = s
+    mut guard = Guard raw
+    poll = do
+      if raw.r_header.propagate_panic
+        call_res = panic.AssertUnwindSafe fn ()
+          (Pin.new_unchecked raw.future).poll cx
+        match panic.catch_unwind call_res
+          Ok(Poll.Ready(mut v)) -> Poll.Ready (Ok v)
+          Ok(Poll.Pending) -> Poll.Pending
+          Err(mut e) -> Poll.Ready (Err e)
+          _ -> panic "non-exhaustive match"
+      else
+        ((Pin.new_unchecked raw.future).poll cx).map Ok
+    match poll
+      Poll.Ready(mut out) ->
+        RawTask.drop_future ptr
+        raw.output.write out
+        while true
+          mut new = if ((state & TASK) == 0) == true then ((((state & (not RUNNING)) & (not SCHEDULED)) | COMPLETED) | CLOSED) else (((state & (not RUNNING)) & (not SCHEDULED)) | COMPLETED)
+          match raw.r_header.state.compare_exchange_weak state new 0 0
+            Ok(_) ->
+              if ((state & TASK) == 0) or ((state & CLOSED) != 0)
+                abort_on_panic (fn () = raw.output.drop_in_place)
+              mut awaiter = None
+              if (state & AWAITER) != 0
+                awaiter = raw.r_header.take None
+              RawTask.drop_ref ptr
+              if let Some(w) = awaiter
+                abort_on_panic (fn () = w.wake)
+              break
+            Err(s) ->
+              state = s
+      Poll.Pending ->
+        mut future_dropped = false
+        while true
+          mut new = if ((state & CLOSED) != 0) == true then ((state & (not RUNNING)) & (not SCHEDULED)) else (state & (not RUNNING))
+          if ((state & CLOSED) != 0) and (not future_dropped)
+            RawTask.drop_future ptr
+            future_dropped = true
+          match raw.r_header.state.compare_exchange_weak state new 0 0
+            Ok(state) ->
+              if (state & CLOSED) != 0
+                mut awaiter = None
+                if (state & AWAITER) != 0
+                  awaiter = raw.r_header.take None
+                RawTask.drop_ref ptr
+                if let Some(w) = awaiter
+                  abort_on_panic (fn () = w.wake)
+              elif (state & SCHEDULED) != 0
+                RawTask.schedule ptr (ScheduleInfo.new true)
+                return true
+              else
+                RawTask.drop_ref ptr
+              break
+            Err(s) ->
+              state = s
+    return false

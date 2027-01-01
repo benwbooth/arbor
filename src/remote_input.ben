@@ -1,0 +1,785 @@
+## Auto-ported from remote_input.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import log
+import smithay.app_wayland
+import smithay.app_wayland.selection.data_device
+import clipboard_persist
+import smithay.reexports
+import smithay.reexports.rustix.pipe
+pub from smithay.backend.input import AbsolutePositionEvent
+pub from smithay.backend.input import Axis
+pub from smithay.backend.input import AxisRelativeDirection
+pub from smithay.backend.input import AxisSource
+pub from smithay.backend.input import ButtonState
+pub from smithay.backend.input import Device
+pub from smithay.backend.input import DeviceCapability
+pub from smithay.backend.input import Event
+pub from smithay.backend.input import InputBackend
+pub from smithay.backend.input import InputEvent
+pub from smithay.backend.input import KeyState
+pub from smithay.backend.input import KeyboardKeyEvent
+pub from smithay.backend.input import Keycode
+pub from smithay.backend.input import PointerAxisEvent
+pub from smithay.backend.input import PointerButtonEvent
+pub from smithay.backend.input import PointerMotionAbsoluteEvent
+pub from smithay.backend.input import PointerMotionEvent
+pub from smithay.backend.input import TouchDownEvent
+pub from smithay.backend.input import TouchEvent
+pub from smithay.backend.input import TouchFrameEvent
+pub from smithay.backend.input import TouchMotionEvent
+pub from smithay.backend.input import TouchSlot
+pub from smithay.backend.input import TouchUpEvent
+pub from smithay.backend.input import UnusedEvent
+pub from smithay.input.keyboard import xkb
+pub from smithay.input.keyboard import Keysym
+pub from smithay.output import Output
+pub from smithay.utils import Logical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from arbor.arbor import State
+pub from arbor.utils import get_monotonic_time
+pub from clipboard_persist import SelectionData
+pub from smithay.app_wayland.selection.data_device import current_data_device_selection_userdata
+pub from smithay.app_wayland.selection.data_device import request_data_device_client_selection
+
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+## Offset between evdev key codes (what RemoteDesktop and EIS send) and XKB key codes.
+pub const EVDEV_OFFSET: u32 = 8
+## Where an absolute position (pointer or touch) is relative to.
+@derive(Debug, Eq)
+pub enum AbsTarget
+  ## A monitor stream: logical coordinates within that output.
+  Output(String)
+  ## A window stream: logical coordinates within that window.
+  Window(u64)
+  ## Global logical coordinates (EIS regions).
+  Global
+
+@derive(Debug, Eq)
+pub enum ScrollSource
+  Wheel
+  Finger
+  Continuous
+
+## One remote input event, in Mutter RemoteDesktop terms.
+@derive(Debug, Eq)
+pub enum RemoteInput
+  ## evdev key code.
+  Key(keycode: u32, pressed: bool)
+  Keysym(keysym: u32, pressed: bool)
+  PointerMotion(dx: f64, dy: f64)
+  PointerMotionAbsolute(target: AbsTarget, x: f64, y: f64)
+  ## evdev button code (BTN_LEFT = 0x110, ...).
+  PointerButton(button: u32, pressed: bool)
+  ## Smooth scroll in logical pixels. `finish` marks the end of a finger scroll.
+  PointerAxis(dx: f64, dy: f64, source: ScrollSource, finish: bool)
+  ## Wheel clicks; `horizontal` picks the axis.
+  PointerAxisDiscrete(horizontal: bool, steps: i32)
+  TouchDown(target: AbsTarget, slot: u32, x: f64, y: f64)
+  TouchMotion(target: AbsTarget, slot: u32, x: f64, y: f64)
+  TouchUp(slot: u32)
+
+## Identifies who injects: a RemoteDesktop session or an EIS client.
+pub type RemoteSourceId = u64
+## What a keysym press turned into, so that its release undoes exactly that.
+@derive(Debug)
+pub struct KeysymPress
+  pub keycode: Keycode
+  ## Modifier keys pressed for the key's shift level, released after the key.
+  pub mods: Array[Keycode]
+  ## The keymap to go back to after the release, when the key came from a temporary keymap.
+  pub restore_keymap: Option[String]
+
+@derive(Debug, Default)
+pub struct SourceState
+  pub keys: Set[Keycode]
+  pub keysyms: Dict[u32, KeysymPress]
+  pub buttons: Set[u32]
+  pub touches: Set[u32]
+
+impl SourceState
+  pub def default -> SourceState
+    SourceState
+      keys: Set {}
+      keysyms: Dict {}
+      buttons: Set {}
+      touches: Set {}
+  pub def default_val -> SourceState = SourceState.default
+
+## Compositor-side state of all remote input sources.
+@derive(Debug, Default)
+pub struct RemoteInputState
+  pub sources: Dict[RemoteSourceId, SourceState]
+  ## Key codes currently held by any remote source (for `KeyboardKeyEvent::count`).
+  pub held: Set[Keycode]
+  ## A temporary keymap is installed for an unmapped keysym.
+  pub temp_keymap_active: bool
+
+impl RemoteInputState
+  pub def default -> RemoteInputState
+    RemoteInputState
+      sources: Dict {}
+      held: Set {}
+      temp_keymap_active: false
+  pub def default_val -> RemoteInputState = RemoteInputState.default
+
+pub struct RemoteInputBackend
+
+@derive(Debug, Eq, Hash)
+pub struct RemoteDevice
+  ## Output that absolute positions of this event are relative to.
+  pub output: Option[Output]
+
+impl RemoteDevice
+  pub def output self -> Option[Output]
+    self.output
+
+
+impl Device for RemoteDevice
+  def id self -> String
+    "arbor-remote-input"
+  def name self -> String
+    "arbor remote input"
+  def has_capability self capability:DeviceCapability -> bool
+    capability is DeviceCapability.Keyboard | DeviceCapability.Pointer | DeviceCapability.Touch
+  def usb_id self -> Option[(u32, u32)]
+    None
+  def syspath self -> Option[Path]
+    None
+
+pub def now_us -> u64
+  trunc_u64 get_monotonic_time.as_micros
+
+pub struct RemoteKeyEvent
+  pub keycode: Keycode
+  pub state: KeyState
+  pub count: u32
+  pub time: u64
+
+impl Event[RemoteInputBackend] for RemoteKeyEvent
+  def time self -> u64
+    self.time
+  def device self -> RemoteDevice
+    RemoteDevice { output: None }
+
+impl KeyboardKeyEvent[RemoteInputBackend] for RemoteKeyEvent
+  def key_code self -> Keycode
+    self.keycode
+  def state self -> KeyState
+    self.state
+  def count self -> u32
+    self.count
+
+pub struct RemoteMotionEvent
+  pub delta: Point[f64, Logical]
+  pub time: u64
+
+impl Event[RemoteInputBackend] for RemoteMotionEvent
+  def time self -> u64
+    self.time
+  def device self -> RemoteDevice
+    RemoteDevice { output: None }
+
+impl PointerMotionEvent[RemoteInputBackend] for RemoteMotionEvent
+  def delta_x self -> f64
+    self.delta.x
+  def delta_y self -> f64
+    self.delta.y
+  def delta_x_unaccel self -> f64
+    self.delta.x
+  def delta_y_unaccel self -> f64
+    self.delta.y
+
+## An absolute position on `device.output`, already in that output's untransformed logical
+## coordinates (what `position_transformed` returns; the requested size is ignored).
+pub struct RemoteAbsEvent
+  pub device: RemoteDevice
+  pub pos: Point[f64, Logical]
+  pub slot: u32
+  pub time: u64
+
+impl Event[RemoteInputBackend] for RemoteAbsEvent
+  def time self -> u64
+    self.time
+  def device self -> RemoteDevice
+    self.device
+
+impl AbsolutePositionEvent[RemoteInputBackend] for RemoteAbsEvent
+  def x self -> f64
+    self.pos.x
+  def y self -> f64
+    self.pos.y
+  def x_transformed self _width:i32 -> f64
+    self.pos.x
+  def y_transformed self _height:i32 -> f64
+    self.pos.y
+
+impl PointerMotionAbsoluteEvent[RemoteInputBackend] for RemoteAbsEvent
+
+impl TouchEvent[RemoteInputBackend] for RemoteAbsEvent
+  def slot self -> TouchSlot
+    TouchSlot.r_from (Some self.slot)
+
+impl TouchDownEvent[RemoteInputBackend] for RemoteAbsEvent
+
+impl TouchMotionEvent[RemoteInputBackend] for RemoteAbsEvent
+
+pub struct RemoteTouchUpEvent
+  pub slot: u32
+  pub time: u64
+
+impl Event[RemoteInputBackend] for RemoteTouchUpEvent
+  def time self -> u64
+    self.time
+  def device self -> RemoteDevice
+    RemoteDevice { output: None }
+
+impl TouchEvent[RemoteInputBackend] for RemoteTouchUpEvent
+  def slot self -> TouchSlot
+    TouchSlot.r_from (Some self.slot)
+
+impl TouchUpEvent[RemoteInputBackend] for RemoteTouchUpEvent
+
+pub struct RemoteTouchFrameEvent
+  pub time: u64
+
+impl Event[RemoteInputBackend] for RemoteTouchFrameEvent
+  def time self -> u64
+    self.time
+  def device self -> RemoteDevice
+    RemoteDevice { output: None }
+
+impl TouchFrameEvent[RemoteInputBackend] for RemoteTouchFrameEvent
+
+pub struct RemoteButtonEvent
+  pub button: u32
+  pub state: ButtonState
+  pub time: u64
+
+impl Event[RemoteInputBackend] for RemoteButtonEvent
+  def time self -> u64
+    self.time
+  def device self -> RemoteDevice
+    RemoteDevice { output: None }
+
+impl PointerButtonEvent[RemoteInputBackend] for RemoteButtonEvent
+  def button_code self -> u32
+    self.button
+  def state self -> ButtonState
+    self.state
+
+pub struct RemoteAxisEvent
+  ## (horizontal, vertical)
+  pub amount: (Option[f64], Option[f64])
+  pub v120: (Option[f64], Option[f64])
+  pub source: AxisSource
+  pub time: u64
+
+impl Event[RemoteInputBackend] for RemoteAxisEvent
+  def time self -> u64
+    self.time
+  def device self -> RemoteDevice
+    RemoteDevice { output: None }
+
+impl PointerAxisEvent[RemoteInputBackend] for RemoteAxisEvent
+  def amount self axis:Axis -> Option[f64]
+    match axis
+      Axis.Horizontal -> self.amount.0
+      Axis.Vertical -> self.amount.1
+  def amount_v120 self axis:Axis -> Option[f64]
+    match axis
+      Axis.Horizontal -> self.v120.0
+      Axis.Vertical -> self.v120.1
+  def source self -> AxisSource
+    self.source
+  def relative_direction self _axis:Axis -> AxisRelativeDirection
+    AxisRelativeDirection.Identical
+
+impl InputBackend for RemoteInputBackend
+  type Device = RemoteDevice
+  type KeyboardKeyEvent = RemoteKeyEvent
+  type PointerAxisEvent = RemoteAxisEvent
+  type PointerButtonEvent = RemoteButtonEvent
+  type PointerMotionEvent = RemoteMotionEvent
+  type PointerMotionAbsoluteEvent = RemoteAbsEvent
+  type GestureSwipeBeginEvent = UnusedEvent
+  type GestureSwipeUpdateEvent = UnusedEvent
+  type GestureSwipeEndEvent = UnusedEvent
+  type GesturePinchBeginEvent = UnusedEvent
+  type GesturePinchUpdateEvent = UnusedEvent
+  type GesturePinchEndEvent = UnusedEvent
+  type GestureHoldBeginEvent = UnusedEvent
+  type GestureHoldEndEvent = UnusedEvent
+  type TouchDownEvent = RemoteAbsEvent
+  type TouchUpEvent = RemoteTouchUpEvent
+  type TouchMotionEvent = RemoteAbsEvent
+  type TouchCancelEvent = UnusedEvent
+  type TouchFrameEvent = RemoteTouchFrameEvent
+  type TabletToolAxisEvent = UnusedEvent
+  type TabletToolProximityEvent = UnusedEvent
+  type TabletToolTipEvent = UnusedEvent
+  type TabletToolButtonEvent = UnusedEvent
+  type SwitchToggleEvent = UnusedEvent
+  type SpecialEvent = UnusedEvent
+
+## How to type a keysym on a keymap: press `mods` (in order), then `keycode`.
+@derive(Debug, Eq)
+pub struct KeysymPlan
+  pub keycode: Keycode
+  pub mods: Array[Keycode]
+
+## Modifier keys that select shift levels, in order of preference.
+pub const LEVEL_MODIFIERS: Array[Keysym] = [Keysym.Shift_L, Keysym.ISO_Level3_Shift, Keysym.ISO_Level5_Shift, Keysym.Mode_switch, Keysym.Shift_R]
+## Finds how to type `keysym` in `layout` of `keymap`, given the currently `locked` modifier
+## mask (Caps Lock, Num Lock). Returns `None` if no key produces it.
+##
+## Every key is tried with no extra modifiers first, then with each level modifier key the
+## keymap has, then with pairs of them; the first combination whose resulting keysym (checked
+## on a scratch XKB state with the locked modifiers applied) is `keysym` wins.
+pub def plan_keysym keymap:xkb.Keymap layout:xkb.LayoutIndex locked:xkb.ModMask keysym:Keysym -> Option[KeysymPlan]
+  if keysym.raw == 0
+    return None
+  min = keymap.min_keycode.raw
+  max = keymap.max_keycode.raw
+  mut mod_keys: Array[Keycode] = []
+  for wanted in LEVEL_MODIFIERS
+    result = ((((min..=max).map) Keycode.new).find) fn (mut kc)
+      ((keymap.num_levels_for_key kc layout) > 0) and ((keymap.key_get_syms_by_level kc layout 0) == [wanted])
+    found = result
+    if let Some(mut kc) = found
+      if not (mod_keys.contains kc)
+        mod_keys.push kc
+  mut combos: Array[Array[Keycode]] = [[]]
+  for a in mod_keys
+    combos.push [a]
+  for (i, a) in mod_keys.enumerate
+    for b in mod_keys[(i + 1):]
+      combos.push [a, b]
+  result_2 = ((((min..=max).map) Keycode.new).filter) fn (mut kc)
+    ((0..(keymap.num_levels_for_key kc layout)).any) (fn (mut level) = (keymap.key_get_syms_by_level kc layout level) == [keysym])
+  candidates: Array[Keycode] = result_2
+  if candidates.is_empty
+    return None
+  for combo in combos
+    mut state = xkb.State.new keymap
+    state.update_mask 0 0 locked 0 0 layout
+    for m_item in combo
+      mut m = m_item
+      state.update_key m xkb.KeyDirection.Down
+    for kc_item in candidates
+      mut kc = kc_item
+      if combo.contains kc
+        continue
+      if (state.key_get_one_sym kc) == keysym
+        return Some (KeysymPlan { keycode: kc, mods: combo })
+  None
+
+## A key code with no symbols in any layout, to map an unmapped keysym to. Stays at or below
+## 255 so that X11 clients (Xwayland) can use it too.
+pub def spare_keycode keymap:xkb.Keymap -> Option[Keycode]
+  min = keymap.min_keycode.raw
+  _mn0 = keymap.max_keycode.raw
+  _mn1 = 255
+  max = if (_mn0 < _mn1) == true then _mn0 else _mn1
+  (((((min..=max).rev).map) Keycode.new).find) fn (mut kc)
+    mut _sc2 = (keymap.key_get_name kc).is_some
+    if _sc2
+      result = ((0..(keymap.num_layouts_for_key kc)).all) fn (mut layout)
+        ((0..(keymap.num_levels_for_key kc layout)).all) (fn (mut level) = (keymap.key_get_syms_by_level kc layout level).is_empty)
+      _sc2 = result
+    _sc2
+
+## `keymap_text` (from `Keymap::get_as_string`) with key `key_name` mapped to `keysym` on its
+## first level. Returns `None` if the text has no `xkb_symbols` section.
+pub def keymap_with_extra_key keymap_text:String key_name:String keysym:Keysym -> Option[String]
+  start = (keymap_text.find "xkb_symbols")?
+  r_end = start + ((keymap_text[start:].find "\n};")?)
+  sym_name = xkb.keysym_get_name keysym
+  sym_name_2 = if (sym_name.is_empty) == true then "0x${_ben_fmt_hex (keysym.raw as i64) 0 false}" else sym_name
+  mut line = "\n\tkey <$key_name> { [ $sym_name_2 ] };"
+  mut text = String.with_capacity (keymap_text.length + line.length)
+  text += keymap_text[:r_end]
+  text += line
+  text += keymap_text[r_end:]
+  Some text
+
+impl State
+  ## Injects one remote event from `source`.
+  pub def remote_input inout self source:RemoteSourceId event:RemoteInput -> ()
+    mut time = now_us
+    match event
+      RemoteInput.Key { mut keycode, mut pressed } ->
+        mut keycode_2 = Keycode.new (keycode + EVDEV_OFFSET)
+        mut src = (self.arbor.remote_input.sources.entry source).or_default
+        if pressed == (src.keys.contains keycode_2)
+          return ()
+        if (pressed and true)
+          src.keys.insert keycode_2
+        else
+          src.keys.remove keycode_2
+        self.remote_key keycode_2 pressed time
+      RemoteInput.Keysym { mut keysym, pressed } ->
+        if (pressed and true)
+          self.remote_keysym_press source keysym time
+        else
+          self.remote_keysym_release source keysym time
+      RemoteInput.PointerMotion { dx, dy } ->
+        event_2 = RemoteMotionEvent { delta: Point.r_from (dx, dy), time: time }
+        self.process_input_event (InputEvent.PointerMotion { event: event_2 })
+      RemoteInput.PointerMotionAbsolute { mut target, mut x, mut y } ->
+        let Some(event) = self.remote_abs_event target x y 0 time else
+          return ()
+        self.process_input_event (InputEvent.PointerMotionAbsolute { event: event })
+      RemoteInput.PointerButton { mut button, pressed } ->
+        mut src = (self.arbor.remote_input.sources.entry source).or_default
+        if pressed == (src.buttons.contains button)
+          return ()
+        if (pressed and true)
+          src.buttons.insert button
+        else
+          src.buttons.remove button
+        event_3 = RemoteButtonEvent { button: button, state: if (pressed) == true then ButtonState.Pressed else ButtonState.Released, time: time }
+        self.process_input_event (InputEvent.PointerButton { event: event_3 })
+      RemoteInput.PointerAxis { mut dx, mut dy, source: scroll_source, finish } ->
+        mut source_2 = match scroll_source
+          ScrollSource.Wheel -> AxisSource.Wheel
+          ScrollSource.Finger -> AxisSource.Finger
+          ScrollSource.Continuous -> AxisSource.Continuous
+        v120 = fn (d: f64) = if ((source_2 == AxisSource.Wheel)) == true then Some ((d / 10.0) * 120.0) else None
+        event_4 = if (finish and (dx == 0.0)) and (dy == 0.0)
+          RemoteAxisEvent { amount: (Some 0.0, Some 0.0), v120: (None, None), source: AxisSource.Finger, time: time }
+        else
+          value_3 = fn ()
+            call_res_5 = do
+              d: f64 = dx
+              if ((source_2 == AxisSource.Wheel)) == true then Some ((d / 10.0) * 120.0) else None
+            call_res_5
+          call_res_6 = do
+            d: f64 = dx
+            if ((source_2 == AxisSource.Wheel)) == true then Some ((d / 10.0) * 120.0) else None
+          value_4 = fn ()
+            call_res_7 = do
+              d: f64 = dy
+              if ((source_2 == AxisSource.Wheel)) == true then Some ((d / 10.0) * 120.0) else None
+            call_res_7
+          call_res_8 = do
+            d: f64 = dy
+            if ((source_2 == AxisSource.Wheel)) == true then Some ((d / 10.0) * 120.0) else None
+          RemoteAxisEvent { amount: (if ((dx != 0.0)) == true then Some dx else None, if ((dy != 0.0)) == true then Some dy else None), v120: ((if ((dx != 0.0)) == true then Some call_res_6 else None).flatten, (if ((dy != 0.0)) == true then Some call_res_8 else None).flatten), source: source_2, time: time }
+        self.process_input_event (InputEvent.PointerAxis { event: event_4 })
+      RemoteInput.PointerAxisDiscrete { horizontal, steps } ->
+        amount = (f64.r_from steps) * 15.0
+        v120 = (f64.r_from steps) * 120.0
+        event_5 = if (horizontal) == true then (RemoteAxisEvent { amount: (Some amount, None), v120: (Some v120, None), source: AxisSource.Wheel, time: time }) else (RemoteAxisEvent { amount: (None, Some amount), v120: (None, Some v120), source: AxisSource.Wheel, time: time })
+        self.process_input_event (InputEvent.PointerAxis { event: event_5 })
+      RemoteInput.TouchDown { mut target, mut slot, mut x, mut y } ->
+        mut src = (self.arbor.remote_input.sources.entry source).or_default
+        if not (src.touches.insert slot)
+          return ()
+        let Some(event) = self.remote_abs_event target x y slot time else
+          return ()
+        self.process_input_event (InputEvent.TouchDown { event: event })
+        self.remote_touch_frame time
+      RemoteInput.TouchMotion { mut target, mut slot, mut x, mut y } ->
+        mut src = (self.arbor.remote_input.sources.entry source).or_default
+        if not (src.touches.contains slot)
+          return ()
+        let Some(event) = self.remote_abs_event target x y slot time else
+          return ()
+        self.process_input_event (InputEvent.TouchMotion { event: event })
+        self.remote_touch_frame time
+      RemoteInput.TouchUp { mut slot } ->
+        mut src = (self.arbor.remote_input.sources.entry source).or_default
+        if not (src.touches.remove slot)
+          return ()
+        self.remote_touch_up slot time
+
+  ## Releases everything `source` still holds and forgets it.
+  pub def remote_input_source_gone inout self source:RemoteSourceId -> ()
+    let Some(src) = self.arbor.remote_input.sources.remove source else
+      return ()
+    mut time = now_us
+    for (_, mut press) in src.keysyms
+      self.remote_key press.keycode false time
+      for m_item in press.mods.rev
+        mut m = m_item
+        self.remote_key m false time
+      if let Some(mut keymap) = press.restore_keymap
+        self.remote_restore_keymap keymap
+    for keycode_item in src.keys
+      mut keycode = keycode_item
+      self.remote_key keycode false time
+    for button in src.buttons
+      event = RemoteButtonEvent { button: button, state: ButtonState.Released, time: time }
+      self.process_input_event (InputEvent.PointerButton { event: event })
+    for slot_item in src.touches
+      mut slot = slot_item
+      self.remote_touch_up slot time
+
+  pub def remote_key inout self keycode:Keycode pressed:bool time:u64 -> ()
+    mut held = self.arbor.remote_input.held
+    if (pressed and true)
+      held.insert keycode
+    else
+      held.remove keycode
+    event = RemoteKeyEvent { keycode: keycode, state: if (pressed) == true then KeyState.Pressed else KeyState.Released, count: trunc_u32 held.length, time: time }
+    self.process_input_event (InputEvent.Keyboard { event: event })
+
+  pub def remote_touch_up inout self slot:u32 time:u64 -> ()
+    event = RemoteTouchUpEvent { slot: slot, time: time }
+    self.process_input_event (InputEvent.TouchUp { event: event })
+    self.remote_touch_frame time
+
+  pub def remote_touch_frame inout self time:u64 -> ()
+    event = RemoteTouchFrameEvent { time: time }
+    self.process_input_event (InputEvent.TouchFrame { event: event })
+
+  pub def remote_keysym_press inout self source:RemoteSourceId keysym:u32 time:u64 -> ()
+    if (self.arbor.remote_input.sources.get source).is_some_and (fn (src) = src.keysyms.contains_key keysym)
+      return ()
+    mut keyboard = self.arbor.seat.get_keyboard.unwrap
+    mut mods = keyboard.modifier_state
+    result = keyboard.with_xkb_state self fn (mut ctx)
+      lock_mtx = ctx.xkb
+      mut xkb = lock_mtx.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock_mtx.raw_store xkb
+          lock_mtx.unlock
+      mut layout = xkb.active_layout
+      mut keymap = unsafe
+        xkb.keymap
+      plan_keysym keymap layout.0 mods.serialized.locked (Keysym.new keysym)
+    mut plan = result
+    mut press = if let Some(mut plan) = plan
+      pressed = keyboard.pressed_keys
+      mut mods_2: Array[Keycode] = plan.mods.filter (fn (m) = not (pressed.contains m))
+      for m_item in mods_2
+        mut m = m_item
+        self.remote_key m true time
+      self.remote_key plan.keycode true time
+      KeysymPress { keycode: plan.keycode, mods: mods_2, restore_keymap: None }
+    else
+      if self.arbor.remote_input.temp_keymap_active
+        _fmt3 = ("0x" + (_ben_fmt_hex (keysym as i64) 0 false))
+        log.debug "dropping unmapped keysym $_fmt3: another one is still held"
+        return ()
+      let Some((original, mut keycode)) = self.remote_install_temp_keymap (Keysym.new keysym) else
+        _fmt4 = ("0x" + (_ben_fmt_hex (keysym as i64) 0 false))
+        log.debug "cannot type keysym $_fmt4: no key for it and no spare key code"
+        return ()
+      self.arbor.remote_input.temp_keymap_active = true
+      self.remote_key keycode true time
+      KeysymPress { keycode: keycode, mods: [], restore_keymap: Some original }
+    (self.arbor.remote_input.sources.entry source).or_default.keysyms.insert keysym press
+
+  pub def remote_keysym_release inout self source:RemoteSourceId keysym:u32 time:u64 -> ()
+    let Some(mut press) = (self.arbor.remote_input.sources.get_mut source).and_then (fn (mut src) = src.keysyms.remove keysym) else
+      return ()
+    self.remote_key press.keycode false time
+    for m_item in press.mods.rev
+      mut m = m_item
+      self.remote_key m false time
+    if let Some(mut keymap) = press.restore_keymap
+      self.remote_restore_keymap keymap
+
+  ## Installs the current keymap plus a spare key mapped to `keysym`. Returns the original
+  ## keymap text (to restore later) and the spare key code.
+  pub def remote_install_temp_keymap inout self keysym:Keysym -> Option[(String, Keycode)]
+    mut keyboard = self.arbor.seat.get_keyboard.unwrap
+    mut mods = keyboard.modifier_state
+    result = keyboard.with_xkb_state self fn (mut ctx)
+      lock_mtx = ctx.xkb
+      mut xkb = lock_mtx.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock_mtx.raw_store xkb
+          lock_mtx.unlock
+      mut keymap = unsafe
+        xkb.keymap
+      mut keycode = (spare_keycode keymap)?
+      mut name = (keymap.key_get_name keycode)?
+      mut original = keymap.get_as_string xkb.KEYMAP_FORMAT_TEXT_V1
+      mut augmented = (keymap_with_extra_key original name keysym)?
+      Some (original, augmented, keycode)
+    let (mut original, mut augmented, mut keycode) = result?
+    if let Err(err) = keyboard.set_keymap_from_string self augmented
+      _fmt5 = ("0x" + (_ben_fmt_hex (keysym.raw as i64) 0 false))
+      log.warn "error installing a keymap for keysym $_fmt5: $err"
+      return None
+    keyboard.set_modifier_state mods
+    keyboard.advertise_modifier_state self
+    Some (original, keycode)
+
+  pub def remote_restore_keymap inout self original:String -> ()
+    self.arbor.remote_input.temp_keymap_active = false
+    mut keyboard = self.arbor.seat.get_keyboard.unwrap
+    mut mods = keyboard.modifier_state
+    if let Err(err) = keyboard.set_keymap_from_string self original
+      log.warn "error restoring the keymap: $err"
+      return ()
+    keyboard.set_modifier_state mods
+    keyboard.advertise_modifier_state self
+
+  ## Resolves an absolute position on a stream target to an event on the output under it.
+  pub def remote_abs_event self target:AbsTarget x:f64 y:f64 slot:u32 time:u64 -> Option[RemoteAbsEvent]
+    mut global = (self.remote_abs_global target x y)?
+    let (mut output, mut local) = ((self.arbor.output_under global).map (fn ((output, local)) = (output, local)))?
+    mut output_geo = (self.arbor.global_space.output_geometry output)?
+    mut transform = output.current_transform
+    pos = transform.invert.transform_point_in local output_geo.size.to_f64
+    Some (RemoteAbsEvent { device: RemoteDevice { output: Some output }, pos: pos, slot: slot, time: time })
+
+  ## Global logical position of (x, y) on `target`.
+  pub def remote_abs_global self target:AbsTarget x:f64 y:f64 -> Option[Point[f64, Logical]]
+    if target == AbsTarget.Global
+      return Some (Point.r_from (x, y))
+    matched = match target
+      AbsTarget.Global -> panic "unreachable"
+      AbsTarget.Output(name) ->
+        mut output = (self.arbor.global_space.outputs.find (fn (mut o) = o.name == name))?
+        mut geo = (self.arbor.global_space.output_geometry output)?
+        (geo.loc.to_f64, geo.size.to_f64)
+      AbsTarget.Window(id) ->
+        result = self.arbor.layout.monitors.find_map fn (mut mon)
+          mut window = mon.active_window?
+          if window.id.get != id
+            return None
+          mut rect: Rectangle[f64, Logical] = mon.active_tile_visual_rectangle?
+          mut geo = (self.arbor.global_space.output_geometry mon.output)?
+          Some (Rectangle.new (rect.loc + geo.loc.to_f64) rect.size)
+        mut rect = result?
+        (rect.loc, rect.size)
+    let (origin, size) = matched
+    _mx6 = size.w - 1.0
+    _mx7 = 0.0
+    max_x = if (_mx6 > _mx7) == true then _mx6 else _mx7
+    _mx8 = size.h - 1.0
+    _mx9 = 0.0
+    max_y = if (_mx8 > _mx9) == true then _mx8 else _mx9
+    Some (origin + (Point.r_from (if (x < 0.0) == true then 0.0 else (if (x > max_x) == true then max_x else x), if (y < 0.0) == true then 0.0 else (if (y > max_y) == true then max_y else y))))
+
+
+## What the portal side is told about the clipboard.
+@derive(Debug, Eq)
+pub enum RemoteClipboardEvent
+  ## The clipboard changed hands; `is_owner` is whether `source` itself set it.
+  OwnerChanged(source: RemoteSourceId, mime_types: Array[String], is_owner: bool)
+  ## A client pastes from `source`'s selection: the session should write `mime_type` data to
+  ## the fd it gets from `SelectionWrite(serial)`.
+  Transfer(source: RemoteSourceId, mime_type: String, serial: u32)
+
+@derive(Debug, Default)
+pub struct RemoteClipboard
+  ## Sources with clipboard sharing enabled.
+  pub enabled: Set[RemoteSourceId]
+  pub transfers: Dict[u32, (RemoteSourceId, OwnedFd)]
+  pub next_serial: u32
+  ## Formats of the last selection a client set.
+  pub client_mime_types: Array[String]
+  pub events: Option[Channel[RemoteClipboardEvent]]
+
+impl RemoteClipboard
+  pub def default -> RemoteClipboard
+    RemoteClipboard
+      enabled: Set {}
+      transfers: Dict {}
+      next_serial: 0
+      client_mime_types: []
+      events: None
+  pub def default_val -> RemoteClipboard = RemoteClipboard.default
+
+impl RemoteClipboard
+  pub def send self event:RemoteClipboardEvent -> ()
+    if let Some(mut tx) = self.events
+      tx.try_send event
+
+
+impl State
+  ## The clipboard changed (`owner` is the remote source that set it, if any).
+  pub def remote_clipboard_owner_changed inout self mime_types:Array[String] owner:Option[RemoteSourceId] -> ()
+    if owner.is_none
+      self.arbor.remote_clipboard.client_mime_types = mime_types
+    mut rc = self.arbor.remote_clipboard
+    for source in rc.enabled
+      rc.send (RemoteClipboardEvent.OwnerChanged source mime_types (owner == (Some source)))
+
+  ## A client asks for the selection that remote `source` owns.
+  pub def remote_clipboard_transfer inout self source:RemoteSourceId mime_type:String fd:OwnedFd -> ()
+    mut rc = self.arbor.remote_clipboard
+    if not (rc.enabled.contains source)
+      return ()
+    rc.next_serial = rc.next_serial + 1
+    mut serial = rc.next_serial
+    rc.transfers.insert serial (source, fd)
+    rc.send (RemoteClipboardEvent.Transfer source mime_type serial)
+
+  ## The fd for a pending transfer (`SelectionWrite`).
+  pub def remote_clipboard_take_transfer inout self source:RemoteSourceId serial:u32 -> Option[OwnedFd]
+    mut rc = self.arbor.remote_clipboard
+    match rc.transfers.get serial
+      Some((s, _)) if s == source -> (rc.transfers.remove serial).map (fn ((_, fd)) = fd)
+      _ -> None
+
+  ## Makes remote `source` the clipboard owner, offering `mime_types`.
+  pub def remote_clipboard_set inout self source:RemoteSourceId mime_types:Array[String] -> ()
+    mut dh = self.arbor.display_handle
+    mut seat = self.arbor.seat
+    smithay.app_wayland.selection.data_device.set_data_device_selection dh seat mime_types (SelectionData.remote source mime_types)
+    self.remote_clipboard_owner_changed mime_types (Some source)
+
+  ## Reads the current clipboard as `mime_type` into a pipe for remote `source`.
+  pub def remote_clipboard_read inout self source:RemoteSourceId mime_type:String -> Result[OwnedFd, String]
+    if not (self.arbor.remote_clipboard.enabled.contains source)
+      return Err "clipboard not enabled"
+    let (read, mut write) = ((smithay.reexports.rustix.pipe.pipe_with smithay.reexports.rustix.pipe.PipeFlags.CLOEXEC).map_err (fn (err) = err))?
+    mut seat = self.arbor.seat
+    if let Some(mut data) = current_data_device_selection_userdata seat
+      if data.remote_owner.is_some
+        return Err "the selection belongs to a remote session"
+      result = match data.get mime_type
+        Some(val) -> Ok(val)
+        None -> Err("format not offered")
+      mut bytes = result?
+      clipboard_persist.write_selection write bytes
+      return Ok read
+    ((request_data_device_client_selection seat mime_type write).map_err (fn (err) = "$err"))?
+    Ok read
+
+  ## Enables or disables clipboard sharing for `source`; on enable, tells it the current
+  ## selection.
+  pub def remote_clipboard_enable inout self source:RemoteSourceId enable:bool -> ()
+    if not enable
+      self.arbor.remote_clipboard.enabled.remove source
+      self.arbor.remote_clipboard.transfers.retain (fn (_, (s, _)) = s != source)
+      return ()
+    self.arbor.remote_clipboard.enabled.insert source
+    mut seat = self.arbor.seat
+    matched = match current_data_device_selection_userdata seat
+      Some(mut data) -> (data.mime_types, data.remote_owner == (Some source))
+      None -> (self.client_clipboard_mime_types, false)
+    let (mime_types, is_owner) = matched
+    self.arbor.remote_clipboard.send (RemoteClipboardEvent.OwnerChanged source mime_types is_owner)
+
+  pub def client_clipboard_mime_types self -> Array[String]
+    self.arbor.remote_clipboard.client_mime_types

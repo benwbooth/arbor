@@ -1,0 +1,1093 @@
+## Auto-ported from scanner.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+@derive(Eq, Debug)
+pub enum TEncoding
+  Utf8
+
+@derive(Eq, Debug)
+pub enum TScalarStyle
+  Plain
+  SingleQuoted
+  DoubleQuoted
+  Literal
+  Foled
+
+@derive(Eq, Debug)
+pub struct Marker
+  pub index: i64
+  pub line: i64
+  pub col: i64
+
+impl Marker
+  pub def new index:i64 line:i64 col:i64 -> Marker
+    Marker { index: index, line: line, col: col }
+
+
+@derive(Eq, Debug)
+pub struct ScanError
+  pub mark: Marker
+  pub info: String
+
+impl ScanError
+  pub def new loc:Marker info:String -> ScanError
+    ScanError { mark: loc, info: info }
+
+
+impl Error for ScanError
+  def description self -> String
+    self.info
+  def cause self -> Option[String]
+    None
+
+impl fmt.Display for ScanError
+  def fmt self inout formatter:fmt.Formatter -> fmt.Result
+    formatter += "${self.info} at line ${self.mark.line} column ${self.mark.col + 1}"
+
+@derive(Eq, Debug)
+pub enum TokenType
+  StreamStart(TEncoding)
+  StreamEnd
+  ## major, minor
+  VersionDirective(u32, u32)
+  ## handle, prefix
+  TagDirective(String, String)
+  DocumentStart
+  DocumentEnd
+  BlockSequenceStart
+  BlockMappingStart
+  BlockEnd
+  FlowSequenceStart
+  FlowSequenceEnd
+  FlowMappingStart
+  FlowMappingEnd
+  BlockEntry
+  FlowEntry
+  Key
+  Value
+  Alias(String)
+  Anchor(String)
+  ## handle, suffix
+  Tag(String, String)
+  Scalar(TScalarStyle, String)
+
+@derive(Eq, Debug)
+pub struct Token
+  pub _0: Marker
+  pub _1: TokenType
+
+pub def Token _0:Marker _1:TokenType -> Token
+  Token { _0, _1 }
+
+@derive(Eq, Debug)
+pub struct SimpleKey
+  pub possible: bool
+  pub required: bool
+  pub token_number: i64
+  pub mark: Marker
+
+impl SimpleKey
+  pub def new mark:Marker -> SimpleKey
+    SimpleKey { possible: false, required: false, token_number: 0, mark: mark }
+
+
+@derive(Debug)
+pub struct Scanner[T]
+  pub rdr: T
+  pub mark: Marker
+  pub tokens: Array[Token]
+  pub buffer: Array[String]
+  pub error: Option[ScanError]
+  pub stream_start_produced: bool
+  pub stream_end_produced: bool
+  pub adjacent_value_allowed_at: i64
+  pub simple_key_allowed: bool
+  pub simple_keys: Array[SimpleKey]
+  pub indent: i64
+  pub indents: Array[i64]
+  pub flow_level: u8
+  pub tokens_parsed: i64
+  pub token_available: bool
+
+impl[T] Iterator for Scanner[T]
+  type Item = Token
+  def next inout self -> Option[Token]
+    if self.error.is_some
+      return None
+    match self.next_token
+      Ok(tok) ->
+        tok
+      Err(mut e) ->
+        self.error = Some e
+        None
+
+pub def is_z c:String -> bool
+  c == "\0"
+
+pub def is_break c:String -> bool
+  (c == "\n") or (c == "\r")
+
+pub def is_breakz c:String -> bool
+  (is_break c) or (is_z c)
+
+pub def is_blank c:String -> bool
+  (c == " ") or (c == "\t")
+
+pub def is_blankz c:String -> bool
+  (is_blank c) or (is_breakz c)
+
+pub def is_digit c:String -> bool
+  ch = c
+  ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 48) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 57)
+
+pub def is_alpha c:String -> bool
+  ((c >= "0") and (c <= "9")) or ((c >= "a") and (c <= "z")) or ((c >= "A") and (c <= "Z")) or (c == "_") or (c == "-")
+
+pub def is_hex c:String -> bool
+  ch = c
+  ((((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) >= 48) and ((if (ch.is_empty) == true then -1 else (str_byte_at ch 0)) <= 57)) or ((c >= "a") and (c <= "f"))) or ((c >= "A") and (c <= "F"))
+
+pub def as_hex c:String -> u32
+  match c
+    "0"..="9" -> (trunc_u32 c) - 48
+    "a"..="f" -> ((trunc_u32 c) - 97) + 10
+    "A"..="F" -> ((trunc_u32 c) - 65) + 10
+    _ -> panic "unreachable"
+
+pub def is_flow c:String -> bool
+  (c == ",") or (c == "[") or (c == "]") or (c == "{") or (c == "}")
+
+pub type ScanResult = Result[(), ScanError]
+impl[T] Scanner[T]
+  ## Creates the YAML tokenizer.
+  pub def new rdr:T -> Scanner[T]
+    Scanner { rdr: rdr, buffer: [], mark: Marker.new 0 1 0, tokens: [], error: None, stream_start_produced: false, stream_end_produced: false, adjacent_value_allowed_at: 0, simple_key_allowed: true, simple_keys: [], indent: -1, indents: [], flow_level: 0, tokens_parsed: 0, token_available: false }
+
+  pub def get_error self -> Option[ScanError]
+    self.error
+
+  pub def lookahead inout self count:i64 -> ()
+    if self.buffer.length >= count
+      return ()
+    for _ in 0..(count - self.buffer.length)
+      self.buffer.push_back (self.rdr.next ?? "\0")
+
+  pub def skip inout self -> ()
+    c = self.buffer.pop_front.unwrap
+    self.mark.index += 1
+    if c == "\n"
+      self.mark.line += 1
+      self.mark.col = 0
+    else
+      self.mark.col += 1
+
+  pub def skip_line inout self -> ()
+    if (self.buffer[0] == "\r") and (self.buffer[1] == "\n")
+      self.skip
+      self.skip
+    elif is_break self.buffer[0]
+      self.skip
+
+  pub def ch self -> String
+    self.buffer[0]
+
+  pub def ch_is self c:String -> bool
+    self.buffer[0] == c
+
+  pub def eof self -> bool
+    self.ch_is "\0"
+
+  pub def stream_started self -> bool
+    self.stream_start_produced
+
+  pub def stream_ended self -> bool
+    self.stream_end_produced
+
+  pub def mark self -> Marker
+    self.mark
+
+  pub def read_break inout self inout s:String -> ()
+    if (self.buffer[0] == "\r") and (self.buffer[1] == "\n")
+      s += "\n"
+      self.skip
+      self.skip
+    elif (self.buffer[0] == "\r") or (self.buffer[0] == "\n")
+      s += "\n"
+      self.skip
+    else
+      panic "unreachable"
+
+  pub def insert_token inout self pos:i64 tok:Token -> ()
+    old_len = self.tokens.length
+    assert (pos <= old_len)
+    self.tokens.push_back tok
+    for i in 0..(old_len - pos)
+      self.tokens.swap (old_len - i) ((old_len - i) - 1)
+
+  pub def allow_simple_key inout self -> ()
+    self.simple_key_allowed = true
+
+  pub def disallow_simple_key inout self -> ()
+    self.simple_key_allowed = false
+
+  pub def fetch_next_token inout self -> ScanResult
+    self.lookahead 1
+    if not self.stream_start_produced
+      self.fetch_stream_start
+      return Ok ()
+    self.skip_to_next_token
+    self.stale_simple_keys?
+    mark = self.mark
+    self.unroll_indent (trunc_i64 mark.col)
+    self.lookahead 4
+    if is_z self.ch
+      self.fetch_stream_end?
+      return Ok ()
+    if (self.mark.col == 0) and (self.ch_is "%")
+      return self.fetch_directive
+    if ((((self.mark.col == 0) and (self.buffer[0] == "-")) and (self.buffer[1] == "-")) and (self.buffer[2] == "-")) and (is_blankz self.buffer[3])
+      (self.fetch_document_indicator TokenType.DocumentStart)?
+      return Ok ()
+    if ((((self.mark.col == 0) and (self.buffer[0] == ".")) and (self.buffer[1] == ".")) and (self.buffer[2] == ".")) and (is_blankz self.buffer[3])
+      (self.fetch_document_indicator TokenType.DocumentEnd)?
+      return Ok ()
+    c = self.buffer[0]
+    mut nc = self.buffer[1]
+    match c
+      "[" -> self.fetch_flow_collection_start TokenType.FlowSequenceStart
+      "{" -> self.fetch_flow_collection_start TokenType.FlowMappingStart
+      "]" -> self.fetch_flow_collection_end TokenType.FlowSequenceEnd
+      "}" -> self.fetch_flow_collection_end TokenType.FlowMappingEnd
+      "," -> self.fetch_flow_entry
+      "-" if is_blankz nc -> self.fetch_block_entry
+      "?" if is_blankz nc -> self.fetch_key
+      ":" if (is_blankz nc) or ((self.flow_level > 0) and ((is_flow nc) or (self.mark.index == self.adjacent_value_allowed_at))) -> self.fetch_value
+      "*" -> self.fetch_anchor true
+      "&" -> self.fetch_anchor false
+      "!" -> self.fetch_tag
+      "|" if self.flow_level == 0 -> self.fetch_block_scalar true
+      ">" if self.flow_level == 0 -> self.fetch_block_scalar false
+      "'" -> self.fetch_flow_scalar true
+      "\"" -> self.fetch_flow_scalar false
+      "-" if not (is_blankz nc) -> self.fetch_plain_scalar
+      ":" if not (is_blankz nc) and self.flow_level == 0 -> self.fetch_plain_scalar
+      "?" if not (is_blankz nc) and self.flow_level == 0 -> self.fetch_plain_scalar
+      "%" | "@" | "`" -> Err (ScanError.new self.mark "unexpected character: `$c'")
+      _ -> self.fetch_plain_scalar
+
+  pub def next_token inout self -> Result[Option[Token], ScanError]
+    if self.stream_end_produced
+      return Ok None
+    if not self.token_available
+      self.fetch_more_tokens?
+    mut t = self.tokens.pop_front.unwrap
+    self.token_available = false
+    self.tokens_parsed += 1
+    if let TokenType.StreamEnd = t.1
+      self.stream_end_produced = true
+    Ok (Some t)
+
+  pub def fetch_more_tokens inout self -> ScanResult
+    mut need_more = false
+    while true
+      need_more = false
+      if self.tokens.is_empty
+        need_more = true
+      else
+        self.stale_simple_keys?
+        for sk in self.simple_keys
+          if sk.possible and (sk.token_number == self.tokens_parsed)
+            need_more = true
+            break
+      if not need_more
+        break
+      self.fetch_next_token?
+    self.token_available = true
+    Ok ()
+
+  pub def stale_simple_keys inout self -> ScanResult
+    for _sk in self.simple_keys
+      mut sk = _sk
+      if sk.possible and ((sk.mark.line < self.mark.line) or ((sk.mark.index + 1024) < self.mark.index))
+        if sk.required
+          return Err (ScanError.new self.mark "simple key expect ':'")
+        sk.possible = false
+    Ok ()
+
+  pub def skip_to_next_token inout self -> ()
+    while true
+      self.lookahead 1
+      match self.ch
+        " " -> self.skip
+        "\t" if (self.flow_level > 0) or (not self.simple_key_allowed) -> self.skip
+        "\n" ->
+          self.lookahead 2
+          self.skip_line
+          if self.flow_level == 0
+            self.allow_simple_key
+        "\r" ->
+          self.lookahead 2
+          self.skip_line
+          if self.flow_level == 0
+            self.allow_simple_key
+        "#" ->
+          while not (is_breakz self.ch)
+            self.skip
+            self.lookahead 1
+        _ -> break
+  pub def fetch_stream_start inout self -> ()
+    mut mark = self.mark
+    self.indent = -1
+    self.stream_start_produced = true
+    self.allow_simple_key
+    self.tokens.push_back (Token mark (TokenType.StreamStart TEncoding.Utf8))
+    self.simple_keys.push (SimpleKey.new (Marker.new 0 0 0))
+
+  pub def fetch_stream_end inout self -> ScanResult
+    if self.mark.col != 0
+      self.mark.col = 0
+      self.mark.line += 1
+    self.unroll_indent -1
+    self.remove_simple_key?
+    self.disallow_simple_key
+    self.tokens.push_back (Token self.mark TokenType.StreamEnd)
+    Ok ()
+
+  pub def fetch_directive inout self -> ScanResult
+    self.unroll_indent -1
+    self.remove_simple_key?
+    self.disallow_simple_key
+    mut tok = self.scan_directive?
+    self.tokens.push_back tok
+    Ok ()
+
+  pub def scan_directive inout self -> Result[Token, ScanError]
+    mut start_mark = self.mark
+    self.skip
+    name = self.scan_directive_name?
+    mut tok = match name
+      "YAML" -> (self.scan_version_directive_value start_mark)?
+      "TAG" -> (self.scan_tag_directive_value start_mark)?
+      _ ->
+        self.lookahead 1
+        while not (is_breakz self.ch)
+          self.skip
+          self.lookahead 1
+        Token start_mark (TokenType.TagDirective "" "")
+    self.lookahead 1
+    while is_blank self.ch
+      self.skip
+      self.lookahead 1
+    if self.ch == "#"
+      while not (is_breakz self.ch)
+        self.skip
+        self.lookahead 1
+    if not (is_breakz self.ch)
+      return Err (ScanError.new start_mark "while scanning a directive, did not find expected comment or line break")
+    if is_break self.ch
+      self.lookahead 2
+      self.skip_line
+    Ok tok
+
+  pub def scan_version_directive_value inout self mark:Marker -> Result[Token, ScanError]
+    self.lookahead 1
+    while is_blank self.ch
+      self.skip
+      self.lookahead 1
+    mut major = (self.scan_version_directive_number mark)?
+    if self.ch != "."
+      return Err (ScanError.new mark "while scanning a YAML directive, did not find expected digit or '.' character")
+    self.skip
+    mut minor = (self.scan_version_directive_number mark)?
+    Ok (Token mark (TokenType.VersionDirective major minor))
+
+  pub def scan_directive_name inout self -> Result[String, ScanError]
+    mut start_mark = self.mark
+    mut string = ""
+    self.lookahead 1
+    while is_alpha self.ch
+      string += self.ch
+      self.skip
+      self.lookahead 1
+    if string.is_empty
+      return Err (ScanError.new start_mark "while scanning a directive, could not find expected directive name")
+    if not (is_blankz self.ch)
+      return Err (ScanError.new start_mark "while scanning a directive, found unexpected non-alphabetical character")
+    Ok string
+
+  pub def scan_version_directive_number inout self mark:Marker -> Result[u32, ScanError]
+    mut val = 0
+    mut length = 0
+    self.lookahead 1
+    while is_digit self.ch
+      if (length + 1) > 9
+        return Err (ScanError.new mark "while scanning a YAML directive, found extremely long version number")
+      length += 1
+      val = (val * 10) + ((trunc_u32 self.ch) - 48)
+      self.skip
+      self.lookahead 1
+    if length == 0
+      return Err (ScanError.new mark "while scanning a YAML directive, did not find expected version number")
+    Ok val
+
+  pub def scan_tag_directive_value inout self mark:Marker -> Result[Token, ScanError]
+    self.lookahead 1
+    while is_blank self.ch
+      self.skip
+      self.lookahead 1
+    mut handle = (self.scan_tag_handle true mark)?
+    self.lookahead 1
+    while is_blank self.ch
+      self.skip
+      self.lookahead 1
+    mut is_secondary = handle == "!!"
+    mut prefix = (self.scan_tag_uri true is_secondary "" mark)?
+    self.lookahead 1
+    if is_blankz self.ch
+      Ok (Token mark (TokenType.TagDirective handle prefix))
+    else
+      Err (ScanError.new mark "while scanning TAG, did not find expected whitespace or line break")
+
+  pub def fetch_tag inout self -> ScanResult
+    self.save_simple_key?
+    self.disallow_simple_key
+    mut tok = self.scan_tag?
+    self.tokens.push_back tok
+    Ok ()
+
+  pub def scan_tag inout self -> Result[Token, ScanError]
+    mut start_mark = self.mark
+    mut handle = ""
+    mut suffix = 0
+    mut secondary = false
+    self.lookahead 2
+    if self.buffer[1] == "<"
+      self.skip
+      self.skip
+      suffix = (self.scan_tag_uri false false "" start_mark)?
+      if self.ch != ">"
+        return Err (ScanError.new start_mark "while scanning a tag, did not find the expected '>'")
+      self.skip
+    else
+      handle = (self.scan_tag_handle false start_mark)?
+      if ((handle.length >= 2) and (handle.starts_with "!")) and (handle.ends_with "!")
+        if handle == "!!"
+          secondary = true
+        suffix = (self.scan_tag_uri false secondary "" start_mark)?
+      else
+        suffix = (self.scan_tag_uri false false handle start_mark)?
+        handle = "!"
+        if suffix.is_empty
+          handle = ""
+          suffix = "!"
+    self.lookahead 1
+    if is_blankz self.ch
+      Ok (Token start_mark (TokenType.Tag handle suffix))
+    else
+      Err (ScanError.new start_mark "while scanning a tag, did not find expected whitespace or line break")
+
+  pub def scan_tag_handle inout self directive:bool mark:Marker -> Result[String, ScanError]
+    mut string = ""
+    self.lookahead 1
+    if self.ch != "!"
+      return Err (ScanError.new mark "while scanning a tag, did not find expected '!'")
+    string += self.ch
+    self.skip
+    self.lookahead 1
+    while is_alpha self.ch
+      string += self.ch
+      self.skip
+      self.lookahead 1
+    if self.ch == "!"
+      string += self.ch
+      self.skip
+    elif directive and (string != "!")
+      return Err (ScanError.new mark "while parsing a tag directive, did not find expected '!'")
+    Ok string
+
+  pub def scan_tag_uri inout self directive:bool _is_secondary:bool head:String mark:Marker -> Result[String, ScanError]
+    mut length = head.length
+    mut string = ""
+    if length > 1
+      string.extend ((_ben_utf8_chars head).skip 1)
+    self.lookahead 1
+    while true
+      match_val = match self.ch
+        ";" | "/" | "?" | ":" | "@" | "&" | "=" | "+" | "\$" | "," | "." | "!" | "~" | "*" | "'" | "(" | ")" | "[" | "]" | "%" -> true
+        mut c if is_alpha c -> true
+        _ -> false
+      if not (match_val)
+        break
+      if self.ch == "%"
+        string += (self.scan_uri_escapes directive mark)?
+      else
+        string += self.ch
+        self.skip
+      length += 1
+      self.lookahead 1
+    if length == 0
+      return Err (ScanError.new mark "while parsing a tag, did not find expected tag URI")
+    Ok string
+
+  pub def scan_uri_escapes inout self _directive:bool mark:Marker -> Result[String, ScanError]
+    mut width = 0
+    mut code = 0
+    while true
+      self.lookahead 3
+      if not (((self.ch == "%") and (is_hex self.buffer[1])) and (is_hex self.buffer[2]))
+        return Err (ScanError.new mark "while parsing a tag, did not find URI escaped octet")
+      octet = ((as_hex self.buffer[1]) << 4) + (as_hex self.buffer[2])
+      if width == 0
+        width = match octet
+          _ if (octet & 0x80) == 0x00 -> 1
+          _ if (octet & 0xE0) == 0xC0 -> 2
+          _ if (octet & 0xF0) == 0xE0 -> 3
+          _ if (octet & 0xF8) == 0xF0 -> 4
+          _ ->
+            return Err (ScanError.new mark "while parsing a tag, found an incorrect leading UTF-8 octet")
+            ()
+        code = octet
+      else
+        if (octet & 0xc0) != 0x80
+          return Err (ScanError.new mark "while parsing a tag, found an incorrect trailing UTF-8 octet")
+        code = (code << 8) + octet
+      self.skip
+      self.skip
+      self.skip
+      width -= 1
+      if width == 0
+        break
+    match char.from_u32 code
+      Some(mut ch) ->
+        Ok ch
+      None ->
+        Err (ScanError.new mark "while parsing a tag, found an invalid UTF-8 codepoint")
+
+  pub def fetch_anchor inout self alias:bool -> ScanResult
+    self.save_simple_key?
+    self.disallow_simple_key
+    mut tok = (self.scan_anchor alias)?
+    self.tokens.push_back tok
+    Ok ()
+
+  pub def scan_anchor inout self alias:bool -> Result[Token, ScanError]
+    mut string = ""
+    mut start_mark = self.mark
+    self.skip
+    self.lookahead 1
+    while is_alpha self.ch
+      string += self.ch
+      self.skip
+      self.lookahead 1
+    mut cond = string.is_empty
+    if not cond
+      cond = match self.ch
+        mut c if is_blankz c -> false
+        "?" | ":" | "," | "]" | "}" | "%" | "@" | "`" -> false
+        _ -> true
+    if (cond and true)
+      return Err (ScanError.new start_mark "while scanning an anchor or alias, did not find expected alphabetic or numeric character")
+    if (alias and true)
+      Ok (Token start_mark (TokenType.Alias string))
+    else
+      Ok (Token start_mark (TokenType.Anchor string))
+
+  pub def fetch_flow_collection_start inout self tok:TokenType -> ScanResult
+    self.save_simple_key?
+    self.increase_flow_level?
+    self.allow_simple_key
+    mut start_mark = self.mark
+    self.skip
+    self.tokens.push_back (Token start_mark tok)
+    Ok ()
+
+  pub def fetch_flow_collection_end inout self tok:TokenType -> ScanResult
+    self.remove_simple_key?
+    self.decrease_flow_level
+    self.disallow_simple_key
+    mut start_mark = self.mark
+    self.skip
+    self.tokens.push_back (Token start_mark tok)
+    Ok ()
+
+  pub def fetch_flow_entry inout self -> ScanResult
+    self.remove_simple_key?
+    self.allow_simple_key
+    mut start_mark = self.mark
+    self.skip
+    self.tokens.push_back (Token start_mark TokenType.FlowEntry)
+    Ok ()
+
+  pub def increase_flow_level inout self -> ScanResult
+    self.simple_keys.push (SimpleKey.new (Marker.new 0 0 0))
+    opt_val = self.flow_level.checked_add 1
+    self.flow_level = (if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err (ScanError.new self.mark "recursion limit exceeded"))?
+    Ok ()
+
+  pub def decrease_flow_level inout self -> ()
+    if self.flow_level > 0
+      self.flow_level -= 1
+      self.simple_keys.pop_opt.unwrap
+
+  pub def fetch_block_entry inout self -> ScanResult
+    if self.flow_level == 0
+      if not self.simple_key_allowed
+        return Err (ScanError.new self.mark "block sequence entries are not allowed in this context")
+      mut mark = self.mark
+      self.roll_indent mark.col None TokenType.BlockSequenceStart mark
+    else
+      return Err (ScanError.new self.mark "\"-\" is only valid inside a block")
+    self.remove_simple_key?
+    self.allow_simple_key
+    mut start_mark = self.mark
+    self.skip
+    self.tokens.push_back (Token start_mark TokenType.BlockEntry)
+    Ok ()
+
+  pub def fetch_document_indicator inout self t:TokenType -> ScanResult
+    self.unroll_indent -1
+    self.remove_simple_key?
+    self.disallow_simple_key
+    mut mark = self.mark
+    self.skip
+    self.skip
+    self.skip
+    self.tokens.push_back (Token mark t)
+    Ok ()
+
+  pub def fetch_block_scalar inout self literal:bool -> ScanResult
+    self.save_simple_key?
+    self.allow_simple_key
+    mut tok = (self.scan_block_scalar literal)?
+    self.tokens.push_back tok
+    Ok ()
+
+  pub def scan_block_scalar inout self literal:bool -> Result[Token, ScanError]
+    mut start_mark = self.mark
+    mut chomping: i32 = (trunc_i32 0)
+    mut increment: i64 = 0
+    mut indent: i64 = 0
+    mut trailing_blank: bool = false
+    mut leading_blank: bool = false
+    mut string = ""
+    mut leading_break = ""
+    mut trailing_breaks = ""
+    self.skip
+    self.lookahead 1
+    if (self.ch == "+") or (self.ch == "-")
+      if self.ch == "+"
+        chomping = 1
+      else
+        chomping = -1
+      self.skip
+      self.lookahead 1
+      if is_digit self.ch
+        if self.ch == "0"
+          return Err (ScanError.new start_mark "while scanning a block scalar, found an indentation indicator equal to 0")
+        increment = (trunc_i64 self.ch) - 48
+        self.skip
+    elif is_digit self.ch
+      if self.ch == "0"
+        return Err (ScanError.new start_mark "while scanning a block scalar, found an indentation indicator equal to 0")
+      increment = (trunc_i64 self.ch) - 48
+      self.skip
+      self.lookahead 1
+      if (self.ch == "+") or (self.ch == "-")
+        if self.ch == "+"
+          chomping = 1
+        else
+          chomping = -1
+        self.skip
+    self.lookahead 1
+    while is_blank self.ch
+      self.skip
+      self.lookahead 1
+    if self.ch == "#"
+      while not (is_breakz self.ch)
+        self.skip
+        self.lookahead 1
+    if not (is_breakz self.ch)
+      return Err (ScanError.new start_mark "while scanning a block scalar, did not find expected comment or line break")
+    if is_break self.ch
+      self.lookahead 2
+      self.skip_line
+    if increment > 0
+      indent = if (self.indent >= 0) == true then (trunc_i64 (self.indent + (trunc_i64 increment))) else increment
+    (self.block_scalar_breaks indent trailing_breaks)?
+    self.lookahead 1
+    mut start_mark = self.mark
+    while (self.mark.col == indent) and (not (is_z self.ch))
+      trailing_blank = is_blank self.ch
+      if (((not literal) and (not leading_break.is_empty)) and (not leading_blank)) and (not trailing_blank)
+        if trailing_breaks.is_empty
+          string += " "
+        leading_break = ""
+      else
+        string += leading_break
+        leading_break = ""
+      string += trailing_breaks
+      trailing_breaks = ""
+      leading_blank = is_blank self.ch
+      while not (is_breakz self.ch)
+        string += self.ch
+        self.skip
+        self.lookahead 1
+      if is_z self.ch
+        break
+      self.lookahead 2
+      self.read_break leading_break
+      (self.block_scalar_breaks indent trailing_breaks)?
+    if chomping != -1
+      string += leading_break
+    if chomping == 1
+      string += trailing_breaks
+    if (literal and true)
+      Ok (Token start_mark (TokenType.Scalar TScalarStyle.Literal string))
+    else
+      Ok (Token start_mark (TokenType.Scalar TScalarStyle.Foled string))
+
+  pub def block_scalar_breaks inout self inout indent:i64 inout breaks:String -> ScanResult
+    mut max_indent = 0
+    while true
+      self.lookahead 1
+      while ((indent == 0) or (self.mark.col < indent)) and (self.buffer[0] == " ")
+        self.skip
+        self.lookahead 1
+      if self.mark.col > max_indent
+        max_indent = self.mark.col
+      if ((indent == 0) or (self.mark.col < indent)) and (self.buffer[0] == "\t")
+        return Err (ScanError.new self.mark "while scanning a block scalar, found a tab character where an indentation space is expected")
+      if not (is_break self.ch)
+        break
+      self.lookahead 2
+      self.read_break breaks
+    if indent == 0
+      indent = max_indent
+      if indent < (trunc_i64 (self.indent + 1))
+        indent = trunc_i64 (self.indent + 1)
+      if indent < 1
+        indent = 1
+    Ok ()
+
+  pub def fetch_flow_scalar inout self single:bool -> ScanResult
+    self.save_simple_key?
+    self.disallow_simple_key
+    mut tok = (self.scan_flow_scalar single)?
+    self.adjacent_value_allowed_at = self.mark.index
+    self.tokens.push_back tok
+    Ok ()
+
+  pub def scan_flow_scalar inout self single:bool -> Result[Token, ScanError]
+    mut start_mark = self.mark
+    mut string = ""
+    mut leading_break = ""
+    mut trailing_breaks = ""
+    mut whitespaces = ""
+    mut leading_blanks = false
+    self.skip
+    while true
+      self.lookahead 4
+      if ((self.mark.col == 0) and ((((self.buffer[0] == "-") and (self.buffer[1] == "-")) and (self.buffer[2] == "-")) or (((self.buffer[0] == ".") and (self.buffer[1] == ".")) and (self.buffer[2] == ".")))) and (is_blankz self.buffer[3])
+        return Err (ScanError.new start_mark "while scanning a quoted scalar, found unexpected document indicator")
+      if is_z self.ch
+        return Err (ScanError.new start_mark "while scanning a quoted scalar, found unexpected end of stream")
+      self.lookahead 2
+      leading_blanks = false
+      while not (is_blankz self.ch)
+        match self.ch
+          "'" if self.buffer[1] == "'" and single ->
+            string += "'"
+            self.skip
+            self.skip
+          "'" if single -> break
+          "\"" if not single -> break
+          "\\" if not single and is_break self.buffer[1] ->
+            self.lookahead 3
+            self.skip
+            self.skip_line
+            leading_blanks = true
+            break
+          "\\" if not single ->
+            mut code_length = 0
+            match self.buffer[1]
+              "0" ->
+                string += "\0"
+              "a" ->
+                string += "\x07"
+              "b" ->
+                string += "\x08"
+              "t" ->
+                string += "\t"
+              "\t" ->
+                string += "\t"
+              "n" ->
+                string += "\n"
+              "v" ->
+                string += "\x0b"
+              "f" ->
+                string += "\x0c"
+              "r" ->
+                string += "\x0d"
+              "e" ->
+                string += "\x1b"
+              " " ->
+                string += "\x20"
+              "\"" ->
+                string += "\""
+              "'" ->
+                string += "'"
+              "\\" ->
+                string += "\\"
+              "N" ->
+                string += (char.from_u32 0x85).unwrap
+              "_" ->
+                string += (char.from_u32 0xA0).unwrap
+              "L" ->
+                string += (char.from_u32 0x2028).unwrap
+              "P" ->
+                string += (char.from_u32 0x2029).unwrap
+              "x" ->
+                code_length = 2
+              "u" ->
+                code_length = 4
+              "U" ->
+                code_length = 8
+              _ ->
+                return Err (ScanError.new start_mark "while parsing a quoted scalar, found unknown escape character")
+            self.skip
+            self.skip
+            if code_length > 0
+              self.lookahead code_length
+              mut value = 0
+              for i in 0..code_length
+                if not (is_hex self.buffer[i])
+                  return Err (ScanError.new start_mark "while parsing a quoted scalar, did not find expected hexadecimal number")
+                value = (value << 4) + (as_hex self.buffer[i])
+              mut ch = match char.from_u32 value
+                Some(v) -> v
+                None ->
+                  return Err (ScanError.new start_mark "while parsing a quoted scalar, found invalid Unicode character escape code")
+                  ()
+              string += ch
+              for _ in 0..code_length
+                self.skip
+          mut c ->
+            string += c
+            self.skip
+        self.lookahead 2
+      self.lookahead 1
+      match self.ch
+        "'" if single -> break
+        "\"" if not single -> break
+        _ -> ()
+      while (is_blank self.ch) or (is_break self.ch)
+        if is_blank self.ch
+          if (leading_blanks and true)
+            self.skip
+          else
+            whitespaces += self.ch
+            self.skip
+        else
+          self.lookahead 2
+          if (leading_blanks and true)
+            self.read_break trailing_breaks
+          else
+            whitespaces = ""
+            self.read_break leading_break
+            leading_blanks = true
+        self.lookahead 1
+      if (leading_blanks and true)
+        if leading_break.is_empty
+          string += leading_break
+          string += trailing_breaks
+          trailing_breaks = ""
+          leading_break = ""
+        else
+          if trailing_breaks.is_empty
+            string += " "
+          else
+            string += trailing_breaks
+            trailing_breaks = ""
+          leading_break = ""
+      else
+        string += whitespaces
+        whitespaces = ""
+    self.skip
+    if (single and true)
+      Ok (Token start_mark (TokenType.Scalar TScalarStyle.SingleQuoted string))
+    else
+      Ok (Token start_mark (TokenType.Scalar TScalarStyle.DoubleQuoted string))
+
+  pub def fetch_plain_scalar inout self -> ScanResult
+    self.save_simple_key?
+    self.disallow_simple_key
+    mut tok = self.scan_plain_scalar?
+    self.tokens.push_back tok
+    Ok ()
+
+  pub def scan_plain_scalar inout self -> Result[Token, ScanError]
+    indent = self.indent + 1
+    mut start_mark = self.mark
+    mut string = ""
+    mut leading_break = ""
+    mut trailing_breaks = ""
+    mut whitespaces = ""
+    mut leading_blanks = false
+    while true
+      self.lookahead 4
+      if ((self.mark.col == 0) and ((((self.buffer[0] == "-") and (self.buffer[1] == "-")) and (self.buffer[2] == "-")) or (((self.buffer[0] == ".") and (self.buffer[1] == ".")) and (self.buffer[2] == ".")))) and (is_blankz self.buffer[3])
+        break
+      if self.ch == "#"
+        break
+      while not (is_blankz self.ch)
+        match self.ch
+          ":" if (is_blankz self.buffer[1]) or ((self.flow_level > 0) and (is_flow self.buffer[1])) -> break
+          "," if self.flow_level > 0 -> break
+          "[" if self.flow_level > 0 -> break
+          "]" if self.flow_level > 0 -> break
+          "{" if self.flow_level > 0 -> break
+          "}" if self.flow_level > 0 -> break
+          _ -> ()
+        if leading_blanks or (not whitespaces.is_empty)
+          if (leading_blanks and true)
+            if leading_break.is_empty
+              string += leading_break
+              string += trailing_breaks
+              trailing_breaks = ""
+              leading_break = ""
+            else
+              if trailing_breaks.is_empty
+                string += " "
+              else
+                string += trailing_breaks
+                trailing_breaks = ""
+              leading_break = ""
+            leading_blanks = false
+          else
+            string += whitespaces
+            whitespaces = ""
+        string += self.ch
+        self.skip
+        self.lookahead 2
+      if not ((is_blank self.ch) or (is_break self.ch))
+        break
+      self.lookahead 1
+      while (is_blank self.ch) or (is_break self.ch)
+        if is_blank self.ch
+          if (leading_blanks and ((trunc_i64 self.mark.col) < indent)) and (self.ch == "\t")
+            return Err (ScanError.new start_mark "while scanning a plain scalar, found a tab")
+          if (leading_blanks and true)
+            self.skip
+          else
+            whitespaces += self.ch
+            self.skip
+        else
+          self.lookahead 2
+          if (leading_blanks and true)
+            self.read_break trailing_breaks
+          else
+            whitespaces = ""
+            self.read_break leading_break
+            leading_blanks = true
+        self.lookahead 1
+      if (self.flow_level == 0) and ((trunc_i64 self.mark.col) < indent)
+        break
+    if (leading_blanks and true)
+      self.allow_simple_key
+    Ok (Token start_mark (TokenType.Scalar TScalarStyle.Plain string))
+
+  pub def fetch_key inout self -> ScanResult
+    mut start_mark = self.mark
+    if self.flow_level == 0
+      if not self.simple_key_allowed
+        return Err (ScanError.new self.mark "mapping keys are not allowed in this context")
+      self.roll_indent start_mark.col None TokenType.BlockMappingStart start_mark
+    self.remove_simple_key?
+    if self.flow_level == 0
+      self.allow_simple_key
+    else
+      self.disallow_simple_key
+    self.skip
+    self.tokens.push_back (Token start_mark TokenType.Key)
+    Ok ()
+
+  pub def fetch_value inout self -> ScanResult
+    mut sk = self.simple_keys.last.unwrap
+    mut start_mark = self.mark
+    if sk.possible
+      mut tok = Token sk.mark TokenType.Key
+      tokens_parsed = self.tokens_parsed
+      self.insert_token (sk.token_number - tokens_parsed) tok
+      self.roll_indent sk.mark.col (Some sk.token_number) TokenType.BlockMappingStart start_mark
+      self.simple_keys.last_mut.unwrap.possible = false
+      self.disallow_simple_key
+    else
+      if self.flow_level == 0
+        if not self.simple_key_allowed
+          return Err (ScanError.new start_mark "mapping values are not allowed in this context")
+        self.roll_indent start_mark.col None TokenType.BlockMappingStart start_mark
+      if self.flow_level == 0
+        self.allow_simple_key
+      else
+        self.disallow_simple_key
+    self.skip
+    self.tokens.push_back (Token start_mark TokenType.Value)
+    Ok ()
+
+  pub def roll_indent inout self col:i64 number:Option[i64] tok:TokenType mark:Marker -> ()
+    if self.flow_level > 0
+      return ()
+    if self.indent < (trunc_i64 col)
+      self.indents.push self.indent
+      self.indent = trunc_i64 col
+      tokens_parsed = self.tokens_parsed
+      match number
+        Some(n) ->
+          self.insert_token (n - tokens_parsed) (Token mark tok)
+        None ->
+          self.tokens.push_back (Token mark tok)
+
+  pub def unroll_indent inout self col:i64 -> ()
+    if self.flow_level > 0
+      return ()
+    while self.indent > col
+      self.tokens.push_back (Token self.mark TokenType.BlockEnd)
+      self.indent = self.indents.pop_opt.unwrap
+
+  pub def save_simple_key inout self -> Result[(), ScanError]
+    required = (self.flow_level > 0) and (self.indent == (trunc_i64 self.mark.col))
+    if self.simple_key_allowed
+      mut sk = SimpleKey.new self.mark
+      sk.possible = true
+      sk.required = required
+      sk.token_number = self.tokens_parsed + self.tokens.length
+      self.remove_simple_key?
+      self.simple_keys.pop_opt
+      self.simple_keys.push sk
+    Ok ()
+
+  pub def remove_simple_key inout self -> ScanResult
+    mut last = self.simple_keys.last_mut.unwrap
+    if last.possible and last.required
+      return Err (ScanError.new self.mark "simple key expected")
+    last.possible = false
+    Ok ()

@@ -1,0 +1,241 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import log
+import net
+import socket.split as split
+import socket.command as command
+import socket.tcp as tcp
+import socket.unix as unix
+import socket.vsock as vsock
+pub from socket.split  import BoxedSplit
+pub from socket.split  import Split
+pub from socket.command  import Command
+pub from async_io import Async
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from lib import Message
+pub from zbus.conn import AuthMechanism
+pub from zbus.fdo import ConnectionCredentials
+pub from zbus.message import PrimaryHeader
+pub from zbus.message.r_header import MAX_MESSAGE_SIZE
+pub from zbus.message.r_header import MIN_MESSAGE_SIZE
+pub from lib import padding_for_8_bytes
+pub from zvariant import Endian
+pub from zvariant import serialized
+pub from zvariant.serialized import Context
+pub from zbus.message.r_header import PRIMARY_HEADER_SIZE
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub type RecvmsgResult = Result[(i64, Array[OwnedFd]), String]
+## Trait representing some transport layer over which the DBus protocol can be used.
+##
+## In order to allow simultaneous reading and writing, this trait requires you to split the socket
+## into a read half and a write half. The reader and writer halves can be any types that implement
+## [`ReadHalf`] and [`WriteHalf`] respectively.
+##
+## The crate provides implementations for `async_io` and `tokio`'s `UnixStream` wrappers if you
+## enable the corresponding crate features (`async_io` is enabled by default).
+##
+## You can implement it manually to integrate with other runtimes or other dbus transports.  Feel
+## free to submit pull requests to add support for more runtimes to zbus itself so rust's orphan
+## rules don't force the use of a wrapper struct (and to avoid duplicating the work across many
+## projects).
+pub protocol Socket
+  type ReadHalf
+  type WriteHalf
+  ## Split the socket into a read half and a write half.
+  def split self -> Split[Self.ReadHalf, Self.WriteHalf]
+
+## The read half of a socket.
+##
+## See [`Socket`] for more details.
+pub protocol ReadHalf
+  ## Receive a message on the socket.
+  ##
+  ## This is the higher-level method to receive a full D-Bus message.
+  ##
+  ## The default implementation uses `recvmsg` to receive the message. Implementers should
+  ## override either this or `recvmsg`. Note that if you override this method, zbus will not be
+  ## able perform an authentication handshake and hence will skip the handshake. Therefore your
+  ## implementation will only be useful for pre-authenticated connections or connections that do
+  ## not require authentication.
+  ##
+  ## # Parameters
+  ##
+  ## - `seq`: The sequence number of the message. The returned message should have this sequence.
+  ## - `already_received_bytes`: Sometimes, zbus already received some bytes from the socket
+  ## belonging to the first message(s) (as part of the connection handshake process). This is
+  ## the buffer containing those bytes (if any). If you're implementing this method, most
+  ## likely you can safely ignore this parameter.
+  ## - `already_received_fds`: Same goes for file descriptors belonging to first messages.
+  def receive_message inout self seq:u64 inout already_received_bytes:Array[u8] inout already_received_fds:Array[OwnedFd] -> Result[Message, String]
+    mut fds = []
+    mut bytes = do
+      if already_received_bytes.length < MIN_MESSAGE_SIZE
+        mut bytes = []
+        if not already_received_bytes.is_empty
+          msw_val = already_received_bytes
+          already_received_bytes = bytes
+          bytes = msw_val
+        mut pos = bytes.length
+        bytes.resize MIN_MESSAGE_SIZE 0
+        while pos < MIN_MESSAGE_SIZE
+          mut res = (self.recvmsg bytes[pos:])?
+          len = do
+            fds.extend res.1
+            res.0
+          pos += len
+          if len == 0
+            return Err "failed to receive message"
+        bytes
+      else
+        already_received_bytes.drain (0..MIN_MESSAGE_SIZE)
+    (primary_header, fields_len) = (PrimaryHeader.read bytes)?
+    mut header_len = MIN_MESSAGE_SIZE + (trunc_i64 fields_len)
+    body_padding = padding_for_8_bytes header_len
+    body_len = trunc_i64 primary_header.body_len
+    mut total_len = (header_len + body_padding) + body_len
+    if total_len > MAX_MESSAGE_SIZE
+      return Err Error.ExcessData
+    if not already_received_bytes.is_empty
+      mut pending = total_len - bytes.length
+      to_take = cmp.min pending already_received_bytes.length
+      bytes.extend (already_received_bytes.drain (0..to_take))
+    mut pos = bytes.length
+    bytes.resize total_len 0
+    while pos < total_len
+      mut res = (self.recvmsg bytes[pos:])?
+      read = do
+        fds.extend res.1
+        res.0
+      pos += read
+      if read == 0
+        return Err (Error.InputOutput "failed to receive message")
+    mut endian = Endian.r_from primary_header.endian_sig
+    if not already_received_fds.is_empty
+      mut ctxt = Context.new_dbus endian PRIMARY_HEADER_SIZE
+      encoded_fields = serialized.Data.new bytes[PRIMARY_HEADER_SIZE:header_len] ctxt
+      fields: Fields = (encoded_fields.deserialize?).0
+      num_required_fds = match fields.unix_fds
+        Some(num_fds) -> trunc_i64 num_fds
+        _ -> 0
+      let Some(num_pending) = num_required_fds.checked_sub fds.length else
+        return Err Error.ExcessData
+      if num_pending == 0
+        return Err (Error.MissingParameter "Missing file descriptors")
+      mut already_received = already_received_fds.drain (0..num_pending)
+      msw_val_2 = already_received
+      already_received = fds
+      fds = msw_val_2
+      fds.extend already_received
+    mut ctxt = Context.new_dbus endian 0
+    mut bytes = serialized.Data.new_fds bytes ctxt fds
+    Message.from_raw_parts bytes seq
+  ## Attempt to receive bytes from the socket.
+  ##
+  ## On success, returns the number of bytes read as well as a `Vec` containing
+  ## any associated file descriptors.
+  ##
+  ## The default implementation simply panics. Implementers must override either `read_message`
+  ## or this method.
+  def recvmsg inout self inout _buf:Array[u8] -> RecvmsgResult
+    panic "`ReadHalf` implementers must either override `read_message` or `recvmsg`"
+    ()
+  ## Return whether passing file descriptors is supported.
+  ##
+  ## Default implementation returns `false`.
+  def can_pass_unix_fd self -> bool
+    false
+  ## The peer credentials.
+  def peer_credentials inout self -> Result[ConnectionCredentials, String]
+    Ok ConnectionCredentials.default_val
+  ## The authentication mechanism to use for this socket on the target OS.
+  ##
+  ## Default is `AuthMechanism::External`.
+  def auth_mechanism self -> AuthMechanism
+    AuthMechanism.External
+
+## The write half of a socket.
+##
+## See [`Socket`] for more details.
+pub protocol WriteHalf
+  ## Send a message on the socket.
+  ##
+  ## This is the higher-level method to send a full D-Bus message.
+  ##
+  ## The default implementation uses `sendmsg` to send the message. Implementers should override
+  ## either this or `sendmsg`.
+  def send_message inout self msg:Message -> Result[(), String]
+    data = msg.data
+    serial = msg.primary_header.serial_num
+    log.trace "Sending message: $msg"
+    mut pos = 0
+    while pos < data.length
+      mut fds = do
+        if pos == 0
+          data.fds.map (fn (f) = f.as_fd)
+        else
+          []
+      pos += (self.sendmsg data[pos:] fds)?
+    log.trace "Sent message with serial: $serial"
+    Ok ()
+  ## Attempt to send a message on the socket
+  ##
+  ## On success, return the number of bytes written. There may be a partial write, in
+  ## which case the caller is responsible for sending the remaining data by calling this
+  ## method again until everything is written or it returns an error of kind `WouldBlock`.
+  ##
+  ## If at least one byte has been written, then all the provided file descriptors will
+  ## have been sent as well, and should not be provided again in subsequent calls.
+  ##
+  ## If the underlying transport does not support transmitting file descriptors, this
+  ## will return `Err(ErrorKind::InvalidInput)`.
+  ##
+  ## The default implementation simply panics. Implementers must override either `send_message`
+  ## or this method.
+  def sendmsg inout self _buffer:Array[u8] _fds:Array[BorrowedFd] -> Result[i64, String]
+    panic "`WriteHalf` implementers must either override `send_message` or `sendmsg`"
+    ()
+  ## Close the socket.
+  ##
+  ## After this call, it is valid for all reading and writing operations to fail.
+  def close inout self -> Result[(), String]
+  ## Whether passing file descriptors is supported.
+  ##
+  ## Default implementation returns `false`.
+  def can_pass_unix_fd self -> bool
+    false
+  ## The peer credentials.
+  def peer_credentials inout self -> Result[ConnectionCredentials, String]
+    Ok ConnectionCredentials.default_val
+
+impl ReadHalf for dyn ReadHalf
+  def can_pass_unix_fd self -> bool
+    self.can_pass_unix_fd
+  def receive_message inout self seq:u64 inout already_received_bytes:Array[u8] inout already_received_fds:Array[OwnedFd] -> Result[Message, String]
+    self.receive_message seq already_received_bytes already_received_fds
+  def recvmsg inout self inout buf:Array[u8] -> RecvmsgResult
+    self.recvmsg buf
+  def peer_credentials inout self -> Result[ConnectionCredentials, String]
+    self.peer_credentials
+  def auth_mechanism self -> AuthMechanism
+    self.auth_mechanism
+
+impl WriteHalf for dyn WriteHalf
+  def send_message inout self msg:Message -> Result[(), String]
+    self.send_message msg
+  def sendmsg inout self buffer:Array[u8] fds:Array[BorrowedFd] -> Result[i64, String]
+    self.sendmsg buffer fds
+  def close inout self -> Result[(), String]
+    self.close
+  def can_pass_unix_fd self -> bool
+    self.can_pass_unix_fd
+  def peer_credentials inout self -> Result[ConnectionCredentials, String]
+    self.peer_credentials
+
+impl[T] Socket for Async[T]
+  type ReadHalf = Async[T]
+  type WriteHalf = Async[T]
+  def split self -> Split[Self.ReadHalf, Self.WriteHalf]
+    arc = self
+    Split { read: arc, write: arc }

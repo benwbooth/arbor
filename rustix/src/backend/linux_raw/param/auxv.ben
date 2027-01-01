@@ -1,0 +1,210 @@
+## Auto-ported from auxv.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import sync
+import linux_raw_sys.elf
+import app_fs
+import io
+pub from backend.linux_raw.conv import c_int
+pub from backend.linux_raw.conv import pass_usize
+pub from backend.linux_raw.conv import ret_usize
+import rustix.backend.linux_raw.c as c
+pub from rustix.fd import OwnedFd
+pub from rustix.app_fs import Mode
+pub from rustix.app_fs import OFlags
+pub from rustix.utils import as_ptr
+pub from rustix.utils import check_raw_pointer
+pub from sync import AtomicUsize
+pub from linux_raw_sys.auxvec import AT_CLKTCK
+pub from linux_raw_sys.auxvec import AT_EXECFN
+pub from linux_raw_sys.auxvec import AT_HWCAP
+pub from linux_raw_sys.auxvec import AT_HWCAP2
+pub from linux_raw_sys.auxvec import AT_MINSIGSTKSZ
+pub from linux_raw_sys.auxvec import AT_NULL
+pub from linux_raw_sys.auxvec import AT_PAGESZ
+pub from linux_raw_sys.auxvec import AT_SYSINFO_EHDR
+pub from linux_raw_sys.general import __NR_prctl
+
+## `AT_SYSINFO_EHDR` isn't present on all platforms in all configurations, so
+## if we don't see it, this function returns a null pointer.
+##
+## And, this function returns a null pointer, rather than panicking, if the
+## auxv records can't be read.
+pub def sysinfo_ehdr -> Ptr[Elf_Ehdr]
+  mut ehdr = SYSINFO_EHDR.load Relaxed
+  if ehdr == 0
+    maybe_init_auxv
+    ehdr = SYSINFO_EHDR.load Relaxed
+  ehdr
+
+pub static mut PAGE_SIZE: sync.AtomicUsize = sync.AtomicUsize.new 0
+pub static mut CLOCK_TICKS_PER_SECOND: sync.AtomicUsize = sync.AtomicUsize.new 0
+pub static mut HWCAP: sync.AtomicUsize = sync.AtomicUsize.new 0
+pub static mut HWCAP2: sync.AtomicUsize = sync.AtomicUsize.new 0
+pub static mut MINSIGSTKSZ: sync.AtomicUsize = sync.AtomicUsize.new 0
+pub static mut EXECFN: AtomicPtr[i8] = AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) }
+pub static mut SYSINFO_EHDR: AtomicPtr[Elf_Ehdr] = AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) }
+pub const PR_GET_AUXV: i32 = 0x41555856
+## Use Linux ≥ 6.4's [`PR_GET_AUXV`] to read the aux records, into a provided
+## statically-sized buffer. Return:
+## - `Ok(…)` if the buffer is big enough.
+## - `Err(Ok(len))` if we need a buffer of length `len`.
+## - `Err(Err(err))` if we failed with `err`.
+##
+## [`PR_GET_AUXV`]: https://www.man7.org/linux/man-pages/man2/PR_GET_AUXV.2const.html
+pub def pr_get_auxv_static inout buffer:Array[u8] -> Result[Array[u8], Result[i64, String]]
+  mut len = ((ret_usize (RetReg { raw: (__ben_syscall_raw __NR_prctl (__ben_syscall_arg (c_int PR_GET_AUXV)) (__ben_syscall_arg 0) (__ben_syscall_arg (pass_usize buffer.length)) (__ben_syscall_arg (pass_usize 0)) (__ben_syscall_arg (pass_usize 0)) 0), _phantom: () })).map_err Err)?
+  if len <= buffer.length
+    return Ok buffer[:len]
+  Err (Ok len)
+
+## Use Linux ≥ 6.4's [`PR_GET_AUXV`] to read the aux records, using a
+## provided statically-sized buffer if possible, or a dynamically allocated
+## buffer otherwise. Return:
+## - Ok(…) on success.
+## - Err(err) on failure.
+##
+## [`PR_GET_AUXV`]: https://www.man7.org/linux/man-pages/man2/PR_GET_AUXV.2const.html
+pub def pr_get_auxv_dynamic inout buffer:Array[u8] -> Result[Array[u8], String]
+  len = match pr_get_auxv_static buffer
+    Ok(mut buffer) -> return Ok buffer
+    Err(Ok(mut len)) -> len
+    Err(Err(mut err)) -> return Err err
+    _ -> panic "non-exhaustive match"
+  mut buffer = [0; len]
+  len_val = (ret_usize (RetReg { raw: (__ben_syscall_raw __NR_prctl (__ben_syscall_arg (c_int PR_GET_AUXV)) (__ben_syscall_arg 0) (__ben_syscall_arg (pass_usize buffer.length)) (__ben_syscall_arg (pass_usize 0)) (__ben_syscall_arg (pass_usize 0)) 0), _phantom: () }))?
+  assert_eq len_val buffer.length
+  Ok buffer
+
+## Read the auxv records and initialize the various static variables. Panic
+## if an error is encountered.
+pub def init_auxv -> ()
+  init_auxv_impl.unwrap
+
+## Like `init_auxv`, but don't panic if an error is encountered. The caller
+## must be prepared for initialization to be skipped.
+pub def maybe_init_auxv -> ()
+  init_auxv_impl
+
+## If we don't have "use-explicitly-provided-auxv" or "use-libc-auxv", we
+## read the aux vector via the `prctl` `PR_GET_AUXV`, with a fallback to
+## /proc/self/auxv for kernels that don't support `PR_GET_AUXV`.
+pub def init_auxv_impl -> Result[(), ()]
+  mut buffer = [0; 512]
+  result = pr_get_auxv_dynamic buffer
+  if let Ok(mut buffer) = result
+    (init_from_aux_iter (AuxPointer (ffi.addr_of buffer))).unwrap
+    return Ok ()
+  if let Ok(mut file) = app_fs.open "/proc/self/auxv" 0 0
+    (init_from_auxv_file file).unwrap
+    return Ok ()
+  Err ()
+
+## Process auxv entries from the open file `auxv`.
+pub def init_from_auxv_file auxv:OwnedFd -> Option[()]
+  mut buffer = Vec__with_capacity[u8] 512
+  while true
+    cur = buffer.length
+    buffer.reserve 1
+    buffer.resize buffer.capacity 0
+    n = match io.read auxv buffer[cur:]
+      Err(io.Errno.INTR) -> 0
+      Err(_err) -> panic "panic"
+      Ok(0) -> break
+      Ok(mut n) -> n
+      _ -> panic "non-exhaustive match"
+    buffer.resize (cur + n) 0
+  init_from_aux_iter (AuxPointer (ffi.addr_of buffer))
+
+## Process auxv entries from the auxv array pointed to by `auxp`.
+##
+## # Safety
+##
+## This must be passed a pointer to an auxv array.
+##
+## The buffer contains `Elf_aux_t` elements, though it need not be aligned;
+## function uses `read_unaligned` to read from it.
+pub def init_from_aux_iter aux_iter:Iterator -> Option[()]
+  mut pagesz = 0
+  mut clktck = 0
+  mut hwcap = 0
+  mut hwcap2 = 0
+  mut minsigstksz = 0
+  mut execfn = 0
+  mut sysinfo_ehdr = 0
+  for entry in aux_iter
+    mut a_type = entry.a_type
+    mut a_val = entry.a_val
+    match a_type
+      AT_PAGESZ ->
+        pagesz = trunc_i64 a_val
+      AT_CLKTCK ->
+        clktck = trunc_i64 a_val
+      AT_HWCAP ->
+        hwcap = trunc_i64 a_val
+      AT_HWCAP2 ->
+        hwcap2 = trunc_i64 a_val
+      AT_MINSIGSTKSZ ->
+        minsigstksz = trunc_i64 a_val
+      AT_EXECFN ->
+        execfn = (check_raw_pointer[i8] (trunc_i64 a_val))?
+      AT_SYSINFO_EHDR ->
+        if let Some(value) = check_elf_base (trunc_i64 a_val)
+          sysinfo_ehdr = value
+      AT_NULL ->
+        break
+      _ ->
+        ()
+  PAGE_SIZE.store pagesz Relaxed
+  CLOCK_TICKS_PER_SECOND.store clktck Relaxed
+  HWCAP.store hwcap Relaxed
+  HWCAP2.store hwcap2 Relaxed
+  MINSIGSTKSZ.store minsigstksz Relaxed
+  EXECFN.store execfn Relaxed
+  SYSINFO_EHDR.store sysinfo_ehdr Relaxed
+  Some ()
+
+## Check that `base` is a valid pointer to the kernel-provided vDSO.
+##
+## `base` is some value we got from a `AT_SYSINFO_EHDR` aux record somewhere,
+## which hopefully holds the value of the kernel-provided vDSO in memory. Do a
+## series of checks to be as sure as we can that it's safe to use.
+pub def check_elf_base base:Ptr[Elf_Ehdr] -> Option[i64]
+  if base == 0
+    return None
+  mut hdr = (check_raw_pointer[Elf_Ehdr] (trunc_i64 base))?
+  if hdr.e_ident[:SELFMAG] != ELFMAG
+    return None
+  scrutinee = hdr.e_ident[EI_OSABI]
+  if not ((scrutinee == ELFOSABI_SYSV) or (scrutinee == ELFOSABI_LINUX))
+    return None
+  if hdr.e_ident[EI_ABIVERSION] != ELFABIVERSION
+    return None
+  if hdr.e_type != ET_DYN
+    return None
+  if ((hdr.e_ident[EI_VERSION] != EV_CURRENT) or ((trunc_i64 hdr.e_ehsize) != (sizeof Elf_Ehdr))) or ((trunc_i64 hdr.e_phentsize) != (sizeof Elf_Phdr))
+    return None
+  if hdr.e_phnum == PN_XNUM
+    return None
+  if hdr.e_phoff < (sizeof Elf_Ehdr)
+    return None
+  if hdr.e_ident[EI_CLASS] != ELFCLASS
+    return None
+  if hdr.e_ident[EI_DATA] != ELFDATA
+    return None
+  if hdr.e_machine != EM_CURRENT
+    return None
+  Some (trunc_i64 (as_ptr hdr))
+
+pub struct AuxPointer
+  pub _0: Ptr[Elf_auxv_t]
+
+pub def AuxPointer _0:Ptr[Elf_auxv_t] -> AuxPointer
+  AuxPointer { _0 }
+
+impl Iterator for AuxPointer
+  type Item = Elf_auxv_t
+  def next inout self -> Option[Self.Item]
+    mut value = read_unaligned self._0
+    self._0 = self._0.add 1
+    Some value

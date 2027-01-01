@@ -1,0 +1,688 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import body.build as build
+import body.limit as limit
+import body.lossy as lossy
+import body.gzip as gzip
+pub from body.build  import BodyBuilder
+pub from ureq_proto import BodyMode
+pub from ureq_proto.http import r_header
+pub from lib import Error
+pub from lib import app_http
+pub from ureq.run import BodyHandler
+pub from body.limit import LimitReader
+pub from body.lossy import LossyUtf8Reader
+
+## Default max body size for read_to_string() and read_to_vec().
+pub const MAX_BODY_SIZE: u64 = (10 * 1024) * 1024
+## A response body returned as [`http::Response<Body>`].
+##
+## # Default size limit
+##
+## Methods like `read_to_string()`, `read_to_vec()`, and `read_json()` have a **default 10MB limit**
+## to prevent memory exhaustion. The limit counts bytes returned after all decoding.
+## To download larger files, use `with_config().limit(new_size)`:
+##
+## ```
+## // Download a 20MB file
+## let bytes = ureq::get("http://httpbin.org/bytes/200000000")
+## .call()?
+## .body_mut()
+## .with_config()
+## .limit(20 * 1024 * 1024) // 20MB
+## .read_to_vec()?;
+## # Ok::<_, ureq::Error>(())
+## ```
+##
+## # Body lengths
+##
+## HTTP/1.1 has two major modes of transfering body data. Either a `Content-Length`
+## header defines exactly how many bytes to transfer, or `Transfer-Encoding: chunked`
+## facilitates a streaming style when the size is not known up front.
+##
+## To protect against a problem called [request smuggling], ureq has heuristics for
+## how to interpret a server sending both `Transfer-Encoding` and `Content-Length` headers.
+##
+## 1. `chunked` takes precedence if there both headers are present (not for HTTP/1.0)
+## 2. `content-length` is used if there is no chunked
+## 3. If there are no headers, fall back on "close delimited" meaning the socket
+## must close to end the body
+##
+## When a `Content-Length` header is used, ureq will ensure the received body is _EXACTLY_
+## as many bytes as declared (it cannot be less). This mechanic is in `ureq-proto`
+## and is different to the [`BodyWithConfig::limit()`] below.
+##
+## # Pool reuse
+##
+## To return a connection (aka [`Transport`][crate::unversioned::transport::Transport])
+## to the Agent's pool, the body must be read to end. If [`BodyWithConfig::limit()`] is set
+## shorter size than the actual response body, the connection will not be reused.
+##
+## # Example
+##
+## ```
+## use std::io::Read;
+## let mut res = ureq::get("http://httpbin.org/bytes/100")
+## .call()?;
+##
+## assert!(res.headers().contains_key("Content-Length"));
+## let len: usize = res.headers().get("Content-Length")
+## .unwrap().to_str().unwrap().parse().unwrap();
+##
+## let mut bytes: Vec<u8> = Vec::with_capacity(len);
+## res.body_mut().as_reader()
+## .read_to_end(&mut bytes)?;
+##
+## assert_eq!(bytes.len(), len);
+## # Ok::<_, ureq::Error>(())
+## ```
+##
+## [request smuggling]: https://en.wikipedia.org/wiki/HTTP_request_smuggling
+pub struct Body
+  pub source: BodyDataSource
+  pub info: ResponseInfo
+
+pub enum BodyDataSource
+  Handler(BodyHandler)
+  Reader(dyn Read)
+
+pub struct ResponseInfo
+  pub content_encoding: ContentEncoding
+  pub mime_type: Option[String]
+  pub charset: Option[String]
+  pub body_mode: BodyMode
+
+impl Body
+  ## Builder for creating a body
+  ##
+  ## This is useful for testing, or for [`Middleware`][crate::middleware::Middleware] that
+  ## returns another body than the requested one.
+  pub def builder -> BodyBuilder
+    BodyBuilder.new
+
+  pub def new handler:BodyHandler info:ResponseInfo -> Body
+    Body { source: BodyDataSource.Handler handler, info: info }
+
+  ## The mime-type of the `content-type` header.
+  ##
+  ## For the below header, we would get `Some("text/plain")`:
+  ##
+  ## ```text
+  ## Content-Type: text/plain; charset=iso-8859-1
+  ## ```
+  ##
+  ## *Caution:* A bad server might set `Content-Type` to one thing and send
+  ## something else. There is no way ureq can verify this.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## let res = ureq::get("https://www.google.com/")
+  ## .call()?;
+  ##
+  ## assert_eq!(res.body().mime_type(), Some("text/html"));
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def mime_type self -> Option[String]
+    self.info.mime_type
+
+  ## The charset of the `content-type` header.
+  ##
+  ## For the below header, we would get `Some("iso-8859-1")`:
+  ##
+  ## ```text
+  ## Content-Type: text/plain; charset=iso-8859-1
+  ## ```
+  ##
+  ## *Caution:* A bad server might set `Content-Type` to one thing and send
+  ## something else. There is no way ureq can verify this.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## let res = ureq::get("https://www.google.com/")
+  ## .call()?;
+  ##
+  ## assert_eq!(res.body().charset(), Some("ISO-8859-1"));
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def charset self -> Option[String]
+    self.info.charset
+
+  ## The content length of the body.
+  ##
+  ## This is the value of the `Content-Length` header, if there is one. For chunked
+  ## responses (`Transfer-Encoding: chunked`) , this will be `None`. Similarly for
+  ## HTTP/1.0 without a `Content-Length` header, the response is close delimited,
+  ## which means the length is unknown.
+  ##
+  ## A bad server might set `Content-Length` to one thing and send something else.
+  ## ureq will double check this, see section on body length heuristics.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## let res = ureq::get("https://httpbin.org/bytes/100")
+  ## .call()?;
+  ##
+  ## assert_eq!(res.body().content_length(), Some(100));
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def content_length self -> Option[u64]
+    self.info.content_length
+
+  ## Handle this body as a shared `impl Read` of the body.
+  ##
+  ## This is the regular API which goes via [`http::Response::body_mut()`] to get a
+  ## mut reference to the `Body`, and then use `as_reader()`. It is also possible to
+  ## get a non-shared, owned reader via [`Body::into_reader()`].
+  ##
+  ## * Reader is not limited by default. That means a malicious server could
+  ## exhaust all avaliable memory on your client machine.
+  ## To set a limit use [`Body::into_with_config()`].
+  ## * Reader will error if `Content-Length` is set, but the connection is closed
+  ## before all bytes are received.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use std::io::Read;
+  ##
+  ## let mut res = ureq::get("http://httpbin.org/bytes/100")
+  ## .call()?;
+  ##
+  ## let mut bytes: Vec<u8> = Vec::with_capacity(1000);
+  ## res.body_mut().as_reader()
+  ## .read_to_end(&mut bytes)?;
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def as_reader inout self -> BodyReader
+    self.with_config.reader
+
+  ## Turn this response into an owned `impl Read` of the body.
+  ##
+  ## Sometimes it might be useful to disconnect the body reader from the body.
+  ## The reader returned by [`Body::as_reader()`] borrows the body, while this
+  ## variant consumes the body and turns it into a reader with lifetime `'static`.
+  ## The reader can for instance be sent to another thread.
+  ##
+  ## * Reader is not limited by default. That means a malicious server could
+  ## exhaust all avaliable memory on your client machine.
+  ## To set a limit use [`Body::into_with_config()`].
+  ## * Reader will error if `Content-Length` is set, but the connection is closed
+  ## before all bytes are received.
+  ##
+  ## ```
+  ## use std::io::Read;
+  ##
+  ## let res = ureq::get("http://httpbin.org/bytes/100")
+  ## .call()?;
+  ##
+  ## let (_, body) = res.into_parts();
+  ##
+  ## let mut bytes: Vec<u8> = Vec::with_capacity(1000);
+  ## body.into_reader()
+  ## .read_to_end(&mut bytes)?;
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def into_reader self -> BodyReader
+    self.into_with_config.reader
+
+  ## Read the response as a string.
+  ##
+  ## * Response is limited to 10MB
+  ## * Replaces incorrect utf-8 chars to `?`
+  ##
+  ## To change these defaults use [`Body::with_config()`].
+  ##
+  ## ```
+  ## let mut res = ureq::get("http://httpbin.org/robots.txt")
+  ## .call()?;
+  ##
+  ## let s = res.body_mut().read_to_string()?;
+  ## assert_eq!(s, "User-agent: *\nDisallow: /deny\n");
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  ##
+  ## For larger text files, you must explicitly increase the limit:
+  ##
+  ## ```
+  ## // Read a large text file (25MB)
+  ## let text = ureq::get("http://httpbin.org/get")
+  ## .call()?
+  ## .body_mut()
+  ## .with_config()
+  ## .limit(25 * 1024 * 1024) // 25MB
+  ## .read_to_string()?;
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def read_to_string inout self -> Result[String, Error]
+    ((self.with_config.limit MAX_BODY_SIZE).lossy_utf8 true).read_to_string
+
+  ## Read the response to a vec.
+  ##
+  ## * Response is limited to 10MB.
+  ##
+  ## To change this default use [`Body::with_config()`].
+  ## ```
+  ## let mut res = ureq::get("http://httpbin.org/bytes/100")
+  ## .call()?;
+  ##
+  ## let bytes = res.body_mut().read_to_vec()?;
+  ## assert_eq!(bytes.len(), 100);
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  ##
+  ## For larger files, you must explicitly increase the limit:
+  ##
+  ## ```
+  ## // Download a larger file (50MB)
+  ## let bytes = ureq::get("http://httpbin.org/bytes/200000000")
+  ## .call()?
+  ## .body_mut()
+  ## .with_config()
+  ## .limit(50 * 1024 * 1024) // 50MB
+  ## .read_to_vec()?;
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def read_to_vec inout self -> Result[Array[u8], Error]
+    (self.with_config.limit MAX_BODY_SIZE).read_to_vec
+
+  ## Read the body data with configuration.
+  ##
+  ## This borrows the body which gives easier use with [`http::Response::body_mut()`].
+  ## To get a non-borrowed reader use [`Body::into_with_config()`].
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## let reader = ureq::get("http://httpbin.org/bytes/100")
+  ## .call()?
+  ## .body_mut()
+  ## .with_config()
+  ## // Reader will only read 50 bytes
+  ## .limit(50)
+  ## .reader();
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def with_config inout self -> BodyWithConfig
+    mut handler = self.source
+    BodyWithConfig.new handler self.info
+
+  ## Consume self and read the body with configuration.
+  ##
+  ## This consumes self and returns a reader with `'static` lifetime.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## // Get the body out of http::Response
+  ## let (_, body) = ureq::get("http://httpbin.org/bytes/100")
+  ## .call()?
+  ## .into_parts();
+  ##
+  ## let reader = body
+  ## .into_with_config()
+  ## // Reader will only read 50 bytes
+  ## .limit(50)
+  ## .reader();
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  ##
+  ## This limit behavior can be used to prevent a malicious server from exhausting
+  ## memory on the client machine. For example, if the machine running
+  ## ureq has 1GB of RAM, you could protect the machine by setting a smaller
+  ## limit such as 128MB. The exact number will vary by your client's download
+  ## needs, available system resources, and system utilization.
+  pub def into_with_config self -> BodyWithConfig
+    mut handler = self.source
+    BodyWithConfig.new handler self.info
+
+
+## Configuration of how to read the body.
+##
+## Obtained via one of:
+##
+## * [Body::with_config()]
+## * [Body::into_with_config()]
+##
+## # Handling large responses
+##
+## The `BodyWithConfig` is the primary way to increase the default 10MB size limit
+## when downloading large files to memory:
+##
+## ```
+## // Download a 50MB file
+## let large_data = ureq::get("http://httpbin.org/bytes/200000000")
+## .call()?
+## .body_mut()
+## .with_config()
+## .limit(50 * 1024 * 1024) // 50MB
+## .read_to_vec()?;
+## # Ok::<_, ureq::Error>(())
+## ```
+pub struct BodyWithConfig
+  pub handler: BodySourceRef
+  pub info: ResponseInfo
+  pub limit: u64
+  pub lossy_utf8: bool
+
+impl BodyWithConfig
+  pub def new handler:BodySourceRef info:ResponseInfo -> BodyWithConfig
+    BodyWithConfig { handler: handler, info: info, limit: 0xffffffffffffffff, lossy_utf8: false }
+
+  ## Limit the response body.
+  ##
+  ## Limits the bytes returned to the caller after all decoding. This helps prevent
+  ## memory exhaustion from very large response bodies.
+  ##
+  ## A body exactly equal to the limit is allowed. Reading beyond it returns
+  ## [`Error::BodyExceedsLimit`]. Detecting this requires reading one additional byte
+  ## from the decoded body, which is not returned to the caller.
+  ##
+  ## Unlike the convenience read methods on [`Body`], which default to 10MB,
+  ## `BodyWithConfig` starts with a limit of `u64::MAX` (unlimited). Call
+  ## `limit()` to set a finite cap before reading the response body.
+  pub def limit self_in:BodyWithConfig value:u64 -> BodyWithConfig
+    mut self = self_in
+    self.limit = value
+    self
+
+  ## Replace invalid utf-8 chars.
+  ##
+  ## `true` means that broken utf-8 characters are replaced by a question mark `?`
+  ## (not utf-8 replacement char). This happens after charset conversion regardless of
+  ## whether the **charset** feature is enabled or not.
+  ##
+  ## The default is `false`.
+  pub def lossy_utf8 self_in:BodyWithConfig value:bool -> BodyWithConfig
+    mut self = self_in
+    self.lossy_utf8 = value
+    self
+
+  pub def do_build self -> BodyReader
+    BodyReader.new self.handler self.limit self.info self.info.body_mode self.lossy_utf8
+
+  ## Creates a reader.
+  ##
+  ## The reader is either shared or owned, depending on `with_config` or `into_with_config`.
+  ##
+  ## # Example of owned vs shared
+  ##
+  ## ```
+  ## // Creates an owned reader.
+  ## let reader = ureq::get("https://httpbin.org/get")
+  ## .call()?
+  ## .into_body()
+  ## // takes ownership of Body
+  ## .into_with_config()
+  ## .limit(10)
+  ## .reader();
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  ##
+  ## ```
+  ## // Creates a shared reader.
+  ## let reader = ureq::get("https://httpbin.org/get")
+  ## .call()?
+  ## .body_mut()
+  ## // borrows Body
+  ## .with_config()
+  ## .limit(10)
+  ## .reader();
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def reader self -> BodyReader
+    self.do_build
+
+  ## Read into string.
+  ##
+  ## *Caution:* without a preceeding [`limit()`][BodyWithConfig::limit], this
+  ## becomes an unbounded sized `String`. A bad server could exhaust your memory.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## // Reads max 10k to a String.
+  ## let string = ureq::get("https://httpbin.org/get")
+  ## .call()?
+  ## .body_mut()
+  ## .with_config()
+  ## // Important. Limits body to 10k
+  ## .limit(10_000)
+  ## .read_to_string()?;
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def read_to_string self -> Result[String, Error]
+    mut reader = self.do_build
+    mut buf = ""
+    (reader.read_to_string buf)?
+    Ok buf
+
+  ## Read into vector.
+  ##
+  ## *Caution:* without a preceeding [`limit()`][BodyWithConfig::limit], this
+  ## becomes an unbounded sized `Vec`. A bad server could exhaust your memory.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## // Reads max 10k to a Vec.
+  ## let myvec = ureq::get("https://httpbin.org/get")
+  ## .call()?
+  ## .body_mut()
+  ## .with_config()
+  ## // Important. Limits body to 10k
+  ## .limit(10_000)
+  ## .read_to_vec()?;
+  ## # Ok::<_, ureq::Error>(())
+  ## ```
+  pub def read_to_vec self -> Result[Array[u8], Error]
+    mut reader = self.do_build
+    mut buf = []
+    (reader.read_to_end buf)?
+    Ok buf
+
+
+@derive(Debug)
+pub enum ContentEncoding
+  None
+  Gzip
+  Brotli
+  Unknown
+
+impl ResponseInfo
+  pub def new headers:http.HeaderMap body_mode:BodyMode -> ResponseInfo
+    content_encoding = (((headers.get r_header.CONTENT_ENCODING).and_then (fn (v) = v.to_str.ok)).map ContentEncoding.r_from) ?? ContentEncoding.None
+    (mime_type, charset) = (((headers.get r_header.CONTENT_TYPE).and_then (fn (v) = v.to_str.ok)).map split_content_type) ?? (None, None)
+    ResponseInfo { content_encoding: content_encoding, mime_type: mime_type, charset: charset, body_mode: body_mode }
+
+  ## Returns true if the body will be decompressed (gzip or brotli).
+  pub def is_decompressing self -> bool
+    match self.content_encoding
+      ContentEncoding.Gzip ->
+        true
+      _ ->
+        false
+
+  ## The known length of the body, if any.
+  ##
+  ## This is the value of the `Content-Length` header. For chunked or close-delimited
+  ## responses, and for bodies that are transparently decompressed (where the original
+  ## `Content-Length` no longer reflects the decoded size), this is `None`.
+  pub def content_length self -> Option[u64]
+    if self.is_decompressing
+      return None
+    match self.body_mode
+      BodyMode.NoBody ->
+        None
+      BodyMode.LengthDelimited(mut v) ->
+        Some v
+      BodyMode.Chunked ->
+        None
+      BodyMode.CloseDelimited ->
+        None
+
+  ## Whether the mime type indicats text.
+  pub def is_text self -> bool
+    (self.mime_type.map (fn (s:String) = s.starts_with "text/")) ?? false
+
+
+pub def split_content_type content_type:String -> (Option[String], Option[String])
+  mut split = content_type.split ";"
+  let Some(mut mime_type) = split.next else
+    return (None, None)
+  mut charset = None
+  for maybe_charset in split
+    maybe_charset = maybe_charset.trim
+    text = maybe_charset
+    prefix_str = "charset="
+    if let Some(mut s) = if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
+      charset = Some "$s"
+  (Some "$mime_type", charset)
+
+## A reader of the response data.
+##
+## 1. If `Transfer-Encoding: chunked`, the returned reader will unchunk it
+## and any `Content-Length` header is ignored.
+## 2. If `Content-Encoding: gzip` (or `br`) and the corresponding feature
+## flag is enabled (**gzip** and **brotli**), decompresses the body data.
+## 3. Given a header like `Content-Type: text/plain; charset=ISO-8859-1`
+## and the **charset** feature enabled, will translate the body to utf-8.
+## This mechanic need two components a mime-type starting `text/` and
+## a non-utf8 charset indication.
+## 4. If `Content-Length` is set, the returned reader is limited to this byte
+## length regardless of how many bytes the server sends.
+## 5. If no length header, the reader is until server stream end.
+## 6. The limit in the body method used to obtain the reader applies to the bytes
+## returned after all decoding.
+##
+## Note: The reader is also limited by the [`Body::as_reader`] and
+## [`Body::into_reader`] calls. If that limit is set very high, a malicious
+## server might return enough bytes to exhaust available memory. If you're
+## making requests to untrusted servers, you should use set that
+## limit accordingly.
+##
+## # Example
+##
+## ```
+## use std::io::Read;
+## let mut res = ureq::get("http://httpbin.org/bytes/100")
+## .call()?;
+##
+## assert!(res.headers().contains_key("Content-Length"));
+## let len: usize = res.headers().get("Content-Length")
+## .unwrap().to_str().unwrap().parse().unwrap();
+##
+## let mut bytes: Vec<u8> = Vec::with_capacity(len);
+## res.body_mut().as_reader()
+## .read_to_end(&mut bytes)?;
+##
+## assert_eq!(bytes.len(), len);
+## # Ok::<_, ureq::Error>(())
+## ```
+pub struct BodyReader
+  pub reader: LimitReader[MaybeLossyDecoder[CharsetDecoder[ContentDecoder[BodySourceRef]]]]
+  pub outgoing_body_mode: BodyMode
+
+impl BodyReader
+  pub def new reader:BodySourceRef limit:u64 info:ResponseInfo incoming_body_mode:BodyMode lossy_utf8:bool -> BodyReader
+    mut outgoing_body_mode = incoming_body_mode
+    mut reader = match info.content_encoding
+      ContentEncoding.None -> ContentDecoder.PassThrough reader
+      ContentEncoding.Unknown -> ContentDecoder.PassThrough reader
+      ContentEncoding.Gzip ->
+        log.debug "Decoding gzip"
+        outgoing_body_mode = BodyMode.Chunked
+        ContentDecoder.Gzip (gzip.GzipDecoder.new reader)
+      ContentEncoding.Brotli -> ContentDecoder.PassThrough reader
+    mut reader = if (info.is_text) == true then (charset_decoder reader info.mime_type info.charset outgoing_body_mode) else (CharsetDecoder.PassThrough reader)
+    mut reader = if (info.is_text and lossy_utf8) == true then (MaybeLossyDecoder.Lossy (LossyUtf8Reader.new reader)) else (MaybeLossyDecoder.PassThrough reader)
+    mut reader = LimitReader.new reader limit
+    BodyReader { outgoing_body_mode: outgoing_body_mode, reader: reader }
+
+  pub def body_mode self -> BodyMode
+    self.outgoing_body_mode
+
+
+pub def charset_decoder[R] reader:R mime_type:Option[String] charset:Option[String] inout body_mode:BodyMode -> CharsetDecoder[R]
+  CharsetDecoder.PassThrough reader
+
+pub enum MaybeLossyDecoder[R]
+  Lossy(LossyUtf8Reader[R])
+  PassThrough(R)
+
+impl[R] MaybeLossyDecoder[R]
+  pub def read inout self inout buf:Array[u8] -> Result[i64, String]
+    match self
+      MaybeLossyDecoder.Lossy(r) ->
+        r.read buf
+      MaybeLossyDecoder.PassThrough(r) ->
+        r.read buf
+
+impl BodyReader
+  pub def read inout self inout buf:Array[u8] -> Result[i64, String]
+    self.reader.read buf
+
+pub enum CharsetDecoder[R]
+  PassThrough(R)
+
+impl[R] CharsetDecoder[R]
+  pub def read inout self inout buf:Array[u8] -> Result[i64, String]
+    match self
+      CharsetDecoder.PassThrough(v) ->
+        v.read buf
+
+pub enum ContentDecoder[R]
+  Gzip(GzipDecoder[R])
+  PassThrough(R)
+
+impl[R] ContentDecoder[R]
+  pub def read inout self inout buf:Array[u8] -> Result[i64, String]
+    match self
+      ContentDecoder.Gzip(v) ->
+        v.read buf
+      ContentDecoder.PassThrough(v) ->
+        v.read buf
+
+impl fmt.Debug for Body
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "Body").finish
+
+impl From[String] for ContentEncoding
+  def r_from s:String -> ContentEncoding
+    match s
+      "gzip" ->
+        ContentEncoding.Gzip
+      "br" ->
+        ContentEncoding.Brotli
+      _ ->
+        log.debug "Unknown content-encoding: $s"
+        ContentEncoding.Unknown
+
+impl From[BodyDataSource] for BodySourceRef
+  def r_from inout value:BodyDataSource -> BodySourceRef
+    match value
+      BodyDataSource.Handler(mut v) ->
+        BodySourceRef.HandlerShared v
+      BodyDataSource.Reader(mut v) ->
+        BodySourceRef.ReaderShared v
+
+pub enum BodySourceRef
+  HandlerShared(BodyHandler)
+  HandlerOwned(BodyHandler)
+  ReaderShared(dyn Read)
+  ReaderOwned(dyn Read)
+
+impl BodySourceRef
+  pub def read inout self inout buf:Array[u8] -> Result[i64, String]
+    match self
+      BodySourceRef.HandlerShared(v) ->
+        v.read buf
+      BodySourceRef.HandlerOwned(v) ->
+        v.read buf
+      BodySourceRef.ReaderShared(v) ->
+        v.read buf
+      BodySourceRef.ReaderOwned(v) ->
+        v.read buf

@@ -1,0 +1,526 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import prefilter.aho_corasick as aho_corasick
+import prefilter.byteset as byteset
+import prefilter.memchr as memchr
+import prefilter.memmem as memmem
+import prefilter.teddy as teddy
+import regex_syntax.hir.literal as literal
+pub from regex_syntax.hir import Hir
+pub from regex_automata.util.search import MatchKind
+pub from regex_automata.util.search import Span
+pub from regex_automata.util.prefilter.aho_corasick import AhoCorasick
+pub from regex_automata.util.prefilter.byteset import ByteSet
+pub from regex_automata.util.prefilter.memchr import Memchr
+pub from regex_automata.util.prefilter.memchr import Memchr2
+pub from regex_automata.util.prefilter.memchr import Memchr3
+pub from regex_automata.util.prefilter.memmem import Memmem
+pub from regex_automata.util.prefilter.teddy import Teddy
+
+## A prefilter for accelerating regex searches.
+##
+## If you already have your literals that you want to search with,
+## then the vanilla [`Prefilter::new`] constructor is for you. But
+## if you have an [`Hir`] value from the `regex-syntax` crate, then
+## [`Prefilter::from_hir_prefix`] might be more convenient. Namely, it uses
+## the [`regex-syntax::hir::literal`](regex_syntax::hir::literal) module to
+## extract literal prefixes for you, optimize them and then select and build a
+## prefilter matcher.
+##
+## A prefilter must have **zero false negatives**. However, by its very
+## nature, it may produce false positives. That is, a prefilter will never
+## skip over a position in the haystack that corresponds to a match of the
+## original regex pattern, but it *may* produce a match for a position
+## in the haystack that does *not* correspond to a match of the original
+## regex pattern. If you use either the [`Prefilter::from_hir_prefix`] or
+## [`Prefilter::from_hirs_prefix`] constructors, then this guarantee is
+## upheld for you automatically. This guarantee is not preserved if you use
+## [`Prefilter::new`] though, since it is up to the caller to provide correct
+## literal strings with respect to the original regex pattern.
+##
+## # Cloning
+##
+## It is an API guarantee that cloning a prefilter is cheap. That is, cloning
+## it will not duplicate whatever heap memory is used to represent the
+## underlying matcher.
+##
+## # Example
+##
+## This example shows how to attach a `Prefilter` to the
+## [`PikeVM`](crate::nfa::thompson::pikevm::PikeVM) in order to accelerate
+## searches.
+##
+## ```
+## use regex_automata::{
+## nfa::thompson::pikevm::PikeVM,
+## util::prefilter::Prefilter,
+## Match, MatchKind,
+## };
+##
+## let pre = Prefilter::new(MatchKind::LeftmostFirst, &["Bruce "])
+## .expect("a prefilter");
+## let re = PikeVM::builder()
+## .configure(PikeVM::config().prefilter(Some(pre)))
+## .build(r"Bruce \w+")?;
+## let mut cache = re.create_cache();
+## assert_eq!(
+## Some(Match::must(0, 6..23)),
+## re.find(&mut cache, "Hello Bruce Springsteen!"),
+## );
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+##
+## But note that if you get your prefilter incorrect, it could lead to an
+## incorrect result!
+##
+## ```
+## use regex_automata::{
+## nfa::thompson::pikevm::PikeVM,
+## util::prefilter::Prefilter,
+## Match, MatchKind,
+## };
+##
+## // This prefilter is wrong!
+## let pre = Prefilter::new(MatchKind::LeftmostFirst, &["Patti "])
+## .expect("a prefilter");
+## let re = PikeVM::builder()
+## .configure(PikeVM::config().prefilter(Some(pre)))
+## .build(r"Bruce \w+")?;
+## let mut cache = re.create_cache();
+## // We find no match even though the regex does match.
+## assert_eq!(
+## None,
+## re.find(&mut cache, "Hello Bruce Springsteen!"),
+## );
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+@derive(Debug)
+pub struct Prefilter
+  pub pre: dyn PrefilterI
+  pub is_fast: bool
+  pub max_needle_len: i64
+
+impl Prefilter
+  ## Create a new prefilter from a sequence of needles and a corresponding
+  ## match semantics.
+  ##
+  ## This may return `None` for a variety of reasons, for example, if
+  ## a suitable prefilter could not be constructed. That might occur
+  ## if they are unavailable (e.g., the `perf-literal-substring` and
+  ## `perf-literal-multisubstring` features aren't enabled), or it might
+  ## occur because of heuristics or other artifacts of how the prefilter
+  ## works.
+  ##
+  ## Note that if you have an [`Hir`] expression, it may be more convenient
+  ## to use [`Prefilter::from_hir_prefix`]. It will automatically handle the
+  ## task of extracting prefix literals for you.
+  ##
+  ## # Example
+  ##
+  ## This example shows how match semantics can impact the matching
+  ## algorithm used by the prefilter. For this reason, it is important to
+  ## ensure that the match semantics given here are consistent with the
+  ## match semantics intended for the regular expression that the literals
+  ## were extracted from.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## util::{prefilter::Prefilter, syntax},
+  ## MatchKind, Span,
+  ## };
+  ##
+  ## let hay = "Hello samwise";
+  ##
+  ## // With leftmost-first, we find 'samwise' here because it comes
+  ## // before 'sam' in the sequence we give it..
+  ## let pre = Prefilter::new(MatchKind::LeftmostFirst, &["samwise", "sam"])
+  ## .expect("a prefilter");
+  ## assert_eq!(
+  ## Some(Span::from(6..13)),
+  ## pre.find(hay.as_bytes(), Span::from(0..hay.len())),
+  ## );
+  ## // Still with leftmost-first but with the literals reverse, now 'sam'
+  ## // will match instead!
+  ## let pre = Prefilter::new(MatchKind::LeftmostFirst, &["sam", "samwise"])
+  ## .expect("a prefilter");
+  ## assert_eq!(
+  ## Some(Span::from(6..9)),
+  ## pre.find(hay.as_bytes(), Span::from(0..hay.len())),
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def new[B] kind:MatchKind needles:Array[B] -> Option[Prefilter]
+    (Choice.new kind needles).and_then fn (choice_in:Prefilter)
+      mut choice = choice_in
+      max_needle_len = (needles.map (fn (b:B) = b.length)).max ?? 0
+      Prefilter.from_choice choice max_needle_len
+
+  ## This turns a prefilter selection into a `Prefilter`. That is, in turns
+  ## the enum given into a trait object.
+  pub def from_choice choice:Choice max_needle_len:i64 -> Option[Prefilter]
+    pre: dyn PrefilterI = match choice
+      Choice.Memchr(mut p) ->
+        p
+      Choice.Memchr2(mut p) ->
+        p
+      Choice.Memchr3(mut p) ->
+        p
+      Choice.Memmem(mut p) ->
+        p
+      Choice.Teddy(mut p) ->
+        p
+      Choice.ByteSet(mut p) ->
+        p
+      Choice.AhoCorasick(mut p) ->
+        p
+    is_fast = pre.is_fast
+    Some (Prefilter { pre: pre, is_fast: is_fast, max_needle_len: max_needle_len })
+
+  ## This attempts to extract prefixes from the given `Hir` expression for
+  ## the given match semantics, and if possible, builds a prefilter for
+  ## them.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to build a prefilter directly from an [`Hir`]
+  ## expression, and use to find an occurrence of a prefix from the regex
+  ## pattern.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## util::{prefilter::Prefilter, syntax},
+  ## MatchKind, Span,
+  ## };
+  ##
+  ## let hir = syntax::parse(r"(Bruce|Patti) \w+")?;
+  ## let pre = Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir)
+  ## .expect("a prefilter");
+  ## let hay = "Hello Patti Scialfa!";
+  ## assert_eq!(
+  ## Some(Span::from(6..12)),
+  ## pre.find(hay.as_bytes(), Span::from(0..hay.len())),
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def from_hir_prefix kind:MatchKind hir:Hir -> Option[Prefilter]
+    Prefilter.from_hirs_prefix kind [hir]
+
+  ## This attempts to extract prefixes from the given `Hir` expressions for
+  ## the given match semantics, and if possible, builds a prefilter for
+  ## them.
+  ##
+  ## Note that as of now, prefilters throw away information about which
+  ## pattern each literal comes from. In other words, when a prefilter finds
+  ## a match, there's no way to know which pattern (or patterns) it came
+  ## from. Therefore, in order to confirm a match, you'll have to check all
+  ## of the patterns by running the full regex engine.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to build a prefilter directly from multiple
+  ## `Hir` expressions expression, and use it to find an occurrence of a
+  ## prefix from the regex patterns.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## util::{prefilter::Prefilter, syntax},
+  ## MatchKind, Span,
+  ## };
+  ##
+  ## let hirs = syntax::parse_many(&[
+  ## r"(Bruce|Patti) \w+",
+  ## r"Mrs?\. Doubtfire",
+  ## ])?;
+  ## let pre = Prefilter::from_hirs_prefix(MatchKind::LeftmostFirst, &hirs)
+  ## .expect("a prefilter");
+  ## let hay = "Hello Mrs. Doubtfire";
+  ## assert_eq!(
+  ## Some(Span::from(6..20)),
+  ## pre.find(hay.as_bytes(), Span::from(0..hay.len())),
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def from_hirs_prefix[H] kind:MatchKind hirs:Array[H] -> Option[Prefilter]
+    (prefixes kind hirs).literals.and_then fn (lits_in)
+      mut lits = lits_in
+      Prefilter.new kind lits
+
+  ## Run this prefilter on `haystack[span.start..end]` and return a matching
+  ## span if one exists.
+  ##
+  ## The span returned is guaranteed to have a start position greater than
+  ## or equal to the one given, and an end position less than or equal to
+  ## the one given.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to build a prefilter directly from an [`Hir`]
+  ## expression, and use it to find an occurrence of a prefix from the regex
+  ## pattern.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## util::{prefilter::Prefilter, syntax},
+  ## MatchKind, Span,
+  ## };
+  ##
+  ## let hir = syntax::parse(r"Bruce \w+")?;
+  ## let pre = Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir)
+  ## .expect("a prefilter");
+  ## let hay = "Hello Bruce Springsteen!";
+  ## assert_eq!(
+  ## Some(Span::from(6..12)),
+  ## pre.find(hay.as_bytes(), Span::from(0..hay.len())),
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def find self haystack:Array[u8] span:Span -> Option[Span]
+    self.pre.find haystack span
+
+  ## Returns the span of a prefix of `haystack[span.start..span.end]` if
+  ## the prefilter matches.
+  ##
+  ## The span returned is guaranteed to have a start position equivalent to
+  ## the one given, and an end position less than or equal to the one given.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to build a prefilter directly from an [`Hir`]
+  ## expression, and use it to find an occurrence of a prefix from the regex
+  ## pattern that begins at the start of a haystack only.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## util::{prefilter::Prefilter, syntax},
+  ## MatchKind, Span,
+  ## };
+  ##
+  ## let hir = syntax::parse(r"Bruce \w+")?;
+  ## let pre = Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir)
+  ## .expect("a prefilter");
+  ## let hay = "Hello Bruce Springsteen!";
+  ## // Nothing is found here because 'Bruce' does
+  ## // not occur at the beginning of our search.
+  ## assert_eq!(
+  ## None,
+  ## pre.prefix(hay.as_bytes(), Span::from(0..hay.len())),
+  ## );
+  ## // But if we change where we start the search
+  ## // to begin where 'Bruce ' begins, then a
+  ## // match will be found.
+  ## assert_eq!(
+  ## Some(Span::from(6..12)),
+  ## pre.prefix(hay.as_bytes(), Span::from(6..hay.len())),
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def prefix self haystack:Array[u8] span:Span -> Option[Span]
+    self.pre.prefix haystack span
+
+  ## Returns the heap memory, in bytes, used by the underlying prefilter.
+  pub def memory_usage self -> i64
+    self.pre.memory_usage
+
+  ## Return the length of the longest needle
+  ## in this Prefilter
+  pub def max_needle_len self -> i64
+    self.max_needle_len
+
+  ## Implementations might return true here if they believe themselves to
+  ## be "fast." The concept of "fast" is deliberately left vague, but in
+  ## practice this usually corresponds to whether it's believed that SIMD
+  ## will be used.
+  ##
+  ## Why do we care about this? Well, some prefilter tricks tend to come
+  ## with their own bits of overhead, and so might only make sense if we
+  ## know that a scan will be *much* faster than the regex engine itself.
+  ## Otherwise, the trick may not be worth doing. Whether something is
+  ## "much" faster than the regex engine generally boils down to whether
+  ## SIMD is used. (But not always. Even a SIMD matcher with a high false
+  ## positive rate can become quite slow.)
+  ##
+  ## Even if this returns true, it is still possible for the prefilter to
+  ## be "slow." Remember, prefilters are just heuristics. We can't really
+  ## *know* a prefilter will be fast without actually trying the prefilter.
+  ## (Which of course we cannot afford to do.)
+  pub def is_fast self -> bool
+    self.is_fast
+
+
+## A trait for abstracting over prefilters. Basically, a prefilter is
+## something that do an unanchored *and* an anchored search in a haystack
+## within a given span.
+##
+## This exists pretty much only so that we can use prefilters as a trait
+## object (which is what `Prefilter` is). If we ever move off of trait objects
+## and to an enum, then it's likely this trait could be removed.
+## Supertraits: RefUnwindSafe + UnwindSafe
+pub protocol PrefilterI
+  ## Run this prefilter on `haystack[span.start..end]` and return a matching
+  ## span if one exists.
+  ##
+  ## The span returned is guaranteed to have a start position greater than
+  ## or equal to the one given, and an end position less than or equal to
+  ## the one given.
+  def find self haystack:Array[u8] span:Span -> Option[Span]
+  ## Returns the span of a prefix of `haystack[span.start..span.end]` if
+  ## the prefilter matches.
+  ##
+  ## The span returned is guaranteed to have a start position equivalent to
+  ## the one given, and an end position less than or equal to the one given.
+  def prefix self haystack:Array[u8] span:Span -> Option[Span]
+  ## Returns the heap memory, in bytes, used by the underlying prefilter.
+  def memory_usage self -> i64
+  ## Implementations might return true here if they believe themselves to
+  ## be "fast." See [`Prefilter::is_fast`] for more details.
+  def is_fast self -> bool
+
+impl[P: PrefilterI] PrefilterI for P
+  def find self haystack:Array[u8] span:Span -> Option[Span]
+    self.find haystack span
+  def prefix self haystack:Array[u8] span:Span -> Option[Span]
+    self.prefix haystack span
+  def memory_usage self -> i64
+    self.memory_usage
+  def is_fast self -> bool
+    self.is_fast
+
+## A type that encapsulates the selection of a prefilter algorithm from a
+## sequence of needles.
+##
+## The existence of this type is a little tricky, because we don't (currently)
+## use it for performing a search. Instead, we really only consume it by
+## converting the underlying prefilter into a trait object, whether that be
+## `dyn PrefilterI` or `dyn Strategy` (for the meta regex engine). In order
+## to avoid re-copying the prefilter selection logic, we isolate it here, and
+## then force anything downstream that wants to convert it to a trait object
+## to do trivial case analysis on it.
+##
+## One wonders whether we *should* use an enum instead of a trait object.
+## At time of writing, I chose trait objects based on instinct because 1) I
+## knew I wasn't going to inline anything and 2) there would potentially be
+## many different choices. However, as of time of writing, I haven't actually
+## compared the trait object approach to the enum approach. That probably
+## should be litigated, but I ran out of steam.
+##
+## Note that if the `alloc` feature is disabled, then values of this type
+## are (and should) never be constructed. Also, in practice, for any of the
+## prefilters to be selected, you'll need at least one of the `perf-literal-*`
+## features enabled.
+@derive(Debug)
+pub enum Choice
+  Memchr(Memchr)
+  Memchr2(Memchr2)
+  Memchr3(Memchr3)
+  Memmem(Memmem)
+  Teddy(Teddy)
+  ByteSet(ByteSet)
+  AhoCorasick(AhoCorasick)
+
+impl Choice
+  ## Select what is believed to be the best prefilter algorithm for the
+  ## match semantics and sequence of needles given.
+  ##
+  ## This selection algorithm uses the needles as given without any
+  ## modification. For example, if `[bar]` is given, then this doesn't
+  ## try to select `memchr` for `b`. Instead, it would select `memmem`
+  ## for `bar`. If callers would want `memchr` selected for `[bar]`, then
+  ## callers should massages the literals themselves. That is, callers are
+  ## responsible for heuristics surrounding which sequence of literals is
+  ## best.
+  ##
+  ## What this selection algorithm does is attempt to use the fastest
+  ## prefilter that works for the literals given. So if `[a, b]`, is given,
+  ## then `memchr2` is selected.
+  ##
+  ## Of course, which prefilter is selected is also subject to what
+  ## is available. For example, if `alloc` isn't enabled, then
+  ## that limits which prefilters can be selected. Similarly, if
+  ## `perf-literal-substring` isn't enabled, then nothing from the `memchr`
+  ## crate can be returned.
+  pub def new[B] kind:MatchKind needles:Array[B] -> Option[Choice]
+    if needles.length == 0
+      log.debug "prefilter building failed: found empty set of literals"
+      return None
+    if needles.any (fn (n:B) = n.is_empty)
+      log.debug "prefilter building failed: literals match empty string"
+      return None
+    if let Some(mut pre) = Memchr.new kind needles
+      log.debug "prefilter built: memchr"
+      return Some (Choice.Memchr pre)
+    if let Some(mut pre) = Memchr2.new kind needles
+      log.debug "prefilter built: memchr2"
+      return Some (Choice.Memchr2 pre)
+    if let Some(mut pre) = Memchr3.new kind needles
+      log.debug "prefilter built: memchr3"
+      return Some (Choice.Memchr3 pre)
+    if let Some(mut pre) = Memmem.new kind needles
+      log.debug "prefilter built: memmem"
+      return Some (Choice.Memmem pre)
+    if let Some(mut pre) = Teddy.new kind needles
+      log.debug "prefilter built: teddy"
+      return Some (Choice.Teddy pre)
+    if let Some(mut pre) = ByteSet.new kind needles
+      log.debug "prefilter built: byteset"
+      return Some (Choice.ByteSet pre)
+    if let Some(mut pre) = AhoCorasick.new kind needles
+      log.debug "prefilter built: aho-corasick"
+      return Some (Choice.AhoCorasick pre)
+    log.debug "prefilter building failed: no strategy could be found"
+    None
+
+
+## Extracts all of the prefix literals from the given HIR expressions into a
+## single `Seq`. The literals in the sequence are ordered with respect to the
+## order of the given HIR expressions and consistent with the match semantics
+## given.
+##
+## The sequence returned is "optimized." That is, they may be shrunk or even
+## truncated according to heuristics with the intent of making them more
+## useful as a prefilter. (Which translates to both using faster algorithms
+## and minimizing the false positive rate.)
+##
+## Note that this erases any connection between the literals and which pattern
+## (or patterns) they came from.
+##
+## The match kind given must correspond to the match semantics of the regex
+## that is represented by the HIRs given. The match semantics may change the
+## literal sequence returned.
+pub def prefixes[H] kind:MatchKind hirs:Array[H] -> literal.Seq
+  mut extractor = literal.Extractor.new
+  extractor.kind literal.ExtractKind.Prefix
+  mut prefixes = literal.Seq.empty
+  for hir in hirs
+    prefixes.union (extractor.extract hir)
+  log.debug "prefixes (len=${prefixes.length}, exact=${prefixes.is_exact}) extracted before optimization: $prefixes"
+  match kind
+    MatchKind.All ->
+      prefixes.sort
+      prefixes.dedup
+    MatchKind.LeftmostFirst ->
+      prefixes.optimize_for_prefix_by_preference
+  log.debug "prefixes (len=${prefixes.length}, exact=${prefixes.is_exact}) extracted after optimization: $prefixes"
+  prefixes
+
+## Like `prefixes`, but for all suffixes of all matches for the given HIRs.
+pub def suffixes[H] kind:MatchKind hirs:Array[H] -> literal.Seq
+  mut extractor = literal.Extractor.new
+  extractor.kind literal.ExtractKind.Suffix
+  mut suffixes = literal.Seq.empty
+  for hir in hirs
+    suffixes.union (extractor.extract hir)
+  log.debug "suffixes (len=${suffixes.length}, exact=${suffixes.is_exact}) extracted before optimization: $suffixes"
+  match kind
+    MatchKind.All ->
+      suffixes.sort
+      suffixes.dedup
+    MatchKind.LeftmostFirst ->
+      suffixes.optimize_for_suffix_by_preference
+  log.debug "suffixes (len=${suffixes.length}, exact=${suffixes.is_exact}) extracted after optimization: $suffixes"
+  suffixes

@@ -1,0 +1,216 @@
+## Auto-ported from builder.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import lib
+pub from aho_corasick.packed.ext import Pointer
+pub from aho_corasick.packed.pattern import Patterns
+pub from aho_corasick.packed.teddy.generic import Match
+
+## A builder for constructing a Teddy matcher.
+##
+## The builder primarily permits fine grained configuration of the Teddy
+## matcher. Most options are made only available for testing/benchmarking
+## purposes. In reality, options are automatically determined by the nature
+## and number of patterns given to the builder.
+@derive(Debug)
+pub struct Builder
+  ## When none, this is automatically determined. Otherwise, `false` means
+  ## slim Teddy is used (8 buckets) and `true` means fat Teddy is used
+  ## (16 buckets). Fat Teddy requires AVX2, so if that CPU feature isn't
+  ## available and Fat Teddy was requested, no matcher will be built.
+  pub only_fat: Option[bool]
+  ## When none, this is automatically determined. Otherwise, `false` means
+  ## that 128-bit vectors will be used (up to SSSE3 instructions) where as
+  ## `true` means that 256-bit vectors will be used. As with `fat`, if
+  ## 256-bit vectors are requested and they aren't available, then a
+  ## searcher will not be built.
+  pub only_256bit: Option[bool]
+  ## When true (the default), the number of patterns will be used as a
+  ## heuristic for refusing construction of a Teddy searcher. The point here
+  ## is that too many patterns can overwhelm Teddy. But this can be disabled
+  ## in cases where the caller knows better.
+  pub heuristic_pattern_limits: bool
+
+impl Builder
+  pub def default -> Builder
+    Builder.new
+
+  pub def default_val -> Builder = Builder.default
+
+impl Builder
+  ## Create a new builder for configuring a Teddy matcher.
+  pub def new -> Builder
+    Builder { only_fat: None, only_256bit: None, heuristic_pattern_limits: true }
+
+  ## Build a matcher for the set of patterns given. If a matcher could not
+  ## be built, then `None` is returned.
+  ##
+  ## Generally, a matcher isn't built if the necessary CPU features aren't
+  ## available, an unsupported target or if the searcher is believed to be
+  ## slower than standard techniques (i.e., if there are too many literals).
+  pub def build self patterns:Patterns -> Option[Searcher]
+    self.build_imp patterns
+
+  ## Require the use of Fat (true) or Slim (false) Teddy. Fat Teddy uses
+  ## 16 buckets where as Slim Teddy uses 8 buckets. More buckets are useful
+  ## for a larger set of literals.
+  ##
+  ## `None` is the default, which results in an automatic selection based
+  ## on the number of literals and available CPU features.
+  pub def only_fat inout self yes:Option[bool] -> Builder
+    self.only_fat = yes
+    self
+
+  ## Request the use of 256-bit vectors (true) or 128-bit vectors (false).
+  ## Generally, a larger vector size is better since it either permits
+  ## matching more patterns or matching more bytes in the haystack at once.
+  ##
+  ## `None` is the default, which results in an automatic selection based on
+  ## the number of literals and available CPU features.
+  pub def only_256bit inout self yes:Option[bool] -> Builder
+    self.only_256bit = yes
+    self
+
+  ## Request that heuristic limitations on the number of patterns be
+  ## employed. This useful to disable for benchmarking where one wants to
+  ## explore how Teddy performs on large number of patterns even if the
+  ## heuristics would otherwise refuse construction.
+  ##
+  ## This is enabled by default.
+  pub def heuristic_pattern_limits inout self yes:bool -> Builder
+    self.heuristic_pattern_limits = yes
+    self
+
+  pub def build_imp self patterns:Patterns -> Option[Searcher]
+    patlimit = self.heuristic_pattern_limits
+    if not true
+      log.debug "skipping Teddy because target isn't little endian"
+      return None
+    if patlimit and (patterns.length > 64)
+      log.debug "skipping Teddy because of too many patterns"
+      return None
+    None
+
+
+## A searcher that dispatches to one of several possible Teddy variants.
+@derive(Debug)
+pub struct Searcher
+  ## The Teddy variant we use. We use dynamic dispatch under the theory that
+  ## it results in better codegen then a enum, although this is a specious
+  ## claim.
+  ##
+  ## This `Searcher` is essentially a wrapper for a `SearcherT` trait
+  ## object. We just make `memory_usage` and `minimum_len` available without
+  ## going through dynamic dispatch.
+  pub imp: dyn SearcherT
+  ## Total heap memory used by the Teddy variant.
+  pub memory_usage: i64
+  ## The minimum haystack length this searcher can handle. It is intended
+  ## for callers to use some other search routine (such as Rabin-Karp) in
+  ## cases where the haystack (or remainer of the haystack) is too short.
+  pub minimum_len: i64
+
+impl Searcher
+  ## Look for the leftmost occurrence of any pattern in this search in the
+  ## given haystack starting at the given position.
+  ##
+  ## # Panics
+  ##
+  ## This panics when `haystack[at..].len()` is less than the minimum length
+  ## for this haystack.
+  pub def find self haystack:Array[u8] at:i64 -> Option[Match]
+    assert (haystack[at:].length >= self.minimum_len)
+    hayptr = haystack
+    teddym = (self.imp.find (hayptr.add at) (hayptr.add haystack.length))?
+    start = teddym.start.as_usize - hayptr.as_usize
+    r_end = teddym.r_end.as_usize - hayptr.as_usize
+    mut span = lib.Span { start: start, r_end: r_end }
+    mut pid = PatternID.new_unchecked teddym.pattern.as_usize
+    mut m = Match.new pid span
+    Some m
+
+  ## Returns the approximate total amount of heap used by this type, in
+  ## units of bytes.
+  pub def memory_usage self -> i64
+    self.memory_usage
+
+  ## Returns the minimum length, in bytes, that a haystack must be in order
+  ## to use it with this searcher.
+  pub def minimum_len self -> i64
+    self.minimum_len
+
+
+## A trait that provides dynamic dispatch over the different possible Teddy
+## variants on the same algorithm.
+##
+## On `x86_64` for example, it isn't known until runtime which of 12 possible
+## variants will be used. One might use one of the four slim 128-bit vector
+## variants, or one of the four 256-bit vector variants or even one of the
+## four fat 256-bit vector variants.
+##
+## Since this choice is generally made when the Teddy searcher is constructed
+## and this choice is based on the patterns given and what the current CPU
+## supports, it follows that there must be some kind of indirection at search
+## time that "selects" the variant chosen at build time.
+##
+## There are a few different ways to go about this. One approach is to use an
+## enum. It works fine, but in my experiments, this generally results in worse
+## codegen. Another approach, which is what we use here, is dynamic dispatch
+## via a trait object. We basically implement this trait for each possible
+## variant, select the variant we want at build time and convert it to a
+## trait object for use at search time.
+##
+## Another approach is to use function pointers and stick each of the possible
+## variants into a union. This is essentially isomorphic to the dynamic
+## dispatch approach, but doesn't require any allocations. Since this crate
+## requires `alloc`, there's no real reason (AFAIK) to go down this path. (The
+## `memchr` crate does this.)
+## Supertraits: UnwindSafe + RefUnwindSafe
+pub protocol SearcherT
+  ## Execute a search on the given haystack (identified by `start` and `end`
+  ## raw pointers).
+  ##
+  ## # Safety
+  ##
+  ## Essentially, the `start` and `end` pointers must be valid and point
+  ## to a haystack one can read. As long as you derive them from, for
+  ## example, a `&[u8]`, they should automatically satisfy all of the safety
+  ## obligations:
+  ##
+  ## * Both `start` and `end` must be valid for reads.
+  ## * Both `start` and `end` must point to an initialized value.
+  ## * Both `start` and `end` must point to the same allocated object and
+  ## must either be in bounds or at most one byte past the end of the
+  ## allocated object.
+  ## * Both `start` and `end` must be _derived from_ a pointer to the same
+  ## object.
+  ## * The distance between `start` and `end` must not overflow `isize`.
+  ## * The distance being in bounds must not rely on "wrapping around" the
+  ## address space.
+  ## * It must be the case that `start <= end`.
+  ## * `end - start` must be greater than the minimum length for this
+  ## searcher.
+  ##
+  ## Also, it is expected that implementations of this trait will tag this
+  ## method with a `target_feature` attribute. Callers must ensure that
+  ## they are executing this method in an environment where that attribute
+  ## is valid.
+  def find self start:i64 r_end:i64 -> Option[Match]
+
+pub const __cg821354561_1 = 1
+pub const __cg821354561_2 = 1
+pub const __cg821354561_3 = 1
+pub const __cg821354561_4 = 2
+pub const __cg821354561_5 = 2
+pub const __cg821354561_6 = 2
+pub const __cg821354561_7 = 3
+pub const __cg821354561_8 = 3
+pub const __cg821354561_9 = 3
+pub const __cg821354561_10 = 4
+pub const __cg821354561_11 = 4
+pub const __cg821354561_12 = 4
+pub const __cg821354561_13 = 1
+pub const __cg821354561_14 = 2
+pub const __cg821354561_15 = 3
+pub const __cg821354561_16 = 4

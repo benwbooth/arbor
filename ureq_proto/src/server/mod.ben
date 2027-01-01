@@ -1,0 +1,178 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import axum
+import server.amended as amended
+import server.state
+import server.recvreq as recvreq
+import server.send100 as send100
+import server.provres as provres
+import server.recvbody as recvbody
+import server.sendres as sendres
+import server.sendbody as sendbody
+import server.state as state
+pub from server.amended  import AmendedResponse
+pub from axum import Method
+pub from axum import Response
+pub from axum import StatusCode
+pub from ureq_proto.body import BodyReader
+pub from ureq_proto.body import BodyWriter
+pub from ureq_proto.ext import MethodExt
+pub from ureq_proto.ext import StatusCodeExt
+pub from ureq_proto.util import Writer
+pub from lib import ArrayVec
+pub from lib import CloseReason
+
+## Maximum number of headers to parse from an HTTP request.
+##
+## This constant defines the upper limit on the number of headers that can be
+## parsed from an incoming HTTP request. Requests with more headers than this
+## will be rejected.
+pub const MAX_REQUEST_HEADERS: i64 = 128
+## A state machine for an HTTP request/response cycle.
+##
+## This type represents a state machine that transitions through various
+## states during the lifecycle of an HTTP request/response.
+##
+## The type parameters are:
+## - `State`: The current state of the state machine (e.g., `RecvRequest`, `SendResponse`, etc.)
+## - `B`: The type of the response body (defaults to `()`)
+##
+## See the [state graph][crate::server] in the server module documentation for a
+## visual representation of the state transitions.
+pub struct Reply[State]
+  pub inner: Inner
+  pub _ph: ()
+
+@derive(Debug)
+pub struct Inner
+  pub phase: ResponsePhase
+  pub state: BodyState
+  pub response: Option[AmendedResponse]
+  pub close_reason: ArrayVec[CloseReason, __cg571723716_3]
+  pub force_recv_body: bool
+  pub force_send_body: bool
+  pub method: Option[Method]
+  pub expect_100: bool
+  pub expect_100_reject: bool
+
+@derive(Eq)
+pub enum ResponsePhase
+  Status
+  Headers(i64)
+  Body
+
+impl ResponsePhase
+  pub def is_prelude self -> bool
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      if (self == ResponsePhase.Status)
+        matched = true
+        match_result = Some (true)
+    if not matched
+      match self
+        ResponsePhase.Headers(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    match_result ?? false
+
+  pub def is_body self -> bool
+    self == ResponsePhase.Body
+
+
+@derive(Debug, Default)
+pub struct BodyState
+  pub reader: Option[BodyReader]
+  pub writer: Option[BodyWriter]
+  pub stop_on_chunk_boundary: bool
+
+impl BodyState
+  pub def default -> BodyState
+    BodyState
+      reader: None
+      writer: None
+      stop_on_chunk_boundary: false
+  pub def default_val -> BodyState = BodyState.default
+
+impl[S] Reply[S]
+  pub def wrap inner:Inner -> Reply[S] where S: Named
+    wrapped = Reply { inner: inner, _ph: () }
+    log.debug "$wrapped"
+    wrapped
+
+
+## The possible states after receiving a request.
+##
+## See [state graph][crate::server]
+pub enum RecvRequestResult
+  ## Client is expecting a 100-continue response.
+  Send100(Reply[Send100])
+  ## Receive a request body.
+  RecvBody(Reply[RecvBody])
+  ## Client did not send a body.
+  ProvideResponse(Reply[ProvideResponse])
+
+## Internal function to append a response to an existing inner state.
+##
+## This function is used when transitioning from a state that has received a request
+## to a state that will send a response.
+pub def append_request inner:Inner response:Response[()] -> Inner
+  method_allows_body = inner.method.unwrap.allow_request_body
+  status_allows_body = response.status.body_allowed
+  mut default_body_mode = if (method_allows_body and status_allows_body) == true then BodyWriter.new_chunked else BodyWriter.new_none
+  base_val = inner.state
+  Inner { phase: inner.phase, state: BodyState { reader: base_val.reader, writer: Some default_body_mode, stop_on_chunk_boundary: base_val.stop_on_chunk_boundary }, response: Some (AmendedResponse.new response), force_recv_body: inner.force_recv_body, force_send_body: inner.force_send_body, close_reason: inner.close_reason, method: inner.method, expect_100: inner.expect_100, expect_100_reject: inner.expect_100_reject }
+
+## Internal function to write a status line to a writer.
+##
+## This function is used when sending a response status line.
+pub def do_write_send_line line:(Version, StatusCode) inout w:Writer end_head:bool -> bool
+  helper = fn (w)
+    formatted = line.1.canonical_reason ?? "Unknown"
+    formatted_2 = if (end_head) == true then "\r\n" else ""
+    _ = w.write_str ("${line.0} ${line.1} $formatted\r\n$formatted_2")
+  w.try_write fn (w)
+    formatted = line.1.canonical_reason ?? "Unknown"
+    formatted_2 = if (end_head) == true then "\r\n" else ""
+    _ = w.write_str ("${line.0} ${line.1} $formatted\r\n$formatted_2")
+
+## The possible states after sending a response.
+##
+## After sending the response headers, the reply can transition to one of two states:
+## - `SendBody`: If the response has a body that needs to be sent
+## - `Cleanup`: If the response has no body (e.g., HEAD requests, 204 responses)
+##
+## See the [state graph][crate::server] for a visual representation.
+pub enum SendResponseResult
+  ## Send the response body.
+  SendBody(Reply[SendBody])
+  ## Proceed directly to cleanup without sending a body.
+  Cleanup(Reply[Cleanup])
+
+impl Reply[Cleanup]
+  ## Tell if we must close the connection.
+  pub def must_close_connection self -> bool
+    self.close_reason.is_some
+
+  ## If we are closing the connection, give a reason.
+  pub def close_reason self -> Option[String]
+    self.inner.close_reason.first.map (fn (s) = s.explain)
+
+
+impl[State: Named] fmt.Debug for Reply[State]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "Reply<${State.name}>"
+
+impl fmt.Debug for ResponsePhase
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      ResponsePhase.Status ->
+        f += "SendStatus"
+      ResponsePhase.Headers(_) ->
+        f += "SendHeaders"
+      ResponsePhase.Body ->
+        f += "SendBody"
+
+pub const __cg571723716_3 = 4

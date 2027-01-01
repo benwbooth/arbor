@@ -1,0 +1,295 @@
+## Auto-ported from agent.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import ureq
+import axum
+pub from axum import Method
+pub from axum import Request
+pub from axum import Response
+pub from ureq_proto import BodyMode
+pub from ureq.body import Body
+pub from ureq.config.typestate import AgentScope
+pub from ureq.config.typestate import HttpCrateScope
+pub from ureq.config import Config
+pub from ureq.config import ConfigBuilder
+pub from ureq.config import RequestLevelConfig
+pub from lib import app_http
+pub from ureq.middleware import MiddlewareNext
+pub from ureq.pool import ConnectionPool
+pub from ureq.request import ForceSendBody
+pub from ureq.resolver import DefaultResolver
+pub from ureq.resolver import Resolver
+pub from ureq.send_body import AsSendBody
+pub from ureq.transport import Connector
+pub from ureq.transport import DefaultConnector
+pub from ureq.transport import Transport
+pub from ureq.transport import boxed_connector
+pub from ureq.unversioned.transport import ConnectionDetails
+pub from ureq.unversioned.transport import RunConnector
+pub from lib import Error
+pub from lib import RequestBuilder
+pub from lib import SendBody
+pub from lib import WithBody
+pub from lib import WithoutBody
+
+## Agents keep state between requests.
+##
+## By default, no state, such as cookies, is kept between requests.
+## But by creating an agent as entry point for the request, we
+## can keep a state.
+##
+## # Example
+##
+## ```no_run
+## let mut agent = ureq::agent();
+##
+## agent
+## .post("http://example.com/post/login")
+## .send(b"my password")?;
+##
+## let secret = agent
+## .get("http://example.com/get/my-protected-page")
+## .call()?
+## .body_mut()
+## .read_to_string()?;
+##
+## println!("Secret is: {}", secret);
+## # Ok::<_, ureq::Error>(())
+## ```
+##
+## # About threads and cloning
+##
+## Agent uses inner [`Arc`]. Cloning an Agent results in an instance
+## that shares the same underlying connection pool and other state.
+##
+## The connection pool contains an inner [`Mutex`][std::sync::Mutex] which is (briefly)
+## held when borrowing a pooled connection, or returning a connection to the pool.
+##
+## All request functions in ureq have a signature similar to this:
+##
+## ```
+## # use ureq::{http, Body, AsSendBody, Error};
+## fn run(request: http::Request<impl AsSendBody>) -> Result<http::Response<Body>, Error> {
+## // <something>
+## # todo!()
+## }
+## ```
+##
+## It follows that:
+##
+## * An Agent is borrowed for the duration of:
+## 1. Sending the request header ([`http::Request`])
+## 2. Sending the request body ([`SendBody`])
+## 3. Receiving the response header ([`http::Response`])
+## * The [`Body`] of the response is not bound to the lifetime of the Agent.
+##
+## A response [`Body`] can be streamed (for instance via [`Body::into_reader()`]). The [`Body`]
+## implements [`Send`], which means it's possible to read the response body on another thread than
+## the one that run the request. Behind the scenes, the [`Body`] retains the connection to the remote
+## server and it is returned to the agent's pool, once the Body instance (or reader) is dropped.
+##
+## There is an asymmetry in that sending a request body will borrow the Agent instance, while receiving
+## the response body does not. This inconvenience is somewhat mitigated by that [`Agent::run()`] (or
+## going via the methods such as [`Agent::get()`]), borrows `&self`, i.e. not exclusive `mut` borrows.
+##
+## That cloning the agent shares the connection pool is considered a feature. It is often useful to
+## retain a single pool for the entire process, while dispatching requests from different threads.
+## And if we want separate pools, we can create multiple agents via one of the constructors
+## (such as [`Agent::new_with_config()`]).
+##
+## Note that both [`Config::clone()`] and [`Agent::clone()`] are  "cheap" meaning they should not
+## incur any heap allocation.
+pub struct Agent
+  pub config: Config
+  pub pool: ConnectionPool
+  pub resolver: dyn Resolver
+  pub run_connector: RunConnector
+
+impl Agent
+  ## Creates an agent with defaults.
+  pub def new_with_defaults -> Agent
+    Agent.with_parts_inner Config.default_val DefaultConnector.default_val DefaultResolver.default_val
+
+  ## Creates an agent with config.
+  pub def new_with_config config:Config -> Agent
+    Agent.with_parts_inner config DefaultConnector.default_val DefaultResolver.default_val
+
+  ## Shortcut to reach a [`ConfigBuilder`]
+  ##
+  ## This is the same as doing [`Config::builder()`].
+  pub def config_builder -> ConfigBuilder[AgentScope]
+    Config.builder
+
+  ## Creates an agent with a bespoke transport and resolver.
+  ##
+  ## _This is low level API that isn't for regular use of ureq._
+  pub def with_parts config:Config connector:Connector resolver:Resolver -> Agent
+    mut boxed = boxed_connector connector
+    Agent.with_parts_inner config boxed resolver
+
+  ## Inner helper to avoid additional boxing of the [`DefaultConnector`].
+  pub def with_parts_inner config:Config connector:dyn Connector resolver:Resolver -> Agent
+    pool = ConnectionPool.new connector config
+    run_connector = do
+      fn (details_in:ConnectionDetails)
+        mut details = details_in
+        pool.run_connector details
+    Agent { config: config, pool: pool, resolver: resolver, run_connector: run_connector }
+
+  ## Shut down the agent, interrupting its requests.
+  ##
+  ## Closes every connection the agent holds: the idle ones in the pool and the
+  ## ones in use by requests running on other threads (through clones of this
+  ## agent). A request blocked on a socket read or write returns an [`Error::Io`]
+  ## straight away, instead of waiting for the server or for a timeout. This
+  ## includes a response [`Body`] that is still being read. A TLS, SOCKS or
+  ## CONNECT handshake in progress fails too.
+  ##
+  ## A custom [`Connector`] that creates its own transports takes part by
+  ## registering them via [`ConnectionDetails::register_shutdown`][register_shutdown].
+  ##
+  ## [register_shutdown]: crate::unversioned::transport::ConnectionDetails::register_shutdown
+  ##
+  ## Clones share the pool, so this shuts down all of them. Afterwards they fail
+  ## new requests with an [`Error::Io`] of kind
+  ## [`NotConnected`](std::io::ErrorKind::NotConnected).
+  ##
+  ## Name resolution and a TCP connect in progress are not interrupted. They are
+  ## bounded by [`timeout_resolve`](ConfigBuilder::timeout_resolve) and
+  ## [`timeout_connect`](ConfigBuilder::timeout_connect). A connection that finishes
+  ## connecting after the shutdown fails like any other new request.
+  ##
+  ## Use this when the process must exit, or a worker must stop, without waiting
+  ## out the timeouts of requests in flight.
+  ##
+  ## # Example
+  ##
+  ## ```no_run
+  ## use std::thread;
+  ## use std::time::Duration;
+  ##
+  ## let agent = ureq::agent();
+  ##
+  ## let worker = {
+  ## let agent = agent.clone();
+  ## thread::spawn(move || agent.get("http://example.com/slow").call())
+  ## };
+  ##
+  ## thread::sleep(Duration::from_millis(100));
+  ##
+  ## // The worker's request fails with Error::Io instead of waiting for the server.
+  ## agent.shutdown();
+  ## assert!(worker.join().unwrap().is_err());
+  ## ```
+  pub def shutdown self -> ()
+    self.pool.shutdown
+
+  ## Run a [`http::Request<impl AsSendBody>`].
+  ##
+  ## Used to execute http crate [`http::Request`] directly on this agent.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use ureq::{http, Agent};
+  ##
+  ## let agent: Agent = Agent::new_with_defaults();
+  ##
+  ## let mut request =
+  ## http::Request::get("http://httpbin.org/get")
+  ## .body(())?;
+  ##
+  ## let body = agent.run(request)?
+  ## .body_mut()
+  ## .read_to_string()?;
+  ## # Ok::<(), ureq::Error>(())
+  ## ```
+  pub def run self request:Request[AsSendBody] -> Result[Response[Body], Error]
+    mut (parts, body) = request.into_parts
+    mut body = body.as_body
+    mut request = Request.from_parts parts ()
+    scrutinee = body.body_mode
+    has_body = not ((scrutinee.is_ok) and ((scrutinee.unwrap) == BodyMode.NoBody))
+    if (has_body and true)
+      request.extensions_mut.insert ForceSendBody
+    self.run_via_middleware request body
+
+  pub def run_via_middleware self request:Request[()] body:SendBody -> Result[Response[Body], Error]
+    mut (parts, _) = request.into_parts
+    mut request = app_http.Request.from_parts parts body
+    request.extensions_mut.insert (AgentInstance self)
+    next = MiddlewareNext.new self
+    next.handle request
+
+  ## Get the config for this agent.
+  pub def config self -> Config
+    self.config
+
+  ## Alter the configuration for an http crate request.
+  ##
+  ## Notice: It's an error to configure a [`http::Request`] using
+  ## one instance of [`Agent`] and run using another instance. The
+  ## library does not currently detect this situation, but it is
+  ## not considered a breaking change if this is enforced in
+  ## the future.
+  pub def configure_request[S: AsSendBody] self request_in:Request[S] -> ConfigBuilder[HttpCrateScope[S]]
+    mut request = request_in
+    mut exts = request.extensions_mut
+    if exts.get.is_none
+      exts.insert self.new_request_level_config
+    ConfigBuilder (HttpCrateScope request)
+
+  pub def new_request_level_config self -> RequestLevelConfig
+    RequestLevelConfig self.config
+
+  ## Make a GET request using this agent.
+  pub def get[T] self uri:T -> RequestBuilder[WithoutBody]
+    RequestBuilder__new[WithoutBody] self "GET" uri
+
+  ## Make a POST request using this agent.
+  pub def post[T] self uri:T -> RequestBuilder[WithBody]
+    RequestBuilder__new[WithBody] self "POST" uri
+
+  ## Make a PUT request using this agent.
+  pub def put[T] self uri:T -> RequestBuilder[WithBody]
+    RequestBuilder__new[WithBody] self "PUT" uri
+
+  ## Make a DELETE request using this agent.
+  pub def delete[T] self uri:T -> RequestBuilder[WithoutBody]
+    RequestBuilder__new[WithoutBody] self "DELETE" uri
+
+  ## Make a HEAD request using this agent.
+  pub def head[T] self uri:T -> RequestBuilder[WithoutBody]
+    RequestBuilder__new[WithoutBody] self "HEAD" uri
+
+  ## Make an OPTIONS request using this agent.
+  pub def options[T] self uri:T -> RequestBuilder[WithoutBody]
+    RequestBuilder__new[WithoutBody] self Method.OPTIONS uri
+
+  ## Make a CONNECT request using this agent.
+  pub def connect[T] self uri:T -> RequestBuilder[WithoutBody]
+    RequestBuilder__new[WithoutBody] self Method.CONNECT uri
+
+  ## Make a PATCH request using this agent.
+  pub def patch[T] self uri:T -> RequestBuilder[WithBody]
+    RequestBuilder__new[WithBody] self "PATCH" uri
+
+  ## Make a TRACE request using this agent.
+  pub def trace[T] self uri:T -> RequestBuilder[WithoutBody]
+    RequestBuilder__new[WithoutBody] self Method.TRACE uri
+
+
+pub struct AgentInstance
+  pub _0: Agent
+
+pub def AgentInstance _0:Agent -> AgentInstance
+  AgentInstance { _0 }
+
+impl From[Config] for Agent
+  def r_from value:Config -> Agent
+    Agent.new_with_config value
+
+impl fmt.Debug for Agent
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut dbg = f.debug_struct "Agent"
+    ((dbg.field "config" self.config).field "pool" self.pool).field "resolver" self.resolver
+    dbg.finish

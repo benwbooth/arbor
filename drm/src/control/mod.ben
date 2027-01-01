@@ -1,0 +1,758 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import ffi as ben_ffi
+import json
+import path
+import drm_ffi as ffi
+import control.atomic as atomic
+import control.connector as connector
+import control.crtc as crtc
+import control.dumbbuffer as dumbbuffer
+import control.encoder as encoder
+import control.framebuffer as framebuffer
+import control.plane as plane
+import control.syncobj as syncobj
+import control.property as property
+import control.dumbbuffer
+import drm.buffer as buffer
+import util
+import drm_ffi.gem
+import drm_ffi.mode.dumbbuffer
+import drm_ffi.mode
+import rustix.io
+pub from drm_fourcc import DrmFourcc
+pub from drm_fourcc import DrmModifier
+pub from drm_fourcc import UnrecognizedFourcc
+pub from bytemuck.allocation import TransparentWrapperAlloc
+pub from rustix.io import Errno
+pub from control.property import ValueType
+pub from rustix import mm
+
+## Raw handle for a drm resource
+pub type RawResourceHandle = i64
+## Id of a Lease
+pub type LeaseId = i64
+## Handle for a drm resource
+pub protocol ResourceHandle
+  ## Associated encoded object type
+  const FFI_TYPE: u32 = 0
+
+## Convert from a raw drm object value to a typed Handle
+##
+## Note: This does no verification on the validity of the original value
+pub def from_u32[T] raw:u32 -> Option[T]
+  (RawResourceHandle.new raw).map T.r_from
+
+## Error from [`Device::get_planar_framebuffer`]
+@derive(Debug)
+pub enum GetPlanarFramebufferError
+  ## IO error
+  Io(String)
+  ## Unrecognized fourcc format
+  UnrecognizedFourcc(drm_fourcc.UnrecognizedFourcc)
+
+impl fmt.Display for GetPlanarFramebufferError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      GetPlanarFramebufferError.Io(err) ->
+        f += "$err"
+      GetPlanarFramebufferError.UnrecognizedFourcc(err) ->
+        f += "$err"
+
+impl error.Error for GetPlanarFramebufferError
+  def source self -> Option[String]
+    match self
+      GetPlanarFramebufferError.Io(mut err) ->
+        Some err
+      GetPlanarFramebufferError.UnrecognizedFourcc(mut err) ->
+        Some err
+
+impl From[String] for GetPlanarFramebufferError
+  def r_from err:String -> GetPlanarFramebufferError
+    GetPlanarFramebufferError.Io err
+
+impl From[UnrecognizedFourcc] for GetPlanarFramebufferError
+  def r_from err:UnrecognizedFourcc -> GetPlanarFramebufferError
+    GetPlanarFramebufferError.UnrecognizedFourcc err
+
+## This trait should be implemented by any object that acts as a DRM device and
+## provides modesetting functionality.
+##
+## Like the parent [`super::Device`] trait, this crate does not
+## provide a concrete object for this trait.
+##
+## # Example
+## ```ignore
+## use drm::control::Device as ControlDevice;
+##
+## /// Assuming the [`Card`] wrapper already implements [`drm::Device`]
+## impl ControlDevice for Card {}
+## ```
+## Supertraits: Device
+pub protocol Device
+  ## Gets the set of resource handles that this device currently controls
+  def resource_handles self -> Result[ResourceHandles, String]
+    mut fbs = []
+    mut crtcs = []
+    mut connectors = []
+    mut encoders = []
+    ffi_res = (app_ffi.mode.get_resources self.as_fd (Some fbs) (Some crtcs) (Some connectors) (Some encoders))?
+    mut res = ResourceHandles { fbs: transmute_vec_from_u32 fbs, crtcs: transmute_vec_from_u32 crtcs, connectors: transmute_vec_from_u32 connectors, encoders: transmute_vec_from_u32 encoders, width: (ffi_res.min_width, ffi_res.max_width), height: (ffi_res.min_height, ffi_res.max_height) }
+    Ok res
+  ## Gets the set of plane handles that this device currently has
+  def plane_handles self -> Result[Array[plane.Handle], String]
+    mut planes = []
+    (app_ffi.mode.get_plane_resources self.as_fd (Some planes))?
+    Ok (transmute_vec_from_u32 planes)
+  ## Returns information about a specific connector
+  ##
+  ## ## Force-probing
+  ##
+  ## If `force_probe` is set to `true` and the DRM client is the current DRM master,
+  ## the kernel will perform a forced probe on the connector to refresh the connector status, modes and EDID.
+  ## A forced-probe can be slow, might cause flickering and the ioctl will block.
+  ##
+  ## - User needs to force-probe connectors to ensure their metadata is up-to-date at startup and after receiving a hot-plug event.
+  ## - User may perform a forced-probe when the user explicitly requests it.
+  ## - User shouldn’t perform a forced-probe in other situations.
+  def get_connector self handle:connector.Handle force_probe:bool -> Result[connector.Info, String]
+    mut encoders = []
+    mut modes = []
+    mut ffi_info = (app_ffi.mode.get_connector self.as_fd handle None None (Some modes) (Some encoders) force_probe)?
+    match_val = match (ffi_info.mm_width, ffi_info.mm_height)
+      (0, 0) -> None
+      (mut x, mut y) -> Some (x, y)
+      _ -> panic "non-exhaustive match"
+    mut connector = connector.Info { handle: handle, interface: connector.Interface.app_from ffi_info.connector_type, interface_id: ffi_info.connector_type_id, connection: connector.State.app_from ffi_info.connection, size: match_val, modes: Mode.wrap_vec modes, encoders: transmute_vec_from_u32 encoders, curr_enc: ffi_info.encoder_id, subpixel: connector.SubPixel.from_raw ffi_info.subpixel }
+    Ok connector
+  ## Returns information about a specific encoder
+  def get_encoder self handle:encoder.Handle -> Result[encoder.Info, String]
+    mut info = (app_ffi.mode.get_encoder self.as_fd handle)?
+    mut enc = encoder.Info { handle: handle, enc_type: encoder.Kind.app_from info.encoder_type, crtc: from_u32 info.crtc_id, pos_crtcs: info.possible_crtcs, pos_clones: info.possible_clones }
+    Ok enc
+  ## Returns information about a specific CRTC
+  def get_crtc self handle:crtc.Handle -> Result[crtc.Info, String]
+    mut info = (app_ffi.mode.get_crtc self.as_fd handle)?
+    match_val = match info.mode_valid
+      0 -> None
+      _ -> Some (Mode.r_from info.mode)
+    mut crtc = crtc.Info { handle: handle, position: (info.x, info.y), mode: match_val, fb: from_u32 info.fb_id, gamma_length: info.gamma_size }
+    Ok crtc
+  ## Set CRTC state
+  def set_crtc self handle:crtc.Handle framebuffer:Option[framebuffer.Handle] pos:(u32, u32) conns:Array[connector.Handle] mode:Option[Mode] -> Result[(), String]
+    _info = (app_ffi.mode.set_crtc self.as_fd handle ((framebuffer.map (fn (_x) = Path _x)) ?? 0) pos.0 pos.1 (trunc_i64 (trunc_i64 conns)) (mode.map (fn (m:Mode) = m)))?
+    Ok ()
+  ## Returns information about a specific framebuffer
+  def get_framebuffer self handle:framebuffer.Handle -> Result[framebuffer.Info, String]
+    mut info = (app_ffi.mode.get_framebuffer self.as_fd handle)?
+    mut fb = framebuffer.Info { handle: handle, size: (info.width, info.height), pitch: info.pitch, bpp: info.bpp, depth: info.depth, buffer: from_u32 info.handle }
+    Ok fb
+  ## Returns information about a specific framebuffer (with modifiers)
+  def get_planar_framebuffer self handle:framebuffer.Handle -> Result[framebuffer.PlanarInfo, GetPlanarFramebufferError]
+    mut info = (app_ffi.mode.get_framebuffer2 self.as_fd handle)?
+    pixel_format = (DrmFourcc.try_from info.pixel_format)?
+    flags = (info.flags) & 0
+    bfa_val = 0
+    modifier = if ((((flags) & bfa_val) == bfa_val)) == true then Some (DrmModifier.r_from info.modifier[0]) else None
+    mut fb = framebuffer.PlanarInfo { handle: handle, size: (info.width, info.height), pixel_format: pixel_format, flags: flags, buffers: bytemuck.cast info.handles, pitches: info.pitches, offsets: info.offsets, modifier: modifier }
+    Ok fb
+  ## Add a new framebuffer
+  def add_framebuffer[B] self buffer:B depth:u32 bpp:u32 -> Result[framebuffer.Handle, String] where B: Buffer
+    mut (w, h) = buffer.size
+    mut info = (app_ffi.mode.add_fb self.as_fd w h buffer.pitch bpp depth buffer.handle)?
+    Ok (from_u32 info.fb_id).unwrap
+  ## Add framebuffer (with modifiers)
+  def add_planar_framebuffer[B] self planar_buffer:B flags:FbCmd2Flags -> Result[framebuffer.Handle, String] where B: PlanarBuffer
+    mut modifier = planar_buffer.modifier.filter (fn (modifier) = not (modifier == DrmModifier.Invalid))
+    bfa_val = 0
+    has_modifier = ((flags) & bfa_val) == bfa_val
+    assert ((has_modifier and modifier.is_some) or ((not has_modifier) and modifier.is_none))
+    mut modifier = do
+      if let Some(mut modifier) = modifier
+        u64.r_from modifier
+      else
+        0
+    mut (w, h) = planar_buffer.size
+    mut opt_handles = planar_buffer.handles
+    mut handles = bytemuck.cast opt_handles
+    mut mods = [opt_handles[0].map_or 0 (fn (_) = modifier), opt_handles[1].map_or 0 (fn (_) = modifier), opt_handles[2].map_or 0 (fn (_) = modifier), opt_handles[3].map_or 0 (fn (_) = modifier)]
+    mut info = (app_ffi.mode.add_fb2 self.as_fd w h (trunc_u32 planar_buffer.format) handles planar_buffer.pitches planar_buffer.offsets mods flags)?
+    Ok (from_u32 info.fb_id).unwrap
+  ## Mark parts of a framebuffer dirty
+  def dirty_framebuffer self handle:framebuffer.Handle clips:Array[ClipRect] -> Result[(), String]
+    (app_ffi.mode.dirty_fb self.as_fd handle (slice.from_raw_parts (trunc_i64 clips) clips.length))?
+    Ok ()
+  ## Destroy a framebuffer
+  def destroy_framebuffer self handle:framebuffer.Handle -> Result[(), String]
+    app_ffi.mode.rm_fb self.as_fd handle
+  ## Returns information about a specific plane
+  def get_plane self handle:plane.Handle -> Result[plane.Info, String]
+    mut formats = []
+    mut info = (app_ffi.mode.get_plane self.as_fd handle (Some formats))?
+    mut plane = plane.Info { handle: handle, crtc: from_u32 info.crtc_id, fb: from_u32 info.fb_id, pos_crtcs: info.possible_crtcs, formats: transmute_vec_from_u32 formats }
+    Ok plane
+  ## Set plane state.
+  ##
+  ## Providing no framebuffer clears the plane.
+  def set_plane self handle:plane.Handle crtc:crtc.Handle framebuffer:Option[framebuffer.Handle] flags:u32 crtc_rect:(i32, i32, u32, u32) src_rect:(u32, u32, u32, u32) -> Result[(), String]
+    _info = (app_ffi.mode.set_plane self.as_fd handle crtc ((framebuffer.map (fn (_x) = Path _x)) ?? 0) flags crtc_rect.0 crtc_rect.1 crtc_rect.2 crtc_rect.3 src_rect.0 src_rect.1 src_rect.2 src_rect.3)?
+    Ok ()
+  ## Returns information about a specific property.
+  def get_property self handle:property.Handle -> Result[property.Info, String]
+    mut values = []
+    mut enums = []
+    mut info = (app_ffi.mode.get_property self.as_fd handle (Some values) (Some enums))?
+    flags = (info.flags) & 0
+    val_type = do
+      bfa_val = 0
+      if ((flags) & bfa_val) == bfa_val
+        mut min = values[0]
+        mut max = values[1]
+        match (min, max)
+          (0, 1) -> ValueType.Boolean
+          (mut min, mut max) -> ValueType.UnsignedRange min max
+          _ -> panic "non-exhaustive match"
+      else
+        bfa_val_2 = 0
+        if ((flags) & bfa_val_2) == bfa_val_2
+          mut min = values[0]
+          mut max = values[1]
+          ValueType.SignedRange (trunc_i64 min) (trunc_i64 max)
+        else
+          bfa_val_3 = 0
+          if ((flags) & bfa_val_3) == bfa_val_3
+            mut enum_values = control.property.EnumValues { values: values, enums: property.EnumValue.wrap_vec enums }
+            ValueType.Enum enum_values
+          else
+            bfa_val_4 = 0
+            if ((flags) & bfa_val_4) == bfa_val_4
+              ValueType.Blob
+            else
+              bfa_val_5 = 0
+              if ((flags) & bfa_val_5) == bfa_val_5
+                ValueType.Bitmask
+              else
+                bfa_val_6 = 0
+                if ((flags) & bfa_val_6) == bfa_val_6
+                  match trunc_u32 values[0]
+                    ffi.DRM_MODE_OBJECT_CRTC ->
+                      ValueType.CRTC
+                    ffi.DRM_MODE_OBJECT_CONNECTOR ->
+                      ValueType.Connector
+                    ffi.DRM_MODE_OBJECT_ENCODER ->
+                      ValueType.Encoder
+                    ffi.DRM_MODE_OBJECT_FB ->
+                      ValueType.Framebuffer
+                    ffi.DRM_MODE_OBJECT_PLANE ->
+                      ValueType.Plane
+                    ffi.DRM_MODE_OBJECT_PROPERTY ->
+                      ValueType.Property
+                    ffi.DRM_MODE_OBJECT_BLOB ->
+                      ValueType.Blob
+                    ffi.DRM_MODE_OBJECT_ANY ->
+                      ValueType.Object
+                    _ ->
+                      ValueType.Unknown
+                else
+                  ValueType.Unknown
+    bfa_val_7 = 0
+    bfa_val_8 = 0
+    mut property = property.Info { handle: handle, val_type: val_type, mutable: not (((flags) & bfa_val_7) == bfa_val_7), atomic: ((flags) & bfa_val_8) == bfa_val_8, info: info }
+    Ok property
+  ## Sets a property for a specific resource.
+  def set_property[T: ResourceHandle] self handle:T prop:property.Handle value:property.RawValue -> Result[(), String]
+    (app_ffi.mode.set_property self.as_fd prop handle T.FFI_TYPE value)?
+    Ok ()
+  ## Create a property blob value from a given data blob
+  def create_property_blob[T] self data:T -> Result[property.Value, String]
+    mut data = slice.from_raw_parts_mut (trunc_i64 (trunc_i64 data)) (sizeof T)
+    blob = (app_ffi.mode.create_property_blob self.as_fd data)?
+    Ok (property.Value.Blob blob.blob_id)
+  ## Get a property blob's data
+  def get_property_blob self blob:u64 -> Result[Array[u8], String]
+    mut data = []
+    (app_ffi.mode.get_property_blob self.as_fd (trunc_u32 blob) (Some data))?
+    Ok data
+  ## Destroy a given property blob value
+  def destroy_property_blob self blob:u64 -> Result[(), String]
+    (app_ffi.mode.destroy_property_blob self.as_fd (trunc_u32 blob))?
+    Ok ()
+  ## Returns the set of [`Mode`]s that a particular connector supports.
+  def get_modes self handle:connector.Handle -> Result[Array[Mode], String]
+    mut modes = []
+    _ffi_info = (app_ffi.mode.get_connector self.as_fd handle None None (Some modes) None false)?
+    Ok (Mode.wrap_vec modes)
+  ## Gets a list of property handles and values for this resource.
+  def get_properties[T: ResourceHandle] self handle:T -> Result[PropertyValueSet, String]
+    mut prop_ids = []
+    mut prop_vals = []
+    (app_ffi.mode.get_properties self.as_fd handle T.FFI_TYPE (Some prop_ids) (Some prop_vals))?
+    mut prop_val_set = PropertyValueSet { prop_ids: transmute_vec_from_u32 prop_ids, prop_vals: prop_vals }
+    Ok prop_val_set
+  ## Receive the currently set gamma ramp of a crtc
+  def get_gamma self crtc:crtc.Handle inout red:Array[u16] inout green:Array[u16] inout blue:Array[u16] -> Result[(), String]
+    crtc_info = (self.get_crtc crtc)?
+    if (((trunc_i64 crtc_info.gamma_length) > red.length) or ((trunc_i64 crtc_info.gamma_length) > green.length)) or ((trunc_i64 crtc_info.gamma_length) > blue.length)
+      return Err Errno.INVAL
+    (app_ffi.mode.get_gamma self.as_fd crtc (trunc_i64 crtc_info.gamma_length) red green blue)?
+    Ok ()
+  ## Set a gamma ramp for the given crtc
+  def set_gamma self crtc:crtc.Handle red:Array[u16] green:Array[u16] blue:Array[u16] -> Result[(), String]
+    crtc_info = (self.get_crtc crtc)?
+    if (((trunc_i64 crtc_info.gamma_length) > red.length) or ((trunc_i64 crtc_info.gamma_length) > green.length)) or ((trunc_i64 crtc_info.gamma_length) > blue.length)
+      return Err Errno.INVAL
+    (app_ffi.mode.set_gamma self.as_fd crtc (trunc_i64 crtc_info.gamma_length) red green blue)?
+    Ok ()
+  ## Open a GEM buffer handle by name
+  def open_buffer self name:buffer.Name -> Result[buffer.Handle, String]
+    mut info = (drm_ffi.gem.open self.as_fd name)?
+    Ok (from_u32 info.handle).unwrap
+  ## Close a GEM buffer handle
+  def close_buffer self handle:buffer.Handle -> Result[(), String]
+    _info = (drm_ffi.gem.close self.as_fd handle)?
+    Ok ()
+  ## Create a new dumb buffer with a given size and pixel format
+  def create_dumb_buffer self size:(u32, u32) format:buffer.DrmFourcc bpp:u32 -> Result[DumbBuffer, String]
+    mut info = (drm_ffi.mode.dumbbuffer.create self.as_fd size.0 size.1 bpp 0)?
+    mut dumb = DumbBuffer { size: (info.width, info.height), length: trunc_i64 info.size, format: format, pitch: info.pitch, handle: (from_u32 info.handle).unwrap }
+    Ok dumb
+  ## Map the buffer for access
+  def map_dumb_buffer self inout buffer:DumbBuffer -> Result[DumbMapping, String]
+    info = (drm_ffi.mode.dumbbuffer.map self.as_fd buffer.handle 0 0)?
+    map = do
+      mut prot = mm.ProtFlags.READ | mm.ProtFlags.WRITE
+      mut flags = mm.MapFlags.SHARED
+      mut fd = self.as_fd
+      mut offset = info.offset
+      (mm.mmap 0 buffer.length prot flags fd offset)?
+    mut mapping = DumbMapping { _phantom: (), map: slice.from_raw_parts_mut (trunc_i64 map) buffer.length }
+    Ok mapping
+  ## Free the memory resources of a dumb buffer
+  def destroy_dumb_buffer self buffer:DumbBuffer -> Result[(), String]
+    _info = (drm_ffi.mode.dumbbuffer.destroy self.as_fd buffer.handle)?
+    Ok ()
+  ## Sets a hardware-cursor on the given crtc with the image of a given buffer
+  ##
+  ## A buffer argument of [`None`] will clear the cursor.
+  def set_cursor[B] self crtc:crtc.Handle buffer:Option[B] -> Result[(), String] where B: Buffer
+    call_res = buffer.map fn (buf:B)
+      mut (w, h) = buf.size
+      (buf.handle, w, h)
+    mut (id, w, h) = call_res ?? (0, 0, 0)
+    (drm_ffi.mode.set_cursor self.as_fd crtc id w h)?
+    Ok ()
+  ## Sets a hardware-cursor on the given crtc with the image of a given buffer
+  ## and a hotspot marking the click point of the cursor.
+  ##
+  ## A buffer argument of [`None`] will clear the cursor.
+  def set_cursor2[B] self crtc:crtc.Handle buffer:Option[B] hotspot:(i32, i32) -> Result[(), String] where B: Buffer
+    call_res = buffer.map fn (buf:B)
+      mut (w, h) = buf.size
+      (buf.handle, w, h)
+    mut (id, w, h) = call_res ?? (0, 0, 0)
+    (drm_ffi.mode.set_cursor2 self.as_fd crtc id w h hotspot.0 hotspot.1)?
+    Ok ()
+  ## Moves a set cursor on a given crtc
+  def move_cursor self crtc:crtc.Handle pos:(i32, i32) -> Result[(), String]
+    (drm_ffi.mode.move_cursor self.as_fd crtc pos.0 pos.1)?
+    Ok ()
+  ## Request an atomic commit with given flags and property-value pair for a list of objects.
+  def atomic_commit self flags:AtomicCommitFlags req:atomic.AtomicModeReq -> Result[(), String]
+    drm_ffi.mode.atomic_commit self.as_fd flags (trunc_i64 (trunc_i64 req.objects)) req.count_props_per_object (trunc_i64 (trunc_i64 req.props)) req.values
+  ## Convert a prime file descriptor to a GEM buffer handle
+  def prime_fd_to_buffer self fd:BorrowedFd -> Result[buffer.Handle, String]
+    mut info = (app_ffi.gem.fd_to_handle self.as_fd fd)?
+    Ok (from_u32 info.handle).unwrap
+  ## Convert a GEM buffer handle to a prime file descriptor
+  def buffer_to_prime_fd self handle:buffer.Handle flags:u32 -> Result[OwnedFd, String]
+    mut info = (app_ffi.gem.handle_to_fd self.as_fd handle flags)?
+    Ok (OwnedFd.from_raw_fd info.fd)
+  ## Queue a page flip on the given crtc
+  def page_flip self handle:crtc.Handle framebuffer:framebuffer.Handle flags:PageFlipFlags target_sequence:Option[PageFlipTarget] -> Result[(), String]
+    mut flags = flags
+    mut sequence = match target_sequence
+      Some(PageFlipTarget.Absolute(n)) ->
+        flags = (flags | app_ffi.drm_sys.DRM_MODE_PAGE_FLIP_TARGET_ABSOLUTE)
+        n
+      Some(PageFlipTarget.Relative(n)) ->
+        flags = (flags | app_ffi.drm_sys.DRM_MODE_PAGE_FLIP_TARGET_RELATIVE)
+        n
+      None -> 0
+      _ -> panic "non-exhaustive match"
+    (app_ffi.mode.page_flip self.as_fd handle framebuffer flags sequence)?
+    Ok ()
+  ## Creates a syncobj.
+  def create_syncobj self signalled:bool -> Result[syncobj.Handle, String]
+    mut info = (app_ffi.syncobj.create self.as_fd signalled)?
+    Ok (from_u32 info.handle).unwrap
+  ## Destroys a syncobj.
+  def destroy_syncobj self handle:syncobj.Handle -> Result[(), String]
+    (app_ffi.syncobj.destroy self.as_fd handle)?
+    Ok ()
+  ## Exports a syncobj as an inter-process file descriptor or as a poll()-able sync file.
+  def syncobj_to_fd self handle:syncobj.Handle export_sync_file:bool -> Result[OwnedFd, String]
+    mut info = (app_ffi.syncobj.handle_to_fd self.as_fd handle export_sync_file)?
+    Ok (OwnedFd.from_raw_fd info.fd)
+  ## Imports a file descriptor exported by [`Self::syncobj_to_fd`] back into a process-local handle.
+  def fd_to_syncobj self fd:BorrowedFd import_sync_file:bool -> Result[syncobj.Handle, String]
+    mut info = (app_ffi.syncobj.fd_to_handle self.as_fd fd import_sync_file)?
+    Ok (from_u32 info.handle).unwrap
+  ## Waits for one or more syncobjs to become signalled.
+  def syncobj_wait self handles:Array[syncobj.Handle] timeout_nsec:i64 wait_all:bool wait_for_submit:bool -> Result[u32, String]
+    mut info = (app_ffi.syncobj.wait self.as_fd (bytemuck.cast_slice handles) timeout_nsec wait_all wait_for_submit)?
+    Ok info.first_signaled
+  ## Resets (un-signals) one or more syncobjs.
+  def syncobj_reset self handles:Array[syncobj.Handle] -> Result[(), String]
+    (app_ffi.syncobj.reset self.as_fd (bytemuck.cast_slice handles))?
+    Ok ()
+  ## Signals one or more syncobjs.
+  def syncobj_signal self handles:Array[syncobj.Handle] -> Result[(), String]
+    (app_ffi.syncobj.signal self.as_fd (bytemuck.cast_slice handles))?
+    Ok ()
+  ## Waits for one or more specific timeline syncobj points.
+  def syncobj_timeline_wait self handles:Array[syncobj.Handle] points:Array[u64] timeout_nsec:i64 wait_all:bool wait_for_submit:bool wait_available:bool -> Result[u32, String]
+    mut info = (app_ffi.syncobj.timeline_wait self.as_fd (bytemuck.cast_slice handles) points timeout_nsec wait_all wait_for_submit wait_available)?
+    Ok info.first_signaled
+  ## Queries for state of one or more timeline syncobjs.
+  def syncobj_timeline_query self handles:Array[syncobj.Handle] inout points:Array[u64] last_submitted:bool -> Result[(), String]
+    (app_ffi.syncobj.query self.as_fd (bytemuck.cast_slice handles) points last_submitted)?
+    Ok ()
+  ## Transfers one timeline syncobj point to another.
+  def syncobj_timeline_transfer self src_handle:syncobj.Handle dst_handle:syncobj.Handle src_point:u64 dst_point:u64 -> Result[(), String]
+    (app_ffi.syncobj.transfer self.as_fd src_handle dst_handle src_point dst_point)?
+    Ok ()
+  ## Signals one or more specific timeline syncobj points.
+  def syncobj_timeline_signal self handles:Array[syncobj.Handle] points:Array[u64] -> Result[(), String]
+    (app_ffi.syncobj.timeline_signal self.as_fd (bytemuck.cast_slice handles) points)?
+    Ok ()
+  ## Register an eventfd to be signalled by a syncobj.
+  def syncobj_eventfd self handle:syncobj.Handle point:u64 eventfd:BorrowedFd wait_available:bool -> Result[(), String]
+    (app_ffi.syncobj.eventfd self.as_fd handle point eventfd wait_available)?
+    Ok ()
+  ## Create a drm lease
+  def create_lease self objects:Array[RawResourceHandle] flags:u32 -> Result[(LeaseId, OwnedFd), String]
+    mut lease = (app_ffi.mode.create_lease self.as_fd (bytemuck.cast_slice objects) flags)?
+    Ok (lease.lessee_id, OwnedFd.from_raw_fd (lease.fd as RawFd))
+  ## List active lessees
+  def list_lessees self -> Result[Array[LeaseId], String]
+    mut lessees = []
+    (app_ffi.mode.list_lessees self.as_fd (Some lessees))?
+    Ok (transmute_vec_from_u32 lessees)
+  ## Revoke a previously issued drm lease
+  def revoke_lease self lessee_id:LeaseId -> Result[(), String]
+    app_ffi.mode.revoke_lease self.as_fd lessee_id.get
+  ## Receive pending events
+  def receive_events self -> Result[Events, String]
+    mut event_buf: Array[u8] = [0; 1024]
+    mut amount = (rustix.io.read self.as_fd event_buf)?
+    Ok (Events.with_event_buf event_buf amount)
+
+## List of leased resources
+pub struct LeaseResources
+  ## leased crtcs
+  pub crtcs: Array[crtc.Handle]
+  ## leased connectors
+  pub connectors: Array[connector.Handle]
+  ## leased planes
+  pub planes: Array[plane.Handle]
+
+## Query lease resources
+pub def get_lease[D: AsFd] lease:D -> Result[LeaseResources, String]
+  mut crtcs = []
+  mut connectors = []
+  mut planes = []
+  mut objects = []
+  (app_ffi.mode.get_lease lease.as_fd (Some objects))?
+  (app_ffi.mode.get_resources lease.as_fd None (Some crtcs) (Some connectors) None)?
+  (app_ffi.mode.get_plane_resources lease.as_fd (Some planes))?
+  call_res = crtcs.filter fn (handle_in)
+    mut handle = handle_in
+    objects.contains handle
+  call_res_2 = connectors.filter fn (handle_in)
+    mut handle = handle_in
+    objects.contains handle
+  call_res_3 = planes.filter fn (handle_in)
+    mut handle = handle_in
+    objects.contains handle
+  Ok (LeaseResources { crtcs: transmute_vec_from_u32[crtc.Handle] call_res, connectors: transmute_vec_from_u32[connector.Handle] call_res_2, planes: transmute_vec_from_u32[plane.Handle] call_res_3 })
+
+pub newtype PageFlipFlags = u32
+## Target to alter the sequence of page flips
+##
+## These represent the [`ffi::drm_sys::DRM_MODE_PAGE_FLIP_TARGET`] bits
+## of [`PageFlipFlags`] wrapped in a regular `enum` due to their
+## mutual-exclusiveness.
+@derive(Debug, Eq, Hash)
+pub enum PageFlipTarget
+  ## Absolute Vblank Sequence
+  Absolute(u32)
+  ## Relative Vblank Sequence (to the current, when calling)
+  Relative(u32)
+
+## Iterator over [`Event`]s of a device. Create via [`Device::receive_events()`].
+pub struct Events
+  pub event_buf: Array[u8]
+  pub amount: i64
+  pub i: i64
+
+impl Events
+  ## Create [`Event`]s iterator from buffer read using something other than
+  ## [`Device::receive_events()`].
+  pub def with_event_buf event_buf:Array[u8] amount:i64 -> Events
+    Events { event_buf: event_buf, amount: amount, i: 0 }
+
+
+## An event from a device.
+pub enum Event
+  ## A vblank happened
+  Vblank(VblankEvent)
+  ## A page flip happened
+  PageFlip(PageFlipEvent)
+  ## Unknown event, raw data provided
+  Unknown(Array[u8])
+
+## Vblank event
+pub struct VblankEvent
+  ## sequence of the frame
+  pub frame: u32
+  ## time at which the vblank occurred
+  pub time: i64
+  ## crtc that did throw the event
+  pub crtc: crtc.Handle
+  ## user data that was passed to wait_vblank
+  pub user_data: i64
+
+## Page Flip event
+pub struct PageFlipEvent
+  ## sequence of the frame
+  pub frame: u32
+  ## duration between events
+  pub duration: i64
+  ## crtc that did throw the event
+  pub crtc: crtc.Handle
+
+impl Iterator for Events
+  type Item = Event
+  def next inout self -> Option[Event]
+    if (self.amount > 0) and (self.i < self.amount)
+      mut event_ptr = trunc_i64 (self.event_buf.add self.i)
+      event = ptr.read_unaligned event_ptr
+      self.i += trunc_i64 event.length
+      match event.type_
+        ffi.DRM_EVENT_VBLANK ->
+          vblank_event = ptr.read_unaligned (trunc_i64 event_ptr)
+          Some (Event.Vblank (VblankEvent { frame: vblank_event.sequence, time: ((trunc_u64 vblank_event.tv_sec) * 1000) + ((vblank_event.tv_usec * 1000) / 1000000), crtc: (from_u32 (trunc_u32 vblank_event.crtc_id)).unwrap, user_data: trunc_i64 vblank_event.user_data }))
+        ffi.DRM_EVENT_FLIP_COMPLETE ->
+          vblank_event = ptr.read_unaligned (trunc_i64 event_ptr)
+          Some (Event.PageFlip (PageFlipEvent { frame: vblank_event.sequence, duration: ((trunc_u64 vblank_event.tv_sec) * 1000) + ((vblank_event.tv_usec * 1000) / 1000000), crtc: (from_u32 (if (vblank_event.crtc_id != 0) == true then vblank_event.crtc_id else (trunc_u32 vblank_event.user_data))).unwrap }))
+        _ ->
+          Some (Event.Unknown self.event_buf[(self.i - (trunc_i64 event.length)):self.i].to_vec)
+    else
+      None
+
+## The set of [`ResourceHandles`] that a
+## [`Device`] exposes. Excluding Plane resources.
+@derive(Debug, Hash, Eq)
+pub struct ResourceHandles
+  ## Set of [`framebuffer::Handle`]
+  pub fbs: Array[framebuffer.Handle]
+  ## Set of [`crtc::Handle`]
+  pub crtcs: Array[crtc.Handle]
+  ## Set of [`connector::Handle`]
+  pub connectors: Array[connector.Handle]
+  ## Set of [`encoder::Handle`]
+  pub encoders: Array[encoder.Handle]
+  pub width: (u32, u32)
+  pub height: (u32, u32)
+
+impl ResourceHandles
+  ## Returns the set of [`connector::Handle`]
+  pub def connectors self -> Array[connector.Handle]
+    self.connectors
+
+  ## Returns the set of [`encoder::Handle`]
+  pub def encoders self -> Array[encoder.Handle]
+    self.encoders
+
+  ## Returns the set of [`crtc::Handle`]
+  pub def crtcs self -> Array[crtc.Handle]
+    self.crtcs
+
+  ## Returns the set of [`framebuffer::Handle`]
+  pub def framebuffers self -> Array[framebuffer.Handle]
+    self.fbs
+
+  ## Returns the supported minimum and maximum width for framebuffers
+  pub def supported_fb_width self -> RangeBounds
+    self.width.0..=self.width.1
+
+  ## Returns the supported minimum and maximum height for framebuffers
+  pub def supported_fb_height self -> RangeBounds
+    self.height.0..=self.height.1
+
+  ## Apply a filter the all crtcs of these resources, resulting in a list of crtcs allowed.
+  pub def filter_crtcs self filter:CrtcListFilter -> Array[crtc.Handle]
+    (self.crtcs.enumerate.filter (fn (pair) = ((1 << pair.0) & filter._0) != 0)).map (fn (pair) = pair.1)
+
+
+@derive(Debug, Eq)
+pub struct CrtcListFilter
+  pub _0: u32
+
+pub def CrtcListFilter _0:u32 -> CrtcListFilter
+  CrtcListFilter { _0 }
+
+## Resolution and timing information for a display mode.
+@repr(C)
+@derive(Hash, Eq)
+pub struct Mode
+  pub mode: drm_mode_modeinfo
+
+impl Mode
+  ## Returns the name of this mode.
+  pub def name self -> String
+    c_str = do
+      unsafe
+        ben_ffi.read_cstr self.mode.name[0]
+    c_str
+
+  ## Returns the clock speed of this mode.
+  pub def clock self -> u32
+    self.mode.clock
+
+  ## Returns the size (resolution) of the mode.
+  pub def size self -> (u16, u16)
+    (self.mode.hdisplay, self.mode.vdisplay)
+
+  ## Returns the horizontal sync start, end, and total.
+  pub def hsync self -> (u16, u16, u16)
+    (self.mode.hsync_start, self.mode.hsync_end, self.mode.htotal)
+
+  ## Returns the vertical sync start, end, and total.
+  pub def vsync self -> (u16, u16, u16)
+    (self.mode.vsync_start, self.mode.vsync_end, self.mode.vtotal)
+
+  ## Returns the horizontal skew of this mode.
+  pub def hskew self -> u16
+    self.mode.hskew
+
+  ## Returns the vertical scan of this mode.
+  pub def vscan self -> u16
+    self.mode.vscan
+
+  ## Returns the vertical refresh rate of this mode
+  pub def vrefresh self -> u32
+    self.mode.vrefresh
+
+  ## Returns the bitmask of this mode
+  pub def mode_type self -> ModeTypeFlags
+    (self.mode.type_) & 0
+
+  ## Returns the flags of this mode
+  pub def flags self -> ModeFlags
+    (self.mode.flags) & 0
+
+
+impl From[drm_mode_modeinfo] for Mode
+  def r_from raw:drm_mode_modeinfo -> Mode
+    Mode { mode: raw }
+
+impl From[Mode] for drm_mode_modeinfo
+  def r_from mode:Mode -> drm_mode_modeinfo
+    mode.mode
+
+impl fmt.Debug for Mode
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((((((((((f.debug_struct "Mode").field "name" self.name).field "clock" self.clock).field "size" self.size).field "hsync" self.hsync).field "vsync" self.vsync).field "hskew" self.hskew).field "vscan" self.vscan).field "vrefresh" self.vrefresh).field "mode_type" self.mode_type).finish
+
+pub newtype ModeTypeFlags = u32
+pub newtype ModeFlags = u32
+## Type of a plane
+@derive(Debug, Eq, Hash)
+pub enum PlaneType
+  ## Overlay plane
+  Overlay = DRM_PLANE_TYPE_OVERLAY
+  ## Primary plane
+  Primary = DRM_PLANE_TYPE_PRIMARY
+  ## Cursor plane
+  Cursor = DRM_PLANE_TYPE_CURSOR
+
+impl PlaneType
+  pub def to_i64 self -> i64
+    match self
+      PlaneType.Overlay -> DRM_PLANE_TYPE_OVERLAY
+      PlaneType.Primary -> DRM_PLANE_TYPE_PRIMARY
+      PlaneType.Cursor -> DRM_PLANE_TYPE_CURSOR
+
+## Wrapper around a set of property IDs and their raw values.
+@derive(Debug)
+pub struct PropertyValueSet
+  pub prop_ids: Array[property.Handle]
+  pub prop_vals: Array[property.RawValue]
+
+impl PropertyValueSet
+  ## Returns a HashMap mapping property names to info
+  pub def as_hashmap self device:Device -> Result[Dict[String, property.Info], String]
+    mut map = Dict {}
+    for _id in self.prop_ids
+      mut id = _id
+      mut info = (device.get_property id)?
+      mut name = info.name.to_str.unwrap
+      map.insert name info
+    Ok map
+
+  ## Returns a pair representing a set of [`property::Handle`] and their raw values
+  pub def as_props_and_values self -> (Array[property.Handle], Array[property.RawValue])
+    (self.prop_ids, self.prop_vals)
+
+  ## Returns iterator over pairs representing a set of [`property::Handle`] and their raw values
+  pub def iter self -> Iterator
+    self
+
+
+impl IntoIterator for PropertyValueSet
+  type Item = (property.Handle, property.RawValue)
+  type IntoIter = Zip[Iter[property.Handle], Iter[property.RawValue]]
+  def into_iter self -> Self.IntoIter
+    self.prop_ids.zip self.prop_vals
+
+## Describes a rectangular region of a buffer
+@repr(C)
+@derive(Debug, Eq, Hash, Default)
+pub struct ClipRect
+  pub _0: drm_clip_rect
+
+pub def ClipRect _0:drm_clip_rect -> ClipRect
+  ClipRect { _0 }
+
+impl ClipRect
+  pub def default -> ClipRect
+    ClipRect
+      _0: drm_clip_rect.default_val
+  pub def default_val -> ClipRect = ClipRect.default
+
+impl ClipRect
+  ## Create a new clipping rectangle.
+  pub def new x1:u16 y1:u16 x2:u16 y2:u16 -> ClipRect
+    ClipRect (app_ffi.drm_sys.drm_clip_rect { x1: x1, y1: y1, x2: x2, y2: y2 })
+
+  ## Get the X coordinate of the top left corner of the rectangle.
+  pub def x1 self -> u16
+    self._0.x1
+
+  ## Get the Y coordinate of the top left corner of the rectangle.
+  pub def y1 self -> u16
+    self._0.y1
+
+  ## Get the X coordinate of the bottom right corner of the rectangle
+  pub def x2 self -> u16
+    self._0.x2
+
+  ## Get the Y coordinate of the bottom right corner of the rectangle.
+  pub def y2 self -> u16
+    self._0.y2
+
+
+pub newtype AtomicCommitFlags = u32
+pub newtype ModePropFlags = u32
+pub newtype FbCmd2Flags = u32

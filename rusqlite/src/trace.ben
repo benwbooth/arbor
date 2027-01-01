@@ -1,0 +1,149 @@
+## Auto-ported from trace.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sqlite
+import log
+import app_error
+import raw_statement
+import inner_connection
+pub from lib import app_ffi
+pub from lib import Connection
+pub from lib import MAIN_DB
+pub from lib import Result
+pub from lib import StatementStatus
+
+pub def log_callback p_arg:i64 err:i32 msg:i64 -> ()
+  c_str = do
+    unsafe
+      ffi.read_cstr msg
+  s = c_str
+  callback_val: fn (i32, String) -> () = p_arg
+
+
+pub def trace_callback[F] evt:u32 ctx:i64 p:i64 x:i64 -> i32
+  call_res = catch_unwind fn ()
+    _trace_fn5: Ptr[F] = ctx
+    match evt
+      ffi.SQLITE_TRACE_STMT ->
+        c_str = do
+          unsafe
+            ffi.read_cstr (trunc_i64 x)
+        str = c_str
+        _trace_fn5 (TraceEvent.Stmt (StmtRef.new p) str)
+        ()
+      ffi.SQLITE_TRACE_PROFILE ->
+        ns = trunc_i64 x
+        _trace_fn5 (TraceEvent.Profile (StmtRef.new p) (((u64.try_from ns) ?? "") / 1000000))
+        ()
+      ffi.SQLITE_TRACE_ROW ->
+        _trace_fn5 (TraceEvent.Row (StmtRef.new p))
+        ()
+      ffi.SQLITE_TRACE_CLOSE ->
+        _trace_fn5 (TraceEvent.Close (ConnRef { ptr: p, phantom: () }))
+      _ ->
+        ()
+  SQLITE_OK
+
+
+## Set up the process-wide SQLite error logging callback.
+##
+## # Safety
+##
+## This function is marked unsafe for two reasons:
+##
+## * The function is not threadsafe. No other SQLite calls may be made while
+## `config_log` is running, and multiple threads may not call `config_log`
+## simultaneously.
+## * The provided `callback` itself function has two requirements:
+## * It must not invoke any SQLite calls.
+## * It must be threadsafe if SQLite is used in a multithreaded way.
+##
+## cf [The Error And Warning Log](http://sqlite.org/errlog.html).
+pub def config_log callback:Option[fn (i32, String) -> ()] -> Result[(), String]
+  mut rc = do
+    if let Some(f) = callback
+      sqlite3_config SQLITE_CONFIG_LOG log_callback (trunc_i64 f)
+    else
+      mut nullptr: i64 = 0
+      sqlite3_config SQLITE_CONFIG_LOG nullptr nullptr
+  if rc == SQLITE_OK
+    Ok ()
+  else
+    Err (app_error.error_from_sqlite_code rc None)
+
+## Write a message into the error log established by
+## `config_log`.
+pub def log err_code:i32 msg:String -> ()
+  mut msg = (Ok msg).expect "SQLite log messages cannot contain embedded zeroes"
+  sqlite3_log err_code "%s" msg
+
+pub newtype TraceEventCodes = u32
+## Trace event
+pub enum TraceEvent
+  ## when a prepared statement first begins running and possibly at other times during the execution
+  ## of the prepared statement, such as at the start of each trigger subprogram
+  Stmt(StmtRef, String)
+  ## when the statement finishes
+  Profile(StmtRef, i64)
+  ## whenever a prepared statement generates a single row of result
+  Row(StmtRef)
+  ## when a database connection closes
+  Close(ConnRef)
+
+## Statement reference
+pub struct StmtRef
+  pub ptr: i64
+  pub phantom: ()
+
+impl StmtRef
+  pub def new ptr:i64 -> StmtRef
+    StmtRef { ptr: ptr, phantom: () }
+
+  ## SQL text
+  pub def sql self -> String
+    mut sql = sqlite3_sql self.ptr
+    if sql == 0
+      return Cow.default_val
+    c_str = do
+      unsafe
+        ffi.read_cstr sql
+    c_str
+
+  ## Expanded SQL text
+  pub def expanded_sql self -> Option[String]
+    (raw_statement.expanded_sql self.ptr).map (fn (s:String) = "$s")
+
+  ## Get the value for one of the status counters for this statement.
+  pub def get_status self status:StatementStatus -> i32
+    raw_statement.stmt_status self.ptr status false
+
+
+## Connection reference
+pub struct ConnRef
+  pub ptr: i64
+  pub phantom: ()
+
+impl ConnRef
+  ## Test for auto-commit mode.
+  pub def is_autocommit self -> bool
+    inner_connection.get_autocommit self.ptr
+
+  ## the path to the database file, if one exists and is known.
+  pub def db_filename self -> Option[String]
+    inner_connection.db_filename self.phantom self.ptr MAIN_DB
+
+
+impl sqlite.Connection
+  ## Register or clear a trace callback function
+  pub def trace_v2[F] inout self mask:TraceEventCodes trace_fn:Option[F] -> Result[(), String]
+    mut c = self.db
+    x = trace_fn.map (fn (_) = trace_callback)
+    call_res = c.set_clientdata "sqlite3_trace_v2" trace_fn fn (db_in, bh_in)
+      mut db = db_in
+      mut bh = bh_in
+      if bh == 0
+        sqlite3_trace_v2 db mask None bh
+      else
+        sqlite3_trace_v2 db mask x bh
+      SQLITE_OK
+    call_res?
+    Ok ()

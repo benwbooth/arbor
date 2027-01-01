@@ -1,0 +1,910 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import intrusive as sys
+import notify
+import app_sync as sync
+pub from parking import Parker
+pub from parking import Unparker
+pub from app_sync.atomic import AtomicPtr
+pub from app_sync.atomic import AtomicUsize
+pub from app_sync.atomic import Ordering
+pub from app_sync import Arc
+pub from app_sync import WithMut
+pub from notify import NotificationPrivate
+pub from notify import IntoNotification
+pub from notify import Notification
+pub from notify import Internal
+
+pub def parker_and_task -> (Parker, Task)
+  parker = Parker.new
+  mut unparker = parker.unparker
+  (parker, Task.Unparker unparker)
+
+
+pub def _assert_send[T] -> ()
+  ()
+
+
+pub def _assert_sync[T] -> ()
+  ()
+
+
+## Inner state of [`Event`].
+pub struct Inner[T]
+  ## The number of notified entries, or `usize::MAX` if all of them have been notified.
+  ##
+  ## If there are no entries, this value is set to `usize::MAX`.
+  pub notified: sync.AtomicUsize
+  ## Inner queue of event listeners.
+  ##
+  ## On `std` platforms, this is an intrusive linked list. On `no_std` platforms, this is a
+  ## more traditional `Vec` of listeners, with an atomic queue used as a backup for high
+  ## contention.
+  pub list: List[T]
+
+impl[T] Inner[T]
+  pub def new -> Inner[T]
+    Inner { notified: sync.AtomicUsize.new 9223372036854775807, list: sys.List.new }
+
+
+## A synchronization primitive for notifying async tasks and threads.
+##
+## Listeners can be registered using [`Event::listen()`]. There are two ways to notify listeners:
+##
+## 1. [`Event::notify()`] notifies a number of listeners.
+## 2. [`Event::notify_additional()`] notifies a number of previously unnotified listeners.
+##
+## If there are no active listeners at the time a notification is sent, it simply gets lost.
+##
+## There are two ways for a listener to wait for a notification:
+##
+## 1. In an asynchronous manner using `.await`.
+## 2. In a blocking manner by calling [`EventListener::wait()`] on it.
+##
+## If a notified listener is dropped without receiving a notification, dropping will notify
+## another active listener. Whether one *additional* listener will be notified depends on what
+## kind of notification was delivered.
+##
+## Listeners are registered and notified in the first-in first-out fashion, ensuring fairness.
+pub struct Event[T]
+  ## A pointer to heap-allocated inner state.
+  ##
+  ## This pointer is initially null and gets lazily initialized on first use. Semantically, it
+  ## is an `Arc<Inner>` so it's important to keep in mind that it contributes to the [`Arc`]'s
+  ## reference count.
+  pub inner: AtomicPtr[Inner[T]]
+
+impl[T] Send for Event[T]
+
+impl[T] Sync for Event[T]
+
+impl[T] UnwindSafe for Event[T]
+
+impl[T] RefUnwindSafe for Event[T]
+
+impl[T] fmt.Debug for Event[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self.try_inner
+      Some(inner) ->
+        mut notified_count = inner.notified.load 0
+        mut total_count = match inner.list.try_total_listeners
+          Some(total_count) -> total_count
+          None ->
+            return ((f.debug_tuple "Event").field "<locked>").finish
+        (((f.debug_struct "Event").field "listeners_notified" notified_count).field "listeners_total" total_count).finish
+      None ->
+        ((f.debug_tuple "Event").field "<uninitialized>").finish
+
+impl Event
+  pub def default -> Event
+    Event.new
+
+  pub def default_val -> Event = Event.default
+
+impl[T] Event[T]
+  ## Creates a new `Event` with a tag type.
+  ##
+  ## Tagging cannot be implemented efficiently on `no_std`, so this is only available when the
+  ## `std` feature is enabled.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::Event;
+  ##
+  ## let event = Event::<usize>::with_tag();
+  ## ```
+  pub def with_tag -> Event[T]
+    Event { inner: AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) } }
+
+  ## Tell whether any listeners are currently notified.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::{Event, Listener};
+  ##
+  ## let event = Event::new();
+  ## let listener = event.listen();
+  ## assert!(!event.is_notified());
+  ##
+  ## event.notify(1);
+  ## assert!(event.is_notified());
+  ## ```
+  pub def is_notified self -> bool
+    self.try_inner.map_or false (fn (inner) = (inner.notified.load 0) > 0)
+
+  ## Returns a guard listening for a notification.
+  ##
+  ## This method emits a `SeqCst` fence after registering a listener. For now, this method
+  ## is an alias for calling [`EventListener::new()`], pinning it to the heap, and then
+  ## inserting it into a list.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::Event;
+  ##
+  ## let event = Event::new();
+  ## let listener = event.listen();
+  ## ```
+  ##
+  ## # Caveats
+  ##
+  ## The above example is equivalent to this code:
+  ##
+  ## ```no_compile
+  ## use event_listener::{Event, EventListener};
+  ##
+  ## let event = Event::new();
+  ## let mut listener = Box::pin(EventListener::new());
+  ## listener.listen(&event);
+  ## ```
+  ##
+  ## It creates a new listener, pins it to the heap, and inserts it into the linked list
+  ## of listeners. While this type of usage is simple, it may be desired to eliminate this
+  ## heap allocation. In this case, consider using the [`EventListener::new`] constructor
+  ## directly, which allows for greater control over where the [`EventListener`] is
+  ## allocated. However, users of this `new` method must be careful to ensure that the
+  ## [`EventListener`] is `listen`ing before waiting on it; panics may occur otherwise.
+  pub def listen self -> EventListener[T]
+    mut inner = ManuallyDrop.new (Arc.from_raw self.inner)
+    mut listener = InnerListener { event: Arc.clone inner, listener: None }
+    listener.listen
+    EventListener { listener: listener }
+
+  ## Notifies a number of active listeners.
+  ##
+  ## The number is allowed to be zero or exceed the current number of listeners.
+  ##
+  ## The [`Notification`] trait is used to define what kind of notification is delivered.
+  ## The default implementation (implemented on `usize`) is a notification that only notifies
+  ## *at least* the specified number of listeners.
+  ##
+  ## In certain cases, this function emits a `SeqCst` fence before notifying listeners.
+  ##
+  ## This function returns the number of [`EventListener`]s that were notified by this call.
+  ##
+  ## # Caveats
+  ##
+  ## If the `std` feature is disabled, the notification will be delayed under high contention,
+  ## such as when another thread is taking a while to `notify` the event. In this circumstance,
+  ## this function will return `0` instead of the number of listeners actually notified. Therefore
+  ## if the `std` feature is disabled the return value of this function should not be relied upon
+  ## for soundness and should be used only as a hint.
+  ##
+  ## If the `std` feature is enabled, no spurious returns are possible, since the `std`
+  ## implementation uses system locking primitives to ensure there is no unavoidable
+  ## contention.
+  ##
+  ## # Examples
+  ##
+  ## Use the default notification strategy:
+  ##
+  ## ```
+  ## use event_listener::Event;
+  ##
+  ## let event = Event::new();
+  ##
+  ## // This notification gets lost because there are no listeners.
+  ## event.notify(1);
+  ##
+  ## let listener1 = event.listen();
+  ## let listener2 = event.listen();
+  ## let listener3 = event.listen();
+  ##
+  ## // Notifies two listeners.
+  ## //
+  ## // Listener queueing is fair, which means `listener1` and `listener2`
+  ## // get notified here since they start listening before `listener3`.
+  ## event.notify(2);
+  ## ```
+  ##
+  ## Notify without emitting a `SeqCst` fence. This uses the [`relaxed`] notification strategy.
+  ## This is equivalent to calling [`Event::notify_relaxed()`].
+  ##
+  ## [`relaxed`]: IntoNotification::relaxed
+  ##
+  ## ```
+  ## use event_listener::{IntoNotification, Event};
+  ## use std::sync::atomic::{self, Ordering};
+  ##
+  ## let event = Event::new();
+  ##
+  ## // This notification gets lost because there are no listeners.
+  ## event.notify(1.relaxed());
+  ##
+  ## let listener1 = event.listen();
+  ## let listener2 = event.listen();
+  ## let listener3 = event.listen();
+  ##
+  ## // We should emit a fence manually when using relaxed notifications.
+  ## atomic::fence(Ordering::SeqCst);
+  ##
+  ## // Notifies two listeners.
+  ## //
+  ## // Listener queueing is fair, which means `listener1` and `listener2`
+  ## // get notified here since they start listening before `listener3`.
+  ## event.notify(2.relaxed());
+  ## ```
+  ##
+  ## Notify additional listeners. In contrast to [`Event::notify()`], this method will notify `n`
+  ## *additional* listeners that were previously unnotified. This uses the [`additional`]
+  ## notification strategy. This is equivalent to calling [`Event::notify_additional()`].
+  ##
+  ## [`additional`]: IntoNotification::additional
+  ##
+  ## ```
+  ## use event_listener::{IntoNotification, Event};
+  ##
+  ## let event = Event::new();
+  ##
+  ## // This notification gets lost because there are no listeners.
+  ## event.notify(1.additional());
+  ##
+  ## let listener1 = event.listen();
+  ## let listener2 = event.listen();
+  ## let listener3 = event.listen();
+  ##
+  ## // Notifies two listeners.
+  ## //
+  ## // Listener queueing is fair, which means `listener1` and `listener2`
+  ## // get notified here since they start listening before `listener3`.
+  ## event.notify(1.additional());
+  ## event.notify(1.additional());
+  ## ```
+  ##
+  ## Notifies with the [`additional`] and [`relaxed`] strategies at the same time. This is
+  ## equivalent to calling [`Event::notify_additional_relaxed()`].
+  ##
+  ## ```
+  ## use event_listener::{IntoNotification, Event};
+  ## use std::sync::atomic::{self, Ordering};
+  ##
+  ## let event = Event::new();
+  ##
+  ## // This notification gets lost because there are no listeners.
+  ## event.notify(1.additional().relaxed());
+  ##
+  ## let listener1 = event.listen();
+  ## let listener2 = event.listen();
+  ## let listener3 = event.listen();
+  ##
+  ## // We should emit a fence manually when using relaxed notifications.
+  ## atomic::fence(Ordering::SeqCst);
+  ##
+  ## // Notifies two listeners.
+  ## //
+  ## // Listener queueing is fair, which means `listener1` and `listener2`
+  ## // get notified here since they start listening before `listener3`.
+  ## event.notify(1.additional().relaxed());
+  ## event.notify(1.additional().relaxed());
+  ## ```
+  pub def notify self notify:IntoNotification -> i64
+    mut notify = notify.into_notification
+    notify.fence Internal.new
+    inner = self.inner
+    inner.notify notify
+
+  ## Return a reference to the inner state if it has been initialized.
+  pub def try_inner self -> Option[Inner[T]]
+    inner = self.inner.load 0
+    inner
+
+  ## Returns a raw, initialized pointer to the inner state.
+  ##
+  ## This returns a raw pointer instead of reference because `from_raw`
+  ## requires raw/mut provenance: <https://github.com/rust-lang/rust/pull/67339>.
+  pub def inner self -> Ptr[Inner[T]]
+    mut inner = self.inner.load 0
+    if inner == 0
+      mut new = Inner__new[T]
+      mut new = (Arc.into_raw new) as Ptr[Inner[T]]
+      inner = (self.inner.compare_exchange inner new 0 0).unwrap_or_else (fn (x) = x)
+      if inner == 0
+        inner = new
+      else
+        ()
+    inner
+
+  ## Get the number of listeners currently listening to this [`Event`].
+  ##
+  ## This call returns the number of [`EventListener`]s that are currently listening to
+  ## this event. It does this by acquiring the internal event lock and reading the listener
+  ## count. Therefore it is only available for `std`-enabled platforms.
+  ##
+  ## # Caveats
+  ##
+  ## This function returns just a snapshot of the number of listeners at this point in time.
+  ## Due to the nature of multi-threaded CPUs, it is possible that this number will be
+  ## inaccurate by the time that this function returns.
+  ##
+  ## It is possible for the actual number to change at any point. Therefore, the number should
+  ## only ever be used as a hint.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::Event;
+  ##
+  ## let event = Event::new();
+  ##
+  ## assert_eq!(event.total_listeners(), 0);
+  ##
+  ## let listener1 = event.listen();
+  ## assert_eq!(event.total_listeners(), 1);
+  ##
+  ## let listener2 = event.listen();
+  ## assert_eq!(event.total_listeners(), 2);
+  ##
+  ## drop(listener1);
+  ## drop(listener2);
+  ## assert_eq!(event.total_listeners(), 0);
+  ## ```
+  pub def total_listeners self -> i64
+    if let Some(inner) = self.try_inner
+      inner.list.total_listeners
+    else
+      0
+
+
+impl Event[()]
+  ## Creates a new [`Event`].
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::Event;
+  ##
+  ## let event = Event::new();
+  ## ```
+  pub def new -> Event[()]
+    Event { inner: AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) } }
+
+  ## Notifies a number of active listeners without emitting a `SeqCst` fence.
+  ##
+  ## The number is allowed to be zero or exceed the current number of listeners.
+  ##
+  ## In contrast to [`Event::notify_additional()`], this method only makes sure *at least* `n`
+  ## listeners among the active ones are notified.
+  ##
+  ## Unlike [`Event::notify()`], this method does not emit a `SeqCst` fence.
+  ##
+  ## This method only works for untagged events. In other cases, it is recommended to instead
+  ## use [`Event::notify()`] like so:
+  ##
+  ## ```
+  ## use event_listener::{IntoNotification, Event};
+  ## let event = Event::new();
+  ##
+  ## // Old way:
+  ## event.notify_relaxed(1);
+  ##
+  ## // New way:
+  ## event.notify(1.relaxed());
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::{Event, IntoNotification};
+  ## use std::sync::atomic::{self, Ordering};
+  ##
+  ## let event = Event::new();
+  ##
+  ## // This notification gets lost because there are no listeners.
+  ## event.notify_relaxed(1);
+  ##
+  ## let listener1 = event.listen();
+  ## let listener2 = event.listen();
+  ## let listener3 = event.listen();
+  ##
+  ## // We should emit a fence manually when using relaxed notifications.
+  ## atomic::fence(Ordering::SeqCst);
+  ##
+  ## // Notifies two listeners.
+  ## //
+  ## // Listener queueing is fair, which means `listener1` and `listener2`
+  ## // get notified here since they start listening before `listener3`.
+  ## event.notify_relaxed(2);
+  ## ```
+  pub def notify_relaxed self n:i64 -> i64
+    self.notify n.relaxed
+
+  ## Notifies a number of active and still unnotified listeners.
+  ##
+  ## The number is allowed to be zero or exceed the current number of listeners.
+  ##
+  ## In contrast to [`Event::notify()`], this method will notify `n` *additional* listeners that
+  ## were previously unnotified.
+  ##
+  ## This method emits a `SeqCst` fence before notifying listeners.
+  ##
+  ## This method only works for untagged events. In other cases, it is recommended to instead
+  ## use [`Event::notify()`] like so:
+  ##
+  ## ```
+  ## use event_listener::{IntoNotification, Event};
+  ## let event = Event::new();
+  ##
+  ## // Old way:
+  ## event.notify_additional(1);
+  ##
+  ## // New way:
+  ## event.notify(1.additional());
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::Event;
+  ##
+  ## let event = Event::new();
+  ##
+  ## // This notification gets lost because there are no listeners.
+  ## event.notify_additional(1);
+  ##
+  ## let listener1 = event.listen();
+  ## let listener2 = event.listen();
+  ## let listener3 = event.listen();
+  ##
+  ## // Notifies two listeners.
+  ## //
+  ## // Listener queueing is fair, which means `listener1` and `listener2`
+  ## // get notified here since they start listening before `listener3`.
+  ## event.notify_additional(1);
+  ## event.notify_additional(1);
+  ## ```
+  pub def notify_additional self n:i64 -> i64
+    self.notify n.additional
+
+  ## Notifies a number of active and still unnotified listeners without emitting a `SeqCst`
+  ## fence.
+  ##
+  ## The number is allowed to be zero or exceed the current number of listeners.
+  ##
+  ## In contrast to [`Event::notify()`], this method will notify `n` *additional* listeners that
+  ## were previously unnotified.
+  ##
+  ## Unlike [`Event::notify_additional()`], this method does not emit a `SeqCst` fence.
+  ##
+  ## This method only works for untagged events. In other cases, it is recommended to instead
+  ## use [`Event::notify()`] like so:
+  ##
+  ## ```
+  ## use event_listener::{IntoNotification, Event};
+  ## let event = Event::new();
+  ##
+  ## // Old way:
+  ## event.notify_additional_relaxed(1);
+  ##
+  ## // New way:
+  ## event.notify(1.additional().relaxed());
+  ## ```
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::Event;
+  ## use std::sync::atomic::{self, Ordering};
+  ##
+  ## let event = Event::new();
+  ##
+  ## // This notification gets lost because there are no listeners.
+  ## event.notify(1);
+  ##
+  ## let listener1 = event.listen();
+  ## let listener2 = event.listen();
+  ## let listener3 = event.listen();
+  ##
+  ## // We should emit a fence manually when using relaxed notifications.
+  ## atomic::fence(Ordering::SeqCst);
+  ##
+  ## // Notifies two listeners.
+  ## //
+  ## // Listener queueing is fair, which means `listener1` and `listener2`
+  ## // get notified here since they start listening before `listener3`.
+  ## event.notify_additional_relaxed(1);
+  ## event.notify_additional_relaxed(1);
+  ## ```
+  pub def notify_additional_relaxed self n:i64 -> i64
+    self.notify n.additional.relaxed
+
+
+impl[T] Event[T]
+  pub def drop inout self -> ()
+    helper = fn (inner_in)
+      mut inner = inner_in
+      if not (inner == 0)
+        ()
+      else
+        ()
+    self.inner.with_mut fn (inner_in)
+      mut inner = inner_in
+      if not (inner == 0)
+        ()
+      else
+        ()
+
+## A handle that is listening to an [`Event`].
+##
+## This trait represents a type waiting for a notification from an [`Event`]. See the
+## [`EventListener`] type for more documentation on this trait's usage.
+## Supertraits: Sealed
+pub protocol Listener[T]
+  ## Blocks until a notification is received.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::{Event, Listener};
+  ##
+  ## let event = Event::new();
+  ## let mut listener = event.listen();
+  ##
+  ## // Notify `listener`.
+  ## event.notify(1);
+  ##
+  ## // Receive the notification.
+  ## listener.wait();
+  ## ```
+  def wait self -> T
+  ## Blocks until a notification is received or a timeout is reached.
+  ##
+  ## Returns `Some` if a notification was received.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use std::time::Duration;
+  ## use event_listener::{Event, Listener};
+  ##
+  ## let event = Event::new();
+  ## let mut listener = event.listen();
+  ##
+  ## // There are no notification so this times out.
+  ## assert!(listener.wait_timeout(Duration::from_secs(1)).is_none());
+  ## ```
+  def wait_timeout self timeout:i64 -> Option[T]
+  ## Blocks until a notification is received or a deadline is reached.
+  ##
+  ## Returns `true` if a notification was received.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use std::time::{Duration, Instant};
+  ## use event_listener::{Event, Listener};
+  ##
+  ## let event = Event::new();
+  ## let mut listener = event.listen();
+  ##
+  ## // There are no notification so this times out.
+  ## assert!(listener.wait_deadline(Instant::now() + Duration::from_secs(1)).is_none());
+  ## ```
+  def wait_deadline self deadline:i64 -> Option[T]
+  ## Drops this listener and discards its notification (if any) without notifying another
+  ## active listener.
+  ##
+  ## Returns `true` if a notification was discarded.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::{Event, Listener};
+  ##
+  ## let event = Event::new();
+  ## let mut listener1 = event.listen();
+  ## let mut listener2 = event.listen();
+  ##
+  ## event.notify(1);
+  ##
+  ## assert!(listener1.discard());
+  ## assert!(!listener2.discard());
+  ## ```
+  def r_discard self -> bool
+  ## Returns `true` if this listener listens to the given `Event`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::{Event, Listener};
+  ##
+  ## let event = Event::new();
+  ## let listener = event.listen();
+  ##
+  ## assert!(listener.listens_to(&event));
+  ## ```
+  def listens_to self event:Event[T] -> bool
+  ## Returns `true` if both listeners listen to the same `Event`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use event_listener::{Event, Listener};
+  ##
+  ## let event = Event::new();
+  ## let listener1 = event.listen();
+  ## let listener2 = event.listen();
+  ##
+  ## assert!(listener1.same_event(&listener2));
+  ## ```
+  def same_event self other:Listener -> bool
+
+pub struct InnerListener[T, B]
+  pub event: B
+  pub listener: Option[sys.Listener[T]]
+
+## Space on the stack where a stack-based listener can be allocated.
+pub struct StackSlot[T]
+  pub listener: InnerListener[T, Inner[T]]
+
+## A stack-based `EventListener`.
+pub struct StackListener[T]
+  pub slot: StackSlot[T]
+
+## A guard waiting for a notification from an [`Event`].
+##
+## There are two ways for a listener to wait for a notification:
+##
+## 1. In an asynchronous manner using `.await`.
+## 2. In a blocking manner by calling [`EventListener::wait()`] on it.
+##
+## If a notified listener is dropped without receiving a notification, dropping will notify
+## another active listener. Whether one *additional* listener will be notified depends on what
+## kind of notification was delivered.
+##
+## See the [`Listener`] trait for the functionality exposed by this type.
+##
+## This structure allocates the listener on the heap.
+pub struct EventListener[T]
+  pub listener: InnerListener[T, Inner[T]]
+
+impl[T] Send for EventListener[T]
+
+impl[T] Sync for EventListener[T]
+
+impl[T] UnwindSafe for EventListener[T]
+
+impl[T] RefUnwindSafe for EventListener[T]
+
+impl[T] Unpin for EventListener[T]
+
+impl[T] fmt.Debug for EventListener[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "EventListener").finish_non_exhaustive
+
+impl[T] EventListener[T]
+  pub def listener self -> InnerListener[T, Inner[T]]
+    self.listener
+
+  pub def listener_mut inout self -> InnerListener[T, Inner[T]]
+    self.listener
+
+
+impl[T] Listener[T] for EventListener[T]
+  def wait self -> T
+    (self.listener_mut.wait_internal None).unwrap
+  def wait_timeout self timeout:i64 -> Option[T]
+    self.listener_mut.wait_internal (os_monotonic_ms.checked_add timeout)
+  def wait_deadline self deadline:i64 -> Option[T]
+    self.listener_mut.wait_internal (Some deadline)
+  def r_discard self -> bool
+    self.listener_mut.r_discard
+  def listens_to self event:Event[T] -> bool
+    ptr.eq[Inner[T]] self.listener.event (event.inner.load 0)
+  def same_event self other:EventListener[T] -> bool
+    ptr.eq[Inner[T]] self.listener.event other.listener.event
+
+impl[T] Future for EventListener[T]
+  type Output = T
+  def poll inout self inout cx:Context -> Poll[T]
+    self.listener_mut.poll_internal cx
+
+impl[T, B] Send for InnerListener[T, B]
+
+impl[T, B] Sync for InnerListener[T, B]
+
+impl[T, B] InnerListener[T, B]
+  ## Insert this listener into the linked list.
+  pub def listen inout self -> ()
+    self.event.insert self.listener
+
+  ## Wait until the provided deadline.
+  pub def wait_internal inout self deadline:Option[i64] -> Option[T]
+    (parker, task) = parker_and_task
+    unparker = task.as_task_ref
+    self.wait_with_parker deadline parker unparker
+
+  ## Wait until the provided deadline using the specified parker/unparker pair.
+  pub def wait_with_parker inout self deadline:Option[i64] parker:Parker unparker:TaskRef -> Option[T]
+    mut inner = self.event
+    if let Some(mut tag) = (inner.register self.listener unparker).notified
+      return Some tag
+    while true
+      match deadline
+        None ->
+          parker.park
+        Some(mut deadline) ->
+          now = os_monotonic_ms
+          if now >= deadline
+            return ((inner.remove self.listener false).expect "We never removed ourself from the list").notified
+          parker.park_deadline deadline
+      if let Some(mut tag) = (inner.register self.listener unparker).notified
+        return Some tag
+    ()
+
+  ## Drops this listener and discards its notification (if any) without notifying another
+  ## active listener.
+  pub def r_discard inout self -> bool
+    (self.event.remove self.listener false).map_or false (fn (state) = state.is_notified)
+
+  ## Poll this listener for a notification.
+  pub def poll_internal inout self inout cx:Context -> Poll[T]
+    inner = self.event
+    match (inner.register self.listener (TaskRef.Waker cx.waker)).notified
+      Some(mut tag) ->
+        Poll.Ready tag
+      None ->
+        Poll.Pending
+
+## The state of a listener.
+@derive(Eq)
+pub enum State[T]
+  ## The listener was just created.
+  Created
+  ## The listener has received a notification.
+  ##
+  ## The `bool` is `true` if this was an "additional" notification.
+  Notified(additional: bool, tag: T)
+  ## A task is waiting for a notification.
+  Task(Task)
+  ## Empty hole used to replace a notified listener.
+  NotifiedTaken
+
+impl[T] fmt.Debug for State[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      State.Created ->
+        f.write_str "Created"
+      State.Notified(mut additional, _) ->
+        ((f.debug_struct "Notified").field "additional" additional).finish
+      State.Task(_) ->
+        f.write_str "Task(_)"
+      State.NotifiedTaken ->
+        f.write_str "NotifiedTaken"
+
+impl[T] State[T]
+  pub def is_notified self -> bool
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match self
+        State.Notified(_, _) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    if not matched
+      if (self == State.NotifiedTaken)
+        matched = true
+        match_result = Some (true)
+    match_result ?? false
+
+  ## If this state was notified, return the tag associated with the notification.
+  pub def notified self -> Option[T]
+    match self
+      State.Notified(_, mut tag) ->
+        Some tag
+      State.NotifiedTaken ->
+        panic "listener was already notified but taken"
+      _ ->
+        None
+
+
+## The result of registering a listener.
+@derive(Debug, Eq)
+pub enum RegisterResult[T]
+  ## The listener was already notified.
+  Notified(T)
+  ## The listener has been registered.
+  Registered
+  ## The listener was never inserted into the list.
+  NeverInserted
+
+impl[T] RegisterResult[T]
+  ## Whether or not the listener was notified.
+  ##
+  ## Panics if the listener was never inserted into the list.
+  pub def notified self -> Option[T]
+    match self
+      RegisterResult.Notified(mut tag) ->
+        Some tag
+      RegisterResult.Registered ->
+        None
+      RegisterResult.NeverInserted ->
+        panic "$NEVER_INSERTED_PANIC"
+
+
+## A task that can be woken up.
+@derive(Debug)
+pub enum Task
+  ## A waker that wakes up a future.
+  Waker(Waker)
+  ## An unparker that wakes up a thread.
+  Unparker(Unparker)
+
+impl Task
+  pub def as_task_ref self -> TaskRef
+    match self
+      Task.Waker(mut waker) ->
+        TaskRef.Waker waker
+      Task.Unparker(mut unparker) ->
+        TaskRef.Unparker unparker
+
+  pub def wake self -> ()
+    match self
+      Task.Waker(waker) ->
+        waker.wake
+      Task.Unparker(unparker) ->
+        unparker.unpark
+
+
+impl PartialEq for Task
+  def eq self other:Task -> bool
+    self.as_task_ref.will_wake other.as_task_ref
+
+## A reference to a task.
+pub enum TaskRef
+  ## A waker that wakes up a future.
+  Waker(Waker)
+  ## An unparker that wakes up a thread.
+  Unparker(Unparker)
+
+impl TaskRef
+  ## Tells if this task will wake up the other task.
+  pub def will_wake self other:TaskRef -> bool
+    match (self, other)
+      (TaskRef.Waker(a), TaskRef.Waker(mut b)) -> a.will_wake b
+      (TaskRef.Unparker(_), TaskRef.Unparker(_)) -> false
+      _ -> false
+
+  ## Converts this task reference to a task by cloning.
+  pub def into_task self -> Task
+    match self
+      TaskRef.Waker(waker) ->
+        Task.Waker waker
+      TaskRef.Unparker(unparker) ->
+        Task.Unparker unparker
+
+
+pub const NEVER_INSERTED_PANIC: String = "EventListener was not inserted into the linked list, make sure you're not polling EventListener/listener! after it has finished"
+pub def __test_send_and_sync -> ()
+  _assert_send[StackSlot[()]]
+  _assert_sync[StackSlot[()]]
+  _assert_send[StackListener[()]]
+  _assert_sync[StackListener[()]]
+  _assert_send[Event[()]]
+  _assert_sync[Event[()]]
+  _assert_send[EventListener[()]]
+  _assert_sync[EventListener[()]]

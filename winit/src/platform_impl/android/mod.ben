@@ -1,0 +1,795 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import winit.event as event
+import winit.event_loop as event_loop
+import winit.window as window
+import android.keycodes as keycodes
+import smol_str
+import rwh_06
+pub from winit.cursor import NoCustomCursor as PlatformCustomCursor
+pub from winit.cursor import NoCustomCursor as PlatformCustomCursorSource
+pub from winit.icon import NoIcon as PlatformIcon
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from android_activity.input import InputEvent
+pub from android_activity.input import KeyAction
+pub from android_activity.input import Keycode
+pub from android_activity.input import MotionAction
+pub from android_activity import AndroidApp
+pub from android_activity import AndroidAppWaker
+pub from android_activity import ConfigurationRef
+pub from android_activity import InputStatus
+pub from android_activity import MainEvent
+pub from android_activity import Rect
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from winit.cursor import Cursor
+pub from winit.dpi import PhysicalPosition
+pub from winit.dpi import PhysicalSize
+pub from winit.dpi import Position
+pub from winit.dpi import Size
+pub from lib import app_error
+pub from winit.app_error import EventLoopError
+pub from winit.event import Force
+pub from winit.event import InnerSizeWriter
+pub from winit.event import StartCause
+pub from winit.event_loop import ActiveEventLoop as RootAEL
+pub from winit.event_loop import ControlFlow
+pub from winit.event_loop import DeviceEvents
+pub from winit.platform.pump_events import PumpStatus
+pub from winit.platform_impl import Fullscreen
+pub from winit.window import CursorGrabMode
+pub from winit.window import CustomCursor
+pub from winit.window import CustomCursorSource
+pub from winit.window import ImePurpose
+pub from winit.window import ResizeDirection
+pub from winit.window import Theme
+pub from winit.window import WindowButtons
+pub from winit.window import WindowLevel
+pub from event import Event
+pub from event import WindowEvent
+pub from event import TouchPhase
+pub from event import ElementState
+pub from rwh_06 import AndroidDisplayHandle
+pub from rwh_06 import HasRawWindowHandle
+pub from rwh_06 import HandleError
+pub from rwh_06 import RawDisplayHandle
+
+pub static mut HAS_FOCUS: sync.AtomicBool = sync.AtomicBool.new true
+## Returns the minimum `Option<Duration>`, taking into account that `None`
+## equates to an infinite timeout, not a zero timeout (so can't just use
+## `Option::min`)
+pub def min_timeout a:Option[i64] b:Option[i64] -> Option[i64]
+  a.map_or b fn (a_timeout_in)
+    mut a_timeout = a_timeout_in
+    b.map_or (Some a_timeout) fn (b_timeout_in)
+      mut b_timeout = b_timeout_in
+      Some (if (a_timeout < b_timeout) == true then a_timeout else b_timeout)
+
+pub struct PeekableReceiver[T]
+  pub recv: Channel[T]
+  pub first: Option[T]
+
+impl[T] PeekableReceiver[T]
+  pub def from_recv recv:Channel[T] -> PeekableReceiver[T]
+    PeekableReceiver { recv: recv, first: None }
+
+  pub def has_incoming inout self -> bool
+    if self.first.is_some
+      return true
+    received = self.recv.try_recv
+    match if (received.is_some) == true then Ok (received.unwrap) else Err "empty"
+      Ok(mut v) ->
+        self.first = Some v
+        true
+      Err(mpsc.TryRecvError.Empty) -> false
+      Err(mpsc.TryRecvError.Disconnected) ->
+        log.warn "Channel was disconnected when checking incoming"
+        false
+      _ -> panic "non-exhaustive match"
+
+  pub def try_recv inout self -> Result[T, mpsc.TryRecvError]
+    if let Some(mut first) = self.first.take
+      return Ok first
+    received = self.recv.try_recv
+    if (received.is_some) == true then Ok (received.unwrap) else Err "empty"
+
+
+pub struct SharedFlagSetter
+  pub flag: sync.AtomicBool
+
+impl SharedFlagSetter
+  pub def set self -> bool
+    (self.flag.compare_exchange false true 0 0).is_ok
+
+
+pub struct SharedFlag
+  pub flag: sync.AtomicBool
+
+impl SharedFlag
+  pub def new -> SharedFlag
+    SharedFlag { flag: sync.AtomicBool.new false }
+
+  pub def setter self -> SharedFlagSetter
+    SharedFlagSetter { flag: self.flag }
+
+  pub def get_and_reset self -> bool
+    self.flag.swap false 0
+
+
+pub struct RedrawRequester
+  pub flag: SharedFlagSetter
+  pub waker: AndroidAppWaker
+
+impl RedrawRequester
+  pub def new flag:SharedFlag waker:AndroidAppWaker -> RedrawRequester
+    RedrawRequester { flag: flag.setter, waker: waker }
+
+  pub def request_redraw self -> ()
+    if self.flag.set
+      self.waker.wake
+
+
+@derive(Debug, Eq, Hash)
+pub struct KeyEventExtra
+
+pub struct EventLoop[T]
+  pub android_app: AndroidApp
+  pub window_target: event_loop.ActiveEventLoop
+  pub redraw_flag: SharedFlag
+  pub user_events_sender: Channel[T]
+  pub user_events_receiver: PeekableReceiver[T]
+  pub loop_running: bool
+  pub running: bool
+  pub pending_redraw: bool
+  pub cause: StartCause
+  pub ignore_volume_keys: bool
+  pub combining_accent: Option[String]
+
+@derive(Debug, Eq)
+pub struct PlatformSpecificEventLoopAttributes
+  pub android_app: Option[AndroidApp]
+  pub ignore_volume_keys: bool
+
+impl PlatformSpecificEventLoopAttributes
+  pub def default -> PlatformSpecificEventLoopAttributes
+    PlatformSpecificEventLoopAttributes { android_app: None, ignore_volume_keys: true }
+
+  pub def default_val -> PlatformSpecificEventLoopAttributes = PlatformSpecificEventLoopAttributes.default
+
+impl[T] EventLoop[T]
+  pub def new attributes:PlatformSpecificEventLoopAttributes -> Result[EventLoop[T], EventLoopError]
+    chan = make_chan[i64] 0
+    mut (user_events_sender, user_events_receiver) = (chan, chan)
+    android_app = attributes.android_app.expect "An `AndroidApp` as passed to android_main() is required to create an `EventLoop` on Android"
+    mut redraw_flag = SharedFlag.new
+    Ok (EventLoop { android_app: android_app, window_target: event_loop.ActiveEventLoop { p: ActiveEventLoop { app: android_app, control_flow: Mutex.new ControlFlow.default_val, exit: Mutex.new false, redraw_requester: RedrawRequester.new redraw_flag android_app.create_waker }, _marker: () }, redraw_flag: redraw_flag, user_events_sender: user_events_sender, user_events_receiver: PeekableReceiver.from_recv user_events_receiver, loop_running: false, running: false, pending_redraw: false, cause: StartCause.Init, ignore_volume_keys: attributes.ignore_volume_keys, combining_accent: None })
+
+  pub def single_iteration[F] inout self main_event:Option[MainEvent] inout callback:F -> ()
+    log.trace "Mainloop iteration"
+    mut cause = self.cause
+    mut pending_redraw = self.pending_redraw
+    mut resized = false
+    callback (event.Event.NewEvents cause) self.window_target
+    if let Some(mut event) = main_event
+      log.trace "Handling main event $event"
+      mut matched = false
+      if not matched
+        matched = true
+        callback event.Event.Resumed self.window_target
+      if not matched
+        matched = true
+        callback event.Event.Suspended self.window_target
+      if not matched
+        matched = true
+        resized = true
+      if not matched
+        matched = true
+        pending_redraw = true
+      if not matched
+        matched = true
+        log.warn "TODO: find a way to notify application of content rect change"
+      if not matched
+        if (event == MainEvent.GainedFocus)
+          matched = true
+          HAS_FOCUS.store true 0
+          callback (event.Event.WindowEvent { window_id: window.WindowId WindowId, event: event.WindowEvent.Focused true }) self.window_target
+      if not matched
+        if (event == MainEvent.LostFocus)
+          matched = true
+          HAS_FOCUS.store false 0
+          callback (event.Event.WindowEvent { window_id: window.WindowId WindowId, event: event.WindowEvent.Focused false }) self.window_target
+      if not matched
+        matched = true
+        monitor = MonitorHandle.new self.android_app
+        old_scale_factor = monitor.scale_factor
+        scale_factor = monitor.scale_factor
+        abs_val = scale_factor - old_scale_factor
+        if (if (abs_val < 0) == true then -abs_val else abs_val) < 2.220446049250313e-16
+          mut new_inner_size = Mutex.new (MonitorHandle.new self.android_app).size
+          mut event = event.Event.WindowEvent { window_id: window.WindowId WindowId, event: event.WindowEvent.ScaleFactorChanged { inner_size_writer: InnerSizeWriter.new (Arc.downgrade new_inner_size), scale_factor: scale_factor } }
+          callback event self.window_target
+      if not matched
+        if (event == MainEvent.LowMemory)
+          matched = true
+          callback event.Event.MemoryWarning self.window_target
+      if not matched
+        if (event == MainEvent.Start)
+          matched = true
+          log.warn "TODO: forward onStart notification to application"
+      if not matched
+        matched = true
+        log.debug "App Resumed - is running"
+        self.running = true
+      if not matched
+        matched = true
+        log.warn "TODO: forward saveState notification to application"
+      if not matched
+        if (event == MainEvent.Pause)
+          matched = true
+          log.debug "App Paused - stopped running"
+          self.running = false
+      if not matched
+        if (event == MainEvent.Stop)
+          matched = true
+          log.warn "TODO: forward onStop notification to application"
+      if not matched
+        if (event == MainEvent.Destroy)
+          matched = true
+          log.warn "TODO: forward onDestroy notification to application"
+      if not matched
+        matched = true
+        log.warn "TODO: handle Android InsetsChanged notification"
+      if not matched
+        mut unknown = event
+        matched = true
+        log.trace "Unknown MainEvent $unknown (ignored)"
+    else
+      log.trace "No main event to handle"
+    android_app = self.android_app
+    match android_app.input_events_iter
+      Ok(mut input_iter) ->
+        while true
+          helper = fn (event_in)
+            mut event = event_in
+            self.handle_input_event android_app event callback
+          read_event = input_iter.next fn (event_in)
+            mut event = event_in
+            self.handle_input_event android_app event callback
+          if not read_event
+            break
+      Err(err) ->
+        log.warn "Failed to get input events iterator: $err"
+    while let Some(mut event) = self.user_events_receiver.try_recv
+      callback (Event.UserEvent event) self.window_target
+    if self.running
+      if (resized and true)
+        mut size = do
+          if let Some(native_window) = self.android_app.native_window
+            mut width = native_window.width
+            mut height = native_window.height
+            PhysicalSize.new width height
+          else
+            PhysicalSize.new 0 0
+        mut event = Event.WindowEvent { window_id: window.WindowId WindowId, event: WindowEvent.Resized size }
+        callback event self.window_target
+      pending_redraw = (pending_redraw | self.redraw_flag.get_and_reset)
+      if (pending_redraw and true)
+        pending_redraw = false
+        mut event = Event.WindowEvent { window_id: window.WindowId WindowId, event: WindowEvent.RedrawRequested }
+        callback event self.window_target
+    callback Event.AboutToWait self.window_target
+    self.pending_redraw = pending_redraw
+
+  pub def handle_input_event[F] inout self android_app:AndroidApp event:InputEvent inout callback:F -> InputStatus
+    mut input_status = InputStatus.Handled
+    match event
+      InputEvent.MotionEvent(motion_event) ->
+        window_id = window.WindowId WindowId
+        device_id = event.DeviceId (DeviceId motion_event.device_id)
+        phase = match motion_event.action
+          MotionAction.Down ->
+            Some TouchPhase.Started
+          MotionAction.PointerDown ->
+            Some TouchPhase.Started
+          MotionAction.Up -> Some TouchPhase.Ended
+          MotionAction.PointerUp -> Some TouchPhase.Ended
+          MotionAction.Move -> Some TouchPhase.Moved
+          MotionAction.Cancel -> Some TouchPhase.Cancelled
+          _ ->
+            None
+        if let Some(mut phase) = phase
+          pointers: dyn Iterator = match phase
+            event.TouchPhase.Started ->
+              [motion_event.pointer_at_index motion_event.pointer_index]
+            event.TouchPhase.Ended ->
+              [motion_event.pointer_at_index motion_event.pointer_index]
+            event.TouchPhase.Moved ->
+              motion_event.pointers
+            event.TouchPhase.Cancelled ->
+              motion_event.pointers
+          for pointer in pointers
+            location = PhysicalPosition { x: pointer.x, y: pointer.y }
+            log.trace "Input event $device_id, $phase, loc=$location, pointer=$pointer"
+            mut event = Event.WindowEvent { window_id: window_id, event: WindowEvent.Touch (event.Touch { device_id: device_id, phase: phase, location: location, id: trunc_u64 pointer.pointer_id, force: Some (Force.Normalized ((trunc_i64 pointer.pressure) as f64)) }) }
+            callback event self.window_target
+      InputEvent.KeyEvent(mut key) ->
+        match key.key_code
+          Keycode.VolumeUp if self.ignore_volume_keys -> input_status = InputStatus.Unhandled
+          Keycode.VolumeDown if self.ignore_volume_keys -> input_status = InputStatus.Unhandled
+          Keycode.VolumeMute if self.ignore_volume_keys -> input_status = InputStatus.Unhandled
+          mut keycode ->
+            state = match key.action
+              KeyAction.Down -> ElementState.Pressed
+              KeyAction.Up -> ElementState.Released
+              _ -> ElementState.Released
+            mut key_char = keycodes.character_map_and_combine_key android_app key self.combining_accent
+            logical_key = keycodes.to_logical key_char keycode
+            text = if (state == ElementState.Pressed) == true then (logical_key.to_text.map smol_str.SmolStr.new) else None
+            mut event = Event.WindowEvent { window_id: window.WindowId WindowId, event: WindowEvent.KeyboardInput { device_id: event.DeviceId (DeviceId key.device_id), event: event.KeyEvent { state: state, physical_key: keycodes.to_physical_key keycode, logical_key: logical_key, location: keycodes.to_location keycode, repeat: key.repeat_count > 0, text: text, platform_specific: KeyEventExtra {} }, is_synthetic: false } }
+            callback event self.window_target
+      _ ->
+        log.warn "Unknown android_activity input event $event"
+    input_status
+
+  pub def run[F] self_in:EventLoop event_handler:F -> Result[(), EventLoopError]
+    mut self = self_in
+    self.run_on_demand event_handler
+
+  pub def run_on_demand[F] inout self event_handler_in:F -> Result[(), EventLoopError]
+    mut event_handler = event_handler_in
+    while true
+      match self.pump_events None event_handler
+        PumpStatus.Exit(0) -> break
+        PumpStatus.Exit(mut code) -> break
+        _ -> continue
+    ()
+
+  pub def pump_events[F] inout self timeout:Option[i64] callback_in:F -> PumpStatus
+    mut callback = callback_in
+    if not self.loop_running
+      self.loop_running = true
+      self.pending_redraw = false
+      self.cause = StartCause.Init
+      self.single_iteration None callback
+    if not self.exiting
+      self.poll_events_with_timeout timeout callback
+    if self.exiting
+      self.loop_running = false
+      callback Event.LoopExiting self.window_target
+      PumpStatus.Exit 0
+    else
+      PumpStatus.Continue
+
+  pub def poll_events_with_timeout[F] inout self timeout_in:Option[i64] callback_in:F -> ()
+    mut timeout = timeout_in
+    mut callback = callback_in
+    mut start = os_monotonic_ms
+    self.pending_redraw = (self.pending_redraw | self.redraw_flag.get_and_reset)
+    timeout = do
+      if self.running and (self.pending_redraw or self.user_events_receiver.has_incoming)
+        Some 0
+      else
+        mut control_flow_timeout = match self.control_flow
+          ControlFlow.Wait -> None
+          ControlFlow.Poll -> Some 0
+          ControlFlow.WaitUntil(wait_deadline) ->
+            Some (if (wait_deadline > start) == true then (wait_deadline - start) else 0)
+        min_timeout control_flow_timeout timeout
+    app = self.android_app
+    app.poll_events timeout fn (poll_event)
+      mut main_event = None
+      match poll_event
+        android_activity.PollEvent.Wake ->
+          self.pending_redraw = (self.pending_redraw | self.redraw_flag.get_and_reset)
+          if (not self.running) or ((not self.pending_redraw) and (not self.user_events_receiver.has_incoming))
+            return ()
+        android_activity.PollEvent.Timeout ->
+          ()
+        android_activity.PollEvent.Main(mut event) ->
+          main_event = Some event
+        _ ->
+          unknown_event = poll_event
+          log.warn "Unknown poll event $unknown_event (ignored)"
+      match_val = match self.control_flow
+        ControlFlow.Poll -> StartCause.Poll
+        ControlFlow.Wait -> StartCause.WaitCancelled { start: start, requested_resume: None }
+        ControlFlow.WaitUntil(mut deadline) ->
+          if (os_monotonic_ms < deadline) == true then (StartCause.WaitCancelled { start: start, requested_resume: Some deadline }) else (StartCause.ResumeTimeReached { start: start, requested_resume: deadline })
+      self.cause = match_val
+      self.single_iteration main_event callback
+      ()
+
+  pub def window_target self -> event_loop.ActiveEventLoop
+    self.window_target
+
+  pub def create_proxy self -> EventLoopProxy[T]
+    EventLoopProxy { user_events_sender: self.user_events_sender, waker: self.android_app.create_waker }
+
+  pub def control_flow self -> ControlFlow
+    self.window_target.p.control_flow
+
+  pub def exiting self -> bool
+    self.window_target.p.exiting
+
+
+pub struct EventLoopProxy[T]
+  pub user_events_sender: Channel[T]
+  pub waker: AndroidAppWaker
+
+impl[T] EventLoopProxy[T]
+  pub def clone self -> EventLoopProxy[T]
+    EventLoopProxy { user_events_sender: self.user_events_sender, waker: self.waker }
+
+impl[T] EventLoopProxy[T]
+  pub def send_event self event:T -> Result[(), EventLoopClosed[T]]
+    call_res = (if (self.user_events_sender.send event) == true then Ok () else Err "closed").map_err fn (err_in)
+      mut err = err_in
+      event_loop.EventLoopClosed err.0
+    call_res?
+    self.waker.wake
+    Ok ()
+
+
+pub struct ActiveEventLoop
+  pub app: AndroidApp
+  pub control_flow: Mutex[ControlFlow]
+  pub exit: Mutex[bool]
+  pub redraw_requester: RedrawRequester
+
+impl ActiveEventLoop
+  pub def primary_monitor self -> Option[MonitorHandle]
+    Some (MonitorHandle.new self.app)
+
+  pub def create_custom_cursor self source:CustomCursorSource -> CustomCursor
+    source.inner
+    CustomCursor { inner: PlatformCustomCursor }
+
+  pub def available_monitors self -> Array[MonitorHandle]
+    mut v = []
+    v.push_back (MonitorHandle.new self.app)
+    v
+
+  pub def listen_device_events self _allowed:DeviceEvents -> ()
+    ()
+
+  pub def system_theme self -> Option[Theme]
+    None
+
+  pub def raw_display_handle_rwh_06 self -> Result[rwh_06.RawDisplayHandle, rwh_06.HandleError]
+    Ok (rwh_06.RawDisplayHandle.Android AndroidDisplayHandle.new)
+
+  pub def set_control_flow self control_flow:ControlFlow -> ()
+    self.control_flow.set control_flow
+
+  pub def control_flow self -> ControlFlow
+    self.control_flow.get
+
+  pub def exit self -> ()
+    self.exit.set true
+
+  pub def clear_exit self -> ()
+    self.exit.set false
+
+  pub def exiting self -> bool
+    self.exit.get
+
+  pub def owned_display_handle self -> OwnedDisplayHandle
+    OwnedDisplayHandle
+
+
+pub struct OwnedDisplayHandle
+
+impl OwnedDisplayHandle
+  pub def raw_display_handle_rwh_06 self -> Result[rwh_06.RawDisplayHandle, rwh_06.HandleError]
+    Ok AndroidDisplayHandle.new
+
+
+@derive(Debug, Eq, Hash, Ord)
+pub struct WindowId
+
+impl WindowId
+  pub def dummy -> WindowId
+    WindowId
+
+
+impl From[WindowId] for u64
+  def r_from unused:WindowId -> u64
+    0
+
+impl From[u64] for WindowId
+  def r_from unused:u64 -> WindowId
+    WindowId
+
+@derive(Debug, Eq, Hash, Ord)
+pub struct DeviceId
+  pub _0: i32
+
+pub def DeviceId _0:i32 -> DeviceId
+  DeviceId { _0 }
+
+impl DeviceId
+  pub def dummy -> DeviceId
+    DeviceId 0
+
+
+@derive(Debug, Default, Eq)
+pub struct PlatformSpecificWindowAttributes
+
+impl PlatformSpecificWindowAttributes
+  pub def default -> PlatformSpecificWindowAttributes
+    PlatformSpecificWindowAttributes {}
+  pub def default_val -> PlatformSpecificWindowAttributes = PlatformSpecificWindowAttributes.default
+
+pub struct Window
+  pub app: AndroidApp
+  pub redraw_requester: RedrawRequester
+
+impl Window
+  pub def new el:ActiveEventLoop _window_attrs:window.WindowAttributes -> Result[Window, error.OsError]
+    Ok (Window { app: el.app, redraw_requester: el.redraw_requester })
+
+  pub def maybe_queue_on_main self f:fn (Window) -> () -> ()
+    f self
+
+  pub def maybe_wait_on_main[R] self f:fn (Window) -> R -> R
+    f self
+
+  pub def id self -> WindowId
+    WindowId
+
+  pub def primary_monitor self -> Option[MonitorHandle]
+    Some (MonitorHandle.new self.app)
+
+  pub def available_monitors self -> Array[MonitorHandle]
+    mut v = []
+    v.push_back (MonitorHandle.new self.app)
+    v
+
+  pub def current_monitor self -> Option[MonitorHandle]
+    Some (MonitorHandle.new self.app)
+
+  pub def scale_factor self -> f64
+    (MonitorHandle.new self.app).scale_factor
+
+  pub def request_redraw self -> ()
+    self.redraw_requester.request_redraw
+
+  pub def pre_present_notify self -> ()
+    ()
+
+  pub def inner_position self -> Result[PhysicalPosition[i32], error.NotSupportedError]
+    Err app_error.NotSupportedError.new
+
+  pub def outer_position self -> Result[PhysicalPosition[i32], error.NotSupportedError]
+    Err app_error.NotSupportedError.new
+
+  pub def set_outer_position self _position:Position -> ()
+    ()
+
+  pub def inner_size self -> PhysicalSize[u32]
+    self.outer_size
+
+  pub def request_inner_size self _size:Size -> Option[PhysicalSize[u32]]
+    Some self.inner_size
+
+  pub def outer_size self -> PhysicalSize[u32]
+    (MonitorHandle.new self.app).size
+
+  pub def set_min_inner_size self unused:Option[Size] -> ()
+    ()
+
+  pub def set_max_inner_size self unused:Option[Size] -> ()
+    ()
+
+  pub def resize_increments self -> Option[PhysicalSize[u32]]
+    None
+
+  pub def set_resize_increments self _increments:Option[Size] -> ()
+    ()
+
+  pub def set_title self _title:String -> ()
+    ()
+
+  pub def set_transparent self _transparent:bool -> ()
+    ()
+
+  pub def set_blur self _blur:bool -> ()
+    ()
+
+  pub def set_visible self _visibility:bool -> ()
+    ()
+
+  pub def is_visible self -> Option[bool]
+    None
+
+  pub def set_resizable self _resizeable:bool -> ()
+    ()
+
+  pub def is_resizable self -> bool
+    false
+
+  pub def set_enabled_buttons self _buttons:WindowButtons -> ()
+    ()
+
+  pub def enabled_buttons self -> WindowButtons
+    7
+
+  pub def set_minimized self _minimized:bool -> ()
+    ()
+
+  pub def is_minimized self -> Option[bool]
+    None
+
+  pub def set_maximized self _maximized:bool -> ()
+    ()
+
+  pub def is_maximized self -> bool
+    false
+
+  pub def set_fullscreen self _monitor:Option[Fullscreen] -> ()
+    log.warn "Cannot set fullscreen on Android"
+
+  pub def fullscreen self -> Option[Fullscreen]
+    None
+
+  pub def set_decorations self _decorations:bool -> ()
+    ()
+
+  pub def is_decorated self -> bool
+    true
+
+  pub def set_window_level self _level:WindowLevel -> ()
+    ()
+
+  pub def set_window_icon self _window_icon:Option[Icon] -> ()
+    ()
+
+  pub def set_ime_cursor_area self _position:Position _size:Size -> ()
+    ()
+
+  pub def set_ime_allowed self allowed:bool -> ()
+    if (allowed and true)
+      self.app.show_soft_input true
+    else
+      self.app.hide_soft_input true
+
+  pub def set_ime_purpose self _purpose:ImePurpose -> ()
+    ()
+
+  pub def focus_window self -> ()
+    ()
+
+  pub def request_user_attention self _request_type:Option[window.UserAttentionType] -> ()
+    ()
+
+  pub def set_cursor self unused:Cursor -> ()
+    ()
+
+  pub def set_cursor_position self unused:Position -> Result[(), error.ExternalError]
+    Err (app_error.ExternalError.NotSupported app_error.NotSupportedError.new)
+
+  pub def set_cursor_grab self unused:CursorGrabMode -> Result[(), error.ExternalError]
+    Err (app_error.ExternalError.NotSupported app_error.NotSupportedError.new)
+
+  pub def set_cursor_visible self unused:bool -> ()
+    ()
+
+  pub def drag_window self -> Result[(), error.ExternalError]
+    Err (app_error.ExternalError.NotSupported app_error.NotSupportedError.new)
+
+  pub def drag_resize_window self _direction:ResizeDirection -> Result[(), error.ExternalError]
+    Err (app_error.ExternalError.NotSupported app_error.NotSupportedError.new)
+
+  pub def show_window_menu self _position:Position -> ()
+    ()
+
+  pub def set_cursor_hittest self _hittest:bool -> Result[(), error.ExternalError]
+    Err (app_error.ExternalError.NotSupported app_error.NotSupportedError.new)
+
+  pub def raw_window_handle_rwh_06 self -> Result[rwh_06.RawWindowHandle, rwh_06.HandleError]
+    if let Some(native_window) = self.app.native_window
+      native_window.raw_window_handle
+    else
+      log.error "Cannot get the native window, it's null and will always be null before Event::Resumed and after Event::Suspended. Make sure you only call this function between those events."
+      Err HandleError.Unavailable
+
+  pub def raw_display_handle_rwh_06 self -> Result[rwh_06.RawDisplayHandle, rwh_06.HandleError]
+    Ok (RawDisplayHandle.Android AndroidDisplayHandle.new)
+
+  pub def config self -> ConfigurationRef
+    self.app.config
+
+  pub def content_rect self -> Rect
+    self.app.content_rect
+
+  pub def set_theme self _theme:Option[Theme] -> ()
+    ()
+
+  pub def theme self -> Option[Theme]
+    None
+
+  pub def set_content_protected self _protected:bool -> ()
+    ()
+
+  pub def has_focus self -> bool
+    HAS_FOCUS.load 0
+
+  pub def title self -> String
+    ""
+
+  pub def reset_dead_keys self -> ()
+    ()
+
+
+@derive(Default, Debug)
+pub struct OsError
+
+impl OsError
+  pub def default -> OsError
+    OsError {}
+  pub def default_val -> OsError = OsError.default
+
+impl Display for OsError
+  def fmt self inout fmt:Formatter -> Result[(), fmt.Error]
+    fmt += "Android OS Error"
+
+@derive(Debug, Eq, Hash)
+pub struct MonitorHandle
+  pub app: AndroidApp
+
+impl PartialOrd for MonitorHandle
+  def partial_cmp self other:MonitorHandle -> Option[Ordering]
+    Some (if (self < other) == true then -1 else (if (self > other) == true then 1 else 0))
+
+impl Ord for MonitorHandle
+  def cmp self _other:MonitorHandle -> Ordering
+    0
+
+impl MonitorHandle
+  pub def new app:AndroidApp -> MonitorHandle
+    MonitorHandle { app: app }
+
+  pub def name self -> Option[String]
+    Some "Android Device"
+
+  pub def size self -> PhysicalSize[u32]
+    if let Some(native_window) = self.app.native_window
+      PhysicalSize.new native_window.width native_window.height
+    else
+      PhysicalSize.new 0 0
+
+  pub def position self -> PhysicalPosition[i32]
+    (0, 0)
+
+  pub def scale_factor self -> f64
+    (self.app.config.density.map (fn (dpi) = ((trunc_i64 dpi) as f64) / 160.0)) ?? 1.0
+
+  pub def refresh_rate_millihertz self -> Option[u32]
+    None
+
+  pub def video_modes self -> Iterator
+    size = self.size
+    [VideoModeHandle { size: size, bit_depth: 32, refresh_rate_millihertz: 60000, monitor: self }]
+
+
+@derive(Debug, Eq, Hash)
+pub struct VideoModeHandle
+  pub size: (u32, u32)
+  pub bit_depth: u16
+  pub refresh_rate_millihertz: u32
+  pub monitor: MonitorHandle
+
+impl VideoModeHandle
+  pub def size self -> PhysicalSize[u32]
+    self.size
+
+  pub def bit_depth self -> u16
+    self.bit_depth
+
+  pub def refresh_rate_millihertz self -> u32
+    self.refresh_rate_millihertz
+
+  pub def monitor self -> MonitorHandle
+    self.monitor

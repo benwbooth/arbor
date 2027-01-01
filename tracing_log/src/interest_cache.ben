@@ -1,0 +1,145 @@
+## Auto-ported from interest_cache.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import tracing_core
+import tracing_core.field
+import tracing_core.metadata
+import tracing_core.callsite
+import interest_cache. as
+pub from ahash import AHasher
+pub from log import Level
+pub from log import Metadata
+pub from lru import LruCache
+pub from once_cell.sync import Lazy
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from tracing_core import Level
+
+## The interest cache configuration.
+@derive(Debug)
+pub struct InterestCacheConfig
+  pub min_verbosity: Level
+  pub lru_cache_size: i64
+
+impl InterestCacheConfig
+  pub def default -> InterestCacheConfig
+    InterestCacheConfig { min_verbosity: Level.Debug, lru_cache_size: 1024 }
+
+  pub def default_val -> InterestCacheConfig = InterestCacheConfig.default
+
+impl InterestCacheConfig
+  pub def disabled -> InterestCacheConfig
+    InterestCacheConfig { min_verbosity: Level.default_val, lru_cache_size: 0 }
+
+
+impl InterestCacheConfig
+  ## Sets the minimum logging verbosity for which the cache will apply.
+  ##
+  ## The interest for logs with a lower verbosity than specified here
+  ## will not be cached.
+  ##
+  ## It should be set to the lowest verbosity level for which the majority
+  ## of the logs in your application are usually *disabled*.
+  ##
+  ## In normal circumstances with typical logger usage patterns
+  ## you shouldn't ever have to change this.
+  ##
+  ## By default this is set to `Debug`.
+  pub def with_min_verbosity self_in:InterestCacheConfig level:log.TraceLevel -> InterestCacheConfig
+    mut self = self_in
+    self.min_verbosity = level
+    self
+
+  ## Sets the number of entries in the LRU cache used to cache interests
+  ## for `log` records.
+  ##
+  ## The bigger the cache, the more unlikely it will be for the interest
+  ## in a given callsite to be recalculated, at the expense of extra
+  ## memory usage per every thread which tries to log events.
+  ##
+  ## Every unique [level] + [target] pair consumes a single slot
+  ## in the cache. Entries will be added to the cache until its size
+  ## reaches the value configured here, and from then on it will evict
+  ## the least recently seen level + target pair when adding a new entry.
+  ##
+  ## The ideal value to set here widely depends on how much exactly
+  ## you're logging, and how diverse the targets are to which you are logging.
+  ##
+  ## If your application spends a significant amount of time filtering logs
+  ## which are *not* getting printed out then increasing this value will most
+  ## likely help.
+  ##
+  ## Setting this to zero will disable the cache.
+  ##
+  ## By default this is set to 1024.
+  ##
+  ## [level]: log::Metadata::level
+  ## [target]: log::Metadata::target
+  pub def with_lru_cache_size self_in:InterestCacheConfig size:i64 -> InterestCacheConfig
+    mut self = self_in
+    self.lru_cache_size = size
+    self
+
+
+@derive(Eq, Hash)
+pub struct Key
+  pub target_address: i64
+  pub level_and_length: i64
+
+pub struct State
+  pub min_verbosity: Level
+  pub epoch: i64
+  pub cache: LruCache[Key, u64, ahash.RandomState]
+
+impl State
+  pub def new epoch:i64 config:InterestCacheConfig -> State
+    State { epoch: epoch, min_verbosity: config.min_verbosity, cache: LruCache.new config.lru_cache_size }
+
+
+pub static mut INTEREST_CACHE_EPOCH: sync.AtomicUsize = sync.AtomicUsize.new 0
+pub def interest_cache_epoch -> i64
+  INTEREST_CACHE_EPOCH.load 0
+
+pub struct SentinelCallsite
+
+impl tracing_core.Callsite for SentinelCallsite
+  def set_interest self unused:subscriber.Interest -> ()
+    INTEREST_CACHE_EPOCH.fetch_add 1 0
+  def metadata self -> tracing_core.Metadata
+    SENTINEL_METADATA
+
+pub static mut SENTINEL_CALLSITE: SentinelCallsite = SentinelCallsite
+pub static mut SENTINEL_METADATA: tracing_core.Metadata = tracing_core.Metadata.new "log interest cache" "log" Level.ERROR None None None (tracing_core.field.FieldSet.new [] (tracing_core.identify_callsite SENTINEL_CALLSITE)) tracing_core.metadata.Kind.EVENT
+pub const CONFIG_INIT = do
+  tracing_core.callsite.register SENTINEL_CALLSITE
+  Mutex.new InterestCacheConfig.disabled
+pub static mut CONFIG: Mutex[InterestCacheConfig] = CONFIG_INIT
+pub def configure new_config:Option[InterestCacheConfig] -> ()
+  CONFIG.set (if (new_config.is_some) == true then new_config.unwrap else InterestCacheConfig.disabled)
+  INTEREST_CACHE_EPOCH.fetch_add 1 0
+
+pub def try_cache metadata:log.TraceMetadata callback:fn () -> bool -> bool
+  callback_2 = fn (state_in)
+    mut state = state_in
+    mut state = state
+    epoch = interest_cache_epoch
+    if epoch != state.epoch
+      state = State.new epoch CONFIG.get
+    level = metadata.level
+    if (state.cache.cap == 0) or (level < state.min_verbosity)
+      return callback ()
+    target = metadata.target
+    mut hasher = AHasher.default_val
+    hasher.write target.as_bytes
+    HASH_MASK: u64 = ~1
+    INTEREST_MASK: u64 = 1
+    target_hash = hasher.finish & HASH_MASK
+    key = Key { target_address: trunc_i64 target, level_and_length: (trunc_i64 level) | (target.length.wrapping_shl 3) }
+    if let Some(cached) = state.cache.get key
+      if (cached & HASH_MASK) == target_hash
+        return (cached & INTEREST_MASK) != 0
+    interest = callback ()
+    state.cache.put key (target_hash | (trunc_u64 interest))
+    interest
+  callback_2 STATE

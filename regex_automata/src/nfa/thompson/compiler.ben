@@ -1,0 +1,1515 @@
+## Auto-ported from compiler.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import regex_syntax.hir.HirKind
+pub from regex_syntax import hir
+pub from regex_syntax.hir import Hir
+pub from regex_syntax.utf8 import Utf8Range
+pub from regex_syntax.utf8 import Utf8Sequences
+pub from regex_syntax import ParserBuilder
+pub from regex_automata.nfa.thompson.builder import Builder
+pub from regex_automata.nfa.thompson.app_error import BuildError
+pub from regex_automata.nfa.thompson.literal_trie import LiteralTrie
+pub from regex_automata.nfa.thompson.map import Utf8BoundedMap
+pub from regex_automata.nfa.thompson.map import Utf8SuffixKey
+pub from regex_automata.nfa.thompson.map import Utf8SuffixMap
+pub from regex_automata.nfa.thompson.nfa import Transition
+pub from regex_automata.nfa.thompson.nfa import NFA
+pub from regex_automata.nfa.thompson.range_trie import RangeTrie
+pub from regex_automata.util.look import Look
+pub from regex_automata.util.look import LookMatcher
+pub from regex_automata.util.primitives import PatternID
+pub from regex_automata.util.primitives import StateID
+pub from regex_syntax.hir import Class
+
+## The configuration used for a Thompson NFA compiler.
+@derive(Debug, Default)
+pub struct Config
+  pub utf8: Option[bool]
+  pub reverse: Option[bool]
+  pub nfa_size_limit: Option[Option[i64]]
+  pub shrink: Option[bool]
+  pub which_captures: Option[WhichCaptures]
+  pub look_matcher: Option[LookMatcher]
+
+impl Config
+  pub def default -> Config
+    Config
+      utf8: None
+      reverse: None
+      nfa_size_limit: None
+      shrink: None
+      which_captures: None
+      look_matcher: None
+  pub def default_val -> Config = Config.default
+
+impl Config
+  ## Return a new default Thompson NFA compiler configuration.
+  pub def new -> Config
+    Config.default_val
+
+  ## Whether to enable UTF-8 mode during search or not.
+  ##
+  ## A regex engine is said to be in UTF-8 mode when it guarantees that
+  ## all matches returned by it have spans consisting of only valid UTF-8.
+  ## That is, it is impossible for a match span to be returned that
+  ## contains any invalid UTF-8.
+  ##
+  ## UTF-8 mode generally consists of two things:
+  ##
+  ## 1. Whether the NFA's states are constructed such that all paths to a
+  ## match state that consume at least one byte always correspond to valid
+  ## UTF-8.
+  ## 2. Whether all paths to a match state that do _not_ consume any bytes
+  ## should always correspond to valid UTF-8 boundaries.
+  ##
+  ## (1) is a guarantee made by whoever constructs the NFA.
+  ## If you're parsing a regex from its concrete syntax, then
+  ## [`syntax::Config::utf8`](crate::util::syntax::Config::utf8) can make
+  ## this guarantee for you. It does it by returning an error if the regex
+  ## pattern could every report a non-empty match span that contains invalid
+  ## UTF-8. So long as `syntax::Config::utf8` mode is enabled and your regex
+  ## successfully parses, then you're guaranteed that the corresponding NFA
+  ## will only ever report non-empty match spans containing valid UTF-8.
+  ##
+  ## (2) is a trickier guarantee because it cannot be enforced by the NFA
+  ## state graph itself. Consider, for example, the regex `a*`. It matches
+  ## the empty strings in `☃` at positions `0`, `1`, `2` and `3`, where
+  ## positions `1` and `2` occur within the UTF-8 encoding of a codepoint,
+  ## and thus correspond to invalid UTF-8 boundaries. Therefore, this
+  ## guarantee must be made at a higher level than the NFA state graph
+  ## itself. This crate deals with this case in each regex engine. Namely,
+  ## when a zero-width match that splits a codepoint is found and UTF-8
+  ## mode enabled, then it is ignored and the engine moves on looking for
+  ## the next match.
+  ##
+  ## Thus, UTF-8 mode is both a promise that the NFA built only reports
+  ## non-empty matches that are valid UTF-8, and an *instruction* to regex
+  ## engines that empty matches that split codepoints should be banned.
+  ##
+  ## Because UTF-8 mode is fundamentally about avoiding invalid UTF-8 spans,
+  ## it only makes sense to enable this option when you *know* your haystack
+  ## is valid UTF-8. (For example, a `&str`.) Enabling UTF-8 mode and
+  ## searching a haystack that contains invalid UTF-8 leads to **unspecified
+  ## behavior**.
+  ##
+  ## Therefore, it may make sense to enable `syntax::Config::utf8` while
+  ## simultaneously *disabling* this option. That would ensure all non-empty
+  ## match spans are valid UTF-8, but that empty match spans may still split
+  ## a codepoint or match at other places that aren't valid UTF-8.
+  ##
+  ## In general, this mode is only relevant if your regex can match the
+  ## empty string. Most regexes don't.
+  ##
+  ## This is enabled by default.
+  ##
+  ## # Example
+  ##
+  ## This example shows how UTF-8 mode can impact the match spans that may
+  ## be reported in certain cases.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## nfa::thompson::{self, pikevm::PikeVM},
+  ## Match, Input,
+  ## };
+  ##
+  ## let re = PikeVM::new("")?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ##
+  ## // UTF-8 mode is enabled by default.
+  ## let mut input = Input::new("☃");
+  ## re.search(&mut cache, &input, &mut caps);
+  ## assert_eq!(Some(Match::must(0, 0..0)), caps.get_match());
+  ##
+  ## // Even though an empty regex matches at 1..1, our next match is
+  ## // 3..3 because 1..1 and 2..2 split the snowman codepoint (which is
+  ## // three bytes long).
+  ## input.set_start(1);
+  ## re.search(&mut cache, &input, &mut caps);
+  ## assert_eq!(Some(Match::must(0, 3..3)), caps.get_match());
+  ##
+  ## // But if we disable UTF-8, then we'll get matches at 1..1 and 2..2:
+  ## let re = PikeVM::builder()
+  ## .thompson(thompson::Config::new().utf8(false))
+  ## .build("")?;
+  ## re.search(&mut cache, &input, &mut caps);
+  ## assert_eq!(Some(Match::must(0, 1..1)), caps.get_match());
+  ##
+  ## input.set_start(2);
+  ## re.search(&mut cache, &input, &mut caps);
+  ## assert_eq!(Some(Match::must(0, 2..2)), caps.get_match());
+  ##
+  ## input.set_start(3);
+  ## re.search(&mut cache, &input, &mut caps);
+  ## assert_eq!(Some(Match::must(0, 3..3)), caps.get_match());
+  ##
+  ## input.set_start(4);
+  ## re.search(&mut cache, &input, &mut caps);
+  ## assert_eq!(None, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def utf8 self_in:Config yes:bool -> Config
+    mut self = self_in
+    self.utf8 = Some yes
+    self
+
+  ## Reverse the NFA.
+  ##
+  ## A NFA reversal is performed by reversing all of the concatenated
+  ## sub-expressions in the original pattern, recursively. (Look around
+  ## operators are also inverted.) The resulting NFA can be used to match
+  ## the pattern starting from the end of a string instead of the beginning
+  ## of a string.
+  ##
+  ## Reversing the NFA is useful for building a reverse DFA, which is most
+  ## useful for finding the start of a match after its ending position has
+  ## been found. NFA execution engines typically do not work on reverse
+  ## NFAs. For example, currently, the Pike VM reports the starting location
+  ## of matches without a reverse NFA.
+  ##
+  ## Currently, enabling this setting requires disabling the
+  ## [`captures`](Config::captures) setting. If both are enabled, then the
+  ## compiler will return an error. It is expected that this limitation will
+  ## be lifted in the future.
+  ##
+  ## This is disabled by default.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to build a DFA from a reverse NFA, and then use
+  ## the DFA to search backwards.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## dfa::{self, Automaton},
+  ## nfa::thompson::{NFA, WhichCaptures},
+  ## HalfMatch, Input,
+  ## };
+  ##
+  ## let dfa = dfa::dense::Builder::new()
+  ## .thompson(NFA::config()
+  ## .which_captures(WhichCaptures::None)
+  ## .reverse(true)
+  ## )
+  ## .build("baz[0-9]+")?;
+  ## let expected = Some(HalfMatch::must(0, 3));
+  ## assert_eq!(
+  ## expected,
+  ## dfa.try_search_rev(&Input::new("foobaz12345bar"))?,
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def reverse self_in:Config yes:bool -> Config
+    mut self = self_in
+    self.reverse = Some yes
+    self
+
+  ## Sets an approximate size limit on the total heap used by the NFA being
+  ## compiled.
+  ##
+  ## This permits imposing constraints on the size of a compiled NFA. This
+  ## may be useful in contexts where the regex pattern is untrusted and one
+  ## wants to avoid using too much memory.
+  ##
+  ## This size limit does not apply to auxiliary heap used during
+  ## compilation that is not part of the built NFA.
+  ##
+  ## Note that this size limit is applied during compilation in order for
+  ## the limit to prevent too much heap from being used. However, the
+  ## implementation may use an intermediate NFA representation that is
+  ## otherwise slightly bigger than the final public form. Since the size
+  ## limit may be applied to an intermediate representation, there is not
+  ## necessarily a precise correspondence between the configured size limit
+  ## and the heap usage of the final NFA.
+  ##
+  ## There is no size limit by default.
+  ##
+  ## # Example
+  ##
+  ## This example demonstrates how Unicode mode can greatly increase the
+  ## size of the NFA.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::nfa::thompson::NFA;
+  ##
+  ## // 300KB isn't enough!
+  ## NFA::compiler()
+  ## .configure(NFA::config().nfa_size_limit(Some(300_000)))
+  ## .build(r"\w{20}")
+  ## .unwrap_err();
+  ##
+  ## // ... but 500KB probably is.
+  ## let nfa = NFA::compiler()
+  ## .configure(NFA::config().nfa_size_limit(Some(500_000)))
+  ## .build(r"\w{20}")?;
+  ##
+  ## assert_eq!(nfa.pattern_len(), 1);
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def nfa_size_limit self_in:Config bytes:Option[i64] -> Config
+    mut self = self_in
+    self.nfa_size_limit = Some bytes
+    self
+
+  ## Apply best effort heuristics to shrink the NFA at the expense of more
+  ## time/memory.
+  ##
+  ## Generally speaking, if one is using an NFA to compile a DFA, then the
+  ## extra time used to shrink the NFA will be more than made up for during
+  ## DFA construction (potentially by a lot). In other words, enabling this
+  ## can substantially decrease the overall amount of time it takes to build
+  ## a DFA.
+  ##
+  ## A reason to keep this disabled is if you want to compile an NFA and
+  ## start using it as quickly as possible without needing to build a DFA,
+  ## and you don't mind using a bit of extra memory for the NFA. e.g., for
+  ## an NFA simulation or for a lazy DFA.
+  ##
+  ## NFA shrinking is currently most useful when compiling a reverse
+  ## NFA with large Unicode character classes. In particular, it trades
+  ## additional CPU time during NFA compilation in favor of generating fewer
+  ## NFA states.
+  ##
+  ## This is disabled by default because it can increase compile times
+  ## quite a bit if you aren't building a full DFA.
+  ##
+  ## # Example
+  ##
+  ## This example shows that NFA shrinking can lead to substantial space
+  ## savings in some cases. Notice that, as noted above, we build a reverse
+  ## DFA and use a pattern with a large Unicode character class.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::nfa::thompson::{NFA, WhichCaptures};
+  ##
+  ## // Currently we have to disable captures when enabling reverse NFA.
+  ## let config = NFA::config()
+  ## .which_captures(WhichCaptures::None)
+  ## .reverse(true);
+  ## let not_shrunk = NFA::compiler()
+  ## .configure(config.clone().shrink(false))
+  ## .build(r"\w")?;
+  ## let shrunk = NFA::compiler()
+  ## .configure(config.clone().shrink(true))
+  ## .build(r"\w")?;
+  ##
+  ## // While a specific shrink factor is not guaranteed, the savings can be
+  ## // considerable in some cases.
+  ## assert!(shrunk.states().len() * 2 < not_shrunk.states().len());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def shrink self_in:Config yes:bool -> Config
+    mut self = self_in
+    self.shrink = Some yes
+    self
+
+  ## Whether to include 'Capture' states in the NFA.
+  ##
+  ## Currently, enabling this setting requires disabling the
+  ## [`reverse`](Config::reverse) setting. If both are enabled, then the
+  ## compiler will return an error. It is expected that this limitation will
+  ## be lifted in the future.
+  ##
+  ## This is enabled by default.
+  ##
+  ## # Example
+  ##
+  ## This example demonstrates that some regex engines, like the Pike VM,
+  ## require capturing states to be present in the NFA to report match
+  ## offsets.
+  ##
+  ## (Note that since this method is deprecated, the example below uses
+  ## [`Config::which_captures`] to disable capture states.)
+  ##
+  ## ```
+  ## use regex_automata::nfa::thompson::{
+  ## pikevm::PikeVM,
+  ## NFA,
+  ## WhichCaptures,
+  ## };
+  ##
+  ## let re = PikeVM::builder()
+  ## .thompson(NFA::config().which_captures(WhichCaptures::None))
+  ## .build(r"[a-z]+")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## assert!(re.is_match(&mut cache, "abc"));
+  ## assert_eq!(None, re.find(&mut cache, "abc"));
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def captures self yes:bool -> Config
+    self.which_captures (if (yes) == true then WhichCaptures.All else WhichCaptures.None)
+
+  ## Configures what kinds of capture groups are compiled into
+  ## [`State::Capture`](crate::nfa::thompson::State::Capture) states in a
+  ## Thompson NFA.
+  ##
+  ## Currently, using any option except for [`WhichCaptures::None`] requires
+  ## disabling the [`reverse`](Config::reverse) setting. If both are
+  ## enabled, then the compiler will return an error. It is expected that
+  ## this limitation will be lifted in the future.
+  ##
+  ## This is set to [`WhichCaptures::All`] by default. Callers may wish to
+  ## use [`WhichCaptures::Implicit`] in cases where one wants avoid the
+  ## overhead of capture states for explicit groups. Usually this occurs
+  ## when one wants to use the `PikeVM` only for determining the overall
+  ## match. Otherwise, the `PikeVM` could use much more memory than is
+  ## necessary.
+  ##
+  ## # Example
+  ##
+  ## This example demonstrates that some regex engines, like the Pike VM,
+  ## require capturing states to be present in the NFA to report match
+  ## offsets.
+  ##
+  ## ```
+  ## use regex_automata::nfa::thompson::{
+  ## pikevm::PikeVM,
+  ## NFA,
+  ## WhichCaptures,
+  ## };
+  ##
+  ## let re = PikeVM::builder()
+  ## .thompson(NFA::config().which_captures(WhichCaptures::None))
+  ## .build(r"[a-z]+")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## assert!(re.is_match(&mut cache, "abc"));
+  ## assert_eq!(None, re.find(&mut cache, "abc"));
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## The same applies to the bounded backtracker:
+  ##
+  ## ```
+  ## use regex_automata::nfa::thompson::{
+  ## backtrack::BoundedBacktracker,
+  ## NFA,
+  ## WhichCaptures,
+  ## };
+  ##
+  ## let re = BoundedBacktracker::builder()
+  ## .thompson(NFA::config().which_captures(WhichCaptures::None))
+  ## .build(r"[a-z]+")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## assert!(re.try_is_match(&mut cache, "abc")?);
+  ## assert_eq!(None, re.try_find(&mut cache, "abc")?);
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def which_captures self_in:Config which_captures:WhichCaptures -> Config
+    mut self = self_in
+    self.which_captures = Some which_captures
+    self
+
+  ## Sets the look-around matcher that should be used with this NFA.
+  ##
+  ## A look-around matcher determines how to match look-around assertions.
+  ## In particular, some assertions are configurable. For example, the
+  ## `(?m:^)` and `(?m:$)` assertions can have their line terminator changed
+  ## from the default of `\n` to any other byte.
+  ##
+  ## # Example
+  ##
+  ## This shows how to change the line terminator for multi-line assertions.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## nfa::thompson::{self, pikevm::PikeVM},
+  ## util::look::LookMatcher,
+  ## Match, Input,
+  ## };
+  ##
+  ## let mut lookm = LookMatcher::new();
+  ## lookm.set_line_terminator(b'\x00');
+  ##
+  ## let re = PikeVM::builder()
+  ## .thompson(thompson::Config::new().look_matcher(lookm))
+  ## .build(r"(?m)^[a-z]+$")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## // Multi-line assertions now use NUL as a terminator.
+  ## assert_eq!(
+  ## Some(Match::must(0, 1..4)),
+  ## re.find(&mut cache, b"\x00abc\x00"),
+  ## );
+  ## // ... and \n is no longer recognized as a terminator.
+  ## assert_eq!(
+  ## None,
+  ## re.find(&mut cache, b"\nabc\n"),
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def look_matcher self_in:Config m:LookMatcher -> Config
+    mut self = self_in
+    self.look_matcher = Some m
+    self
+
+  ## Returns whether this configuration has enabled UTF-8 mode.
+  pub def get_utf8 self -> bool
+    self.utf8 ?? true
+
+  ## Returns whether this configuration has enabled reverse NFA compilation.
+  pub def get_reverse self -> bool
+    self.reverse ?? false
+
+  ## Return the configured NFA size limit, if it exists, in the number of
+  ## bytes of heap used.
+  pub def get_nfa_size_limit self -> Option[i64]
+    self.nfa_size_limit ?? None
+
+  ## Return whether NFA shrinking is enabled.
+  pub def get_shrink self -> bool
+    self.shrink ?? false
+
+  ## Return whether NFA compilation is configured to produce capture states.
+  pub def get_captures self -> bool
+    self.get_which_captures.is_any
+
+  ## Return what kinds of capture states will be compiled into an NFA.
+  pub def get_which_captures self -> WhichCaptures
+    self.which_captures ?? WhichCaptures.All
+
+  ## Return the look-around matcher for this NFA.
+  pub def get_look_matcher self -> LookMatcher
+    self.look_matcher ?? LookMatcher.default_val
+
+  ## Return whether NFA compilation is configured to include an unanchored
+  ## prefix.
+  ##
+  ## This is always false when not in test mode.
+  pub def get_unanchored_prefix self -> bool
+    true
+
+  ## Overwrite the default configuration such that the options in `o` are
+  ## always used. If an option in `o` is not set, then the corresponding
+  ## option in `self` is used. If it's not set in `self` either, then it
+  ## remains not set.
+  pub def overwrite self o:Config -> Config
+    Config { utf8: o.utf8.or_else (fn () = self.utf8), reverse: o.reverse.or_else (fn () = self.reverse), nfa_size_limit: o.nfa_size_limit.or_else (fn () = self.nfa_size_limit), shrink: o.shrink.or_else (fn () = self.shrink), which_captures: o.which_captures.or_else (fn () = self.which_captures), look_matcher: o.look_matcher.or_else (fn () = self.look_matcher) }
+
+
+## A configuration indicating which kinds of
+## [`State::Capture`](crate::nfa::thompson::State::Capture) states to include.
+##
+## This configuration can be used with [`Config::which_captures`] to control
+## which capture states are compiled into a Thompson NFA.
+##
+## The default configuration is [`WhichCaptures::All`].
+@derive(Debug)
+pub enum WhichCaptures
+  ## All capture states, including those corresponding to both implicit and
+  ## explicit capture groups, are included in the Thompson NFA.
+  All
+  ## Only capture states corresponding to implicit capture groups are
+  ## included. Implicit capture groups appear in every pattern implicitly
+  ## and correspond to the overall match of a pattern.
+  ##
+  ## This is useful when one only cares about the overall match of a
+  ## pattern. By excluding capture states from explicit capture groups,
+  ## one might be able to reduce the memory usage of a multi-pattern regex
+  ## substantially if it was otherwise written to have many explicit capture
+  ## groups.
+  Implicit
+  ## No capture states are compiled into the Thompson NFA.
+  ##
+  ## This is useful when capture states are either not needed (for example,
+  ## if one is only trying to build a DFA) or if they aren't supported (for
+  ## example, a reverse NFA).
+  ##
+  ## # Warning
+  ##
+  ## Callers must be exceedingly careful when using this
+  ## option. In particular, not all regex engines support
+  ## reporting match spans when using this option (for example,
+  ## [`PikeVM`](crate::nfa::thompson::pikevm::PikeVM) or
+  ## [`BoundedBacktracker`](crate::nfa::thompson::backtrack::BoundedBacktracker)).
+  ##
+  ## Perhaps more confusingly, using this option with such an
+  ## engine means that an `is_match` routine could report `true`
+  ## when `find` reports `None`. This is generally not something
+  ## that _should_ happen, but the low level control provided by
+  ## this crate makes it possible.
+  ##
+  ## Similarly, any regex engines (like [`meta::Regex`](crate::meta::Regex))
+  ## should always return `None` from `find` routines when this option is
+  ## used, even if _some_ of its internal engines could find the match
+  ## boundaries. This is because inputs from user data could influence
+  ## engine selection, and thus influence whether a match is found or not.
+  ## Indeed, `meta::Regex::find` will always return `None` when configured
+  ## with this option.
+  None
+
+impl WhichCaptures
+  pub def default -> WhichCaptures
+    WhichCaptures.All
+
+  pub def default_val -> WhichCaptures = WhichCaptures.default
+
+impl WhichCaptures
+  ## Returns true if this configuration indicates that no capture states
+  ## should be produced in an NFA.
+  pub def is_none self -> bool
+    self == WhichCaptures.None
+
+  ## Returns true if this configuration indicates that some capture states
+  ## should be added to an NFA. Note that this might only include capture
+  ## states for implicit capture groups.
+  pub def is_any self -> bool
+    not self.is_none
+
+
+## A builder for compiling an NFA from a regex's high-level intermediate
+## representation (HIR).
+##
+## This compiler provides a way to translate a parsed regex pattern into an
+## NFA state graph. The NFA state graph can either be used directly to execute
+## a search (e.g., with a Pike VM), or it can be further used to build a DFA.
+##
+## This compiler provides APIs both for compiling regex patterns directly from
+## their concrete syntax, or via a [`regex_syntax::hir::Hir`].
+##
+## This compiler has various options that may be configured via
+## [`thompson::Config`](Config).
+##
+## Note that a compiler is not the same as a [`thompson::Builder`](Builder).
+## A `Builder` provides a lower level API that is uncoupled from a regex
+## pattern's concrete syntax or even its HIR. Instead, it permits stitching
+## together an NFA by hand. See its docs for examples.
+##
+## # Example: compilation from concrete syntax
+##
+## This shows how to compile an NFA from a pattern string while setting a size
+## limit on how big the NFA is allowed to be (in terms of bytes of heap used).
+##
+## ```
+## use regex_automata::{
+## nfa::thompson::{NFA, pikevm::PikeVM},
+## Match,
+## };
+##
+## let config = NFA::config().nfa_size_limit(Some(1_000));
+## let nfa = NFA::compiler().configure(config).build(r"(?-u)\w")?;
+##
+## let re = PikeVM::new_from_nfa(nfa)?;
+## let mut cache = re.create_cache();
+## let mut caps = re.create_captures();
+## let expected = Some(Match::must(0, 3..4));
+## re.captures(&mut cache, "!@#A#@!", &mut caps);
+## assert_eq!(expected, caps.get_match());
+##
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+##
+## # Example: compilation from HIR
+##
+## This shows how to hand assemble a regular expression via its HIR, and then
+## compile an NFA directly from it.
+##
+## ```
+## use regex_automata::{nfa::thompson::{NFA, pikevm::PikeVM}, Match};
+## use regex_syntax::hir::{Hir, Class, ClassBytes, ClassBytesRange};
+##
+## let hir = Hir::class(Class::Bytes(ClassBytes::new(vec![
+## ClassBytesRange::new(b'0', b'9'),
+## ClassBytesRange::new(b'A', b'Z'),
+## ClassBytesRange::new(b'_', b'_'),
+## ClassBytesRange::new(b'a', b'z'),
+## ])));
+##
+## let config = NFA::config().nfa_size_limit(Some(1_000));
+## let nfa = NFA::compiler().configure(config).build_from_hir(&hir)?;
+##
+## let re = PikeVM::new_from_nfa(nfa)?;
+## let mut cache = re.create_cache();
+## let mut caps = re.create_captures();
+## let expected = Some(Match::must(0, 3..4));
+## re.captures(&mut cache, "!@#A#@!", &mut caps);
+## assert_eq!(expected, caps.get_match());
+##
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+@derive(Debug)
+pub struct Compiler
+  ## A regex parser, used when compiling an NFA directly from a pattern
+  ## string.
+  pub parser: ParserBuilder
+  ## The compiler configuration.
+  pub config: Config
+  ## The builder for actually constructing an NFA. This provides a
+  ## convenient abstraction for writing a compiler.
+  pub builder: Builder
+  ## State used for compiling character classes to UTF-8 byte automata.
+  ## State is not retained between character class compilations. This just
+  ## serves to amortize allocation to the extent possible.
+  pub utf8_state: Utf8State
+  ## State used for arranging character classes in reverse into a trie.
+  pub trie_state: RangeTrie
+  ## State used for caching common suffixes when compiling reverse UTF-8
+  ## automata (for Unicode character classes).
+  pub utf8_suffix: Utf8SuffixMap
+
+impl Compiler
+  ## Create a new NFA builder with its default configuration.
+  pub def new -> Compiler
+    Compiler { parser: ParserBuilder.new, config: Config.default_val, builder: sync.ThreadBuilder.new, utf8_state: Utf8State.new, trie_state: RangeTrie.new, utf8_suffix: Utf8SuffixMap.new 1000 }
+
+  ## Compile the given regular expression pattern into an NFA.
+  ##
+  ## If there was a problem parsing the regex, then that error is returned.
+  ##
+  ## Otherwise, if there was a problem building the NFA, then an error is
+  ## returned. The only error that can occur is if the compiled regex would
+  ## exceed the size limits configured on this builder, or if any part of
+  ## the NFA would exceed the integer representations used. (For example,
+  ## too many states might plausibly occur on a 16-bit target.)
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::{NFA, pikevm::PikeVM}, Match};
+  ##
+  ## let config = NFA::config().nfa_size_limit(Some(1_000));
+  ## let nfa = NFA::compiler().configure(config).build(r"(?-u)\w")?;
+  ##
+  ## let re = PikeVM::new_from_nfa(nfa)?;
+  ## let mut cache = re.create_cache();
+  ## let mut caps = re.create_captures();
+  ## let expected = Some(Match::must(0, 3..4));
+  ## re.captures(&mut cache, "!@#A#@!", &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def build self pattern:String -> Result[NFA, BuildError]
+    self.build_many [pattern]
+
+  ## Compile the given regular expression patterns into a single NFA.
+  ##
+  ## When matches are returned, the pattern ID corresponds to the index of
+  ## the pattern in the slice given.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::{NFA, pikevm::PikeVM}, Match};
+  ##
+  ## let config = NFA::config().nfa_size_limit(Some(1_000));
+  ## let nfa = NFA::compiler().configure(config).build_many(&[
+  ## r"(?-u)\s",
+  ## r"(?-u)\w",
+  ## ])?;
+  ##
+  ## let re = PikeVM::new_from_nfa(nfa)?;
+  ## let mut cache = re.create_cache();
+  ## let mut caps = re.create_captures();
+  ## let expected = Some(Match::must(1, 1..2));
+  ## re.captures(&mut cache, "!A! !A!", &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def build_many[P] self patterns:Array[P] -> Result[NFA, BuildError]
+    mut hirs = []
+    for p in patterns
+      hirs.push (((self.parser.build.parse p).map_err BuildError.syntax)?)
+      log.debug "parsed: $p"
+    self.build_many_from_hir hirs
+
+  ## Compile the given high level intermediate representation of a regular
+  ## expression into an NFA.
+  ##
+  ## If there was a problem building the NFA, then an error is returned. The
+  ## only error that can occur is if the compiled regex would exceed the
+  ## size limits configured on this builder, or if any part of the NFA would
+  ## exceed the integer representations used. (For example, too many states
+  ## might plausibly occur on a 16-bit target.)
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::{NFA, pikevm::PikeVM}, Match};
+  ## use regex_syntax::hir::{Hir, Class, ClassBytes, ClassBytesRange};
+  ##
+  ## let hir = Hir::class(Class::Bytes(ClassBytes::new(vec![
+  ## ClassBytesRange::new(b'0', b'9'),
+  ## ClassBytesRange::new(b'A', b'Z'),
+  ## ClassBytesRange::new(b'_', b'_'),
+  ## ClassBytesRange::new(b'a', b'z'),
+  ## ])));
+  ##
+  ## let config = NFA::config().nfa_size_limit(Some(1_000));
+  ## let nfa = NFA::compiler().configure(config).build_from_hir(&hir)?;
+  ##
+  ## let re = PikeVM::new_from_nfa(nfa)?;
+  ## let mut cache = re.create_cache();
+  ## let mut caps = re.create_captures();
+  ## let expected = Some(Match::must(0, 3..4));
+  ## re.captures(&mut cache, "!@#A#@!", &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def build_from_hir self expr:Hir -> Result[NFA, BuildError]
+    self.build_many_from_hir [expr]
+
+  ## Compile the given high level intermediate representations of regular
+  ## expressions into a single NFA.
+  ##
+  ## When matches are returned, the pattern ID corresponds to the index of
+  ## the pattern in the slice given.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::{NFA, pikevm::PikeVM}, Match};
+  ## use regex_syntax::hir::{Hir, Class, ClassBytes, ClassBytesRange};
+  ##
+  ## let hirs = &[
+  ## Hir::class(Class::Bytes(ClassBytes::new(vec![
+  ## ClassBytesRange::new(b'\t', b'\r'),
+  ## ClassBytesRange::new(b' ', b' '),
+  ## ]))),
+  ## Hir::class(Class::Bytes(ClassBytes::new(vec![
+  ## ClassBytesRange::new(b'0', b'9'),
+  ## ClassBytesRange::new(b'A', b'Z'),
+  ## ClassBytesRange::new(b'_', b'_'),
+  ## ClassBytesRange::new(b'a', b'z'),
+  ## ]))),
+  ## ];
+  ##
+  ## let config = NFA::config().nfa_size_limit(Some(1_000));
+  ## let nfa = NFA::compiler().configure(config).build_many_from_hir(hirs)?;
+  ##
+  ## let re = PikeVM::new_from_nfa(nfa)?;
+  ## let mut cache = re.create_cache();
+  ## let mut caps = re.create_captures();
+  ## let expected = Some(Match::must(1, 1..2));
+  ## re.captures(&mut cache, "!A! !A!", &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def build_many_from_hir[H] self exprs:Array[H] -> Result[NFA, BuildError]
+    self.compile exprs
+
+  ## Apply the given NFA configuration options to this builder.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::nfa::thompson::NFA;
+  ##
+  ## let config = NFA::config().nfa_size_limit(Some(1_000));
+  ## let nfa = NFA::compiler().configure(config).build(r"(?-u)\w")?;
+  ## assert_eq!(nfa.pattern_len(), 1);
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def configure inout self config:Config -> Compiler
+    self.config = self.config.overwrite config
+    self
+
+  ## Set the syntax configuration for this builder using
+  ## [`syntax::Config`](crate::util::syntax::Config).
+  ##
+  ## This permits setting things like case insensitivity, Unicode and multi
+  ## line mode.
+  ##
+  ## This syntax configuration only applies when an NFA is built directly
+  ## from a pattern string. If an NFA is built from an HIR, then all syntax
+  ## settings are ignored.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::NFA, util::syntax};
+  ##
+  ## let syntax_config = syntax::Config::new().unicode(false);
+  ## let nfa = NFA::compiler().syntax(syntax_config).build(r"\w")?;
+  ## // If Unicode were enabled, the number of states would be much bigger.
+  ## assert!(nfa.states().len() < 15);
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def syntax inout self config:Config -> Compiler
+    config.apply self.parser
+    self
+
+
+impl Compiler
+  ## Compile the sequence of HIR expressions given. Pattern IDs are
+  ## allocated starting from 0, in correspondence with the slice given.
+  ##
+  ## It is legal to provide an empty slice. In that case, the NFA returned
+  ## has no patterns and will never match anything.
+  pub def compile[H] self exprs:Array[H] -> Result[NFA, BuildError]
+    if exprs.length > PatternID.LIMIT
+      return Err (BuildError.too_many_patterns exprs.length)
+    if self.config.get_reverse and self.config.get_which_captures.is_any
+      return Err BuildError.unsupported_captures
+    self.builder.clear
+    self.builder.set_utf8 self.config.get_utf8
+    self.builder.set_reverse self.config.get_reverse
+    self.builder.set_look_matcher self.config.get_look_matcher
+    (self.builder.set_size_limit self.config.get_nfa_size_limit)?
+    all_anchored = exprs.all fn (e:H)
+      props = e.properties
+      if self.config.get_reverse
+        props.look_set_suffix.contains hir.Look.End
+      else
+        props.look_set_prefix.contains hir.Look.Start
+    anchored = (not self.config.get_unanchored_prefix) or all_anchored
+    mut unanchored_prefix = if (anchored) == true then (self.c_empty?) else ((self.c_at_least (Hir.dot hir.Dot.AnyByte) false 0)?)
+    call_res = exprs.map fn (e:H)
+      self.start_pattern?
+      one = (self.c_cap 0 None e)?
+      match_state_id = self.add_match?
+      (self.patch one.r_end match_state_id)?
+      (self.finish_pattern one.start)?
+      Ok (ThompsonRef { start: one.start, r_end: match_state_id })
+    mut compiled = (self.c_alt_iter call_res)?
+    (self.patch unanchored_prefix.r_end compiled.start)?
+    mut nfa = (self.builder.build compiled.start unanchored_prefix.start)?
+    log.debug "HIR-to-NFA compilation complete, config: ${self.config}"
+    Ok nfa
+
+  ## Compile an arbitrary HIR expression.
+  pub def c self expr:Hir -> Result[ThompsonRef, BuildError]
+    scrutinee = expr.kind
+    mut matched = false
+    mut match_result: Option[Result[ThompsonRef, BuildError]] = None
+    if not matched
+      if (scrutinee == Empty)
+        matched = true
+        match_result = Some (self.c_empty)
+    if not matched
+      match scrutinee
+        Literal(inner) ->
+          match inner
+            hir.Literal(inner_2) ->
+              mut bytes = inner_2
+              matched = true
+              match_result = Some (self.c_literal bytes)
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Class(inner_3) ->
+          match inner_3
+            Class.Bytes(inner_4) ->
+              mut c = inner_4
+              matched = true
+              match_result = Some (self.c_byte_class c)
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Class(inner_5) ->
+          match inner_5
+            Class.Unicode(inner_6) ->
+              mut c = inner_6
+              matched = true
+              match_result = Some (self.c_unicode_class c)
+            _ -> ()
+        _ -> ()
+    if not matched
+      match scrutinee
+        Look(inner_7) ->
+          mut look = inner_7
+          matched = true
+          match_result = Some (self.c_look look)
+        _ -> ()
+    if not matched
+      match scrutinee
+        Repetition(inner_8) ->
+          mut rep = inner_8
+          matched = true
+          match_result = Some (self.c_repetition rep)
+        _ -> ()
+    if not matched
+      match scrutinee
+        Capture(inner_9) ->
+          mut c = inner_9
+          matched = true
+          match_result = Some (self.c_cap c.index c.name c.sub)
+        _ -> ()
+    if not matched
+      match scrutinee
+        Concat(es) ->
+          matched = true
+          call_res = es.map fn (e_in)
+            mut e = e_in
+            self.c e
+          match_result = Some (self.c_concat call_res)
+        _ -> ()
+    if not matched
+      match scrutinee
+        Alternation(inner_10) ->
+          mut es = inner_10
+          matched = true
+          match_result = Some (self.c_alt_slice es)
+        _ -> ()
+    match_result.unwrap
+
+  ## Compile a concatenation of the sub-expressions yielded by the given
+  ## iterator. If the iterator yields no elements, then this compiles down
+  ## to an "empty" state that always matches.
+  ##
+  ## If the compiler is in reverse mode, then the expressions given are
+  ## automatically compiled in reverse.
+  pub def c_concat[I] self it_in:I -> Result[ThompsonRef, BuildError]
+    mut it = it_in
+    first = if (self.is_reverse) == true then it.next_back else it.next
+    unpacked = match first
+      Some(result) -> result?
+      None -> return self.c_empty
+    mut start = unpacked.start
+    mut r_end = unpacked.r_end
+    while true
+      next = if (self.is_reverse) == true then it.next_back else it.next
+      mut compiled = match next
+        Some(result) -> result?
+        None -> break
+      (self.patch r_end compiled.start)?
+      r_end = compiled.r_end
+    Ok (ThompsonRef { start: start, r_end: r_end })
+
+  ## Compile an alternation of the given HIR values.
+  ##
+  ## This is like 'c_alt_iter', but it accepts a slice of HIR values instead
+  ## of an iterator of compiled NFA sub-graphs. The point of accepting a
+  ## slice here is that it opens up some optimization opportunities. For
+  ## example, if all of the HIR values are literals, then this routine might
+  ## re-shuffle them to make NFA epsilon closures substantially faster.
+  pub def c_alt_slice self exprs:Array[Hir] -> Result[ThompsonRef, BuildError]
+    call_res = exprs.filter fn (e:Hir)
+      (e.kind is hir.HirKind.Literal(hir.Literal(_)))
+    literal_count = call_res.length
+    if (literal_count <= 1) or (literal_count < exprs.length)
+      call_res_2 = exprs.map fn (e_in:Hir)
+        mut e = e_in
+        self.c e
+      return self.c_alt_iter call_res_2
+    mut trie = if (self.is_reverse) == true then LiteralTrie.reverse else LiteralTrie.forward
+    for expr in exprs
+      mut literal = match expr.kind
+        hir.HirKind.Literal(hir.Literal(bytes)) -> bytes
+        _ -> panic "unreachable"
+      (trie.add literal)?
+    trie.compile self.builder
+
+  ## Compile an alternation, where each element yielded by the given
+  ## iterator represents an item in the alternation. If the iterator yields
+  ## no elements, then this compiles down to a "fail" state.
+  ##
+  ## In an alternation, expressions appearing earlier are "preferred" at
+  ## match time over expressions appearing later. At least, this is true
+  ## when using "leftmost first" match semantics. (If "leftmost longest" are
+  ## ever added in the future, then this preference order of priority would
+  ## not apply in that mode.)
+  pub def c_alt_iter[I] self it_in:I -> Result[ThompsonRef, BuildError]
+    mut it = it_in
+    mut first = match it.next
+      None -> return self.c_fail
+      Some(result) -> result?
+    mut second = match it.next
+      None -> return Ok first
+      Some(result) -> result?
+    mut union = self.add_union?
+    mut r_end = self.add_empty?
+    (self.patch union first.start)?
+    (self.patch first.r_end r_end)?
+    (self.patch union second.start)?
+    (self.patch second.r_end r_end)?
+    for result in it
+      mut compiled = result?
+      (self.patch union compiled.start)?
+      (self.patch compiled.r_end r_end)?
+    Ok (ThompsonRef { start: union, r_end: r_end })
+
+  ## Compile the given capture sub-expression. `expr` should be the
+  ## sub-expression contained inside the capture. If "capture" states are
+  ## enabled, then they are added as appropriate.
+  ##
+  ## This accepts the pieces of a capture instead of a `hir::Capture` so
+  ## that it's easy to manufacture a "fake" group when necessary, e.g., for
+  ## adding the entire pattern as if it were a group in order to create
+  ## appropriate "capture" states in the NFA.
+  pub def c_cap self index:u32 name:Option[String] expr:Hir -> Result[ThompsonRef, BuildError]
+    match self.config.get_which_captures
+      WhichCaptures.None -> return self.c expr
+      WhichCaptures.Implicit if index > 0 -> return self.c expr
+      _ -> ()
+    mut start = (self.add_capture_start index name)?
+    mut inner = (self.c expr)?
+    mut r_end = (self.add_capture_end index)?
+    (self.patch start inner.start)?
+    (self.patch inner.r_end r_end)?
+    Ok (ThompsonRef { start: start, r_end: r_end })
+
+  ## Compile the given repetition expression. This handles all types of
+  ## repetitions and greediness.
+  pub def c_repetition self rep:hir.Repetition -> Result[ThompsonRef, BuildError]
+    scrutinee = (rep.min, rep.max)
+    mut matched = false
+    mut match_result: Option[Result[ThompsonRef, BuildError]] = None
+    if not matched
+      if ((scrutinee.0 == 0) and ((scrutinee.1.is_some) and ((scrutinee.1.unwrap) == 1)))
+        matched = true
+        match_result = Some (self.c_zero_or_one rep.sub rep.greedy)
+    if not matched
+      if ((scrutinee.1.is_none))
+        mut min = scrutinee.0
+        matched = true
+        match_result = Some (self.c_at_least rep.sub rep.greedy min)
+    if not matched
+      if ((scrutinee.1.is_some))
+        mut min = scrutinee.0
+        mut max = (scrutinee.1.unwrap)
+        if (min == max)
+          matched = true
+          match_result = Some (self.c_exactly rep.sub min)
+    if not matched
+      if ((scrutinee.1.is_some))
+        mut min = scrutinee.0
+        mut max = (scrutinee.1.unwrap)
+        matched = true
+        match_result = Some (self.c_bounded rep.sub rep.greedy min max)
+    match_result.unwrap
+
+  ## Compile the given expression such that it matches at least `min` times,
+  ## but no more than `max` times.
+  ##
+  ## When `greedy` is true, then the preference is for the expression to
+  ## match as much as possible. Otherwise, it will match as little as
+  ## possible.
+  pub def c_bounded self expr:Hir greedy:bool min:u32 max:u32 -> Result[ThompsonRef, BuildError]
+    mut prefix = (self.c_exactly expr min)?
+    if min == max
+      return Ok prefix
+    mut empty = self.add_empty?
+    mut prev_end = prefix.r_end
+    for _ in min..max
+      mut union = (if (greedy) == true then self.add_union else self.add_union_reverse)?
+      mut compiled = (self.c expr)?
+      (self.patch prev_end union)?
+      (self.patch union compiled.start)?
+      (self.patch union empty)?
+      prev_end = compiled.r_end
+    (self.patch prev_end empty)?
+    Ok (ThompsonRef { start: prefix.start, r_end: empty })
+
+  ## Compile the given expression such that it may be matched `n` or more
+  ## times, where `n` can be any integer. (Although a particularly large
+  ## integer is likely to run afoul of any configured size limits.)
+  ##
+  ## When `greedy` is true, then the preference is for the expression to
+  ## match as much as possible. Otherwise, it will match as little as
+  ## possible.
+  pub def c_at_least self expr:Hir greedy:bool n:u32 -> Result[ThompsonRef, BuildError]
+    if n == 0
+      if expr.properties.minimum_len.map_or false (fn (len) = len > 0)
+        mut union = (if (greedy) == true then self.add_union else self.add_union_reverse)?
+        mut compiled = (self.c expr)?
+        (self.patch union compiled.start)?
+        (self.patch compiled.r_end union)?
+        return Ok (ThompsonRef { start: union, r_end: union })
+      mut compiled = (self.c expr)?
+      mut plus = (if (greedy) == true then self.add_union else self.add_union_reverse)?
+      (self.patch compiled.r_end plus)?
+      (self.patch plus compiled.start)?
+      mut question = (if (greedy) == true then self.add_union else self.add_union_reverse)?
+      mut empty = self.add_empty?
+      (self.patch question compiled.start)?
+      (self.patch question empty)?
+      (self.patch plus empty)?
+      Ok (ThompsonRef { start: question, r_end: empty })
+    elif n == 1
+      mut compiled = (self.c expr)?
+      mut union = (if (greedy) == true then self.add_union else self.add_union_reverse)?
+      (self.patch compiled.r_end union)?
+      (self.patch union compiled.start)?
+      Ok (ThompsonRef { start: compiled.start, r_end: union })
+    else
+      mut prefix = (self.c_exactly expr (n - 1))?
+      mut last = (self.c expr)?
+      mut union = (if (greedy) == true then self.add_union else self.add_union_reverse)?
+      (self.patch prefix.r_end last.start)?
+      (self.patch last.r_end union)?
+      (self.patch union last.start)?
+      Ok (ThompsonRef { start: prefix.start, r_end: union })
+
+  ## Compile the given expression such that it may be matched zero or one
+  ## times.
+  ##
+  ## When `greedy` is true, then the preference is for the expression to
+  ## match as much as possible. Otherwise, it will match as little as
+  ## possible.
+  pub def c_zero_or_one self expr:Hir greedy:bool -> Result[ThompsonRef, BuildError]
+    mut union = (if (greedy) == true then self.add_union else self.add_union_reverse)?
+    mut compiled = (self.c expr)?
+    mut empty = self.add_empty?
+    (self.patch union compiled.start)?
+    (self.patch union empty)?
+    (self.patch compiled.r_end empty)?
+    Ok (ThompsonRef { start: union, r_end: empty })
+
+  ## Compile the given HIR expression exactly `n` times.
+  pub def c_exactly self expr:Hir n:u32 -> Result[ThompsonRef, BuildError]
+    mut it = ((0..n).map) (fn (_) = self.c expr)
+    self.c_concat it
+
+  ## Compile the given byte oriented character class.
+  ##
+  ## This uses "sparse" states to represent an alternation between ranges in
+  ## this character class. We can use "sparse" states instead of stitching
+  ## together a "union" state because all ranges in a character class have
+  ## equal priority *and* are non-overlapping (thus, only one can match, so
+  ## there's never a question of priority in the first place). This saves a
+  ## fair bit of overhead when traversing an NFA.
+  ##
+  ## This routine compiles an empty character class into a "fail" state.
+  pub def c_byte_class self cls:hir.ClassBytes -> Result[ThompsonRef, BuildError]
+    r_end = self.add_empty?
+    mut trans: Array[Transition] = []
+    for r in cls
+      trans.push (Transition { start: r.start, r_end: r.r_end, next: r_end })
+    Ok (ThompsonRef { start: (self.add_sparse trans)?, r_end: r_end })
+
+  ## Compile the given Unicode character class.
+  ##
+  ## This routine specifically tries to use various types of compression,
+  ## since UTF-8 automata of large classes can get quite large. The specific
+  ## type of compression used depends on forward vs reverse compilation, and
+  ## whether NFA shrinking is enabled or not.
+  ##
+  ## Aside from repetitions causing lots of repeat group, this is like the
+  ## single most expensive part of regex compilation. Therefore, a large part
+  ## of the expense of compilation may be reduce by disabling Unicode in the
+  ## pattern.
+  ##
+  ## This routine compiles an empty character class into a "fail" state.
+  pub def c_unicode_class self cls:hir.ClassUnicode -> Result[ThompsonRef, BuildError]
+    if cls.is_ascii
+      r_end = self.add_empty?
+      mut trans: Array[Transition] = []
+      for r in cls
+        trans.push (Transition { start: (u8.try_from (u32.r_from r.start)).unwrap, r_end: (u8.try_from (u32.r_from r.r_end)).unwrap, next: r_end })
+      Ok (ThompsonRef { start: (self.add_sparse trans)?, r_end: r_end })
+    elif self.is_reverse
+      if not self.config.get_shrink
+        self.c_unicode_class_reverse_with_suffix cls
+      else
+        mut trie = self.trie_state
+        trie.clear
+        for rng in cls
+          for _seq in Utf8Sequences.new rng.start rng.r_end
+            mut seq = _seq
+            seq.reverse
+            trie.insert seq.as_slice
+        mut builder = self.builder
+        mut utf8_state = self.utf8_state
+        mut utf8c = (Utf8Compiler.new builder utf8_state)?
+        helper = fn (seq_in)
+          mut seq = seq_in
+          (utf8c.add seq)?
+          Ok ()
+        call_res = trie.iter fn (seq_in)
+          mut seq = seq_in
+          (utf8c.add seq)?
+          Ok ()
+        call_res?
+        utf8c.finish
+    else
+      mut builder = self.builder
+      mut utf8_state = self.utf8_state
+      mut utf8c = (Utf8Compiler.new builder utf8_state)?
+      for rng in cls
+        for seq in Utf8Sequences.new rng.start rng.r_end
+          (utf8c.add seq.as_slice)?
+      utf8c.finish
+
+  ## Compile the given Unicode character class in reverse with suffix
+  ## caching.
+  ##
+  ## This is a "quick" way to compile large Unicode classes into reverse
+  ## UTF-8 automata while doing a small amount of compression on that
+  ## automata by reusing common suffixes.
+  ##
+  ## A more comprehensive compression scheme can be accomplished by using
+  ## a range trie to efficiently sort a reverse sequence of UTF-8 byte
+  ## ranges, and then use Daciuk's algorithm via `Utf8Compiler`.
+  ##
+  ## This is the technique used when "NFA shrinking" is disabled.
+  ##
+  ## (This also tries to use "sparse" states where possible, just like
+  ## `c_byte_class` does.)
+  pub def c_unicode_class_reverse_with_suffix self cls:hir.ClassUnicode -> Result[ThompsonRef, BuildError]
+    mut cache = self.utf8_suffix
+    cache.clear
+    mut union = self.add_union?
+    alt_end = self.add_empty?
+    for urng in cls
+      for seq in Utf8Sequences.new urng.start urng.r_end
+        mut r_end = alt_end
+        for _brng in seq.as_slice
+          mut brng = _brng
+          mut key = Utf8SuffixKey { r_from: r_end, start: brng.start, r_end: brng.r_end }
+          mut hash = cache.hash key
+          if let Some(id) = cache.get key hash
+            r_end = id
+            continue
+          mut compiled = (self.c_range brng.start brng.r_end)?
+          (self.patch compiled.r_end r_end)?
+          r_end = compiled.start
+          cache.set key hash r_end
+        (self.patch union r_end)?
+    Ok (ThompsonRef { start: union, r_end: alt_end })
+
+  ## Compile the given HIR look-around assertion to an NFA look-around
+  ## assertion.
+  pub def c_look self anchor:hir.Look -> Result[ThompsonRef, BuildError]
+    mut look = match anchor
+      hir.Look.Start -> Look.Start
+      hir.Look.End -> Look.End
+      hir.Look.StartLF -> Look.StartLF
+      hir.Look.EndLF -> Look.EndLF
+      hir.Look.StartCRLF -> Look.StartCRLF
+      hir.Look.EndCRLF -> Look.EndCRLF
+      hir.Look.WordAscii -> Look.WordAscii
+      hir.Look.WordAsciiNegate -> Look.WordAsciiNegate
+      hir.Look.WordUnicode -> Look.WordUnicode
+      hir.Look.WordUnicodeNegate -> Look.WordUnicodeNegate
+      hir.Look.WordStartAscii -> Look.WordStartAscii
+      hir.Look.WordEndAscii -> Look.WordEndAscii
+      hir.Look.WordStartUnicode -> Look.WordStartUnicode
+      hir.Look.WordEndUnicode -> Look.WordEndUnicode
+      hir.Look.WordStartHalfAscii -> Look.WordStartHalfAscii
+      hir.Look.WordEndHalfAscii -> Look.WordEndHalfAscii
+      hir.Look.WordStartHalfUnicode -> Look.WordStartHalfUnicode
+      hir.Look.WordEndHalfUnicode -> Look.WordEndHalfUnicode
+    id = (self.add_look look)?
+    Ok (ThompsonRef { start: id, r_end: id })
+
+  ## Compile the given byte string to a concatenation of bytes.
+  pub def c_literal self bytes:Array[u8] -> Result[ThompsonRef, BuildError]
+    call_res = bytes.map fn (b_in:u8)
+      mut b = b_in
+      self.c_range b b
+    self.c_concat call_res
+
+  ## Compile a "range" state with one transition that may only be followed
+  ## if the input byte is in the (inclusive) range given.
+  ##
+  ## Both the `start` and `end` locations point to the state created.
+  ## Callers will likely want to keep the `start`, but patch the `end` to
+  ## point to some other state.
+  pub def c_range self start:u8 r_end:u8 -> Result[ThompsonRef, BuildError]
+    id = (self.add_range start r_end)?
+    Ok (ThompsonRef { start: id, r_end: id })
+
+  ## Compile an "empty" state with one unconditional epsilon transition.
+  ##
+  ## Both the `start` and `end` locations point to the state created.
+  ## Callers will likely want to keep the `start`, but patch the `end` to
+  ## point to some other state.
+  pub def c_empty self -> Result[ThompsonRef, BuildError]
+    id = self.add_empty?
+    Ok (ThompsonRef { start: id, r_end: id })
+
+  ## Compile a "fail" state that can never have any outgoing transitions.
+  pub def c_fail self -> Result[ThompsonRef, BuildError]
+    id = self.add_fail?
+    Ok (ThompsonRef { start: id, r_end: id })
+
+  pub def patch self r_from:StateID to:StateID -> Result[(), BuildError]
+    self.builder.patch r_from to
+
+  pub def start_pattern self -> Result[PatternID, BuildError]
+    self.builder.start_pattern
+
+  pub def finish_pattern self start_id:StateID -> Result[PatternID, BuildError]
+    self.builder.finish_pattern start_id
+
+  pub def add_empty self -> Result[StateID, BuildError]
+    self.builder.add_empty
+
+  pub def add_range self start:u8 r_end:u8 -> Result[StateID, BuildError]
+    self.builder.add_range (Transition { start: start, r_end: r_end, next: StateID.ZERO })
+
+  pub def add_sparse self ranges:Array[Transition] -> Result[StateID, BuildError]
+    self.builder.add_sparse ranges
+
+  pub def add_look self look_in:Look -> Result[StateID, BuildError]
+    mut look = look_in
+    if self.is_reverse
+      look = look.reversed
+    self.builder.add_look StateID.ZERO look
+
+  pub def add_union self -> Result[StateID, BuildError]
+    self.builder.add_union []
+
+  pub def add_union_reverse self -> Result[StateID, BuildError]
+    self.builder.add_union_reverse []
+
+  pub def add_capture_start self capture_index:u32 name:Option[String] -> Result[StateID, BuildError]
+    mut name = name.map Arc.r_from
+    self.builder.add_capture_start StateID.ZERO capture_index name
+
+  pub def add_capture_end self capture_index:u32 -> Result[StateID, BuildError]
+    self.builder.add_capture_end StateID.ZERO capture_index
+
+  pub def add_fail self -> Result[StateID, BuildError]
+    self.builder.add_fail
+
+  pub def add_match self -> Result[StateID, BuildError]
+    self.builder.add_match
+
+  pub def is_reverse self -> bool
+    self.config.get_reverse
+
+
+## A value that represents the result of compiling a sub-expression of a
+## regex's HIR. Specifically, this represents a sub-graph of the NFA that
+## has an initial state at `start` and a final state at `end`.
+@derive(Debug)
+pub struct ThompsonRef
+  pub start: StateID
+  pub r_end: StateID
+
+## A UTF-8 compiler based on Daciuk's algorithm for compiling minimal DFAs
+## from a lexicographically sorted sequence of strings in linear time.
+##
+## The trick here is that any Unicode codepoint range can be converted to
+## a sequence of byte ranges that form a UTF-8 automaton. Connecting them
+## together via an alternation is trivial, and indeed, it works. However,
+## there is a lot of redundant structure in many UTF-8 automatons. Since our
+## UTF-8 ranges are in lexicographic order, we can use Daciuk's algorithm
+## to build nearly minimal DFAs in linear time. (They are guaranteed to be
+## minimal because we use a bounded cache of previously build DFA states.)
+##
+## The drawback is that this sadly doesn't work for reverse automata, since
+## the ranges are no longer in lexicographic order. For that, we invented the
+## range trie (which gets its own module). Once a range trie is built, we then
+## use this same Utf8Compiler to build a reverse UTF-8 automaton.
+##
+## The high level idea is described here:
+## https://blog.burntsushi.net/transducers/#finite-state-machines-as-data-structures
+##
+## There is also another implementation of this in the `fst` crate.
+@derive(Debug)
+pub struct Utf8Compiler
+  pub builder: Builder
+  pub state: Utf8State
+  pub target: StateID
+
+@derive(Debug)
+pub struct Utf8State
+  pub compiled: Utf8BoundedMap
+  pub uncompiled: Array[Utf8Node]
+
+@derive(Debug)
+pub struct Utf8Node
+  pub trans: Array[Transition]
+  pub last: Option[Utf8LastTransition]
+
+@derive(Debug)
+pub struct Utf8LastTransition
+  pub start: u8
+  pub r_end: u8
+
+impl Utf8State
+  pub def new -> Utf8State
+    Utf8State { compiled: Utf8BoundedMap.new 10000, uncompiled: [] }
+
+  pub def clear inout self -> ()
+    self.compiled.clear
+    self.uncompiled.clear
+
+
+impl Utf8Compiler
+  pub def new inout builder:Builder inout state:Utf8State -> Result[Utf8Compiler, BuildError]
+    target = builder.add_empty?
+    state.clear
+    mut utf8c = Utf8Compiler { builder: builder, state: state, target: target }
+    utf8c.add_empty
+    Ok utf8c
+
+  pub def finish inout self -> Result[ThompsonRef, BuildError]
+    (self.compile_from 0)?
+    mut node = self.pop_root
+    start = (self.compile node)?
+    Ok (ThompsonRef { start: start, r_end: self.target })
+
+  pub def add inout self ranges:Array[Utf8Range] -> Result[(), BuildError]
+    helper = fn ((mut range, mut node))
+      node.last.map_or false fn (t)
+        (t.start, t.r_end) == (range.start, range.r_end)
+    call_res = (ranges.zip self.state.uncompiled).take_while fn ((mut range, mut node))
+      node.last.map_or false fn (t)
+        (t.start, t.r_end) == (range.start, range.r_end)
+    mut prefix_len = call_res.length
+    assert (prefix_len < ranges.length)
+    (self.compile_from prefix_len)?
+    self.add_suffix ranges[prefix_len:]
+    Ok ()
+
+  pub def compile_from inout self r_from:i64 -> Result[(), BuildError]
+    mut next = self.target
+    while (r_from + 1) < self.state.uncompiled.length
+      mut node = self.pop_freeze next
+      next = (self.compile node)?
+    self.top_last_freeze next
+    Ok ()
+
+  pub def compile inout self node:Array[Transition] -> Result[StateID, BuildError]
+    mut hash = self.state.compiled.hash node
+    if let Some(mut id) = self.state.compiled.get node hash
+      return Ok id
+    mut id = (self.builder.add_sparse node)?
+    self.state.compiled.set node hash id
+    Ok id
+
+  pub def add_suffix inout self ranges:Array[Utf8Range] -> ()
+    assert (not ranges.is_empty)
+    last = (self.state.uncompiled.length.checked_sub 1).expect "non-empty nodes"
+    assert self.state.uncompiled[last].last.is_none
+    self.state.uncompiled[last].last = Some (Utf8LastTransition { start: ranges[0].start, r_end: ranges[0].r_end })
+    for r in ranges[1:]
+      self.state.uncompiled.push (Utf8Node { trans: [], last: Some (Utf8LastTransition { start: r.start, r_end: r.r_end }) })
+
+  pub def add_empty inout self -> ()
+    self.state.uncompiled.push (Utf8Node { trans: [], last: None })
+
+  pub def pop_freeze inout self next:StateID -> Array[Transition]
+    mut uncompiled = self.state.uncompiled.pop_opt.unwrap
+    uncompiled.set_last_transition next
+    uncompiled.trans
+
+  pub def pop_root inout self -> Array[Transition]
+    assert_eq self.state.uncompiled.length 1
+    assert self.state.uncompiled[0].last.is_none
+    (self.state.uncompiled.pop_opt.expect "non-empty nodes").trans
+
+  pub def top_last_freeze inout self next:StateID -> ()
+    last = (self.state.uncompiled.length.checked_sub 1).expect "non-empty nodes"
+    self.state.uncompiled[last].set_last_transition next
+
+
+impl Utf8Node
+  pub def set_last_transition inout self next:StateID -> ()
+    if let Some(last) = self.last.take
+      self.trans.push (Transition { start: last.start, r_end: last.r_end, next: next })

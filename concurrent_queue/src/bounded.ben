@@ -1,0 +1,342 @@
+## Auto-ported from bounded.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import pty
+import concurrent_queue.app_sync.prelude
+import lib
+pub from crossbeam_utils import CachePadded
+pub from concurrent_queue.app_sync.atomic import AtomicUsize
+pub from concurrent_queue.app_sync.atomic import Ordering
+pub from concurrent_queue.app_sync.cell import UnsafeCell
+pub from lib import busy_wait
+pub from lib import ForcePushError
+pub from lib import PopError
+pub from lib import PushError
+
+## A slot in a queue.
+pub struct Slot[T]
+  ## The current stamp.
+  pub stamp: sync.AtomicUsize
+  ## The value in this slot.
+  pub value: T
+
+## A bounded queue.
+pub struct Bounded[T]
+  ## The head of the queue.
+  ##
+  ## This value is a "stamp" consisting of an index into the buffer, a mark bit, and a lap, but
+  ## packed into a single `usize`. The lower bits represent the index, while the upper bits
+  ## represent the lap. The mark bit in the head is always zero.
+  ##
+  ## Values are popped from the head of the queue.
+  pub head: CachePadded[sync.AtomicUsize]
+  ## The tail of the queue.
+  ##
+  ## This value is a "stamp" consisting of an index into the buffer, a mark bit, and a lap, but
+  ## packed into a single `usize`. The lower bits represent the index, while the upper bits
+  ## represent the lap. The mark bit indicates that the queue is closed.
+  ##
+  ## Values are pushed into the tail of the queue.
+  pub tail: CachePadded[sync.AtomicUsize]
+  ## The buffer holding slots.
+  pub buffer: Array[Slot[T]]
+  ## A stamp with the value of `{ lap: 1, mark: 0, index: 0 }`.
+  pub one_lap: i64
+  ## If this bit is set in the tail, that means the queue is closed.
+  pub mark_bit: i64
+
+impl[T] Bounded[T]
+  ## Creates a new bounded queue.
+  pub def new cap:i64 -> Bounded[T]
+    assert (cap > 0)
+    mut head = 0
+    mut tail = 0
+    mut buffer: Array[Slot] = []
+    for _i in 0..cap
+      mut i = _i
+      buffer.push (Slot { stamp: sync.AtomicUsize.new i, value: UnsafeCell.new (panic "MaybeUninit without type") })
+    mark_bit = (cap + 1).next_power_of_two
+    one_lap = mark_bit * 2
+    Bounded { buffer: buffer, one_lap: one_lap, mark_bit: mark_bit, head: CachePadded.new (sync.AtomicUsize.new head), tail: CachePadded.new (sync.AtomicUsize.new tail) }
+
+  ## Attempts to push an item into the queue.
+  pub def push self value:T -> Result[(), PushError[T]]
+    self.push_or_else value fn (value_in, tail, _, _)
+      mut value = value_in
+      head = self.head.load 0
+      if (head + self.one_lap) == tail
+        Err (PushError.Full value)
+      else
+        Ok value
+
+  ## Pushes an item into the queue, displacing another item if needed.
+  pub def force_push self value:T -> Result[Option[T], ForcePushError[T]]
+    result = self.push_or_else value fn (value_in, tail, new_tail_in, slot)
+      mut value = value_in
+      mut new_tail = new_tail_in
+      head = tail - self.one_lap
+      new_head = new_tail - self.one_lap
+      if (self.head.compare_exchange_weak head new_head 0 0).is_ok
+        self.tail.store new_tail 0
+        helper = fn (slot)
+          prev_val = slot
+          mut slot = value
+          prev_val
+        old = slot.value.with_mut fn (slot)
+          prev_val = slot
+          mut slot = value
+          prev_val
+        slot.stamp.store (tail + 1) 0
+        Err (PushError.Full old)
+      else
+        Ok value
+    match result
+      Ok(()) -> Ok None
+      Err(PushError.Full(mut old_value)) -> Ok (Some old_value)
+      Err(PushError.Closed(mut value)) -> Err (ForcePushError value)
+      _ -> panic "non-exhaustive match"
+
+  ## Attempts to push an item into the queue, running a closure on failure.
+  ##
+  ## `fail` is run when there is no more room left in the tail of the queue. The parameters of
+  ## this function are as follows:
+  ##
+  ## - The item that failed to push.
+  ## - The value of `self.tail` before the new value would be inserted.
+  ## - The value of `self.tail` after the new value would be inserted.
+  ## - The slot that we attempted to push into.
+  ##
+  ## If `fail` returns `Ok(val)`, we will try pushing `val` to the head of the queue. Otherwise,
+  ## this function will return the error.
+  pub def push_or_else[F] self value_in:T r_fail_in:F -> Result[(), PushError[T]]
+    mut value = value_in
+    mut r_fail = r_fail_in
+    tail_atomic: sync.AtomicUsize = self.tail.value
+    mut tail: i64 = tail_atomic.load 0
+    while true
+      if (tail & self.mark_bit) != 0
+        return Err (PushError.Closed value)
+      index = tail & (self.mark_bit - 1)
+      lap = tail & (~(self.one_lap - 1))
+      mut new_tail = if ((index + 1) < self.buffer.length) == true then (tail + 1) else (lap + self.one_lap)
+      mut slot = self.buffer[index]
+      stamp: i64 = slot.stamp.load 0
+      if tail == stamp
+        match tail_atomic.compare_exchange_weak tail new_tail 0 0
+          Ok(_) ->
+            helper = fn (slot_in)
+              mut slot = slot_in
+              slot.write value
+              ()
+            slot.value.with_mut fn (slot_in)
+              mut slot = slot_in
+              slot.write value
+              ()
+            slot.stamp.store (tail + 1) 0
+            return Ok ()
+          Err(t) ->
+            tail = t
+      elif (stamp + self.one_lap) == (tail + 1)
+        lib.full_fence
+        value = (r_fail value tail new_tail slot)?
+        tail = tail_atomic.load 0
+      else
+        busy_wait
+        tail = tail_atomic.load 0
+    ()
+
+  ## Attempts to pop an item from the queue.
+  pub def pop self -> Result[T, PopError]
+    mut head = self.head.load 0
+    while true
+      index = head & (self.mark_bit - 1)
+      lap = head & (~(self.one_lap - 1))
+      slot = self.buffer[index]
+      stamp = slot.stamp.load 0
+      if (head + 1) == stamp
+        mut new = if ((index + 1) < self.buffer.length) == true then (head + 1) else (lap + self.one_lap)
+        match self.head.compare_exchange_weak head new 0 0
+          Ok(_) ->
+            helper = fn (slot)
+              slot.get
+            mut value = slot.value.with_mut fn (slot)
+              slot.get
+            slot.stamp.store (head + self.one_lap) 0
+            return Ok value
+          Err(h) ->
+            head = h
+      elif stamp == head
+        lib.full_fence
+        tail = self.tail.load 0
+        if (tail & (~self.mark_bit)) == head
+          if (tail & self.mark_bit) != 0
+            return Err PopError.Closed
+          else
+            return Err PopError.Empty
+        head = self.head.load 0
+      else
+        busy_wait
+        head = self.head.load 0
+    ()
+
+  ## Returns the number of items in the queue.
+  pub def len self -> i64
+    while true
+      tail = self.tail.load 0
+      head = self.head.load 0
+      if (self.tail.load 0) == tail
+        hix = head & (self.mark_bit - 1)
+        tix = tail & (self.mark_bit - 1)
+        return do
+          if hix < tix
+            tix - hix
+          elif hix > tix
+            (self.buffer.length - hix) + tix
+          elif (tail & (~self.mark_bit)) == head
+            0
+          else
+            self.buffer.length
+    ()
+
+  ## Returns `true` if the queue is empty.
+  pub def is_empty self -> bool
+    head = self.head.load 0
+    tail = self.tail.load 0
+    (tail & (~self.mark_bit)) == head
+
+  ## Returns `true` if the queue is full.
+  pub def is_full self -> bool
+    tail = self.tail.load 0
+    head = self.head.load 0
+    (head + self.one_lap) == (tail & (~self.mark_bit))
+
+  ## Returns the capacity of the queue.
+  pub def capacity self -> i64
+    self.buffer.length
+
+  ## Closes the queue.
+  ##
+  ## Returns `true` if this call closed the queue.
+  pub def close self -> bool
+    tail = self.tail.fetch_or self.mark_bit 0
+    (tail & self.mark_bit) == 0
+
+  ## Returns `true` if the queue is closed.
+  pub def is_closed self -> bool
+    ((self.tail.load 0) & self.mark_bit) != 0
+
+
+impl[T] Bounded[T]
+  pub def drop inout self -> ()
+    unpacked = self
+    mut head = unpacked.head
+    mut tail = unpacked.tail
+    mut buffer = unpacked.buffer
+    mut mark_bit = unpacked.mark_bit
+    mark_bit = mark_bit
+    helper = fn (head_in)
+      mut head = head_in
+      helper_2 = fn (tail_in)
+        mut tail = tail_in
+        hix = head & (mark_bit - 1)
+        tix = tail & (mark_bit - 1)
+        len = do
+          if hix < tix
+            tix - hix
+          elif hix > tix
+            (buffer.length - hix) + tix
+          elif (tail & (not mark_bit)) == head
+            0
+          else
+            buffer.length
+        for i in 0..len
+          index = if ((hix + i) < buffer.length) == true then (hix + i) else ((hix + i) - buffer.length)
+          slot = buffer[index]
+          helper_3 = fn (slot)
+            value = slot
+            0.drop_in_place
+            ()
+          slot.value.with_mut fn (slot)
+            value = slot
+            0.drop_in_place
+            ()
+        ()
+      tail.with_mut fn (tail_in)
+        mut tail = tail_in
+        hix = head & (mark_bit - 1)
+        tix = tail & (mark_bit - 1)
+        len = do
+          if hix < tix
+            tix - hix
+          elif hix > tix
+            (buffer.length - hix) + tix
+          elif (tail & (not mark_bit)) == head
+            0
+          else
+            buffer.length
+        for i in 0..len
+          index = if ((hix + i) < buffer.length) == true then (hix + i) else ((hix + i) - buffer.length)
+          slot = buffer[index]
+          helper_3 = fn (slot)
+            value = slot
+            0.drop_in_place
+            ()
+          slot.value.with_mut fn (slot)
+            value = slot
+            0.drop_in_place
+            ()
+        ()
+      ()
+    head.with_mut fn (head_in)
+      mut head = head_in
+      helper_2 = fn (tail_in)
+        mut tail = tail_in
+        hix = head & (mark_bit - 1)
+        tix = tail & (mark_bit - 1)
+        len = do
+          if hix < tix
+            tix - hix
+          elif hix > tix
+            (buffer.length - hix) + tix
+          elif (tail & (not mark_bit)) == head
+            0
+          else
+            buffer.length
+        for i in 0..len
+          index = if ((hix + i) < buffer.length) == true then (hix + i) else ((hix + i) - buffer.length)
+          slot = buffer[index]
+          helper_3 = fn (slot)
+            value = slot
+            0.drop_in_place
+            ()
+          slot.value.with_mut fn (slot)
+            value = slot
+            0.drop_in_place
+            ()
+        ()
+      tail.with_mut fn (tail_in)
+        mut tail = tail_in
+        hix = head & (mark_bit - 1)
+        tix = tail & (mark_bit - 1)
+        len = do
+          if hix < tix
+            tix - hix
+          elif hix > tix
+            (buffer.length - hix) + tix
+          elif (tail & (not mark_bit)) == head
+            0
+          else
+            buffer.length
+        for i in 0..len
+          index = if ((hix + i) < buffer.length) == true then (hix + i) else ((hix + i) - buffer.length)
+          slot = buffer[index]
+          helper_3 = fn (slot)
+            value = slot
+            0.drop_in_place
+            ()
+          slot.value.with_mut fn (slot)
+            value = slot
+            0.drop_in_place
+            ()
+        ()
+      ()

@@ -1,0 +1,269 @@
+## Auto-ported from socket.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import net
+import rustix.io
+pub from net import UnixStream
+pub from rustix.io import retry_on_intr
+pub from rustix.app_net.send_recv import send
+pub from rustix.app_net.send_recv.msg import sendmsg
+pub from rustix.app_net.send_recv.msg import recvmsg
+pub from rustix.app_net import RecvAncillaryBuffer
+pub from rustix.app_net import RecvAncillaryMessage
+pub from rustix.app_net import RecvFlags
+pub from rustix.app_net import SendAncillaryBuffer
+pub from rustix.app_net import SendAncillaryMessage
+pub from rustix.app_net import SendFlags
+pub from wayland_backend.r_protocol import ArgumentType
+pub from wayland_backend.r_protocol import Message
+pub from wayland_backend.rs import DEFAULT_MAX_BUFFER_SIZE
+pub from rs.wire import parse_message
+pub from rs.wire import write_to_buffers
+pub from rs.wire import MessageParseError
+pub from rs.wire import MessageWriteError
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+## Maximum number of FD that can be sent in a single socket message
+pub const MAX_FDS_OUT: i64 = 28
+## Maximum number of bytes that can be sent in a single socket message
+pub const MAX_BYTES_OUT: i64 = 4096
+## A wayland socket
+@derive(Debug)
+pub struct Socket
+  pub stream: UnixStream
+
+impl Socket
+  ## Send a single message to the socket
+  ##
+  ## A single socket message can contain several wayland messages
+  ##
+  ## The `fds` slice should not be longer than `MAX_FDS_OUT`, and the `bytes`
+  ## slice should not be longer than `MAX_BYTES_OUT` otherwise the receiving
+  ## end may lose some data.
+  pub def send_msg self bytes:Array[u8] fds:Array[OwnedFd] -> IoResult[i64]
+    flags = SendFlags.DONTWAIT | SendFlags.NOSIGNAL
+    if not fds.is_empty
+      iov = [IoSlice.new bytes]
+      mut cmsg_space = [panic "MaybeUninit without type"; rustix.cmsg_space (ScmRights fds.length)]
+      mut cmsg_buffer = SendAncillaryBuffer.new cmsg_space
+      mut fds = slice.from_raw_parts (ffi.addr_of fds) fds.length
+      cmsg_buffer.push (SendAncillaryMessage.ScmRights fds)
+      Ok ((retry_on_intr (fn () = sendmsg self iov cmsg_buffer flags))?)
+    else
+      Ok ((retry_on_intr (fn () = send self bytes flags))?)
+
+  ## Receive a single message from the socket
+  ##
+  ## Return the number of bytes received and the number of Fds received.
+  ##
+  ## Errors with `WouldBlock` is no message is available.
+  ##
+  ## A single socket message can contain several wayland messages.
+  ##
+  ## The `buffer` slice should be at least `MAX_BYTES_OUT` long and the `fds`
+  ## slice `MAX_FDS_OUT` long, otherwise some data of the received message may
+  ## be lost.
+  pub def rcv_msg self inout buffer:Array[u8] inout fds:Array[OwnedFd] -> IoResult[i64]
+    flags = RecvFlags.DONTWAIT | RecvFlags.CMSG_CLOEXEC
+    mut cmsg_space = [panic "MaybeUninit without type"; rustix.cmsg_space (ScmRights MAX_FDS_OUT)]
+    mut cmsg_buffer = RecvAncillaryBuffer.new cmsg_space
+    mut iov = [IoSliceMut.new buffer]
+    mut msg = (retry_on_intr (fn () = recvmsg self.stream iov[:] cmsg_buffer flags))?
+    call_res = cmsg_buffer.drain.filter_map fn (cmsg)
+      match cmsg
+        RecvAncillaryMessage.ScmRights(mut fds) ->
+          Some fds
+        _ -> None
+    mut received_fds = call_res.flatten
+    fds.extend received_fds
+    Ok msg.bytes
+
+
+impl From[UnixStream] for Socket
+  def r_from stream:UnixStream -> Socket
+    Socket { stream: stream }
+
+impl AsFd for Socket
+  def as_fd self -> BorrowedFd
+    self.stream.as_fd
+
+impl AsRawFd for Socket
+  def as_raw_fd self -> RawFd
+    0
+
+## An adapter around a raw Socket that directly handles buffering and
+## conversion from/to wayland messages
+@derive(Debug)
+pub struct BufferedSocket
+  pub socket: Socket
+  pub in_data: Buffer[u8]
+  pub in_fds: Array[OwnedFd]
+  pub out_data: Buffer[u8]
+  pub out_fds: Array[OwnedFd]
+  pub max_buffer_size: Option[i64]
+
+impl BufferedSocket
+  ## Wrap a Socket into a Buffered Socket
+  pub def new socket:Socket max_buffer_size:Option[i64] -> BufferedSocket
+    BufferedSocket { socket: socket, in_data: Buffer.new DEFAULT_MAX_BUFFER_SIZE, in_fds: [], out_data: Buffer.new DEFAULT_MAX_BUFFER_SIZE, out_fds: [], max_buffer_size: max_buffer_size.map round_max_buffer_size }
+
+  ## Flush the contents of the outgoing buffer into the socket
+  pub def flush inout self -> IoResult[()]
+    bytes = self.out_data.get_contents
+    fds = self.out_fds
+    mut written_bytes = 0
+    mut written_fds = 0
+    mut ret = Ok ()
+    while written_bytes < bytes.length
+      mut bytes_to_write = bytes[written_bytes:]
+      mut fds_to_write = fds[written_fds:]
+      if fds_to_write.length > MAX_FDS_OUT
+        bytes_to_write = bytes_to_write[:1]
+        fds_to_write = fds_to_write[:MAX_FDS_OUT]
+      if bytes_to_write.length > MAX_BYTES_OUT
+        bytes_to_write = bytes_to_write[:MAX_BYTES_OUT]
+      match self.socket.send_msg bytes_to_write fds_to_write
+        Ok(0) ->
+          written_fds += fds_to_write.length
+          break
+        Ok(mut count) ->
+          written_bytes += count
+          written_fds += fds_to_write.length
+        Err(mut error) ->
+          ret = Err error
+          break
+    self.out_data.offset written_bytes
+    self.out_data.move_to_front
+    self.out_fds.drain (0..written_fds)
+    ret
+
+  pub def attempt_write_message inout self msg:Message[u32, RawFd] -> IoResult[bool]
+    mut fds_len = self.out_fds.length
+    while true
+      match write_to_buffers msg self.out_data.get_writable_storage self.out_fds
+        Ok(mut bytes_out) ->
+          self.out_data.advance bytes_out
+          return Ok true
+        Err(MessageWriteError.BufferTooSmall) ->
+          self.out_fds.truncate fds_len
+          if self.max_buffer_size.is_some_and (fn (s) = s <= self.out_data.storage.length)
+            return Ok false
+          self.out_data.increase_capacity
+        Err(MessageWriteError.DupFdFailed(mut e)) -> return Err e
+        _ -> ()
+    ()
+
+  ## Write a message to the outgoing buffer
+  ##
+  ## This method may flush the internal buffer if necessary (if it is full).
+  ##
+  ## If the message is too big to fit in the buffer, the error `Error::Sys(E2BIG)`
+  ## will be returned.
+  pub def write_message inout self msg:Message[u32, RawFd] -> IoResult[()]
+    if not ((self.attempt_write_message msg)?)
+      if let Err(mut e) = self.flush
+        if e.kind != "WouldBlock"
+          return Err e
+      if not ((self.attempt_write_message msg)?)
+        return Err rustix.io.Errno.TOOBIG
+    Ok ()
+
+  ## Try to fill the incoming buffers of this socket, to prepare
+  ## a new round of parsing.
+  pub def fill_incoming_buffers inout self -> IoResult[()]
+    self.in_data.move_to_front
+    mut in_bytes = do
+      mut bytes = self.in_data.get_writable_storage
+      (self.socket.rcv_msg bytes self.in_fds)?
+    if in_bytes == 0
+      return Err rustix.io.Errno.PIPE
+    self.in_data.advance in_bytes
+    Ok ()
+
+  ## Read and deserialize a single message from the incoming buffers socket
+  ##
+  ## This method requires one closure that given an object id and an opcode,
+  ## must provide the signature of the associated request/event, in the form of
+  ## a `&'static [ArgumentType]`.
+  pub def read_one_message[F] inout self signature_in:F -> Result[Message[u32, OwnedFd], MessageParseError]
+    mut signature = signature_in
+    block_val = do
+      mut data = self.in_data.get_contents
+      if data.length < (2 * 4)
+        return Err MessageParseError.MissingData
+      mut object_id = u32.from_ne_bytes [data[0], data[1], data[2], data[3]]
+      word_2 = u32.from_ne_bytes [data[4], data[5], data[6], data[7]]
+      mut opcode = trunc_u16 (word_2 & 0x0000FFFF)
+      if let Some(mut sig) = signature object_id opcode
+        match parse_message data sig self.in_fds
+          Ok((mut msg, mut rest_data)) -> (msg, data.length - rest_data.length)
+          Err(mut e) -> return Err e
+          _ -> panic "non-exhaustive match"
+      else
+        return Err MessageParseError.Malformed
+        ()
+    mut (msg, read_data) = block_val
+    self.in_data.offset read_data
+    Ok msg
+
+  pub def set_max_buffer_size inout self max_buffer_size:Option[i64] -> ()
+    self.max_buffer_size = max_buffer_size.map round_max_buffer_size
+
+
+impl AsRawFd for BufferedSocket
+  def as_raw_fd self -> RawFd
+    0
+
+impl AsFd for BufferedSocket
+  def as_fd self -> BorrowedFd
+    self.socket.as_fd
+
+@derive(Debug)
+pub struct Buffer[T]
+  pub storage: Array[T]
+  pub occupied: i64
+  pub offset: i64
+
+impl[T] Buffer[T]
+  pub def new size:i64 -> Buffer[T]
+    Buffer { storage: [T.default_val; size], occupied: 0, offset: 0 }
+
+  ## Advance the internal counter of occupied space
+  pub def advance inout self bytes:i64 -> ()
+    self.occupied += bytes
+
+  ## Advance the read offset of current occupied space
+  pub def offset inout self bytes:i64 -> ()
+    self.offset += bytes
+
+  pub def increase_capacity inout self -> ()
+    mut new_len = self.storage.length * 2
+    self.storage.resize_with new_len __DEFAULT__
+
+  ## Clears the contents of the buffer
+  ##
+  ## This only sets the counter of occupied space back to zero,
+  ## allowing previous content to be overwritten.
+  pub def clear inout self -> ()
+    self.occupied = 0
+    self.offset = 0
+
+  ## Get the current contents of the occupied space of the buffer
+  pub def get_contents self -> Array[T]
+    self.storage[self.offset:self.occupied]
+
+  ## Get mutable access to the unoccupied space of the buffer
+  pub def get_writable_storage inout self -> Array[T]
+    self.storage[self.occupied:]
+
+  ## Move the unread contents of the buffer to the front, to ensure
+  ## maximal write space availability
+  pub def move_to_front inout self -> ()
+    if self.occupied > self.offset
+      self.storage.copy_within (self.offset..self.occupied) 0
+    self.occupied -= self.offset
+    self.offset = 0
+
+
+pub def round_max_buffer_size max_buffer_size:i64 -> i64
+  max_val = max_buffer_size.checked_next_power_of_two ?? 9223372036854775807
+  if (max_val > DEFAULT_MAX_BUFFER_SIZE) == true then max_val else DEFAULT_MAX_BUFFER_SIZE

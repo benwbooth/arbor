@@ -1,0 +1,467 @@
+## Auto-ported from surface.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import libc
+import sync
+import drm_ffi.mode
+import drm.control.property
+import tracing.__macro_support
+pub from sync import Ordering
+pub from drm import Device as BasicDevice
+pub from drm.control import Device as ControlDevice
+pub from drm.control import Mode
+pub from drm.control import connector
+pub from drm.control import crtc
+pub from drm.control import framebuffer
+pub from drm.control import plane
+pub from backend.drm import DrmDeviceFd
+pub from backend.drm import PlaneClaim
+pub from backend.drm import PlaneInfo
+pub from backend.drm import PlaneType
+pub from backend.drm import Planes
+pub from backend.drm.device import PlaneClaimStorage
+pub from backend.drm.app_error import Error
+pub from backend.drm import plane_type
+pub from smithay.utils import DevPath
+pub from smithay.utils import Buffer
+pub from smithay.utils import Physical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Transform
+pub from surface.atomic  import AtomicDrmSurface
+pub from surface.legacy  import LegacyDrmSurface
+
+## An open crtc + plane combination that can be used for scan-out
+pub struct DrmSurface
+  pub dev_id: dev_t
+  pub crtc: crtc.Handle
+  pub planes: Planes
+  pub internal: DrmSurfaceInternal
+  pub plane_claim_storage: PlaneClaimStorage
+  pub primary_plane: (PlaneInfo, PlaneClaim)
+
+impl Debug for DrmSurface
+  def fmt self inout f:Formatter -> Result
+    mut names = ["dev_id", "crtc", "planes", "internal", "plane_claim_storage", "primary_plane"]
+    mut values: Array[dyn Debug] = [self.dev_id, self.crtc, self.planes, self.internal, self.plane_claim_storage, self.primary_plane]
+    Formatter.debug_struct_fields_finish f "DrmSurface" names values
+
+pub struct PlaneDamageInner
+  pub drm: DrmDeviceFd
+  pub blob: Option[property.Value]
+
+impl Debug for PlaneDamageInner
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "PlaneDamageInner" "drm" self.drm "blob" self.blob
+
+impl PlaneDamageInner
+  pub def drop inout self -> ()
+    if let Some(drm.control.property.Value.Blob(mut id)) = self.blob.take
+      self.drm.destroy_property_blob id
+## Helper for `FB_DAMAGE_CLIPS`
+pub struct PlaneDamageClips
+  pub inner: PlaneDamageInner
+
+impl Debug for PlaneDamageClips
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field1_finish f "PlaneDamageClips" "inner" self.inner
+
+impl PlaneDamageClips
+  ## Returns the underlying blob
+  pub def blob self -> property.Value
+    self.inner.blob.unwrap
+
+
+impl PlaneDamageClips
+  pub def from_damage device:DrmDeviceFd src:Rectangle[f64, Buffer] dst:Rectangle[i32, Physical] damage:IntoIterator -> Result[Option[PlaneDamageClips], String]
+    scale = src.size / ((dst.size.to_logical 1).to_buffer 1 Transform.Normal).to_f64
+    mut rects = damage.map fn (rect_in)
+      mut rect = rect_in
+      mut rect = ((rect.to_f64.to_logical 1.0).to_buffer 1.0 Transform.Normal (src.size.to_logical 1.0 Transform.Normal)).upscale scale
+      rect.loc += src.loc
+      rect_val = rect.to_i32_up
+      drm_ffi.drm_mode_rect { x1: rect_val.loc.x, y1: rect_val.loc.y, x2: rect_val.loc.x + rect_val.size.w, y2: rect_val.loc.y + rect_val.size.h }
+    if rects.is_empty
+      return Ok None
+    mut data = slice.from_raw_parts_mut (trunc_i64 0) ((sizeof drm_ffi.drm_mode_rect) * rects.length)
+    blob = (drm_ffi.mode.create_property_blob device.as_fd data)?
+    Ok (Some (PlaneDamageClips { inner: PlaneDamageInner { drm: device, blob: Some (drm.control.property.Value.Blob (trunc_u64 blob.blob_id)) } }))
+
+
+impl PlaneDamageClips
+  pub def clone self -> PlaneDamageClips
+    PlaneDamageClips { inner: self.inner }
+
+## State of a single plane
+pub struct PlaneState
+  ## Handle of the plane
+  pub handle: plane.Handle
+  ## Configuration for that plane
+  ##
+  ## Can be `None` if nothing is attached
+  pub config: Option[PlaneConfig]
+
+impl Debug for PlaneState
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "PlaneState" "handle" self.handle "config" self.config
+
+impl PlaneState
+  pub def clone self -> PlaneState
+    PlaneState { handle: Clone.clone self.handle, config: Clone.clone self.config }
+
+## Configuration for a single plane
+pub struct PlaneConfig
+  ## Source [`Rectangle`] of the attached framebuffer
+  pub src: Rectangle[f64, Buffer]
+  ## Destination [`Rectangle`] on the CRTC
+  pub dst: Rectangle[i32, Physical]
+  ## Transform for the attached framebuffer
+  pub transform: Transform
+  ## Alpha value for the plane
+  pub alpha: f32
+  ## Damage clips of the attached framebuffer
+  pub damage_clips: Option[property.Value]
+  ## Framebuffer handle
+  pub fb: framebuffer.Handle
+  ## Optional fence
+  pub fence: Option[BorrowedFd]
+
+impl Debug for PlaneConfig
+  def fmt self inout f:Formatter -> Result
+    mut names = ["src", "dst", "transform", "alpha", "damage_clips", "fb", "fence"]
+    mut values: Array[dyn Debug] = [self.src, self.dst, self.transform, self.alpha, self.damage_clips, self.fb, self.fence]
+    Formatter.debug_struct_fields_finish f "PlaneConfig" names values
+
+impl PlaneConfig
+  pub def clone self -> PlaneConfig
+    PlaneConfig { src: Clone.clone self.src, dst: Clone.clone self.dst, transform: Clone.clone self.transform, alpha: Clone.clone self.alpha, damage_clips: Clone.clone self.damage_clips, fb: Clone.clone self.fb, fence: Clone.clone self.fence }
+
+## VRR support state
+pub enum VrrSupport
+  ## VRR is generally not supported
+  NotSupported
+  ## VRR is supported, but changing it requires a modeset
+  RequiresModeset
+  ## VRR is supported and can be changed without a modeset
+  Supported
+
+impl Debug for VrrSupport
+  def fmt self inout f:Formatter -> Result
+    match_val = match self
+      VrrSupport.NotSupported -> "NotSupported"
+      VrrSupport.RequiresModeset -> "RequiresModeset"
+      VrrSupport.Supported -> "Supported"
+    Formatter.write_str f match_val
+
+impl TrivialClone for VrrSupport
+
+impl VrrSupport
+  pub def clone self -> VrrSupport
+    self
+
+impl Copy for VrrSupport
+
+impl StructuralPartialEq for VrrSupport
+
+impl PartialEq for VrrSupport
+  def eq self other:VrrSupport -> bool
+    __self_discr = intrinsics.discriminant_value self
+    __arg1_discr = intrinsics.discriminant_value other
+    __self_discr == __arg1_discr
+
+pub enum DrmSurfaceInternal
+  Atomic(AtomicDrmSurface)
+  Legacy(LegacyDrmSurface)
+
+impl Debug for DrmSurfaceInternal
+  def fmt self inout f:Formatter -> Result
+    match self
+      DrmSurfaceInternal.Atomic(mut __self_0) ->
+        Formatter.debug_tuple_field1_finish f "Atomic" __self_0
+      DrmSurfaceInternal.Legacy(mut __self_0) ->
+        Formatter.debug_tuple_field1_finish f "Legacy" __self_0
+
+impl AsFd for DrmSurface
+  def as_fd self -> BorrowedFd
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.fd.as_fd
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.fd.as_fd
+
+impl BasicDevice for DrmSurface
+
+impl ControlDevice for DrmSurface
+
+impl DrmSurface
+  ## Returns the underlying [`DrmDeviceFd`]
+  pub def device_fd self -> DrmDeviceFd
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.device_fd
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.device_fd
+
+  ## Returns whether this surface is using the legacy api
+  pub def is_legacy self -> bool
+    match self.internal
+      DrmSurfaceInternal.Legacy(_) ->
+        true
+      _ ->
+        false
+
+  ## Returns the underlying [`crtc`](drm::control::crtc) of this surface
+  pub def crtc self -> crtc.Handle
+    self.crtc
+
+  ## Returns the underlying primary [`plane`](drm::control::plane) of this surface
+  pub def plane self -> plane.Handle
+    self.primary_plane.0.handle
+
+  ## Returns the [`PlaneInfo`] of the underlying primary [`plane`](drm::control::plane) of this surface
+  pub def plane_info self -> PlaneInfo
+    self.primary_plane.0
+
+  ## Currently used [`connector`](drm::control::connector)s of this surface
+  pub def current_connectors self -> IntoIterator
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.current_connectors
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.current_connectors
+
+  ## Returns the pending [`connector`](drm::control::connector)s
+  ## used after the next [`commit`](DrmSurface::commit) of this surface
+  pub def pending_connectors self -> IntoIterator
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.pending_connectors
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.pending_connectors
+
+  ## Tries to add a new [`connector`](drm::control::connector)
+  ## to be used after the next commit.
+  ##
+  ## **Warning**: You need to make sure, that the connector is not used with another surface
+  ## or was properly removed via `remove_connector` + `commit` before adding it to another surface.
+  ## Behavior if failing to do so is undefined, but might result in rendering errors or the connector
+  ## getting removed from the other surface without updating it's internal state.
+  ##
+  ## Fails if the `connector` is not compatible with the underlying [`crtc`](drm::control::crtc)
+  ## (e.g. no suitable [`encoder`](drm::control::encoder) may be found)
+  ## or is not compatible with the currently pending
+  ## [`Mode`](drm::control::Mode).
+  pub def add_connector self connector:connector.Handle -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.add_connector connector
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.add_connector connector
+
+  ## Tries to mark a [`connector`](drm::control::connector)
+  ## for removal on the next commit.
+  pub def remove_connector self connector:connector.Handle -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.remove_connector connector
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.remove_connector connector
+
+  ## Tries to replace the current connector set with the newly provided one on the next commit.
+  ##
+  ## Fails if one new `connector` is not compatible with the underlying [`crtc`](drm::control::crtc)
+  ## (e.g. no suitable [`encoder`](drm::control::encoder) may be found)
+  ## or is not compatible with the currently pending
+  ## [`Mode`](drm::control::Mode).
+  pub def set_connectors self connectors:Array[connector.Handle] -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.set_connectors connectors
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.set_connectors connectors
+
+  ## Returns the currently active [`Mode`](drm::control::Mode)
+  ## of the underlying [`crtc`](drm::control::crtc)
+  pub def current_mode self -> Mode
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.current_mode
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.current_mode
+
+  ## Returns the currently pending [`Mode`](drm::control::Mode)
+  ## to be used after the next commit.
+  pub def pending_mode self -> Mode
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.pending_mode
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.pending_mode
+
+  ## Tries to set a new [`Mode`](drm::control::Mode)
+  ## to be used after the next commit.
+  ##
+  ## Fails if the mode is not compatible with the underlying
+  ## [`crtc`](drm::control::crtc) or any of the
+  ## pending [`connector`](drm::control::connector)s.
+  pub def use_mode self mode:Mode -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.use_mode mode
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.use_mode mode
+
+  ## Returns if Variable Refresh Rate is advertised as supported by the given connector.
+  ##
+  ## Note: This will always return [`VrrSupport::NotSupported`] if the underlying
+  ## implementation is using the legacy DRM api.
+  pub def vrr_supported self conn:connector.Handle -> Result[VrrSupport, Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.vrr_supported conn
+      DrmSurfaceInternal.Legacy(_) ->
+        Ok VrrSupport.NotSupported
+
+  ## Returns whether the next frame state would set Variable Refresh Rate as enabled.
+  ##
+  ## Note: This will always return `false` if the underlying implementation is using the
+  ## legacy DRM api.
+  pub def vrr_enabled self -> bool
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.vrr_enabled
+      DrmSurfaceInternal.Legacy(_) ->
+        false
+
+  ## Tries to set Variable Refresh Rate (VRR) for the next frame.
+  ##
+  ## Doing so might cause [`DrmSurface::commit_pending`] to return `true`.
+  ## Check [`DrmSurface::vrr_supported`], which indicates if VRR can be
+  ## used without a modeset on the attached connectors.
+  pub def use_vrr self vrr:bool -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.use_vrr vrr
+      DrmSurfaceInternal.Legacy(_) ->
+        Err (Error.UnknownProperty self.crtc "VRR_ENABLED")
+
+  ## Disables the given plane.
+  ##
+  ## Errors if the plane is not supported by this crtc or if the underlying
+  ## implementation does not support the use of planes.
+  pub def clear_plane self plane:plane.Handle -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.clear_plane plane
+      DrmSurfaceInternal.Legacy(_) ->
+        Err (Error.NonPrimaryPlane plane)
+
+  ## Returns true whenever any state changes are pending to be committed
+  ##
+  ## The following functions may trigger a pending commit:
+  ## - [`add_connector`](DrmSurface::add_connector)
+  ## - [`remove_connector`](DrmSurface::remove_connector)
+  ## - [`use_mode`](DrmSurface::use_mode)
+  pub def commit_pending self -> bool
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.commit_pending
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.commit_pending
+
+  pub def test_state self planes:IntoIterator allow_modeset:bool -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.test_state planes allow_modeset
+      DrmSurfaceInternal.Legacy(surf) ->
+        mut fb = (ensure_legacy_planes self planes)?
+        if (allow_modeset and true)
+          surf.test_buffer fb self.pending_mode
+        else
+          Ok ()
+
+  pub def commit self planes:IntoIterator event:bool -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.commit planes event
+      DrmSurfaceInternal.Legacy(surf) ->
+        mut fb = (ensure_legacy_planes self planes)?
+        surf.commit fb event
+
+  pub def page_flip self planes:IntoIterator event:bool -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.page_flip planes event
+      DrmSurfaceInternal.Legacy(surf) ->
+        mut fb = (ensure_legacy_planes self planes)?
+        surf.page_flip fb event
+
+  ## Returns a set of available planes for this surface
+  pub def planes self -> Planes
+    self.planes
+
+  ## Claim a plane so that it won't be used by a different crtc
+  ##
+  ## Returns `None` if the plane could not be claimed
+  pub def claim_plane self plane:plane.Handle -> Option[PlaneClaim]
+    if ((self.planes.primary.any (fn (p:PlaneInfo) = p.handle == plane)) or (self.planes.cursor.any (fn (p:PlaneInfo) = p.handle == plane))) or (self.planes.overlay.any (fn (p:PlaneInfo) = p.handle == plane))
+      self.plane_claim_storage.claim plane self.crtc
+    else
+      None
+
+  ## Re-evaluates the current state of the crtc.
+  ##
+  ## It is recommended to call this function after this used [`Session`](crate::backend::session::Session)
+  ## gets re-activated / VT switched to.
+  ##
+  ## Usually you do not need to call this in other circumstances, but if
+  ## the state of the crtc is modified elsewhere, you may call this function
+  ## to reset it's internal state.
+  pub def reset_state self -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.reset_state None
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.reset_state None
+
+  ## Returns if the underlying device is currently paused or not.
+  pub def is_active self -> bool
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.active.load 0
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.active.load 0
+
+  pub def span self -> Span
+    match self.internal
+      DrmSurfaceInternal.Atomic(surf) ->
+        surf.span
+      DrmSurfaceInternal.Legacy(surf) ->
+        surf.span
+
+  ## Clear the surface, setting DPMS state to off and disabling all planes.
+  ##
+  ## The surface will be re-enabled on the next [`page_flip`][Self::page_flip] or
+  ## [`commit`][Self::commit].
+  pub def clear self -> Result[(), Error]
+    match self.internal
+      DrmSurfaceInternal.Atomic(mut surf) ->
+        surf.clear
+      DrmSurfaceInternal.Legacy(mut surf) ->
+        surf.clear
+
+
+pub def ensure_legacy_planes[D: ControlDevice + DevPath] dev:D planes:IntoIterator -> Result[framebuffer.Handle, Error]
+  let Some(mut state) = planes.next else
+    return Err Error.NoPlane
+  if ((plane_type dev state.handle)?) != PlaneType.Primary
+    return Err (Error.NonPrimaryPlane state.handle)
+  let Some(mut config) = state.config else
+    return Err (Error.NoFramebuffer state.handle)
+  if config.dst.loc != Point.default_val
+    return Err (Error.UnsupportedPlaneConfiguration state.handle)
+  if (config.src.loc != Point.default_val) or (((config.src.size.to_logical 1.0 Transform.Normal).to_physical 1.0) != config.dst.size.to_f64)
+    return Err (Error.UnsupportedPlaneConfiguration state.handle)
+  if config.transform != Transform.Normal
+    return Err (Error.UnsupportedPlaneConfiguration state.handle)
+  Ok config.fb

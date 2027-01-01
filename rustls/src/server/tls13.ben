@@ -1,0 +1,339 @@
+## Auto-ported from tls13.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import rustls.compress as compress
+import rustls.verify as verify
+pub from tls13.client_hello  import CompleteClientHelloHandling
+pub from pki_types import CertificateDer
+pub from pki_types import UnixTime
+pub from subtle import ConstantTimeEq
+import server.hs as hs
+pub from server.hs import HandshakeHashOrBuffer
+pub from server.hs import ServerContext
+pub from server.server_conn import ServerConnectionData
+pub from rustls.check import inappropriate_handshake_message
+pub from rustls.check import inappropriate_message
+pub from rustls.common_state import CommonState
+pub from rustls.common_state import HandshakeFlightTls13
+pub from rustls.common_state import HandshakeKind
+pub from rustls.common_state import Protocol
+pub from rustls.common_state import Side
+pub from rustls.common_state import State
+pub from rustls.conn import ConnectionRandoms
+pub from rustls.conn.kernel import Direction
+pub from rustls.conn.kernel import KernelContext
+pub from rustls.conn.kernel import KernelState
+pub from rustls.enums import AlertDescription
+pub from rustls.enums import ContentType
+pub from rustls.enums import HandshakeType
+pub from rustls.enums import ProtocolVersion
+pub from rustls.app_error import Error
+pub from rustls.app_error import InvalidMessage
+pub from rustls.app_error import PeerIncompatible
+pub from rustls.app_error import PeerMisbehaved
+pub from rustls.hash_hs import HandshakeHash
+pub from rustls.app_log import debug
+pub from rustls.app_log import trace
+pub from rustls.app_log import warn
+pub from rustls.msgs.codec import Codec
+pub from rustls.msgs.codec import Reader
+pub from rustls.msgs.enums import KeyUpdateRequest
+pub from rustls.msgs.handshake import CERTIFICATE_MAX_SIZE_LIMIT
+pub from rustls.msgs.handshake import CertificateChain
+pub from rustls.msgs.handshake import CertificatePayloadTls13
+pub from rustls.msgs.handshake import HandshakeMessagePayload
+pub from rustls.msgs.handshake import HandshakePayload
+pub from rustls.msgs.handshake import NewSessionTicketPayloadTls13
+pub from rustls.msgs.message import Message
+pub from rustls.msgs.message import MessagePayload
+import rustls.msgs.persist as persist
+pub from rustls.server import ServerConfig
+pub from rustls.suites import PartiallyExtractedSecrets
+pub from rustls.app_sync import Arc
+pub from rustls.tls13.key_schedule import KeyScheduleResumption
+pub from rustls.tls13.key_schedule import KeyScheduleTraffic
+pub from rustls.tls13.key_schedule import KeyScheduleTrafficWithClientFinishedPending
+pub from rustls.tls13 import Tls13CipherSuite
+pub from rustls.tls13 import construct_client_verify_message
+pub from rustls.tls13 import construct_server_verify_message
+pub from lib import ConnectionTrafficSecrets
+pub from lib import app_rand
+
+pub struct ExpectAndSkipRejectedEarlyData
+  pub skip_data_left: i64
+  pub next: hs.ExpectClientHello
+
+impl State[ServerConnectionData] for ExpectAndSkipRejectedEarlyData
+  def handle self inout cx:ServerContext m:Message -> hs.NextStateOrError
+    if let MessagePayload.ApplicationData(skip_data) = m.payload
+      if skip_data.bytes.length <= self.skip_data_left
+        self.skip_data_left -= skip_data.bytes.length
+        return Ok self
+    self.next.handle cx m
+  def into_owned self -> hs.NextState
+    self
+
+pub struct ExpectCertificateOrCompressedCertificate
+  pub config: ServerConfig
+  pub transcript: HandshakeHash
+  pub suite: Tls13CipherSuite
+  pub key_schedule: KeyScheduleTrafficWithClientFinishedPending
+  pub send_tickets: i64
+
+impl State[ServerConnectionData] for ExpectCertificateOrCompressedCertificate
+  def handle self inout cx:ServerContext m:Message -> hs.NextStateOrError
+    match m.payload
+      MessagePayload.Handshake(HandshakeMessagePayload(HandshakePayload.CertificateTls13), _) ->
+        (ExpectCertificate { config: self.config, transcript: self.transcript, suite: self.suite, key_schedule: self.key_schedule, send_tickets: self.send_tickets, message_already_in_transcript: false }).handle cx m
+      MessagePayload.Handshake(HandshakeMessagePayload(HandshakePayload.CompressedCertificate), _) ->
+        (ExpectCompressedCertificate { config: self.config, transcript: self.transcript, suite: self.suite, key_schedule: self.key_schedule, send_tickets: self.send_tickets }).handle cx m
+      mut payload ->
+        Err (inappropriate_handshake_message payload [ContentType.Handshake] [HandshakeType.Certificate, HandshakeType.CompressedCertificate])
+  def into_owned self -> hs.NextState
+    self
+
+pub struct ExpectCompressedCertificate
+  pub config: ServerConfig
+  pub transcript: HandshakeHash
+  pub suite: Tls13CipherSuite
+  pub key_schedule: KeyScheduleTrafficWithClientFinishedPending
+  pub send_tickets: i64
+
+impl State[ServerConnectionData] for ExpectCompressedCertificate
+  def handle self inout cx:ServerContext m:Message -> hs.NextStateOrError
+    self.transcript.add_message m
+    compressed_cert = (require_handshake_msg_move m HandshakeType.CompressedCertificate HandshakePayload.CompressedCertificate)?
+    selected_decompressor = self.config.cert_decompressors.find (fn (item) = item.algorithm == compressed_cert.alg)
+    let Some(mut decompressor) = selected_decompressor else
+      return Err (cx.common.send_fatal_alert AlertDescription.BadCertificate PeerMisbehaved.SelectedUnofferedCertCompression)
+    if (trunc_i64 compressed_cert.uncompressed_len) > CERTIFICATE_MAX_SIZE_LIMIT
+      return Err (cx.common.send_fatal_alert AlertDescription.BadCertificate InvalidMessage.MessageTooLarge)
+    mut decompress_buffer = [0; trunc_i64 compressed_cert.uncompressed_len]
+    if let Err(compress.DecompressionFailed) = decompressor.decompress compressed_cert.compressed.0.bytes decompress_buffer
+      return Err (cx.common.send_fatal_alert AlertDescription.BadCertificate PeerMisbehaved.InvalidCertCompression)
+    cert_payload = match CertificatePayloadTls13.read (Reader.init decompress_buffer)
+      Ok(cm) -> cm
+      Err(mut err) ->
+        return Err (cx.common.send_fatal_alert AlertDescription.BadCertificate err)
+        ()
+    log.trace "Client certificate decompressed using ${compressed_cert.alg} (${compressed_cert.compressed.0.bytes.length} bytes -> ${compressed_cert.uncompressed_len})"
+    mut m = Message { version: ProtocolVersion.TLSv1_3, payload: MessagePayload.handshake (HandshakeMessagePayload (HandshakePayload.CertificateTls13 cert_payload)) }
+    (ExpectCertificate { config: self.config, transcript: self.transcript, suite: self.suite, key_schedule: self.key_schedule, send_tickets: self.send_tickets, message_already_in_transcript: true }).handle cx m
+  def into_owned self -> hs.NextState
+    self
+
+pub struct ExpectCertificate
+  pub config: ServerConfig
+  pub transcript: HandshakeHash
+  pub suite: Tls13CipherSuite
+  pub key_schedule: KeyScheduleTrafficWithClientFinishedPending
+  pub send_tickets: i64
+  pub message_already_in_transcript: bool
+
+impl State[ServerConnectionData] for ExpectCertificate
+  def handle self inout cx:ServerContext m:Message -> hs.NextStateOrError
+    if not self.message_already_in_transcript
+      self.transcript.add_message m
+    certp = (require_handshake_msg_move m HandshakeType.Certificate HandshakePayload.CertificateTls13)?
+    if not certp.context.0.is_empty
+      return Err (cx.common.send_fatal_alert AlertDescription.DecodeError InvalidMessage.InvalidCertRequest)
+    if certp.entries.any (fn (e) = not (e.extensions.only_contains []))
+      return Err PeerMisbehaved.UnsolicitedCertExtension
+    client_cert = certp.into_certificate_chain
+    mandatory = self.config.verifier.client_auth_mandatory
+    let Some((mut end_entity, mut intermediates)) = client_cert.split_first else
+      if not mandatory
+        log.debug "client auth requested but no certificate supplied"
+        self.transcript.abandon_client_auth
+        return Ok (ExpectFinished { config: self.config, suite: self.suite, key_schedule: self.key_schedule, transcript: self.transcript, send_tickets: self.send_tickets })
+      return Err (cx.common.send_fatal_alert AlertDescription.CertificateRequired Error.NoCertificatesPresented)
+    mut now = self.config.current_time?
+    call_res = (self.config.verifier.verify_client_cert end_entity intermediates now).map_err fn (err_in)
+      mut err = err_in
+      cx.common.send_cert_verify_error_alert err
+    call_res?
+    Ok (ExpectCertificateVerify { config: self.config, suite: self.suite, transcript: self.transcript, key_schedule: self.key_schedule, client_cert: client_cert, send_tickets: self.send_tickets })
+  def into_owned self -> hs.NextState
+    self
+
+pub struct ExpectCertificateVerify
+  pub config: ServerConfig
+  pub transcript: HandshakeHash
+  pub suite: Tls13CipherSuite
+  pub key_schedule: KeyScheduleTrafficWithClientFinishedPending
+  pub client_cert: CertificateChain
+  pub send_tickets: i64
+
+impl State[ServerConnectionData] for ExpectCertificateVerify
+  def handle self inout cx:ServerContext m:Message -> hs.NextStateOrError
+    rc = do
+      mut sig = (require_handshake_msg m HandshakeType.CertificateVerify HandshakePayload.CertificateVerify)?
+      mut handshake_hash = self.transcript.current_hash
+      self.transcript.abandon_client_auth
+      mut certs = self.client_cert
+      msg = construct_client_verify_message handshake_hash
+      self.config.verifier.verify_tls13_signature msg certs[0] sig
+    if let Err(mut e) = rc
+      return Err (cx.common.send_cert_verify_error_alert e)
+    log.trace "client CertificateVerify OK"
+    cx.common.peer_certificates = Some self.client_cert
+    self.transcript.add_message m
+    Ok (ExpectFinished { config: self.config, suite: self.suite, key_schedule: self.key_schedule, transcript: self.transcript, send_tickets: self.send_tickets })
+  def into_owned self -> hs.NextState
+    self
+
+pub struct ExpectEarlyData
+  pub config: ServerConfig
+  pub transcript: HandshakeHash
+  pub suite: Tls13CipherSuite
+  pub key_schedule: KeyScheduleTrafficWithClientFinishedPending
+  pub send_tickets: i64
+
+impl State[ServerConnectionData] for ExpectEarlyData
+  def handle self inout cx:ServerContext m:Message -> hs.NextStateOrError
+    match m.payload
+      MessagePayload.ApplicationData(mut payload) ->
+        match cx.data.early_data.take_received_plaintext payload
+          true -> Ok self
+          false -> Err (cx.common.send_fatal_alert AlertDescription.UnexpectedMessage PeerMisbehaved.TooMuchEarlyDataReceived)
+      MessagePayload.Handshake(HandshakeMessagePayload(HandshakePayload.EndOfEarlyData), _) ->
+        cx.common.check_aligned_handshake?
+        self.key_schedule.update_decrypter cx.common
+        self.transcript.add_message m
+        Ok (ExpectFinished { config: self.config, suite: self.suite, key_schedule: self.key_schedule, transcript: self.transcript, send_tickets: self.send_tickets })
+      mut payload ->
+        Err (inappropriate_handshake_message payload [ContentType.ApplicationData, ContentType.Handshake] [HandshakeType.EndOfEarlyData])
+  def into_owned self -> hs.NextState
+    self
+
+pub def get_server_session_value suite:Tls13CipherSuite resumption:KeyScheduleResumption cx:ServerContext nonce:Array[u8] time_now:UnixTime age_obfuscation_offset:u32 -> persist.ServerSessionValue
+  mut version = ProtocolVersion.TLSv1_3
+  secret = resumption.derive_ticket_psk nonce
+  persist.ServerSessionValue.new cx.data.sni version suite.common.suite secret cx.common.peer_certificates cx.common.alpn_protocol cx.data.resumption_data time_now age_obfuscation_offset
+
+pub struct ExpectFinished
+  pub config: ServerConfig
+  pub transcript: HandshakeHash
+  pub suite: Tls13CipherSuite
+  pub key_schedule: KeyScheduleTrafficWithClientFinishedPending
+  pub send_tickets: i64
+
+impl ExpectFinished
+  pub def emit_ticket inout flight:HandshakeFlightTls13 suite:Tls13CipherSuite cx:ServerContext resumption:KeyScheduleResumption config:ServerConfig -> Result[(), Error]
+    mut secure_random = config.provider.secure_random
+    mut nonce = (rand.random_vec secure_random 32)?
+    mut age_add = (rand.random_u32 secure_random)?
+    mut now = config.current_time?
+    mut plain = (get_server_session_value suite resumption cx nonce now age_add).get_encoding
+    stateless = config.ticketer.enabled
+    branch_val = do
+      if (stateless and true)
+        let Some(mut ticket) = config.ticketer.encrypt plain else
+          return Ok ()
+        (ticket, config.ticketer.lifetime)
+      else
+        id = (rand.random_vec secure_random 32)?
+        stored = config.session_storage.put id plain
+        if not stored
+          log.trace "resumption not available; not issuing ticket"
+          return Ok ()
+        stateful_lifetime = (24 * 60) * 60
+        (id, stateful_lifetime)
+    mut (ticket, lifetime) = branch_val
+    mut payload = NewSessionTicketPayloadTls13.new lifetime age_add nonce ticket
+    if config.max_early_data_size > 0
+      if not stateless
+        payload.extensions.max_early_data_size = Some config.max_early_data_size
+      else
+        log.warn "early_data with stateless resumption is not allowed"
+    mut t = HandshakeMessagePayload (HandshakePayload.NewSessionTicketTls13 payload)
+    log.trace "sending new ticket $t (stateless: $stateless)"
+    flight.add t
+    Ok ()
+
+
+impl State[ServerConnectionData] for ExpectFinished
+  def handle self inout cx:ServerContext m:Message -> hs.NextStateOrError
+    finished = (require_handshake_msg m HandshakeType.Finished HandshakePayload.Finished)?
+    mut handshake_hash = self.transcript.current_hash
+    (key_schedule_before_finished, expect_verify_data) = self.key_schedule.sign_client_finish handshake_hash cx.common
+    fin = match ConstantTimeEq.ct_eq expect_verify_data finished.bytes
+      true -> verify.FinishedMessageVerified.assertion
+      false ->
+        return Err (cx.common.send_fatal_alert AlertDescription.DecryptError Error.DecryptError)
+        ()
+    self.transcript.add_message m
+    cx.common.check_aligned_handshake?
+    mut (key_schedule_traffic, resumption) = key_schedule_before_finished.into_traffic self.transcript.current_hash
+    mut flight = HandshakeFlightTls13.new self.transcript
+    for _ in 0..self.send_tickets
+      (ExpectFinished.emit_ticket flight self.suite cx resumption self.config)?
+    flight.finish cx.common
+    cx.common.start_traffic cx.sendable_plaintext
+    match_val = match cx.common.is_quic
+      true -> ExpectQuicTraffic { key_schedule: key_schedule_traffic, _fin_verified: fin }
+      false -> ExpectTraffic { key_schedule: key_schedule_traffic, _fin_verified: fin }
+    Ok match_val
+  def into_owned self -> hs.NextState
+    self
+
+pub struct ExpectTraffic
+  pub key_schedule: KeyScheduleTraffic
+  pub _fin_verified: verify.FinishedMessageVerified
+
+impl ExpectTraffic
+  pub def handle_key_update inout self inout common:CommonState key_update_request:KeyUpdateRequest -> Result[(), Error]
+    if let Protocol.Quic = common.r_protocol
+      return Err (common.send_fatal_alert AlertDescription.UnexpectedMessage PeerMisbehaved.KeyUpdateReceivedInQuicConnection)
+    common.check_aligned_handshake?
+    if (common.should_update_key key_update_request)?
+      self.key_schedule.update_encrypter_and_notify common
+    self.key_schedule.update_decrypter common
+    Ok ()
+
+
+impl State[ServerConnectionData] for ExpectTraffic
+  def handle self inout cx:ServerContext m:Message -> hs.NextStateOrError
+    match m.payload
+      MessagePayload.ApplicationData(mut payload) -> cx.common.take_received_plaintext payload
+      MessagePayload.Handshake(HandshakeMessagePayload(HandshakePayload.KeyUpdate(mut key_update)), _) -> (self.handle_key_update cx.common key_update)?
+      mut payload ->
+        return Err (inappropriate_handshake_message payload [ContentType.ApplicationData, ContentType.Handshake] [HandshakeType.KeyUpdate])
+    Ok self
+  def export_keying_material self inout output:Array[u8] label:Array[u8] context:Option[Array[u8]] -> Result[(), Error]
+    self.key_schedule.export_keying_material output label context
+  def extract_secrets self -> Result[PartiallyExtractedSecrets, Error]
+    self.key_schedule.extract_secrets Side.Server
+  def send_key_update_request inout self inout common:CommonState -> Result[(), Error]
+    self.key_schedule.request_key_update_and_update_encrypter common
+  def into_external_state self -> Result[dyn KernelState, Error]
+    Ok self
+  def into_owned self -> hs.NextState
+    self
+
+impl KernelState for ExpectTraffic
+  def update_secrets inout self dir:Direction -> Result[ConnectionTrafficSecrets, Error]
+    match_val = match dir
+      Direction.Transmit -> Side.Server
+      Direction.Receive -> Side.Client
+    self.key_schedule.refresh_traffic_secret match_val
+  def handle_new_session_ticket inout self inout _cx:KernelContext _message:NewSessionTicketPayloadTls13 -> Result[(), Error]
+    panic "server connections should never have handle_new_session_ticket called on them"
+
+pub struct ExpectQuicTraffic
+  pub key_schedule: KeyScheduleTraffic
+  pub _fin_verified: verify.FinishedMessageVerified
+
+impl State[ServerConnectionData] for ExpectQuicTraffic
+  def handle self inout _cx:ServerContext m:Message -> hs.NextStateOrError
+    Err (inappropriate_message m.payload [])
+  def export_keying_material self inout output:Array[u8] label:Array[u8] context:Option[Array[u8]] -> Result[(), Error]
+    self.key_schedule.export_keying_material output label context
+  def into_owned self -> hs.NextState
+    self
+
+impl KernelState for ExpectQuicTraffic
+  def update_secrets inout self unused:Direction -> Result[ConnectionTrafficSecrets, Error]
+    Err (Error.General "QUIC connections do not support key updates")
+  def handle_new_session_ticket inout self inout _cx:KernelContext _message:NewSessionTicketPayloadTls13 -> Result[(), Error]
+    panic "handle_new_session_ticket should not be called for server-side connections"

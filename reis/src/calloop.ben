@@ -1,0 +1,177 @@
+## Auto-ported from calloop.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import reis.eis as eis
+import reis.request as request
+import handshake
+pub from calloop.generic import Generic
+pub from calloop import Interest
+pub from calloop import Mode
+pub from calloop import PostAction
+pub from calloop import Readiness
+pub from calloop import Token
+pub from calloop import TokenFactory
+pub from reis.handshake import HandshakeError
+pub from reis.request import Connection
+pub from reis.request import EisRequestConverter
+pub from reis.request import RequestError
+pub from lib import Error
+pub from lib import PendingRequestResult
+pub from handshake import EisHandshaker
+
+## [`calloop`] source that receives EI connections by listening on a socket.
+@derive(Debug)
+pub struct EisListenerSource
+  pub source: Generic[eis.Listener]
+
+impl EisListenerSource
+  ## Creates a new EIS listener source.
+  pub def new listener:eis.Listener -> EisListenerSource
+    EisListenerSource { source: Generic.new listener Interest.READ Mode.Level }
+
+
+impl calloop.EventSource for EisListenerSource
+  type Event = eis.Context
+  type Metadata = ()
+  type Ret = Result[PostAction, String]
+  type Error = String
+  def process_events[F] inout self readiness:Readiness token:Token cb:F -> Result[PostAction, String]
+    self.source.process_events readiness token fn (_readiness, listener)
+      if let Some(mut context) = listener.accept?
+        cb context ()
+      else
+        Ok PostAction.Continue
+  def register inout self inout poll:calloop.Poll inout token_factory:TokenFactory -> Result[(), calloop.Error]
+    self.source.register poll token_factory
+  def reregister inout self inout poll:calloop.Poll inout token_factory:TokenFactory -> Result[(), calloop.Error]
+    self.source.reregister poll token_factory
+  def unregister inout self inout poll:calloop.Poll -> Result[(), calloop.Error]
+    self.source.unregister poll
+
+@derive(Debug)
+pub struct ConnectedContextState
+  pub context: eis.Context
+  pub request_converter: request.EisRequestConverter
+  pub handle: Connection
+
+impl ConnectedContextState
+  pub def process[F] inout self cb_in:F -> Result[PostAction, String]
+    mut cb = cb_in
+    if self.handle.has_sent_disconnected
+      (handle_result (Ok (EisRequestSourceEvent.Request request.EisRequest.Disconnect)) self.handle cb)?
+      return Ok calloop.PostAction.Remove
+    if let Err(mut err) = Ok (self.context.get)
+      (handle_result (Err (Error.Io err)) self.handle cb)?
+      return Ok PostAction.Remove
+    while let Some(result) = self.context.pending_request
+      mut request = match result
+        PendingRequestResult.Request(request) -> request
+        PendingRequestResult.ParseError(mut err) ->
+          (handle_result (Err (Error.Parse err)) self.handle cb)?
+          return Ok PostAction.Remove
+          ()
+        PendingRequestResult.InvalidObject(mut object_id) ->
+          log.debug "reis: Failed to find object {object_id}"
+          self.handle.connection.invalid_object self.handle.last_serial object_id
+          continue
+          ()
+      if let Err(mut err) = self.request_converter.handle_request request
+        (handle_result (Err err) self.handle cb)?
+        return Ok PostAction.Remove
+      while let Some(request) = self.request_converter.next_request
+        disconnected = request == request.EisRequest.Disconnect
+        mut res = (handle_result (Ok (EisRequestSourceEvent.Request request)) self.handle cb)?
+        if (disconnected and true)
+          return Ok PostAction.Remove
+        if res != PostAction.Continue
+          return Ok res
+    Ok PostAction.Continue
+
+
+pub def handle_result res:Result[EisRequestSourceEvent, Error] inout connection:Connection inout cb:fn (Result[EisRequestSourceEvent, Error], inout Connection) -> Result[PostAction, String] -> Result[PostAction, String]
+  if let Err(err) = res
+    mut reason = do
+      if let Error.Request(RequestError.InvalidCapabilities) = err
+        eis.connection.DisconnectReason.Value
+      else
+        eis.connection.DisconnectReason.Protocol
+    connection.disconnected reason (Some "$err")
+    connection.flush
+  is_err = res.is_err
+  action = (cb res connection)?
+  Ok (if (is_err) == true then PostAction.Remove else action)
+
+pub def process_handshake inout handshaker:EisHandshaker context:eis.Context -> Result[Option[ConnectedContextState], Error]
+  context.get?
+  while let Some(result) = context.pending_request
+    mut request = (handshake.request_result result)?
+    if let Some(mut resp) = (handshaker.handle_request request)?
+      request_converter = EisRequestConverter.new context resp 1
+      handle = request_converter.handle
+      if (not (handle.has_interface "ei_seat")) or (not (handle.has_interface "ei_device"))
+        handle.disconnected eis.connection.DisconnectReason.Protocol (Some "Need `ei_seat` and `ei_device`")
+        request_converter.handle.flush
+        return Err HandshakeError.MissingInterface
+      mut connected_state = ConnectedContextState { context: context, handle: handle, request_converter: request_converter }
+      return Ok (Some connected_state)
+  context.flush
+  Ok None
+
+@derive(Debug)
+pub enum State
+  Handshake(EisHandshaker)
+  Connected(ConnectedContextState)
+
+## [`calloop`] source that receives EI protocol requests.
+##
+## If an error occurs, the error is sent to the callback after sending a protocol
+## error to the client.
+@derive(Debug)
+pub struct EisRequestSource
+  pub source: Generic[eis.Context]
+  pub state: State
+
+impl EisRequestSource
+  ## Creates a new EIS request source.
+  pub def new context:eis.Context initial_serial:u32 -> EisRequestSource
+    mut handshaker = EisHandshaker.new context initial_serial
+    EisRequestSource { source: Generic.new context Interest.READ Mode.Level, state: State.Handshake handshaker }
+
+
+impl calloop.EventSource for EisRequestSource
+  type Event = Result[EisRequestSourceEvent, Error]
+  type Metadata = Connection
+  type Ret = Result[PostAction, String]
+  type Error = String
+  def process_events[F] inout self readiness:Readiness token:Token cb:F -> Result[PostAction, String]
+    self.source.process_events readiness token fn (_readiness, context_in)
+      mut context = context_in
+      match self.state
+        State.Handshake(mut handshaker) ->
+          if let Some(mut res) = rs_compat.transpose_opt_result (process_handshake handshaker context)
+            match res
+              Ok(mut state) ->
+                res_val = (handle_result (Ok EisRequestSourceEvent.Connected) state.handle cb)?
+                self.state = State.Connected state
+                Ok res_val
+              Err(err) ->
+                eprint "Client handshake failed: $err"
+                Ok PostAction.Remove
+          else
+            Ok PostAction.Continue
+        State.Connected(state) ->
+          state.process cb
+  def register inout self inout poll:calloop.Poll inout token_factory:TokenFactory -> Result[(), calloop.Error]
+    self.source.register poll token_factory
+  def reregister inout self inout poll:calloop.Poll inout token_factory:TokenFactory -> Result[(), calloop.Error]
+    self.source.reregister poll token_factory
+  def unregister inout self inout poll:calloop.Poll -> Result[(), calloop.Error]
+    self.source.unregister poll
+
+## Event returned by [`EisRequestSource`].
+@derive(Debug)
+pub enum EisRequestSourceEvent
+  ## Handshake has finished.
+  Connected
+  ## High-level request to EIS.
+  Request(request.EisRequest)

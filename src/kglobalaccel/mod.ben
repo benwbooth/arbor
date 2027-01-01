@@ -1,0 +1,446 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import kglobalaccel.desktop as desktop
+import app_import as r_import
+import kglobalaccel.kconfig as kconfig
+import kglobalaccel.keys as keys
+import kglobalaccel.qt_keys as qt_keys
+import utils
+pub from arbor_config.binds import Bind
+pub from arbor_config.binds import Key
+pub from arbor_config.binds import Modifiers
+pub from arbor_config.binds import Trigger
+pub from arbor_config import ModKey
+pub from smithay.input.keyboard import Keycode
+pub from smithay.input.keyboard import Keysym
+pub from arbor.global_shortcuts import format_key
+pub from arbor.global_shortcuts import key_matches
+pub from arbor.global_shortcuts import normalized_modifiers
+pub from arbor.global_shortcuts import parse_trigger
+pub from arbor.global_shortcuts import GlobalShortcuts
+pub from arbor.global_shortcuts import Source
+pub from arbor.global_shortcuts import StoredShortcut
+pub from kglobalaccel.keys import qt_to_key
+pub from kglobalaccel.keys import seq_len
+pub from kglobalaccel.keys import KeySeq
+
+pub def _ben_arr_concat_str a:Array[String] b:Array[String] -> Array[String]
+  mut out: Array[String] = []
+  for x in a
+    out.push x
+  for y in b
+    out.push y
+  out
+## KGlobalAccel's setShortcutKeys flags.
+pub const SET_PRESENT: u32 = 2
+pub const NO_AUTOLOADING: u32 = 4
+pub const IS_DEFAULT: u32 = 8
+## `[component unique, action unique, component friendly, action friendly]`.
+pub type ActionId = Array[String]
+## KGlobalShortcutInfo.
+@derive(Debug, Eq)
+pub struct ShortcutInfo
+  pub action: String
+  pub action_friendly: String
+  pub component: String
+  pub component_friendly: String
+  pub keys: Array[KeySeq]
+  pub default_keys: Array[KeySeq]
+
+## Events from the compositor to the kglobalaccel D-Bus service.
+@derive(Debug, Eq)
+pub enum KdeEvent
+  Pressed(component: String, action: String, timestamp: i64)
+  Released(component: String, action: String, timestamp: i64)
+  ## `yourShortcutsChanged`: the keys of an app's action changed from outside the app.
+  ShortcutsChanged(action_id: ActionId, keys: Array[KeySeq])
+  ## After an in-place restart: export these components again and forget owners that left
+  ## the bus meanwhile.
+  Restored(components: Array[String], owners: Array[String])
+
+## The runtime part of [`KdeState`], kept across in-place restarts (in the restart state file):
+## which actions are present and which app owns each component. Apps don't register again
+## when arbor restarts.
+@derive(Debug, Default, Eq, Json, FromJson)
+pub struct SavedKde
+  pub present: Array[(String, String)]
+  pub fresh: Array[(String, String)]
+  pub owners: Array[(String, String)]
+
+impl SavedKde
+  pub def default -> SavedKde
+    SavedKde
+      present: []
+      fresh: []
+      owners: []
+  pub def default_val -> SavedKde = SavedKde.default
+
+@derive(Default)
+pub struct KdeState
+  pub present: Set[(String, String)]
+  pub fresh: Set[(String, String)]
+  ## Component → D-Bus unique name of the app that registered it.
+  pub owners: Dict[String, String]
+  pub blocked: bool
+  pub pressed: Dict[Keycode, (String, String)]
+  pub events: Option[Channel[KdeEvent]]
+
+impl KdeState
+  pub def default -> KdeState
+    KdeState
+      present: Set {}
+      fresh: Set {}
+      owners: Dict {}
+      blocked: false
+      pressed: Dict {}
+      events: None
+  pub def default_val -> KdeState = KdeState.default
+
+impl KdeState
+  pub def is_present self component:String action:String -> bool
+    (component.ends_with ".desktop") or (self.present.contains (component, action))
+
+  pub def send self event:KdeEvent -> ()
+    if let Some(mut events) = self.events
+      events.try_send event
+
+
+## `component|context` → `component`.
+pub def component_name name:String -> String
+  _so0 = name
+  _dlm1 = "|"
+  _soi2 = str_index_of _so0 _dlm1
+  (if _soi2 >= 0 then Some (_so0[0:_soi2], _so0[(_soi2 + _dlm1.length):]) else None).map_or name (fn ((c, _)) = c)
+
+pub def trigger_keys trigger:Option[String] mod_key:ModKey -> Array[KeySeq]
+  result = (trigger.and_then parse_trigger).map fn (mut key)
+    key_2 = Key { trigger: key.trigger, modifiers: normalized_modifiers key.modifiers mod_key }
+    keys.key_to_qt key_2
+  ((result.filter (fn (k) = k != 0)).map (fn (k) = [[k, 0, 0, 0]])) ?? []
+
+## The first key of a KGlobalAccel key list that arbor can bind.
+pub def first_key keys:Array[KeySeq] -> Option[Key]
+  (keys.filter (fn (mut seq: KeySeq) = (seq_len seq) == 1)).find_map (fn (mut seq: KeySeq) = qt_to_key seq[0])
+
+impl GlobalShortcuts
+  pub def set_kde_event_sender inout self sender:Channel[KdeEvent] -> ()
+    self.kde.events = Some sender
+
+  pub def kde_entry inout self component:String action:String -> Option[StoredShortcut]
+    mut action_k = action
+    ((self.store.apps.get_mut component).and_then (fn (mut app) = app.get_mut action_k)).filter (fn (s) = s.source == Source.Kde)
+
+  pub def kde_entry_ref inout self component:String action:String -> Option[StoredShortcut]
+    (self.kde_entry component action).map (fn (s: StoredShortcut) = s)
+
+  ## KDE components in the store: (unique name, friendly name).
+  pub def kde_components inout self -> Array[(String, String)]
+    result = self.store.apps.filter_map fn ((name, mut shortcuts))
+      mut kde = shortcuts.values.filter (fn (s) = s.source == Source.Kde)
+      first = kde.next?
+      friendly = if (first.app_name.is_empty) == true then name else first.app_name
+      Some (name, friendly)
+    result
+
+  pub def kde_has_component inout self component:String -> bool
+    mut component_2 = component_name component
+    (self.store.apps.get component_2).is_some_and fn (mut app)
+      app.values.any (fn (s) = s.source == Source.Kde)
+
+  ## doRegister. Returns whether this created a new component.
+  pub def kde_register inout self id:ActionId owner:Option[String] -> bool
+    if id.length < 4
+      return false
+    mut component = component_name id[0]
+    mut action = id[1]
+    new_component = not (self.kde_has_component component)
+    if let Some(mut owner) = owner
+      self.kde.owners.insert component owner
+    mut key = (component, action)
+    exists = (self.kde_entry component action).is_some
+    if (exists and true)
+      mut changed = false
+      mut entry = (self.kde_entry component action).unwrap
+      if (not id[3].is_empty) and (entry.description != id[3])
+        entry.description = id[3]
+        changed = true
+      if (not id[2].is_empty) and (entry.app_name != id[2])
+        entry.app_name = id[2]
+        changed = true
+      if (changed and true)
+        self.save
+    else
+      taken = (self.store.apps.get component).is_some_and (fn (app) = app.contains_key action)
+      if (taken and true)
+        return false
+      mut _su3 = StoredShortcut.default
+      _su3.source = Source.Kde
+      _su3.app_name = id[2]
+      _su3.description = id[3]
+      (self.store.apps.entry component).or_default.insert action _su3
+      self.kde.fresh.insert key
+      self.save
+    new_component
+
+  ## setShortcutKeys (and the deprecated setShortcut).
+  pub def kde_set_keys inout self id:ActionId keys:Array[KeySeq] flags:u32 binds:IntoIterator mod_key:ModKey -> Array[KeySeq]
+    if id.length < 2
+      return []
+    mut component = component_name id[0]
+    mut action = id[1]
+    let Some(entry) = self.kde_entry_ref component action else
+      return []
+    mut key = (component, action)
+    fresh = self.kde.fresh.contains key
+    if (flags & IS_DEFAULT) != 0
+      default = (first_key keys).map (fn (mut k: Key) = format_key k)
+      mut changed = entry.preferred_trigger != default
+      mut assigned = None
+      if entry.trigger.is_none and (not entry.user_cleared)
+        if let Some(mut k) = first_key keys
+          if (self.find_conflict k component action binds mod_key).is_none
+            assigned = Some (format_key k)
+            changed = true
+      if (changed and true)
+        newly_assigned = assigned.is_some
+        mut e = (self.kde_entry component action).unwrap
+        e.preferred_trigger = default
+        if (newly_assigned and true)
+          e.trigger = assigned
+        self.save
+        if newly_assigned and (self.kde.present.contains key)
+          self.kde_notify_changed component action mod_key
+      return keys.to_vec
+    if ((flags & NO_AUTOLOADING) == 0) and (not fresh)
+      if (flags & SET_PRESENT) != 0
+        self.kde.present.insert key
+      return trigger_keys entry.trigger mod_key
+    result = (first_key keys).filter fn (mut k: Key)
+      (self.find_conflict k component action binds mod_key).is_none
+    new = result
+    mut e = (self.kde_entry component action).unwrap
+    e.trigger = new.map (fn (mut k: Key) = format_key k)
+    trigger = e.trigger
+    self.kde.fresh.remove key
+    if (flags & SET_PRESENT) != 0
+      self.kde.present.insert key
+    self.save
+    trigger_keys trigger mod_key
+
+  ## setForeignShortcutKeys: someone else (a settings UI) changes an app's keys; the app is
+  ## told with yourShortcutsChanged.
+  pub def kde_set_foreign inout self id:ActionId keys:Array[KeySeq] binds:IntoIterator mod_key:ModKey -> ()
+    if (id.length < 2) or (self.kde_entry (component_name id[0]) id[1]).is_none
+      return ()
+    new = self.kde_set_keys id keys NO_AUTOLOADING binds mod_key
+    if let Some(mut e) = self.kde_entry (component_name id[0]) id[1]
+      e.user_cleared = new.is_empty
+    self.save
+    self.kde.send (KdeEvent.ShortcutsChanged id new)
+
+  ## Tells a running app that the keys of its action changed.
+  pub def kde_notify_changed inout self component:String action:String mod_key:ModKey -> ()
+    let Some(entry) = self.kde_entry_ref component action else
+      return ()
+    self.kde.fresh.remove (component, action)
+    keys = trigger_keys entry.trigger mod_key
+    self.kde.send (KdeEvent.ShortcutsChanged [component, action, entry.app_name, entry.description] keys)
+
+  pub def kde_keys inout self id:ActionId mod_key:ModKey -> Array[KeySeq]
+    if id.length < 2
+      return []
+    ((self.kde_entry_ref (component_name id[0]) id[1]).map (fn (e: StoredShortcut) = trigger_keys e.trigger mod_key)) ?? []
+
+  pub def kde_default_keys inout self id:ActionId mod_key:ModKey -> Array[KeySeq]
+    if id.length < 2
+      return []
+    ((self.kde_entry_ref (component_name id[0]) id[1]).map (fn (e: StoredShortcut) = trigger_keys e.preferred_trigger mod_key)) ?? []
+
+  pub def kde_set_inactive inout self id:ActionId -> ()
+    if id.length >= 2
+      self.kde.present.remove (component_name id[0], id[1])
+
+  ## unregister: forget an action.
+  pub def kde_unregister inout self component:String action:String -> bool
+    mut component_2 = component_name component
+    if (self.kde_entry component_2 action).is_none
+      return false
+    mut app = (self.store.apps.get_mut component_2).unwrap
+    app.remove action
+    if app.is_empty
+      self.store.apps.remove component_2
+    mut key = (component_2, action)
+    self.kde.present.remove key
+    self.kde.fresh.remove key
+    self.save
+    true
+
+  pub def kde_info inout self component:String action:String mod_key:ModKey -> Option[ShortcutInfo]
+    entry = (self.kde_entry_ref component action)?
+    friendly = if (entry.app_name.is_empty) == true then component else entry.app_name
+    Some (ShortcutInfo { action: action, action_friendly: entry.description, component: component, component_friendly: friendly, keys: trigger_keys entry.trigger mod_key, default_keys: trigger_keys entry.preferred_trigger mod_key })
+
+  pub def kde_actions_of inout self component:String -> Array[String]
+    result = (self.store.apps.get component).map fn (app)
+      (app.filter (fn ((_, s)) = s.source == Source.Kde)).map (fn ((id, _)) = id)
+    result ?? []
+
+  ## allShortcutInfos of a component.
+  pub def kde_infos inout self component:String mod_key:ModKey -> Array[ShortcutInfo]
+    mut component_2 = component_name component
+    (self.kde_actions_of component_2).filter_map (fn (mut a: String) = self.kde_info component_2 a mod_key)
+
+  ## allActionsForComponent: action ids of a component's actions that have been set up.
+  pub def kde_actions inout self component:String mod_key:ModKey -> Array[ActionId]
+    mut component_2 = component_name component
+    fresh = self.kde.fresh
+    result = ((self.kde_infos component_2 mod_key).filter (fn (i: ShortcutInfo) = not (fresh.contains (i.component, i.action)))).map fn (i: ShortcutInfo)
+      [i.component, i.action, i.component_friendly, i.action_friendly]
+    result
+
+  ## The KDE action that has `seq` (single key presses only).
+  pub def kde_find_by_key inout self seq:KeySeq mod_key:ModKey -> Option[(String, String)]
+    if (seq_len seq) != 1
+      return None
+    mut key = (qt_to_key seq[0])?
+    let Trigger.Keysym(sym) = key.trigger else
+      return None
+    self.ensure_parsed
+    mut parsed = self.parsed ?? ""
+    result = parsed.find fn ((mut k, mut app, mut id))
+      (key_matches k mod_key (Trigger.Keysym sym) key.modifiers) and (((self.store.and_then (fn (mut s) = s.apps.get app)).and_then (fn (mut a) = a.get id)).is_some_and (fn (s) = s.source == Source.Kde))
+    result.map (fn ((_, app, id)) = (app, id))
+
+  ## actionList: the action id owning a key, empty if none.
+  pub def kde_action_for_key inout self seq:KeySeq mod_key:ModKey -> ActionId
+    let Some((mut component, mut action)) = self.kde_find_by_key seq mod_key else
+      return []
+    match self.kde_info component action mod_key
+      Some(i) -> [i.component, i.action, i.component_friendly, i.action_friendly]
+      None -> []
+
+  ## globalShortcutsByKey (exact matches).
+  pub def kde_infos_by_key inout self seq:KeySeq mod_key:ModKey -> Array[ShortcutInfo]
+    (self.kde_find_by_key seq mod_key).and_then (fn ((mut c, mut a)) = self.kde_info c a mod_key)
+
+  ## globalShortcutAvailable: free for `component` (its own actions don't count).
+  pub def kde_available inout self seq:KeySeq component:String binds:IntoIterator mod_key:ModKey -> bool
+    if (seq_len seq) != 1
+      return true
+    let Some(mut key) = qt_to_key seq[0] else
+      return true
+    mut component_2 = component_name component
+    match self.find_conflict key "" "" binds mod_key
+      None -> true
+      Some(global_shortcuts.AssignError.OtherShortcut(app, _)) -> app == component_2
+      Some(_) -> false
+
+  pub def kde_is_active inout self component:String -> bool
+    mut component_2 = component_name component
+    if component_2.ends_with ".desktop"
+      return self.kde_has_component component_2
+    self.kde.present.any (fn ((c, _)) = c == component_2)
+
+  ## cleanUp: forget the component's actions that the running app didn't register.
+  pub def kde_clean_up inout self component:String -> bool
+    mut component_2 = component_name component
+    gone: Array[String] = (self.kde_actions_of component_2).filter (fn (mut a: String) = not (self.kde.is_present component_2 a))
+    for action_item in gone
+      mut action = action_item
+      self.kde_unregister component_2 action
+    not gone.is_empty
+
+  pub def kde_set_blocked inout self blocked:bool -> ()
+    self.kde.blocked = blocked
+
+  ## The KDE runtime state for the next compositor after an in-place restart.
+  pub def kde_saved self -> SavedKde
+    mut out = SavedKde { present: self.kde.present, fresh: self.kde.fresh, owners: self.kde.owners.map (fn ((c, o)) = (c, o)) }
+    out.present.sort
+    out.fresh.sort
+    out.owners.sort
+    out
+
+  ## After an in-place restart: take the previous compositor's KDE runtime state back.
+  pub def kde_restore inout self saved:SavedKde -> ()
+    mut components: Array[String] = _ben_arr_concat_str (saved.present.map (fn ((c, _)) = c)) (saved.owners.map (fn ((c, _)) = c))
+    components.sort
+    components.dedup
+    mut owners: Array[String] = saved.owners.map (fn ((_, o)) = o)
+    owners.sort
+    owners.dedup
+    self.kde.present.extend saved.present
+    self.kde.fresh.extend saved.fresh
+    self.kde.owners.extend saved.owners
+    if not components.is_empty
+      self.kde.send (KdeEvent.Restored components owners)
+
+  ## The app that registered these components left the bus: they stop taking key presses.
+  pub def kde_owner_vanished inout self owner:String -> ()
+    components: Array[String] = (self.kde.owners.filter (fn ((_, o)) = o == owner)).map (fn ((c, _)) = c)
+    for component_item in components
+      mut component = component_item
+      self.kde.owners.remove component
+      self.kde.present.retain (fn ((c, _)) = c != component)
+
+  ## invokeShortcut, and `arbor msg` / IPC triggering.
+  pub def kde_invoke inout self component:String action:String timestamp:i64 -> bool
+    mut component_2 = component_name component
+    if (self.kde_entry component_2 action).is_none
+      return false
+    self.kde_fire component_2 action timestamp
+    true
+
+  pub def kde_fire inout self component:String action:String timestamp:i64 -> ()
+    if component.ends_with ".desktop"
+      launch component action
+      return ()
+    self.kde.send (KdeEvent.Pressed component action timestamp)
+
+  ## A key was pressed and no config bind or portal shortcut took it. Returns whether a KDE
+  ## shortcut did (the key must then be suppressed).
+  pub def kde_press inout self key_code:Keycode mod_key:ModKey sym:Keysym modifiers:Modifiers time_msec:u32 -> bool
+    if self.kde.blocked
+      return false
+    self.ensure_parsed
+    mut trigger = Trigger.Keysym sym
+    result = (self.parsed.unwrap.filter (fn ((mut key, _, _)) = key_matches key mod_key trigger modifiers)).find fn ((_, mut app, mut id))
+      (self.kde.is_present app id) and (((self.store.and_then (fn (mut s) = s.apps.get app)).and_then (fn (mut a) = a.get id)).is_some_and (fn (s) = s.source == Source.Kde))
+    hit = result.map (fn ((_, app, id)) = (app, id))
+    let Some((mut component, mut action)) = hit else
+      return false
+    self.kde_fire component action (i64.r_from time_msec)
+    self.kde.pressed.insert key_code (component, action)
+    true
+
+  ## A key was released. Returns whether it had activated a KDE shortcut.
+  pub def kde_release inout self key_code:Keycode time_msec:u32 -> bool
+    let Some((component, action)) = self.kde.pressed.remove key_code else
+      return false
+    if not (component.ends_with ".desktop")
+      self.kde.send (KdeEvent.Released component action (i64.r_from time_msec))
+    true
+
+  ## Replaces the whole store (after `arbor msg import-kde-shortcuts`) and saves it.
+  pub def replace_store inout self store:Store -> ()
+    self.store = store
+    self.save
+
+
+## Starts a launcher shortcut's desktop file or action (looked up off the compositor thread).
+pub def launch storage_id:String action:String -> ()
+  mut storage_id_2 = storage_id
+  mut action_2 = action
+  value = fn ()
+    match desktop.command storage_id_2 action_2
+      Some(mut argv) -> utils.spawning.app_spawn argv None
+      None -> log.warn "no desktop file or action for shortcut $storage_id_2 $action_2"
+  result = (sync.ThreadBuilder.new.name "kglobalaccel launch").spawn fn ()
+    match desktop.command storage_id_2 action_2
+      Some(mut argv) -> utils.spawning.app_spawn argv None
+      None -> log.warn "no desktop file or action for shortcut $storage_id_2 $action_2"
+  res = result
+  if let Err(err) = res
+    log.warn "error spawning launcher thread: $err"

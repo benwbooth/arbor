@@ -1,0 +1,851 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import sync
+import process
+import unix
+import reaper
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from async_io import Async
+pub from reaper import Reaper
+
+## The zombie process reaper.
+##
+## This structure reaps zombie processes and emits the `SIGCHLD` signal.
+pub struct Reaper
+  ## Underlying system reaper.
+  pub sys: reaper.Reaper
+  ## The number of tasks polling the SIGCHLD event.
+  ##
+  ## If this is zero, the `async-process` thread must be spawned.
+  pub drivers: sync.AtomicUsize
+  ## Number of live `Child` instances currently running.
+  ##
+  ## This is used to prevent the reaper thread from being spawned right as the program closes,
+  ## when the reaper thread isn't needed. This represents the number of active processes.
+  pub child_count: sync.AtomicUsize
+
+impl Reaper
+  ## Get the singleton instance of the reaper.
+  pub def get -> Reaper
+    REAPER: Option[Reaper] = None
+    REAPER ?? (Reaper { sys: Reaper.new, drivers: sync.AtomicUsize.new 0, child_count: sync.AtomicUsize.new 0 })
+
+  ## Ensure that the reaper is driven.
+  ##
+  ## If there are no active `driver()` callers, this will spawn the `async-process` thread.
+  pub def ensure_driven self -> ()
+    if (self.drivers.compare_exchange 0 1 0 0).is_ok
+      self.start_driver_thread
+
+  ## Start the `async-process` thread.
+  pub def start_driver_thread self -> ()
+    helper = fn ()
+      driver = fn ()
+        lock = self.sys
+        mut guard = lock.raw_lock
+        mut lock_held = true
+        defer
+          if lock_held
+            lock.raw_store guard
+            lock.unlock
+        self.sys.reap guard
+      async_io.block_on driver
+      ()
+    call_res = (sync.ThreadBuilder.new.name "async-process").spawn fn ()
+      driver = fn ()
+        lock = self.sys
+        mut guard = lock.raw_lock
+        mut lock_held = true
+        defer
+          if lock_held
+            lock.raw_store guard
+            lock.unlock
+        self.sys.reap guard
+      async_io.block_on driver
+      ()
+    call_res.expect "cannot spawn async-process thread"
+
+  ## Register a process with this reaper.
+  pub def register self child:process.Child -> Result[reaper.ChildGuard, String]
+    self.ensure_driven
+    self.sys.register child
+
+
+## Wrap a file descriptor into a non-blocking I/O type.
+pub def wrap[T: AsFd] io:T -> Result[Async[T], String]
+  Async.new io
+
+## A guard that can kill child processes, or push them into the zombie list.
+pub struct ChildGuard
+  pub inner: reaper.ChildGuard
+  pub reap_on_drop: bool
+  pub kill_on_drop: bool
+  pub reaper: Reaper
+
+impl ChildGuard
+  pub def get_mut inout self -> process.Child
+    self.inner.get_mut
+
+
+impl ChildGuard
+  pub def drop inout self -> ()
+    if self.kill_on_drop
+      self.get_mut.kill.ok
+    if self.reap_on_drop
+      self.inner.reap self.reaper.sys
+    self.reaper.child_count.fetch_sub 1 0
+
+## A spawned child process.
+##
+## The process can be in running or exited state. Use [`status()`][`Child::status()`] or
+## [`output()`][`Child::output()`] to wait for it to exit.
+##
+## If the [`Child`] is dropped, the process keeps running in the background.
+##
+## # Examples
+##
+## Spawn a process and wait for it to complete:
+##
+## ```no_run
+## # futures_lite::future::block_on(async {
+## use async_process::Command;
+##
+## Command::new("cp").arg("a.txt").arg("b.txt").status().await?;
+## # std::io::Result::Ok(()) });
+## ```
+pub struct Child
+  ## The handle for writing to the child's standard input (stdin), if it has been captured.
+  pub stdin: Option[process.ChildPipe]
+  ## The handle for reading from the child's standard output (stdout), if it has been captured.
+  pub stdout: Option[process.ChildPipe]
+  ## The handle for reading from the child's standard error (stderr), if it has been captured.
+  pub stderr: Option[process.ChildPipe]
+  ## The inner child process handle.
+  pub child: Mutex[ChildGuard]
+
+impl process.Child
+  ## Wraps the inner child process handle and registers it in the global process list.
+  ##
+  ## The "async-process" thread waits for processes in the global list and cleans up the
+  ## resources when they exit.
+  pub def new inout cmd:Command -> Result[process.Child, String]
+    reaper = Reaper.get
+    mut child = cmd.inner.spawn?
+    stdin = ((rs_compat.transpose_opt_result (child.stdin.take.map wrap))?).map ChildStdin
+    stdout = ((rs_compat.transpose_opt_result (child.stdout.take.map wrap))?).map ChildStdout
+    stderr = ((rs_compat.transpose_opt_result (child.stderr.take.map wrap))?).map ChildStderr
+    reaper.child_count.fetch_add 1 0
+    inner = (reaper.register child)?
+    Ok (Child { stdin: stdin, stdout: stdout, stderr: stderr, child: Mutex.new (ChildGuard { inner: inner, reap_on_drop: cmd.reap_on_drop, kill_on_drop: cmd.kill_on_drop, reaper: reaper }) })
+
+  ## Returns the OS-assigned process identifier associated with this child.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::Command;
+  ##
+  ## let mut child = Command::new("ls").spawn()?;
+  ## println!("id: {}", child.id());
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def id self -> u32
+    (self.child.with_lock (fn (guard) = guard.get_mut)).id
+
+  ## Forces the child process to exit.
+  ##
+  ## If the child has already exited, an [`InvalidInput`] error is returned.
+  ##
+  ## This is equivalent to sending a SIGKILL on Unix platforms.
+  ##
+  ## [`InvalidInput`]: `std::io::ErrorKind::InvalidInput`
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::Command;
+  ##
+  ## let mut child = Command::new("yes").spawn()?;
+  ## child.kill()?;
+  ## println!("exit status: {}", child.status().await?);
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def kill inout self -> Result[(), String]
+    (self.child.with_lock (fn (guard) = guard.get_mut)).kill
+
+  ## Returns the exit status if the process has exited.
+  ##
+  ## Unlike [`status()`][`Child::status()`], this method will not drop the stdin handle.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::Command;
+  ##
+  ## let mut child = Command::new("ls").spawn()?;
+  ##
+  ## match child.try_status()? {
+  ## None => println!("still running"),
+  ## Some(status) => println!("exited with: {}", status),
+  ## }
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def try_status inout self -> Result[Option[ExitStatus], String]
+    (self.child.with_lock (fn (guard) = guard.get_mut)).try_wait
+
+  ## Drops the stdin handle and waits for the process to exit.
+  ##
+  ## Closing the stdin of the process helps avoid deadlocks. It ensures that the process does
+  ## not block waiting for input from the parent process while the parent waits for the child to
+  ## exit.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::{Command, Stdio};
+  ##
+  ## let mut child = Command::new("cp")
+  ## .arg("a.txt")
+  ## .arg("b.txt")
+  ## .spawn()?;
+  ##
+  ## println!("exit status: {}", child.status().await?);
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def status inout self -> Result[ExitStatus, String]
+    self.stdin.take
+    mut child = self.child
+    Reaper.get.sys.status child
+
+  ## Drops the stdin handle and collects the output of the process.
+  ##
+  ## Closing the stdin of the process helps avoid deadlocks. It ensures that the process does
+  ## not block waiting for input from the parent process while the parent waits for the child to
+  ## exit.
+  ##
+  ## In order to capture the output of the process, [`Command::stdout()`] and
+  ## [`Command::stderr()`] must be configured with [`Stdio::piped()`].
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::{Command, Stdio};
+  ##
+  ## let child = Command::new("ls")
+  ## .stdout(Stdio::piped())
+  ## .stderr(Stdio::piped())
+  ## .spawn()?;
+  ##
+  ## let out = child.output().await?;
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def output self_in:Child -> Result[Output, String]
+    mut self = self_in
+    status = self.status
+    mut stdout = self.stdout.take
+    stdout = fn ()
+      mut v = []
+      if let Some(mut s) = stdout
+        (s.read_to_end v)?
+      io.Result.Ok v
+    mut stderr = self.stderr.take
+    stderr = fn ()
+      mut v = []
+      if let Some(mut s) = stderr
+        (s.read_to_end v)?
+      io.Result.Ok v
+    mut (stdout, stderr) = (future.try_zip stdout stderr)?
+    status_val = status?
+    Ok (Output { status: status_val, stdout: stdout, stderr: stderr })
+
+
+impl fmt.Debug for process.Child
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((((f.debug_struct "Child").field "stdin" self.stdin).field "stdout" self.stdout).field "stderr" self.stderr).finish
+
+## A handle to a child process's standard input (stdin).
+##
+## When a [`ChildStdin`] is dropped, the underlying handle gets closed. If the child process was
+## previously blocked on input, it becomes unblocked after dropping.
+@derive(Debug)
+pub struct ChildStdin
+  pub _0: Unblock[process.ChildPipe]
+  pub _1: Async[process.ChildPipe]
+
+pub def ChildStdin _0:Unblock[process.ChildPipe] _1:Async[process.ChildPipe] -> ChildStdin
+  ChildStdin { _0, _1 }
+
+impl process.ChildPipe
+  ## Convert async_process::ChildStdin into std::process::Stdio.
+  ##
+  ## You can use it to associate to the next process.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::Command;
+  ## use std::process::Stdio;
+  ##
+  ## let mut ls_child = Command::new("ls").stdin(Stdio::piped()).spawn()?;
+  ## let stdio:Stdio = ls_child.stdin.take().unwrap().into_stdio().await?;
+  ##
+  ## let mut echo_child = Command::new("echo").arg("./").stdout(stdio).spawn()?;
+  ##
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def into_stdio self -> Result[i64, String]
+    mut child_stdin = self._0.into_inner?
+    (blocking_fd (rustix.fd.AsFd.as_fd child_stdin))?
+    Ok child_stdin
+
+
+impl io.AsyncWrite for process.ChildPipe
+  def poll_write inout self inout cx:Context buf:Array[u8] -> Poll[Result[i64, String]]
+    self._0.poll_write cx buf
+  def poll_flush inout self inout cx:Context -> Poll[Result[(), String]]
+    self._0.poll_flush cx
+  def poll_close inout self inout cx:Context -> Poll[Result[(), String]]
+    self._0.poll_close cx
+
+impl AsRawFd for process.ChildPipe
+  def as_raw_fd self -> RawFd
+    0
+
+impl AsFd for process.ChildPipe
+  def as_fd self -> BorrowedFd
+    self._0.as_fd
+
+impl TryFrom[process.ChildPipe] for OwnedFd
+  type Error = String
+  def try_from value:process.ChildPipe -> Result[OwnedFd, Self.Error]
+    OwnedFd.try_from value.0
+
+## A handle to a child process's standard output (stdout).
+##
+## When a [`ChildStdout`] is dropped, the underlying handle gets closed.
+@derive(Debug)
+pub struct ChildStdout
+  pub _0: Unblock[process.ChildPipe]
+  pub _1: Async[process.ChildPipe]
+
+pub def ChildStdout _0:Unblock[process.ChildPipe] _1:Async[process.ChildPipe] -> ChildStdout
+  ChildStdout { _0, _1 }
+
+impl process.ChildPipe
+  ## Convert async_process::ChildStdout into std::process::Stdio.
+  ##
+  ## You can use it to associate to the next process.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::Command;
+  ## use std::process::Stdio;
+  ## use std::io::Read;
+  ## use futures_lite::AsyncReadExt;
+  ##
+  ## let mut ls_child = Command::new("ls").stdout(Stdio::piped()).spawn()?;
+  ## let stdio:Stdio = ls_child.stdout.take().unwrap().into_stdio().await?;
+  ##
+  ## let mut echo_child = Command::new("echo").stdin(stdio).stdout(Stdio::piped()).spawn()?;
+  ## let mut buf = vec![];
+  ## echo_child.stdout.take().unwrap().read(&mut buf).await;
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def into_stdio self -> Result[i64, String]
+    mut child_stdout = self._0.into_inner?
+    (blocking_fd (rustix.fd.AsFd.as_fd child_stdout))?
+    Ok child_stdout
+
+
+impl io.AsyncRead for process.ChildPipe
+  def poll_read inout self inout cx:Context inout buf:Array[u8] -> Poll[Result[i64, String]]
+    self._0.poll_read cx buf
+
+## A handle to a child process's standard error (stderr).
+##
+## When a [`ChildStderr`] is dropped, the underlying handle gets closed.
+@derive(Debug)
+pub struct ChildStderr
+  pub _0: Unblock[process.ChildPipe]
+  pub _1: Async[process.ChildPipe]
+
+pub def ChildStderr _0:Unblock[process.ChildPipe] _1:Async[process.ChildPipe] -> ChildStderr
+  ChildStderr { _0, _1 }
+
+impl process.ChildPipe
+  ## Convert async_process::ChildStderr into std::process::Stdio.
+  ##
+  ## You can use it to associate to the next process.
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::Command;
+  ## use std::process::Stdio;
+  ##
+  ## let mut ls_child = Command::new("ls").arg("x").stderr(Stdio::piped()).spawn()?;
+  ## let stdio:Stdio = ls_child.stderr.take().unwrap().into_stdio().await?;
+  ##
+  ## let mut echo_child = Command::new("echo").stdin(stdio).spawn()?;
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def into_stdio self -> Result[i64, String]
+    mut child_stderr = self._0.into_inner?
+    (blocking_fd (rustix.fd.AsFd.as_fd child_stderr))?
+    Ok child_stderr
+
+
+## Runs the driver for the asynchronous processes.
+##
+## This future takes control of global structures related to driving [`Child`]ren and reaping
+## zombie processes. These responsibilities include listening for the `SIGCHLD` signal and
+## making sure zombie processes are successfully waited on.
+##
+## If multiple tasks run `driver()` at once, only one will actually drive the reaper; the other
+## ones will just sleep. If a task that is driving the reaper is dropped, a previously sleeping
+## task will take over. If all tasks driving the reaper are dropped, the "async-process" thread
+## will be spawned. The "async-process" thread just blocks on this future and will automatically
+## be spawned if no tasks are driving the reaper once a [`Child`] is created.
+##
+## This future will never complete. It is intended to be ran on a background task in your
+## executor of choice.
+##
+## # Examples
+##
+## ```no_run
+## use async_executor::Executor;
+## use async_process::{driver, Command};
+##
+## # futures_lite::future::block_on(async {
+## // Create an executor and run on it.
+## let ex = Executor::new();
+## ex.run(async {
+## // Run the driver future in the background.
+## ex.spawn(driver()).detach();
+##
+## // Run a command.
+## Command::new("ls").output().await.ok();
+## }).await;
+## # });
+## ```
+pub def driver -> Infallible
+  reaper = Reaper.get
+  reaper.drivers.fetch_add 1 0
+  _guard = CallOnDrop fn ()
+    prev_count = reaper.drivers.fetch_sub 1 0
+    if (prev_count == 1) and (((reaper.child_count.load 0) > 0) or reaper.sys.has_zombies)
+      reaper.ensure_driven
+      ()
+    else
+      ()
+  lock = reaper.sys
+  mut guard = lock.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock.raw_store guard
+      lock.unlock
+  reaper.sys.reap guard
+
+## A builder for spawning processes.
+##
+## # Examples
+##
+## ```no_run
+## # futures_lite::future::block_on(async {
+## use async_process::Command;
+##
+## let output = if cfg!(target_os = "windows") {
+## Command::new("cmd").args(&["/C", "echo hello"]).output().await?
+## } else {
+## Command::new("sh").arg("-c").arg("echo hello").output().await?
+## };
+## # std::io::Result::Ok(()) });
+## ```
+pub struct Command
+  pub inner: Command
+  pub stdin: bool
+  pub stdout: bool
+  pub stderr: bool
+  pub reap_on_drop: bool
+  pub kill_on_drop: bool
+
+impl Command
+  ## Constructs a new [`Command`] for launching `program`.
+  ##
+  ## The initial configuration (the working directory and environment variables) is inherited
+  ## from the current process.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("ls");
+  ## ```
+  pub def new[S] program:S -> Command
+    Command.r_from (process.Command.new program)
+
+  ## Adds a single argument to pass to the program.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("echo");
+  ## cmd.arg("hello");
+  ## cmd.arg("world");
+  ## ```
+  pub def arg[S] inout self arg:S -> Command
+    self.inner.arg arg
+    self
+
+  ## Adds multiple arguments to pass to the program.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("echo");
+  ## cmd.args(&["hello", "world"]);
+  ## ```
+  pub def args[I, S] inout self args:I -> Command
+    self.inner.args args
+    self
+
+  ## Configures an environment variable for the new process.
+  ##
+  ## Note that environment variable names are case-insensitive (but case-preserving) on Windows,
+  ## and case-sensitive on all other platforms.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("ls");
+  ## cmd.env("PATH", "/bin");
+  ## ```
+  pub def env[K, V] inout self key:K val:V -> Command
+    self.inner.env key val
+    self
+
+  ## Configures multiple environment variables for the new process.
+  ##
+  ## Note that environment variable names are case-insensitive (but case-preserving) on Windows,
+  ## and case-sensitive on all other platforms.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("ls");
+  ## cmd.envs(vec![("PATH", "/bin"), ("TERM", "xterm-256color")]);
+  ## ```
+  pub def envs[I, K, V] inout self vars:I -> Command
+    self.inner.envs vars
+    self
+
+  ## Gets an iterator of the arguments that will be passed to the program.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use std::ffi::OsStr;
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("echo");
+  ## cmd.arg("first").arg("second");
+  ## let args: Vec<&OsStr> = cmd.get_args().collect();
+  ## assert_eq!(args, &["first", "second"]);
+  ## ```
+  pub def get_args self -> CommandArgs
+    self.inner.get_args
+
+  ## Gets an iterator of the environment variables explicitly set for the child process.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use std::ffi::OsStr;
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("ls");
+  ## cmd.env("TERM", "dumb").env_remove("TZ");
+  ## let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+  ## assert_eq!(envs, &[
+  ## (OsStr::new("TERM"), Some(OsStr::new("dumb"))),
+  ## (OsStr::new("TZ"), None)
+  ## ]);
+  ## ```
+  pub def get_envs self -> CommandEnvs
+    self.inner.get_envs
+
+  ## Gets the working directory for the child process.
+  ##
+  ## This returns [`None`] if the working directory will not be changed.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use std::path::Path;
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("ls");
+  ## assert_eq!(cmd.get_current_dir(), None);
+  ## cmd.current_dir("/bin");
+  ## assert_eq!(cmd.get_current_dir(), Some(Path::new("/bin")));
+  ## ```
+  pub def get_current_dir self -> Option[Path]
+    self.inner.get_current_dir
+
+  ## Gets the path to the program that was given to [`Command::new`].
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::Command;
+  ##
+  ## let cmd = Command::new("echo");
+  ## assert_eq!(cmd.get_program(), "echo");
+  ## ```
+  pub def get_program self -> String
+    self.inner.get_program
+
+  ## Removes an environment variable mapping.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("ls");
+  ## cmd.env_remove("PATH");
+  ## ```
+  pub def env_remove[K] inout self key:K -> Command
+    self.inner.env_remove key
+    self
+
+  ## Removes all environment variable mappings.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("ls");
+  ## cmd.env_clear();
+  ## ```
+  pub def env_clear inout self -> Command
+    self.inner.env_clear
+    self
+
+  ## Configures the working directory for the new process.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::Command;
+  ##
+  ## let mut cmd = Command::new("ls");
+  ## cmd.current_dir("/");
+  ## ```
+  pub def current_dir[P] inout self dir:P -> Command
+    self.inner.current_dir dir
+    self
+
+  ## Configures the standard input (stdin) for the new process.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::{Command, Stdio};
+  ##
+  ## let mut cmd = Command::new("cat");
+  ## cmd.stdin(Stdio::null());
+  ## ```
+  pub def stdin[T] inout self cfg:T -> Command
+    self.stdin = true
+    self.inner.stdin cfg
+    self
+
+  ## Configures the standard output (stdout) for the new process.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::{Command, Stdio};
+  ##
+  ## let mut cmd = Command::new("ls");
+  ## cmd.stdout(Stdio::piped());
+  ## ```
+  pub def stdout[T] inout self cfg:T -> Command
+    self.stdout = true
+    self.inner.stdout cfg
+    self
+
+  ## Configures the standard error (stderr) for the new process.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::{Command, Stdio};
+  ##
+  ## let mut cmd = Command::new("ls");
+  ## cmd.stderr(Stdio::piped());
+  ## ```
+  pub def stderr[T] inout self cfg:T -> Command
+    self.stderr = true
+    self.inner.stderr cfg
+    self
+
+  ## Configures whether to reap the zombie process when [`Child`] is dropped.
+  ##
+  ## When the process finishes, it becomes a "zombie" and some resources associated with it
+  ## remain until [`Child::try_status()`], [`Child::status()`], or [`Child::output()`] collects
+  ## its exit code.
+  ##
+  ## If its exit code is never collected, the resources may leak forever. This crate has a
+  ## background thread named "async-process" that collects such "zombie" processes and then
+  ## "reaps" them, thus preventing the resource leaks.
+  ##
+  ## The default value of this option is `true`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::{Command, Stdio};
+  ##
+  ## let mut cmd = Command::new("cat");
+  ## cmd.reap_on_drop(false);
+  ## ```
+  pub def reap_on_drop inout self reap_on_drop:bool -> Command
+    self.reap_on_drop = reap_on_drop
+    self
+
+  ## Configures whether to kill the process when [`Child`] is dropped.
+  ##
+  ## The default value of this option is `false`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use async_process::{Command, Stdio};
+  ##
+  ## let mut cmd = Command::new("cat");
+  ## cmd.kill_on_drop(true);
+  ## ```
+  pub def kill_on_drop inout self kill_on_drop:bool -> Command
+    self.kill_on_drop = kill_on_drop
+    self
+
+  ## Executes the command and returns the [`Child`] handle to it.
+  ##
+  ## If not configured, stdin, stdout and stderr will be set to [`Stdio::inherit()`].
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::Command;
+  ##
+  ## let child = Command::new("ls").spawn()?;
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def spawn inout self -> Result[process.Child, String]
+    if not self.stdin
+      self.inner.stdin 0
+    if not self.stdout
+      self.inner.stdout 0
+    if not self.stderr
+      self.inner.stderr 0
+    Child.new self
+
+  ## Executes the command, waits for it to exit, and returns the exit status.
+  ##
+  ## If not configured, stdin, stdout and stderr will be set to [`Stdio::inherit()`].
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::Command;
+  ##
+  ## let status = Command::new("cp")
+  ## .arg("a.txt")
+  ## .arg("b.txt")
+  ## .status()
+  ## .await?;
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def status inout self -> Result[ExitStatus, String]
+    child = self.spawn
+    (child?).status
+
+  ## Executes the command and collects its output.
+  ##
+  ## If not configured, stdin will be set to [`Stdio::null()`], and stdout and stderr will be
+  ## set to [`Stdio::piped()`].
+  ##
+  ## # Examples
+  ##
+  ## ```no_run
+  ## # futures_lite::future::block_on(async {
+  ## use async_process::Command;
+  ##
+  ## let output = Command::new("cat")
+  ## .arg("a.txt")
+  ## .output()
+  ## .await?;
+  ## # std::io::Result::Ok(()) });
+  ## ```
+  pub def output inout self -> Result[Output, String]
+    if not self.stdin
+      self.inner.stdin 2
+    if not self.stdout
+      self.inner.stdout 1
+    if not self.stderr
+      self.inner.stderr 1
+    child = Child.new self
+    (child?).output
+
+
+impl From[Command] for Command
+  def r_from inner:Command -> Command
+    Command { inner: inner, stdin: false, stdout: false, stderr: false, reap_on_drop: true, kill_on_drop: false }
+
+impl fmt.Debug for Command
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    if f.alternate
+      (((((((f.debug_struct "Command").field "inner" self.inner).field "stdin" self.stdin).field "stdout" self.stdout).field "stderr" self.stderr).field "reap_on_drop" self.reap_on_drop).field "kill_on_drop" self.kill_on_drop).finish
+    else
+      fmt.Debug.fmt self.inner f
+
+## Moves `Fd` out of non-blocking mode.
+pub def blocking_fd fd:fd.BorrowedFd -> Result[(), String]
+  (rustix.io.ioctl_fionbio fd false)?
+  Ok ()
+
+pub struct CallOnDrop[F]
+  pub _0: F
+
+pub def CallOnDrop[F] _0:F -> CallOnDrop[F]
+  CallOnDrop { _0 }
+
+impl[F] CallOnDrop[F]
+  pub def drop inout self -> ()
+    self._0

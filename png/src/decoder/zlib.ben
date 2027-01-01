@@ -1,0 +1,177 @@
+## Auto-ported from zlib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fdeflate
+pub from decoder.stream import FormatErrorInner
+pub from decoder.unfiltering_buffer import UnfilteringBuffer
+pub from decoder import DecodingError
+pub from fdeflate import Decompressor
+
+## [PNG spec](https://www.w3.org/TR/2003/REC-PNG-20031110/#10Compression) says that
+## "deflate/inflate compression with a sliding window (which is an upper bound on the
+## distances appearing in the deflate stream) of at most 32768 bytes".
+##
+## `fdeflate` requires that we keep this many most recently decompressed bytes in the
+## `out_buffer` - this allows referring back to them when handling "length and distance
+## codes" in the deflate stream).
+pub const LOOKBACK_SIZE: i64 = 32768
+## A buffer for decompression and in-place filtering of PNG rowlines.
+##
+## The underlying data structure is a vector, with additional markers dividing
+## the vector into specific regions of bytes - see [`UnfilterRegion`] for more
+## details.
+pub struct UnfilterBuf
+  ## The data container.
+  pub buffer: Array[u8]
+  ## The past-the-end index of the region that is allowed to be modified.
+  pub available: i64
+  ## The past-the-end index of the region with decompressed bytes.
+  pub filled: i64
+
+## `UnfilterRegion` divides a `Vec<u8>` buffer into three consecutive regions:
+##
+## * `vector[0..available]` - bytes that may be mutated (this typically means
+## bytes that were decompressed earlier, but user of the buffer may also use
+## this region for storing other data)
+## * `vector[available..filled]` - already decompressed bytes that need to be
+## preserved. (Future decompressor calls may reference and copy bytes from
+## this region.  The maximum `filled - available` "look back" distance for
+## [PNG compression method 0](https://www.w3.org/TR/png-3/#10CompressionCM0)
+## is 32768 bytes)
+## * `vector[filled..]` - buffer where future decompressor calls can write
+## additional decompressed bytes
+##
+## Even though only `vector[0..available]` bytes can be mutated, it is allowed
+## to "shift" or "move" the contents of vector, as long as the:
+##
+## * `vector[available..filled]` bytes are preserved
+## * `available` and `filled` offsets are updated
+##
+## Violating the invariants described above (e.g. mutating the bytes in the
+## `vector[available..filled]` region) may result in absurdly wacky
+## decompression output or panics, but not undefined behavior.
+@derive(Default)
+pub struct UnfilterRegion
+  ## The past-the-end index of the region that is allowed to be modified.
+  pub available: i64
+  ## The past-the-end index of the region with decompressed bytes.
+  pub filled: i64
+
+impl UnfilterRegion
+  pub def default -> UnfilterRegion
+    UnfilterRegion
+      available: 0
+      filled: 0
+  pub def default_val -> UnfilterRegion = UnfilterRegion.default
+
+## Ergonomics wrapper around `miniz_oxide::inflate::stream` for zlib compressed data.
+pub struct ZlibStream
+  ## Current decoding state.
+  pub state: fdeflate.Decompressor
+  ## If there has been a call to decompress already.
+  pub started: bool
+  ## Ignore and do not calculate the Adler-32 checksum. Defaults to `true`.
+  ##
+  ## This flag overrides `TINFL_FLAG_COMPUTE_ADLER32`.
+  ##
+  ## This flag should not be modified after decompression has started.
+  pub ignore_adler32: bool
+
+impl ZlibStream
+  pub def new -> ZlibStream
+    ZlibStream { state: Decompressor.new, started: false, ignore_adler32: true }
+
+  pub def reset inout self -> ()
+    self.started = false
+    self.state = Decompressor.new
+
+  ## Set the `ignore_adler32` flag and return `true` if the flag was
+  ## successfully set.
+  ##
+  ## The default is `true`.
+  ##
+  ## This flag cannot be modified after decompression has started until the
+  ## [ZlibStream] is reset.
+  pub def set_ignore_adler32 inout self flag:bool -> bool
+    if not self.started
+      self.ignore_adler32 = flag
+      true
+    else
+      false
+
+  ## Return the `ignore_adler32` flag.
+  pub def ignore_adler32 self -> bool
+    self.ignore_adler32
+
+  ## Fill the decoded buffer as far as possible from `data`.
+  ## On success returns the number of consumed input bytes.
+  pub def decompress inout self data:Array[u8] inout image_data:UnfilterBuf -> Result[i64, DecodingError]
+    if self.state.is_done
+      return Ok data.length
+    if (not self.started) and self.ignore_adler32
+      self.state.ignore_adler32
+    mut in_consumed = (image_data.decompress self.state data)?
+    self.started = true
+    Ok in_consumed
+
+  ## Output any remaining buffered data within the decompressor.
+  ##
+  ## Returns `Ok(true)` if all data has been decompressed and there is no
+  ## more data that will be produced, or `Ok(false)` if there's potentially
+  ## more output.
+  ##
+  ## Returns `Err` if the zlib stream is corrupt or truncated too early.
+  pub def finish inout self inout image_data:UnfilterBuf -> Result[bool, DecodingError]
+    if (not self.started) or self.state.is_done
+      return Ok true
+    if image_data.filled == image_data.buffer.length
+      return Ok true
+    call_res = (self.state.read [] image_data.buffer[image_data.available:] (image_data.filled - image_data.available) false).map_err fn (err)
+      DecodingError.Format (FormatErrorInner.CorruptFlateStream { err: err })
+    (_, out_consumed) = call_res?
+    image_data.filled += out_consumed
+    if self.state.is_done
+      image_data.available = image_data.filled
+      return Ok true
+    if image_data.filled == image_data.buffer.length
+      lhs_val = image_data.filled
+      max_val = image_data.available
+      max_val_2 = if (lhs_val > LOOKBACK_SIZE) == true then (lhs_val - LOOKBACK_SIZE) else 0
+      image_data.available = if (max_val > max_val_2) == true then max_val else max_val_2
+      return Ok false
+    Err (DecodingError.Format (FormatErrorInner.CorruptFlateStream { err: fdeflate.DecompressionError.InsufficientInput }))
+
+
+impl UnfilterRegion
+  ## Use this region to decompress new filtered rowline data.
+  ##
+  ## Pass the wrapped buffer to
+  ## [`StreamingDecoder::update`][`super::stream::StreamingDecoder::update`] to fill it with
+  ## data and update the region indices.
+  ##
+  ## May panic if invariants of [`UnfilterRegion`] are violated.
+  pub def as_buf inout self inout buffer:Array[u8] -> UnfilterBuf
+    assert (self.available <= self.filled)
+    assert (self.filled <= buffer.length)
+    UnfilterBuf { buffer: buffer, filled: self.filled, available: self.available }
+
+
+impl UnfilterBuf
+  ## Pushes `input` into `fdeflate` crate and appends decompressed bytes to `self.buffer`
+  ## (adjusting `self.filled` and `self.available` depending on how many bytes have been
+  ## decompressed).
+  ##
+  ## Returns how many bytes of `input` have been consumed.
+  pub def decompress inout self inout decompressor:fdeflate.Decompressor input:Array[u8] -> Result[i64, DecodingError]
+    min_val = self.filled + UnfilteringBuffer.GROWTH_BYTES
+    min_val_2 = self.buffer.length
+    output_limit = if (min_val < min_val_2) == true then min_val else min_val_2
+    call_res = (decompressor.read input self.buffer[self.available:output_limit] (self.filled - self.available) false).map_err fn (err)
+      DecodingError.Format (FormatErrorInner.CorruptFlateStream { err: err })
+    mut (in_consumed, out_consumed) = call_res?
+    self.filled += out_consumed
+    if decompressor.is_done
+      self.available = self.filled
+    elif let Some(new_available) = self.filled.checked_sub LOOKBACK_SIZE
+      if new_available > self.available
+        self.available = new_available
+    Ok in_consumed

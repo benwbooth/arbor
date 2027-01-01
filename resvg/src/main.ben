@@ -1,0 +1,494 @@
+## Auto-ported from main.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import process
+import log
+import usvg.roxmltree
+import usvg
+import pico_args
+import tiny_skia
+pub from usvg import DEFAULT_MAX_DEPTH
+pub from usvg import fontdb
+pub from tiny_skia import Transform
+pub from fontdb import Family
+pub from usvg import Size
+pub from usvg import ImageHrefResolver
+pub from usvg import FontResolver
+pub from tiny_skia import Pixmap
+pub from tiny_skia import PixmapPaint
+pub from tiny_skia import IntRect
+pub from tiny_skia import Color
+pub from log import LevelFilter
+
+pub def _ben_fmt_float val:f64 prec:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0.0
+    neg = true
+    v = -v
+  mut scale: f64 = 1.0
+  mut p: i64 = 0
+  while p < prec
+    scale = scale * 10.0
+    p += 1
+  whole = (trunc_i32 (math_floor v)) as i64
+  iscale = (trunc_i32 scale) as i64
+  mut frac = (trunc_i32 ((v - (whole as f64)) * scale + 0.5)) as i64
+  mut w_out = whole
+  if iscale > 0 and frac >= iscale
+    w_out += 1
+    frac -= iscale
+  sgn = if neg == true then "-" else ""
+  if prec <= 0
+    return "$sgn$w_out"
+  mut fs = "$frac"
+  while fs.length < prec
+    fs = "0$fs"
+  "$sgn$w_out.$fs"
+pub def round_len v:f32 -> f64
+  (math_round ((f64.r_from v) * 1000.0)) / 1000.0
+
+
+pub def main -> ()
+  if let Err(e) = process
+    eprint "Error: $e."
+    process.exit 1
+
+pub def timed[F, T] perf:bool name:String f_in:F -> T
+  mut f = f_in
+  now = os_monotonic_ms
+  result = f ()
+  if (perf and true)
+    elapsed = ((trunc_i64 (os_monotonic_ms - now).as_micros) as f64) / 1000.0
+    print "$name: ${_ben_fmt_float elapsed 2}ms"
+  result
+
+pub def process -> Result[(), String]
+  mut args = match parse_args
+    Ok(args) -> args
+    Err(mut e) ->
+      print "$HELP"
+      return Err e
+      ()
+  if not ((args.query_all or args.query_bbox) or args.quiet)
+    if let Ok(()) = log.set_logger LOGGER
+      log.set_max_level log.LevelFilter.Warn
+  call_res = timed args.perf "Reading" fn () -> Result[Array[u8], String]
+    if let InputFrom.File(mut file) = args.in_svg
+      (fs.read_bytes file).map_err (fn (_) = "failed to open the provided file")
+    else
+      mut buf = []
+      stdin = fs.stdin
+      mut handle = stdin
+      ((handle.read_to_end buf).map_err (fn (_) = "failed to read stdin"))?
+      Ok buf
+  mut svg_data = call_res?
+  if svg_data.starts_with [0x1f, 0x8b]
+    call_res_2 = timed args.perf "SVGZ Decoding" fn ()
+      (usvg.decompress_svgz svg_data).map_err (fn (e) = e)
+    svg_data = call_res_2?
+  svg_string = ((Ok svg_data).map_err (fn (_) = "provided data has not an UTF-8 encoding"))?
+  call_res_3 = timed args.perf "XML Parsing" fn ()
+    mut updated = usvg.roxmltree.ParsingOptions.default
+    updated.allow_dtd = true
+    xml_opt = updated
+    (usvg.roxmltree.Document.parse_with_options svg_string xml_opt).map_err (fn (e) = e)
+  xml_tree = call_res_3?
+  has_text_nodes = xml_tree.descendants.any (fn (n) = n.has_tag_name ("http://www.w3.org/2000/svg", "text"))
+  if (has_text_nodes and true)
+    timed args.perf "FontDB" fn ()
+      load_fonts args.raw_args args.usvg.fontdb_mut
+      ()
+  call_res_4 = timed args.perf "SVG Parsing" fn ()
+    (usvg.Tree.from_xmltree xml_tree args.usvg).map_err (fn (e) = e)
+  mut tree = call_res_4?
+  if args.query_all
+    return query_all tree
+  if args.query_bbox
+    return query_bbox tree
+  img = (render_svg args tree)?
+  match args.out_png.unwrap
+    OutputTo.Stdout ->
+      mut buf = (img.encode_png.map_err (fn (e) = e))?
+      (fs.stdout.write_all buf).unwrap
+    OutputTo.File(file) ->
+      call_res_5 = timed args.perf "Saving" fn ()
+        (img.save_png file).map_err (fn (e) = e)
+      call_res_5?
+  Ok ()
+
+pub const HELP: String = "resvg is an SVG rendering application.\n\nUSAGE:\n  resvg [OPTIONS] <in-svg> <out-png>  # from file to file\n  resvg [OPTIONS] <in-svg> -c         # from file to stdout\n  resvg [OPTIONS] - <out-png>         # from stdin to file\n  resvg [OPTIONS] - -c                # from stdin to stdout\n\n  resvg in.svg out.png\n  resvg -z 4 in.svg out.png\n  resvg --query-all in.svg\n  resvg --query-bbox in.svg\n\nOPTIONS:\n      --help                    Prints this help\n  -V, --version                 Prints version\n  -c                            Prints the output PNG to the stdout\n\n  -w, --width LENGTH            Sets the width in pixels\n  -h, --height LENGTH           Sets the height in pixels\n  -z, --zoom FACTOR             Zooms the image by a factor\n      --dpi DPI                 Sets the resolution\n                                [default: 96] [possible values: 10..4000 (inclusive)]\n  --background COLOR            Sets the background color\n                                Examples: red, #fff, #fff000\n  --stylesheet PATH             Inject a stylesheet that should be used when resolving\n                                CSS attributes.\n\n  --languages LANG              Sets a comma-separated list of languages that\n                                will be used during the 'systemLanguage'\n                                attribute resolving\n                                Examples: 'en-US', 'en-US, ru-RU', 'en, ru'\n                                [default: en]\n  --shape-rendering HINT        Selects the default shape rendering method\n                                [default: geometricPrecision]\n                                [possible values: optimizeSpeed, crispEdges,\n                                geometricPrecision]\n  --text-rendering HINT         Selects the default text rendering method\n                                [default: optimizeLegibility]\n                                [possible values: optimizeSpeed, optimizeLegibility,\n                                geometricPrecision]\n  --image-rendering HINT        Selects the default image rendering method\n                                [default: optimizeQuality]\n                                [possible values: optimizeQuality, optimizeSpeed, smooth, high-quality, crisp-edges, pixelated]\n  --resources-dir DIR           Sets a directory that will be used during\n                                relative paths resolving.\n                                Expected to be the same as the directory that\n                                contains the SVG file, but can be set to any.\n                                [default: input file directory]\n\n  --font-family FAMILY          Sets the default font family that will be\n                                used when no 'font-family' is present\n                                [default: Times New Roman]\n  --font-size SIZE              Sets the default font size that will be\n                                used when no 'font-size' is present\n                                [default: 12] [possible values: 1..192 (inclusive)]\n  --serif-family FAMILY         Sets the 'serif' font family\n                                [default: Times New Roman]\n  --sans-serif-family FAMILY    Sets the 'sans-serif' font family\n                                [default: Arial]\n  --cursive-family FAMILY       Sets the 'cursive' font family\n                                [default: Comic Sans MS]\n  --fantasy-family FAMILY       Sets the 'fantasy' font family\n                                [default: Impact]\n  --monospace-family FAMILY     Sets the 'monospace' font family\n                                [default: Courier New]\n  --use-font-file PATH          Load a specified font file into the fonts database.\n                                Will be used during text to path conversion.\n                                This option can be set multiple times\n  --use-fonts-dir PATH          Loads all fonts from the specified directory\n                                into the fonts database.\n                                Will be used during text to path conversion.\n                                This option can be set multiple times\n  --skip-system-fonts           Disables system fonts loading.\n                                You should add some fonts manually using\n                                --use-font-file and/or --use-fonts-dir\n                                Otherwise, text elements will not be processes\n  --list-fonts                  Lists successfully loaded font faces.\n                                Useful for debugging\n\n\n  --query-all                   Queries all valid SVG ids with bounding boxes\n  --query-bbox                  Queries the drawing bounding box as x,y,width,height\n                                Includes strokes and filter regions\n  --export-id ID                Renders an object only with a specified ID\n  --export-area-page            Use an image size instead of an object size during ID exporting\n\n  --export-area-drawing         Use drawing's tight bounding box instead of image size.\n                                Used during normal rendering and not during --export-id\n\n  --perf                        Prints performance stats\n  --quiet                       Disables warnings\n\nARGS:\n  <in-svg>                      Input file\n  <out-png>                     Output file\n"
+@derive(Debug)
+pub struct CliArgs
+  pub width: Option[u32]
+  pub height: Option[u32]
+  pub zoom: Option[f32]
+  pub dpi: u32
+  pub background: Option[svgtypes.Color]
+  pub languages: Array[String]
+  pub shape_rendering: usvg.ShapeRendering
+  pub text_rendering: usvg.TextRendering
+  pub image_rendering: usvg.ImageRendering
+  pub resources_dir: Option[Path]
+  pub font_family: Option[String]
+  pub font_size: u32
+  pub serif_family: Option[String]
+  pub sans_serif_family: Option[String]
+  pub cursive_family: Option[String]
+  pub fantasy_family: Option[String]
+  pub monospace_family: Option[String]
+  pub font_files: Array[Path]
+  pub font_dirs: Array[Path]
+  pub skip_system_fonts: bool
+  pub list_fonts: bool
+  pub style_sheet: Option[Path]
+  pub query_all: bool
+  pub query_bbox: bool
+  pub export_id: Option[String]
+  pub export_area_page: bool
+  pub export_area_drawing: bool
+  pub perf: bool
+  pub quiet: bool
+  pub input: Option[String]
+  pub output: Option[String]
+
+pub def collect_args -> Result[CliArgs, pico_args.Error]
+  mut input = pico_args.Arguments.from_env
+  if input.contains "--help"
+    print "$HELP"
+    process.exit 0
+  if input.contains ["-V", "--version"]
+    formatted = env.get "CARGO_PKG_VERSION" ?? "0.50.0"
+    print "$formatted"
+    process.exit 0
+  Ok (CliArgs { width: (input.opt_value_from_fn ["-w", "--width"] parse_length)?, height: (input.opt_value_from_fn ["-h", "--height"] parse_length)?, zoom: (input.opt_value_from_fn ["-z", "--zoom"] parse_zoom)?, dpi: ((input.opt_value_from_fn "--dpi" parse_dpi)?) ?? 96, background: (input.opt_value_from_str "--background")?, languages: ((input.opt_value_from_fn "--languages" parse_languages)?) ?? ["en"], shape_rendering: ((input.opt_value_from_str "--shape-rendering")?) ?? usvg.ShapeRendering.default_val, text_rendering: ((input.opt_value_from_str "--text-rendering")?) ?? usvg.TextRendering.default_val, image_rendering: ((input.opt_value_from_str "--image-rendering")?) ?? usvg.ImageRendering.default_val, resources_dir: (input.opt_value_from_str "--resources-dir") ?? "", font_family: (input.opt_value_from_str "--font-family")?, font_size: ((input.opt_value_from_fn "--font-size" parse_font_size)?) ?? 12, serif_family: (input.opt_value_from_str "--serif-family")?, sans_serif_family: (input.opt_value_from_str "--sans-serif-family")?, cursive_family: (input.opt_value_from_str "--cursive-family")?, fantasy_family: (input.opt_value_from_str "--fantasy-family")?, monospace_family: (input.opt_value_from_str "--monospace-family")?, font_files: (input.values_from_str "--use-font-file")?, font_dirs: (input.values_from_str "--use-fonts-dir")?, skip_system_fonts: input.contains "--skip-system-fonts", list_fonts: input.contains "--list-fonts", query_all: input.contains "--query-all", query_bbox: input.contains "--query-bbox", export_id: (input.opt_value_from_str "--export-id")?, export_area_page: input.contains "--export-area-page", export_area_drawing: input.contains "--export-area-drawing", style_sheet: (input.opt_value_from_str "--stylesheet") ?? "", perf: input.contains "--perf", quiet: input.contains "--quiet", input: input.opt_free_from_str?, output: input.opt_free_from_str? })
+
+pub def parse_dpi s:String -> Result[u32, String]
+  parsed = s.parse[u32]
+  mut n: u32 = ((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").map_err (fn (_) = "invalid number"))?
+  if (n >= 10) and (n <= 4000)
+    Ok n
+  else
+    Err "DPI out of bounds"
+
+pub def parse_length s:String -> Result[u32, String]
+  parsed = s.parse[u32]
+  mut n: u32 = ((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").map_err (fn (_) = "invalid length"))?
+  if n > 0
+    Ok n
+  else
+    Err "LENGTH cannot be zero"
+
+pub def parse_zoom s:String -> Result[f32, String]
+  parsed = s.parse[f32]
+  mut n: f32 = ((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").map_err (fn (_) = "invalid zoom factor"))?
+  if n > 0.0
+    Ok n
+  else
+    Err "ZOOM should be positive"
+
+pub def parse_font_size s:String -> Result[u32, String]
+  parsed = s.parse[u32]
+  mut n: u32 = ((if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error").map_err (fn (_) = "invalid number"))?
+  if (n > 0) and (n <= 192)
+    Ok n
+  else
+    Err "font size out of bounds"
+
+pub def parse_languages s:String -> Result[Array[String], String]
+  mut langs: Array[String] = []
+  for lang in s.split ","
+    langs.push lang.trim
+  if langs.is_empty
+    return Err "languages list cannot be empty"
+  Ok langs
+
+@derive(Eq, Debug)
+pub enum InputFrom
+  Stdin
+  File(Path)
+
+@derive(Eq, Debug)
+pub enum OutputTo
+  Stdout
+  File(Path)
+
+@derive(Eq, Debug)
+pub enum FitTo
+  ## Keep original size.
+  Original
+  ## Scale to width.
+  Width(f32)
+  ## Scale to height.
+  Height(f32)
+  ## Scale to size.
+  Size(f32, f32)
+  ## Zoom by factor.
+  Zoom(f32)
+
+impl FitTo
+  pub def fit_to_size self size:tiny_skia.Size -> Option[tiny_skia.Size]
+    match self
+      FitTo.Original ->
+        Some size
+      FitTo.Width(mut w) ->
+        size.scale_to_width w
+      FitTo.Height(mut h) ->
+        size.scale_to_height h
+      FitTo.Size(mut w, mut h) ->
+        (tiny_skia.Size.from_wh w h).map fn (s_in)
+          mut s = s_in
+          size.scale_to s
+      FitTo.Zoom(mut z) ->
+        size.scale_by z
+
+  pub def fit_to_transform self original_size:tiny_skia.Size -> tiny_skia.Transform
+    target_size = match self.fit_to_size original_size
+      Some(v) -> v
+      None -> return Transform.default_val
+    Transform.from_scale (target_size.width / original_size.width) (target_size.height / original_size.height)
+
+
+pub def list_fonts args:CliArgs -> ()
+  mut fontdb = fontdb.Database.new
+  load_fonts args fontdb
+  print "serif: ${fontdb.family_name Family.Serif}"
+  print "sans-serif: ${fontdb.family_name Family.SansSerif}"
+  print "cursive: ${fontdb.family_name Family.Cursive}"
+  print "fantasy: ${fontdb.family_name Family.Fantasy}"
+  print "monospace: ${fontdb.family_name Family.Monospace}"
+  for face in fontdb.faces
+    if let fontdb.Source.File(path) = face.source
+      families = face.families.map (fn (f) = "${f.0} (${f.1.primary_language}, ${f.1.region})")
+      formatted = families.join "', '"
+      print "${path.display}: '$formatted', ${face.index}, ${face.style}, ${face.weight.0}, ${face.stretch}"
+pub struct Args
+  pub in_svg: InputFrom
+  pub out_png: Option[OutputTo]
+  pub query_all: bool
+  pub query_bbox: bool
+  pub export_id: Option[String]
+  pub export_area_page: bool
+  pub export_area_drawing: bool
+  pub perf: bool
+  pub quiet: bool
+  pub usvg: usvg.Options
+  pub fit_to: FitTo
+  pub background: Option[svgtypes.Color]
+  pub raw_args: CliArgs
+
+pub def parse_args -> Result[Args, String]
+  mut args = (collect_args.map_err (fn (e) = "$e"))?
+  if args.list_fonts
+    list_fonts args
+    process.exit 0
+  block_val = do
+    in_svg = match args.input
+      Some(v) -> v
+      None -> return Err "input file is missing"
+    svg_from = do
+      if in_svg == "-"
+        InputFrom.Stdin
+      elif in_svg == "-c"
+        return Err "-c should be set after input"
+        ()
+      else
+        InputFrom.File in_svg
+    out_png = do
+      if let Some(out_png) = args.output
+        if out_png == "-c"
+          Some OutputTo.Stdout
+        else
+          Some (OutputTo.File out_png)
+      else
+        None
+    (svg_from, out_png)
+  (in_svg, out_png) = block_val
+  if ((not args.query_all) and (not args.query_bbox)) and out_png.is_none
+    return Err "<out-png> must be set"
+  if args.query_all and args.query_bbox
+    return Err "--query-all and --query-bbox are mutually exclusive"
+  if (in_svg == InputFrom.Stdin) and args.resources_dir.is_none
+    eprint "Warning: Make sure to set --resources-dir when reading SVG from stdin."
+  if args.export_area_page and args.export_id.is_none
+    eprint "Warning: --export-area-page has no effect without --export-id."
+  if args.export_area_drawing and args.export_id.is_some
+    eprint "Warning: --export-area-drawing has no effect when --export-id is set."
+  export_id = args.export_id.map (fn (v:String) = v)
+  mut fit_to = FitTo.Original
+  mut default_size = (Size.from_wh 100.0 100.0).unwrap
+  if let (Some(mut w), Some(mut h)) = (args.width, args.height)
+    default_size = (Size.from_wh ((trunc_i64 w) as f32) ((trunc_i64 h) as f32)).unwrap
+    fit_to = FitTo.Size ((trunc_i64 w) as f32) ((trunc_i64 h) as f32)
+  elif let Some(w) = args.width
+    default_size = (Size.from_wh ((trunc_i64 w) as f32) 100.0).unwrap
+    fit_to = FitTo.Width ((trunc_i64 w) as f32)
+  elif let Some(h) = args.height
+    default_size = (Size.from_wh 100.0 ((trunc_i64 h) as f32)).unwrap
+    fit_to = FitTo.Height ((trunc_i64 h) as f32)
+  elif let Some(mut z) = args.zoom
+    fit_to = FitTo.Zoom z
+  resources_dir = match args.resources_dir
+    Some(v) -> Some v
+    None ->
+      if let InputFrom.File(mut input) = in_svg
+        (fs.canonicalize input).ok.and_then fn (p)
+          (Some (p.parent)).map (fn (p) = p.to_path_buf)
+      else
+        None
+  style_sheet = match args.style_sheet
+    Some(mut p) ->
+      call_res = (fs.read_bytes p).ok.and_then fn (s_in:Array[u8])
+        mut s = s_in
+        (Ok s).ok.map (fn (s) = "$s")
+      Some ((if (call_res.is_some) == true then Ok (call_res.unwrap) else Err "failed to read stylesheet")?)
+    None -> None
+  usvg = usvg.Options { resources_dir: resources_dir, dpi: (trunc_i64 args.dpi) as f32, font_family: (args.font_family) ?? "Times New Roman", font_size: (trunc_i64 args.font_size) as f32, languages: args.languages, shape_rendering: args.shape_rendering, text_rendering: args.text_rendering, image_rendering: args.image_rendering, default_size: default_size, image_href_resolver: ImageHrefResolver.default_val, font_resolver: FontResolver.default_val, fontdb: fontdb.Database.new, max_depth: DEFAULT_MAX_DEPTH, style_sheet: style_sheet }
+  Ok (Args { in_svg: in_svg, out_png: out_png, query_all: args.query_all, query_bbox: args.query_bbox, export_id: export_id, export_area_page: args.export_area_page, export_area_drawing: args.export_area_drawing, perf: args.perf, quiet: args.quiet, usvg: usvg, fit_to: fit_to, background: args.background, raw_args: args })
+
+pub def load_fonts args:CliArgs inout fontdb:fontdb.Database -> ()
+  if not args.skip_system_fonts
+    fontdb.load_system_fonts
+  for _path in args.font_files
+    mut path = _path
+    if let Err(e) = fontdb.load_font_file path
+      log.warn "Failed to load '{}' cause {}." path.display e
+  for _path in args.font_dirs
+    mut path = _path
+    fontdb.load_fonts_dir path
+  fontdb.set_serif_family (args.serif_family ?? "Times New Roman")
+  fontdb.set_sans_serif_family (args.sans_serif_family ?? "Arial")
+  fontdb.set_cursive_family (args.cursive_family ?? "Comic Sans MS")
+  fontdb.set_fantasy_family (args.fantasy_family ?? "Impact")
+  fontdb.set_monospace_family (args.monospace_family ?? "Courier New")
+
+pub def query_all tree:usvg.Tree -> Result[(), String]
+  count = query_all_impl tree.root
+  if count == 0
+    return Err "the file has no valid ID's"
+  Ok ()
+
+pub def query_all_impl parent:usvg.Group -> i64
+  mut count = 0
+  for node in parent.children
+    if node.id.is_empty
+      if let usvg.Node.Group(mut group) = node
+        count += query_all_impl group
+      continue
+    count += 1
+    mut bbox = (node.abs_layer_bounding_box.map (fn (r) = r.to_rect)).or_else (fn () = node.abs_bounding_box)
+    if let Some(mut bbox) = bbox
+      print "${node.id},${format_bbox bbox}"
+    if let usvg.Node.Group(mut group) = node
+      count += query_all_impl group
+  count
+
+pub def format_bbox bbox:usvg.Rect -> String
+  "${round_len bbox.x},${round_len bbox.y},${round_len bbox.width},${round_len bbox.height}"
+
+pub def query_bbox tree:usvg.Tree -> Result[(), String]
+  let Some(bbox) = tree.root.abs_layer_bounding_box else
+    return Err "SVG has no content"
+  print "${format_bbox bbox.to_rect}"
+  Ok ()
+
+pub def render_svg args:Args tree:usvg.Tree -> Result[tiny_skia.Pixmap, String]
+  now = os_monotonic_ms
+  mut img = do
+    if let Some(mut id) = args.export_id
+      mut node = match tree.node_by_id id
+        Some(node) -> node
+        None -> return Err "SVG doesn't have '$id' ID"
+      let Some(bbox) = node.abs_layer_bounding_box else
+        return Err "node has zero size"
+      let Some(size) = args.fit_to.fit_to_size bbox.size else
+        return Err "target size is zero"
+      let Some(mut pixmap) = Pixmap.new (trunc_u32 (math_ceil size.width)) (trunc_u32 (math_ceil size.height)) else
+        return Err "cannot create pixmap"
+      if not args.export_area_page
+        if let Some(mut background) = args.background
+          pixmap.fill (svg_to_skia_color background)
+      mut ts = args.fit_to.fit_to_transform tree.size
+      render_node node ts pixmap
+      if args.export_area_page
+        let Some(size_val) = args.fit_to.fit_to_size tree.size else
+          return Err "target size is zero"
+        let Some(mut page_pixmap) = Pixmap.new (trunc_u32 (math_ceil size_val.width)) (trunc_u32 (math_ceil size_val.height)) else
+          return Err "cannot create pixmap"
+        if let Some(mut background) = args.background
+          page_pixmap.fill (svg_to_skia_color background)
+        page_pixmap.draw_pixmap (trunc_i32 bbox.x) (trunc_i32 bbox.y) pixmap PixmapPaint.default_val Transform.default_val None
+        page_pixmap
+      else
+        pixmap
+    else
+      let Some(size) = args.fit_to.fit_to_size tree.size else
+        return Err "target size is zero"
+      let Some(mut pixmap) = Pixmap.new (trunc_u32 (math_ceil size.width)) (trunc_u32 (math_ceil size.height)) else
+        return Err "cannot create pixmap"
+      if let Some(mut background) = args.background
+        pixmap.fill (svg_to_skia_color background)
+      mut ts = args.fit_to.fit_to_transform tree.size
+      render tree ts pixmap
+      if args.export_area_drawing
+        (trim_pixmap tree ts pixmap) ?? pixmap
+      else
+        pixmap
+  if args.perf
+    elapsed = ((trunc_i64 (os_monotonic_ms - now).as_micros) as f64) / 1000.0
+    print "Rendering: ${_ben_fmt_float elapsed 2}ms"
+  Ok img
+
+pub def trim_pixmap tree:usvg.Tree transform:tiny_skia.Transform pixmap:tiny_skia.Pixmap -> Option[tiny_skia.Pixmap]
+  mut content_area = tree.root.layer_bounding_box?
+  mut limit = (IntRect.from_xywh 0 0 pixmap.width pixmap.height).unwrap
+  mut content_area = ((content_area.transform transform)?).to_int_rect
+  mut content_area = fit_to_rect content_area limit
+  mut content_area = (IntRect.from_xywh content_area.x content_area.y content_area.width content_area.height)?
+  pixmap.clone_rect content_area
+
+## Fits the current rect into the specified bounds.
+pub def fit_to_rect r:tiny_skia.IntRect bounds:tiny_skia.IntRect -> tiny_skia.IntRect
+  mut left = r.left
+  if left < bounds.left
+    left = bounds.left
+  mut top = r.top
+  if top < bounds.top
+    top = bounds.top
+  mut right = r.right
+  if right > bounds.right
+    right = bounds.right
+  mut bottom = r.bottom
+  if bottom > bounds.bottom
+    bottom = bounds.bottom
+  (IntRect.from_ltrb left top right bottom).unwrap
+
+pub def svg_to_skia_color color:svgtypes.Color -> tiny_skia.Color
+  Color.from_rgba8 color.red color.green color.blue color.alpha
+
+## A simple stderr logger.
+pub static mut LOGGER: SimpleLogger = SimpleLogger
+pub struct SimpleLogger
+
+impl log.Log for SimpleLogger
+  def enabled self metadata:log.Metadata -> bool
+    metadata.level <= LevelFilter.Warn
+  def log self record:log.Record -> ()
+    if self.enabled record.metadata
+      target = if (not record.target.is_empty) == true then record.target else (record.module_path ?? "")
+      line = record.line ?? 0
+      args = record.args
+      match record.level
+        log.Level.Error ->
+          eprint "Error (in $target:$line): $args"
+        log.Level.Warn ->
+          eprint "Warning (in $target:$line): $args"
+        log.Level.Info ->
+          eprint "Info (in $target:$line): $args"
+        log.Level.Debug ->
+          eprint "Debug (in $target:$line): $args"
+        log.Level.Trace ->
+          eprint "Trace (in $target:$line): $args"
+  def flush self -> ()
+    ()

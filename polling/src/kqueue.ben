@@ -1,0 +1,234 @@
+## Auto-ported from kqueue.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import libc
+import process
+import kqueue.notify as notify
+pub from rustix.buffer import spare_capacity
+import rustix.event.kqueue as kqueue
+pub from rustix.event import Timespec
+pub from rustix.io import fcntl_setfd
+pub from rustix.io import Errno
+pub from rustix.io import FdFlags
+pub from lib import Event
+pub from lib import PollMode
+pub from kqueue import EventFlags as EV
+
+## Interface to kqueue.
+@derive(Debug)
+pub struct Poller
+  ## File descriptor for the kqueue instance.
+  pub kqueue_fd: OwnedFd
+  ## List of sources currently registered in this poller.
+  ##
+  ## This is used to make sure the same source is not registered twice.
+  pub sources: Mutex[Set[SourceId]]
+  ## Notification pipe for waking up the poller.
+  ##
+  ## On platforms that support `EVFILT_USER`, this uses that to wake up the poller. Otherwise, it
+  ## uses a pipe.
+  pub notify: notify.Notify
+
+## Identifier for a source.
+@derive(Debug, Eq, Hash)
+pub enum SourceId
+  ## Registered file descriptor.
+  Fd(RawFd)
+  ## Signal.
+  Signal(i32)
+  ## Process ID.
+  Pid(process.Pid)
+  ## Timer ID.
+  Timer(i64)
+
+impl Poller
+  ## Creates a new poller.
+  pub def new -> Result[Poller, String]
+    mut kqueue_fd = kqueue.kqueue?
+    (fcntl_setfd kqueue_fd FdFlags.CLOEXEC)?
+    mut poller = Poller { kqueue_fd: kqueue_fd, sources: Mutex.new (Set {}), notify: notify.Notify.new? }
+    (poller.notify.register poller)?
+    Ok poller
+
+  ## Whether this poller supports level-triggered events.
+  pub def supports_level self -> bool
+    true
+
+  ## Whether this poller supports edge-triggered events.
+  pub def supports_edge self -> bool
+    true
+
+  ## Adds a new file descriptor.
+  ##
+  ## # Safety
+  ##
+  ## The file descriptor must be valid and it must last until it is deleted.
+  pub def add self fd:RawFd ev:Event mode:PollMode -> Result[(), String]
+    (self.add_source (SourceId.Fd fd))?
+    self.modify (BorrowedFd.borrow_raw fd) ev mode
+
+  ## Modifies an existing file descriptor.
+  pub def modify self fd:BorrowedFd ev:Event mode:PollMode -> Result[(), String]
+    (self.has_source (SourceId.Fd 0))?
+    mode_flags = mode_to_flags mode
+    read_flags = if (ev.readable) == true then (kqueue.EventFlags.ADD | mode_flags) else kqueue.EventFlags.DELETE
+    write_flags = if (ev.writable) == true then (kqueue.EventFlags.ADD | mode_flags) else kqueue.EventFlags.DELETE
+    mut changelist = [kqueue.Event.new (kqueue.EventFilter.Read 0) (read_flags | kqueue.EventFlags.RECEIPT) ev.key, kqueue.Event.new (kqueue.EventFilter.Write 0) (write_flags | kqueue.EventFlags.RECEIPT) ev.key]
+    self.submit_changes changelist
+
+  ## Submit one or more changes to the kernel queue and check to see if they succeeded.
+  pub def submit_changes[A] self changelist:A -> Result[(), String]
+    mut eventlist = []
+    (kqueue.kevent_timespec self.kqueue_fd changelist (spare_capacity eventlist) None)?
+    for ev in eventlist
+      data = ev.data
+      if (((ev.flags.contains kqueue.EventFlags.ERROR) and (data != 0)) and (data != (Some libc.errno))) and (data != (Some libc.errno))
+        return Err (io.Error.from_raw_os_error data)
+    Ok ()
+
+  ## Add a source to the sources set.
+  pub def add_source self source:SourceId -> Result[(), String]
+    if (self.sources.with_lock (fn (guard) = guard)).insert source
+      Ok ()
+    else
+      Err (io.Error.app_from "AlreadyExists")
+
+  ## Tell if a source is currently inside the set.
+  pub def has_source self source:SourceId -> Result[(), String]
+    if (self.sources.with_lock (fn (guard) = guard)).contains source
+      Ok ()
+    else
+      Err (io.Error.app_from "NotFound")
+
+  ## Remove a source from the sources set.
+  pub def remove_source self source:SourceId -> Result[(), String]
+    if (self.sources.with_lock (fn (guard) = guard)).remove source
+      Ok ()
+    else
+      Err (io.Error.app_from "NotFound")
+
+  ## Deletes a file descriptor.
+  pub def delete self fd:BorrowedFd -> Result[(), String]
+    (self.modify fd (Event.none 0) PollMode.Oneshot)?
+    self.remove_source (SourceId.Fd 0)
+
+  ## Waits for I/O events with an optional deadline.
+  pub def wait_deadline self inout events:Events deadline:Option[i64] -> Result[(), String]
+    timeout = deadline.map (fn (deadline) = if (deadline > os_monotonic_ms) == true then (deadline - os_monotonic_ms) else 0)
+    timeout_val = match timeout
+      Some(mut t) ->
+        (Timespec.try_from t).ok
+      None -> None
+    mut changelist = []
+    _res = (kqueue.kevent_timespec self.kqueue_fd changelist (spare_capacity events.list) timeout_val)?
+    (self.notify.reregister self)?
+    Ok ()
+
+  ## Sends a notification to wake up the current or next `wait()` call.
+  pub def notify self -> Result[(), String]
+    (self.notify.notify self).ok
+    Ok ()
+
+
+impl AsRawFd for Poller
+  def as_raw_fd self -> RawFd
+    0
+
+impl AsFd for Poller
+  def as_fd self -> BorrowedFd
+    self.kqueue_fd.as_fd
+
+impl Poller
+  pub def drop inout self -> ()
+    self.notify.deregister self
+
+## A list of reported I/O events.
+pub struct Events
+  pub list: Array[kqueue.Event]
+
+impl Send for Events
+
+impl Events
+  ## Creates an empty list.
+  pub def with_capacity cap:i64 -> Events
+    Events { list: [] }
+
+  ## Iterates over I/O events.
+  pub def iter self -> Iterator
+    self.list.map fn (ev:kqueue.Event)
+      scrutinee = ev.filter
+      mut match_result: Option[bool] = Some false
+      mut matched = false
+      if not matched
+        match scrutinee
+          kqueue.EventFilter.Read ->
+            matched = true
+            match_result = Some (true)
+          _ -> ()
+      if not matched
+        matched = true
+        match_result = Some (true)
+      if not matched
+        matched = true
+        match_result = Some (true)
+      if not matched
+        matched = true
+        match_result = Some (true)
+      if not matched
+        matched = true
+        match_result = Some (true)
+      mut cond = (ev.filter is kqueue.EventFilter.Write)
+      if not cond
+        cond = ((ev.filter is kqueue.EventFilter.Read) and (ev.flags.intersects kqueue.EventFlags.EOF))
+      Event { key: trunc_i64 ev.udata, readable: match_result ?? false, writable: cond, extra: EventExtra }
+
+  ## Clears the list.
+  pub def clear inout self -> ()
+    self.list.clear
+
+  ## Get the capacity of the list.
+  pub def capacity self -> i64
+    self.list.capacity
+
+
+## Extra information associated with an event.
+@derive(Debug, Eq)
+pub struct EventExtra
+
+impl EventExtra
+  ## Create a new, empty version of this struct.
+  pub def empty -> EventExtra
+    EventExtra
+
+  ## Set the interrupt flag.
+  pub def set_hup inout self _value:bool -> ()
+    ()
+
+  ## Set the priority flag.
+  pub def set_pri inout self _value:bool -> ()
+    ()
+
+  ## Is the interrupt flag set?
+  pub def is_hup self -> bool
+    false
+
+  ## Is the priority flag set?
+  pub def is_pri self -> bool
+    false
+
+  pub def is_connect_failed self -> Option[bool]
+    None
+
+  pub def is_err self -> Option[bool]
+    None
+
+
+pub def mode_to_flags mode:PollMode -> kqueue.EventFlags
+  match mode
+    PollMode.Oneshot ->
+      EV.ONESHOT
+    PollMode.Level ->
+      EV.empty
+    PollMode.Edge ->
+      EV.CLEAR
+    PollMode.EdgeOneshot ->
+      EV.ONESHOT | EV.CLEAR

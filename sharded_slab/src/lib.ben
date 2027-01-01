@@ -1,0 +1,900 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import pty
+import macros
+import implementation
+import pool
+import cfg
+import app_sync
+import clear
+import iter
+import page
+import shard
+import tid
+pub from cfg import Config
+pub from cfg import DefaultConfig
+pub from clear import Clear
+pub from iter import UniqueIter
+pub from pool import Pool
+pub from tid import Tid
+pub from cfg import CfgPrivate
+pub from shard import Shard
+pub from shard import Array
+pub from page import Shared
+
+## A lock-free concurrent slab.
+##
+## Slabs provide pre-allocated storage for many instances of a single data
+## type. When a large number of values of a single type are required,
+## this can be more efficient than allocating each item individually. Since the
+## allocated items are the same size, memory fragmentation is reduced, and
+## creating and removing new items can be very cheap.
+##
+## This crate implements a lock-free concurrent slab, indexed by `usize`s.
+##
+## ## Usage
+##
+## First, add this to your `Cargo.toml`:
+##
+## ```toml
+## sharded-slab = "0.1.1"
+## ```
+##
+## This crate provides two  types, [`Slab`] and [`Pool`], which provide
+## slightly different APIs for using a sharded slab.
+##
+## [`Slab`] implements a slab for _storing_ small types, sharing them between
+## threads, and accessing them by index. New entries are allocated by
+## [inserting] data, moving it in by value. Similarly, entries may be
+## deallocated by [taking] from the slab, moving the value out. This API is
+## similar to a `Vec<Option<T>>`, but allowing lock-free concurrent insertion
+## and removal.
+##
+## In contrast, the [`Pool`] type provides an [object pool] style API for
+## _reusing storage_. Rather than constructing values and moving them into the
+## pool, as with [`Slab`], [allocating an entry][create] from the pool takes a
+## closure that's provided with a mutable reference to initialize the entry in
+## place. When entries are deallocated, they are [cleared] in place. Types
+## which own a heap allocation can be cleared by dropping any _data_ they
+## store, but retaining any previously-allocated capacity. This means that a
+## [`Pool`] may be used to reuse a set of existing heap allocations, reducing
+## allocator load.
+##
+## [inserting]: Slab::insert
+## [taking]: Slab::take
+## [create]: Pool::create
+## [cleared]: Clear
+## [object pool]: https://en.wikipedia.org/wiki/Object_pool_pattern
+##
+## # Examples
+##
+## Inserting an item into the slab, returning an index:
+## ```rust
+## # use sharded_slab::Slab;
+## let slab = Slab::new();
+##
+## let key = slab.insert("hello world").unwrap();
+## assert_eq!(slab.get(key).unwrap(), "hello world");
+## ```
+##
+## To share a slab across threads, it may be wrapped in an `Arc`:
+## ```rust
+## # use sharded_slab::Slab;
+## use std::sync::Arc;
+## let slab = Arc::new(Slab::new());
+##
+## let slab2 = slab.clone();
+## let thread2 = std::thread::spawn(move || {
+## let key = slab2.insert("hello from thread two").unwrap();
+## assert_eq!(slab2.get(key).unwrap(), "hello from thread two");
+## key
+## });
+##
+## let key1 = slab.insert("hello from thread one").unwrap();
+## assert_eq!(slab.get(key1).unwrap(), "hello from thread one");
+##
+## // Wait for thread 2 to complete.
+## let key2 = thread2.join().unwrap();
+##
+## // The item inserted by thread 2 remains in the slab.
+## assert_eq!(slab.get(key2).unwrap(), "hello from thread two");
+## ```
+##
+## If items in the slab must be mutated, a `Mutex` or `RwLock` may be used for
+## each item, providing granular locking of items rather than of the slab:
+##
+## ```rust
+## # use sharded_slab::Slab;
+## use std::sync::{Arc, Mutex};
+## let slab = Arc::new(Slab::new());
+##
+## let key = slab.insert(Mutex::new(String::from("hello world"))).unwrap();
+##
+## let slab2 = slab.clone();
+## let thread2 = std::thread::spawn(move || {
+## let hello = slab2.get(key).expect("item missing");
+## let mut hello = hello.lock().expect("mutex poisoned");
+## *hello = String::from("hello everyone!");
+## });
+##
+## thread2.join().unwrap();
+##
+## let hello = slab.get(key).expect("item missing");
+## let mut hello = hello.lock().expect("mutex poisoned");
+## assert_eq!(hello.as_str(), "hello everyone!");
+## ```
+##
+## # Configuration
+##
+## For performance reasons, several values used by the slab are calculated as
+## constants. In order to allow users to tune the slab's parameters, we provide
+## a [`Config`] trait which defines these parameters as associated `consts`.
+## The `Slab` type is generic over a `C: Config` parameter.
+##
+## [`Config`]: trait.Config.html
+##
+## # Comparison with Similar Crates
+##
+## - [`slab`]: Carl Lerche's `slab` crate provides a slab implementation with a
+## similar API, implemented by storing all data in a single vector.
+##
+## Unlike `sharded_slab`, inserting and removing elements from the slab
+## requires  mutable access. This means that if the slab is accessed
+## concurrently by multiple threads, it is necessary for it to be protected
+## by a `Mutex` or `RwLock`. Items may not be inserted or removed (or
+## accessed, if a `Mutex` is used) concurrently, even when they are
+## unrelated. In many cases, the lock can become a significant bottleneck. On
+## the other hand, this crate allows separate indices in the slab to be
+## accessed, inserted, and removed concurrently without requiring a global
+## lock. Therefore, when the slab is shared across multiple threads, this
+## crate offers significantly better performance than `slab`.
+##
+## However, the lock free slab introduces some additional constant-factor
+## overhead. This means that in use-cases where a slab is _not_ shared by
+## multiple threads and locking is not required, this crate will likely offer
+## slightly worse performance.
+##
+## In summary: `sharded-slab` offers significantly improved performance in
+## concurrent use-cases, while `slab` should be preferred in single-threaded
+## use-cases.
+##
+## [`slab`]: https://crates.io/crates/loom
+##
+## # Safety and Correctness
+##
+## Most implementations of lock-free data structures in Rust require some
+## amount of unsafe code, and this crate is not an exception. In order to catch
+## potential bugs in this unsafe code, we make use of [`loom`], a
+## permutation-testing tool for concurrent Rust programs. All `unsafe` blocks
+## this crate occur in accesses to `loom` `UnsafeCell`s. This means that when
+## those accesses occur in this crate's tests, `loom` will assert that they are
+## valid under the C11 memory model across multiple permutations of concurrent
+## executions of those tests.
+##
+## In order to guard against the [ABA problem][aba], this crate makes use of
+## _generational indices_. Each slot in the slab tracks a generation counter
+## which is incremented every time a value is inserted into that slot, and the
+## indices returned by [`Slab::insert`] include the generation of the slot when
+## the value was inserted, packed into the high-order bits of the index. This
+## ensures that if a value is inserted, removed,  and a new value is inserted
+## into the same slot in the slab, the key returned by the first call to
+## `insert` will not map to the new value.
+##
+## Since a fixed number of bits are set aside to use for storing the generation
+## counter, the counter will wrap  around after being incremented a number of
+## times. To avoid situations where a returned index lives long enough to see the
+## generation counter wrap around to the same value, it is good to be fairly
+## generous when configuring the allocation of index bits.
+##
+## [`loom`]: https://crates.io/crates/loom
+## [aba]: https://en.wikipedia.org/wiki/ABA_problem
+## [`Slab::insert`]: struct.Slab.html#method.insert
+##
+## # Performance
+##
+## These graphs were produced by [benchmarks] of the sharded slab implementation,
+## using the [`criterion`] crate.
+##
+## The first shows the results of a benchmark where an increasing number of
+## items are inserted and then removed into a slab concurrently by five
+## threads. It compares the performance of the sharded slab implementation
+## with a `RwLock<slab::Slab>`:
+##
+## <img width="1124" alt="Screen Shot 2019-10-01 at 5 09 49 PM" src="https://user-images.githubusercontent.com/2796466/66078398-cd6c9f80-e516-11e9-9923-0ed6292e8498.png">
+##
+## The second graph shows the results of a benchmark where an increasing
+## number of items are inserted and then removed by a _single_ thread. It
+## compares the performance of the sharded slab implementation with an
+## `RwLock<slab::Slab>` and a `mut slab::Slab`.
+##
+## <img width="925" alt="Screen Shot 2019-10-01 at 5 13 45 PM" src="https://user-images.githubusercontent.com/2796466/66078469-f0974f00-e516-11e9-95b5-f65f0aa7e494.png">
+##
+## These benchmarks demonstrate that, while the sharded approach introduces
+## a small constant-factor overhead, it offers significantly better
+## performance across concurrent accesses.
+##
+## [benchmarks]: https://github.com/hawkw/sharded-slab/blob/master/benches/bench.rs
+## [`criterion`]: https://crates.io/crates/criterion
+##
+## # Implementation Notes
+##
+## See [this page](crate::implementation) for details on this crate's design
+## and implementation.
+##
+## A sharded slab.
+##
+## See the [crate-level documentation](crate) for details on using this type.
+pub struct Slab[T, C: Config]
+  pub shards: Array[Option[T], C]
+  pub _cfg: ()
+
+## A handle that allows access to an occupied entry in a [`Slab`].
+##
+## While the guard exists, it indicates to the slab that the item the guard
+## references is currently being accessed. If the item is removed from the slab
+## while a guard exists, the removal will be deferred until all guards are
+## dropped.
+pub struct Entry[T, C: Config]
+  pub inner: Guard[Option[T], C]
+  pub value: i64
+  pub shard: Shard[Option[T], C]
+  pub key: i64
+
+## A handle to a vacant entry in a [`Slab`].
+##
+## `VacantEntry` allows constructing values with the key that they will be
+## assigned to.
+##
+## # Examples
+##
+## ```
+## # use sharded_slab::Slab;
+## let mut slab = Slab::new();
+##
+## let hello = {
+## let entry = slab.vacant_entry().unwrap();
+## let key = entry.key();
+##
+## entry.insert((key, "hello"));
+## key
+## };
+##
+## assert_eq!(hello, slab.get(hello).unwrap().0);
+## assert_eq!("hello", slab.get(hello).unwrap().1);
+## ```
+@derive(Debug)
+pub struct VacantEntry[T, C: Config]
+  pub inner: InitGuard[Option[T], C]
+  pub key: i64
+  pub _lt: ()
+
+## An owned reference to an occupied entry in a [`Slab`].
+##
+## While the guard exists, it indicates to the slab that the item the guard
+## references is currently being accessed. If the item is removed from the slab
+## while the guard exists, the  removal will be deferred until all guards are
+## dropped.
+##
+## Unlike [`Entry`], which borrows the slab, an `OwnedEntry` clones the [`Arc`]
+## around the slab. Therefore, it keeps the slab from being dropped until all
+## such guards have been dropped. This means that an `OwnedEntry` may be held for
+## an arbitrary lifetime.
+##
+## # Examples
+##
+## ```
+## # use sharded_slab::Slab;
+## use std::sync::Arc;
+##
+## let slab: Arc<Slab<&'static str>> = Arc::new(Slab::new());
+## let key = slab.insert("hello world").unwrap();
+##
+## // Look up the created key, returning an `OwnedEntry`.
+## let value = slab.clone().get_owned(key).unwrap();
+##
+## // Now, the original `Arc` clone of the slab may be dropped, but the
+## // returned `OwnedEntry` can still access the value.
+## assert_eq!(value, "hello world");
+## ```
+##
+## Unlike [`Entry`], an `OwnedEntry` may be stored in a struct which must live
+## for the `'static` lifetime:
+##
+## ```
+## # use sharded_slab::Slab;
+## use sharded_slab::OwnedEntry;
+## use std::sync::Arc;
+##
+## pub struct MyStruct {
+## entry: OwnedEntry<&'static str>,
+## // ... other fields ...
+## }
+##
+## // Suppose this is some arbitrary function which requires a value that
+## // lives for the 'static lifetime...
+## fn function_requiring_static<T: 'static>(t: &T) {
+## // ... do something extremely important and interesting ...
+## }
+##
+## let slab: Arc<Slab<&'static str>> = Arc::new(Slab::new());
+## let key = slab.insert("hello world").unwrap();
+##
+## // Look up the created key, returning an `OwnedEntry`.
+## let entry = slab.clone().get_owned(key).unwrap();
+## let my_struct = MyStruct {
+## entry,
+## // ...
+## };
+##
+## // We can use `my_struct` anywhere where it is required to have the
+## // `'static` lifetime:
+## function_requiring_static(&my_struct);
+## ```
+##
+## `OwnedEntry`s may be sent between threads:
+##
+## ```
+## # use sharded_slab::Slab;
+## use std::{thread, sync::Arc};
+##
+## let slab: Arc<Slab<&'static str>> = Arc::new(Slab::new());
+## let key = slab.insert("hello world").unwrap();
+##
+## // Look up the created key, returning an `OwnedEntry`.
+## let value = slab.clone().get_owned(key).unwrap();
+##
+## thread::spawn(move || {
+## assert_eq!(value, "hello world");
+## // ...
+## }).join().unwrap();
+## ```
+##
+## [`get`]: Slab::get
+## [`Arc`]: std::sync::Arc
+pub struct OwnedEntry[T, C] where C: Config
+  pub inner: Guard[Option[T], C]
+  pub value: i64
+  pub slab: Slab[T, C]
+  pub key: i64
+
+impl[T] Slab[T]
+  ## Returns a new slab with the default configuration parameters.
+  pub def new -> Slab[T]
+    Slab.new_with_config
+
+  ## Returns a new slab with the provided configuration parameters.
+  pub def new_with_config[C: Config] -> Slab[T, C]
+    C.validate
+    Slab { shards: Array.new, _cfg: () }
+
+
+impl[T, C: Config] Slab[T, C]
+  pub def USED_BITS -> i64
+    return C.USED_BITS
+  ## Inserts a value into the slab, returning the integer index at which that
+  ## value was inserted. This index can then be used to access the entry.
+  ##
+  ## If this function returns `None`, then the shard for the current thread
+  ## is full and no items can be added until some are removed, or the maximum
+  ## number of shards has been reached.
+  ##
+  ## # Examples
+  ## ```rust
+  ## # use sharded_slab::Slab;
+  ## let slab = Slab::new();
+  ##
+  ## let key = slab.insert("hello world").unwrap();
+  ## assert_eq!(slab.get(key).unwrap(), "hello world");
+  ## ```
+  pub def insert self value:T -> Option[i64]
+    (tid, shard) = self.shards.current
+    test_println "insert {:?}" tid
+    mut value = Some value
+    helper = fn (idx_in, slot_in)
+      mut idx = idx_in
+      mut slot = slot_in
+      r_gen = (slot.insert value)?
+      Some (r_gen.pack idx)
+    call_res = shard.init_with fn (idx_in, slot_in)
+      mut idx = idx_in
+      mut slot = slot_in
+      r_gen = (slot.insert value)?
+      Some (r_gen.pack idx)
+    call_res.map fn (idx_in)
+      mut idx = idx_in
+      tid.pack idx
+
+  ## Return a handle to a vacant entry allowing for further manipulation.
+  ##
+  ## This function is useful when creating values that must contain their
+  ## slab index. The returned [`VacantEntry`] reserves a slot in the slab and
+  ## is able to return the index of the entry.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # use sharded_slab::Slab;
+  ## let mut slab = Slab::new();
+  ##
+  ## let hello = {
+  ## let entry = slab.vacant_entry().unwrap();
+  ## let key = entry.key();
+  ##
+  ## entry.insert((key, "hello"));
+  ## key
+  ## };
+  ##
+  ## assert_eq!(hello, slab.get(hello).unwrap().0);
+  ## assert_eq!("hello", slab.get(hello).unwrap().1);
+  ## ```
+  pub def vacant_entry self -> Option[VacantEntry[T, C]]
+    (tid, shard) = self.shards.current
+    test_println "vacant_entry {:?}" tid
+    helper = fn (idx_in, slot)
+      mut idx = idx_in
+      inner = slot.init?
+      key = inner.generation.pack (tid.pack idx)
+      Some (VacantEntry { inner: inner, key: key, _lt: () })
+    shard.init_with fn (idx_in, slot)
+      mut idx = idx_in
+      inner = slot.init?
+      key = inner.generation.pack (tid.pack idx)
+      Some (VacantEntry { inner: inner, key: key, _lt: () })
+
+  ## Remove the value at the given index in the slab, returning `true` if a
+  ## value was removed.
+  ##
+  ## Unlike [`take`], this method does _not_ block the current thread until
+  ## the value can be removed. Instead, if another thread is currently
+  ## accessing that value, this marks it to be removed by that thread when it
+  ## finishes accessing the value.
+  ##
+  ## # Examples
+  ##
+  ## ```rust
+  ## let slab = sharded_slab::Slab::new();
+  ## let key = slab.insert("hello world").unwrap();
+  ##
+  ## // Remove the item from the slab.
+  ## assert!(slab.remove(key));
+  ##
+  ## // Now, the slot is empty.
+  ## assert!(!slab.contains(key));
+  ## ```
+  ##
+  ## ```rust
+  ## use std::sync::Arc;
+  ##
+  ## let slab = Arc::new(sharded_slab::Slab::new());
+  ## let key = slab.insert("hello world").unwrap();
+  ##
+  ## let slab2 = slab.clone();
+  ## let thread2 = std::thread::spawn(move || {
+  ## // Depending on when this thread begins executing, the item may
+  ## // or may not have already been removed...
+  ## if let Some(item) = slab2.get(key) {
+  ## assert_eq!(item, "hello world");
+  ## }
+  ## });
+  ##
+  ## // The item will be removed by thread2 when it finishes accessing it.
+  ## assert!(slab.remove(key));
+  ##
+  ## thread2.join().unwrap();
+  ## assert!(!slab.contains(key));
+  ## ```
+  ## [`take`]: Slab::take
+  pub def remove self idx:i64 -> bool
+    tid = C.unpack_tid idx
+    test_println "rm_deferred {:?}" tid
+    shard = self.shards.get tid.as_usize
+    if tid.is_current
+      (shard.map (fn (shard:Option[T], C) = shard.remove_local idx)) ?? false
+    else
+      (shard.map (fn (shard:Option[T], C) = shard.remove_remote idx)) ?? false
+
+  ## Removes the value associated with the given key from the slab, returning
+  ## it.
+  ##
+  ## If the slab does not contain a value for that key, `None` is returned
+  ## instead.
+  ##
+  ## If the value associated with the given key is currently being
+  ## accessed by another thread, this method will block the current thread
+  ## until the item is no longer accessed. If this is not desired, use
+  ## [`remove`] instead.
+  ##
+  ## **Note**: This method blocks the calling thread by spinning until the
+  ## currently outstanding references are released. Spinning for long periods
+  ## of time can result in high CPU time and power consumption. Therefore,
+  ## `take` should only be called when other references to the slot are
+  ## expected to be dropped soon (e.g., when all accesses are relatively
+  ## short).
+  ##
+  ## # Examples
+  ##
+  ## ```rust
+  ## let slab = sharded_slab::Slab::new();
+  ## let key = slab.insert("hello world").unwrap();
+  ##
+  ## // Remove the item from the slab, returning it.
+  ## assert_eq!(slab.take(key), Some("hello world"));
+  ##
+  ## // Now, the slot is empty.
+  ## assert!(!slab.contains(key));
+  ## ```
+  ##
+  ## ```rust
+  ## use std::sync::Arc;
+  ##
+  ## let slab = Arc::new(sharded_slab::Slab::new());
+  ## let key = slab.insert("hello world").unwrap();
+  ##
+  ## let slab2 = slab.clone();
+  ## let thread2 = std::thread::spawn(move || {
+  ## // Depending on when this thread begins executing, the item may
+  ## // or may not have already been removed...
+  ## if let Some(item) = slab2.get(key) {
+  ## assert_eq!(item, "hello world");
+  ## }
+  ## });
+  ##
+  ## // The item will only be removed when the other thread finishes
+  ## // accessing it.
+  ## assert_eq!(slab.take(key), Some("hello world"));
+  ##
+  ## thread2.join().unwrap();
+  ## assert!(!slab.contains(key));
+  ## ```
+  ## [`remove`]: Slab::remove
+  pub def take self idx:i64 -> Option[T]
+    tid = C.unpack_tid idx
+    test_println "rm {:?}" tid
+    shard = (self.shards.get tid.as_usize)?
+    if tid.is_current
+      shard.take_local idx
+    else
+      shard.take_remote idx
+
+  ## Return a reference to the value associated with the given key.
+  ##
+  ## If the slab does not contain a value for the given key, or if the
+  ## maximum number of concurrent references to the slot has been reached,
+  ## `None` is returned instead.
+  ##
+  ## # Examples
+  ##
+  ## ```rust
+  ## let slab = sharded_slab::Slab::new();
+  ## let key = slab.insert("hello world").unwrap();
+  ##
+  ## assert_eq!(slab.get(key).unwrap(), "hello world");
+  ## assert!(slab.get(12345).is_none());
+  ## ```
+  pub def get self key:i64 -> Option[Entry[T, C]]
+    tid = C.unpack_tid key
+    test_println "get {:?}; current={:?}" tid Tid__current[C]
+    shard = (self.shards.get tid.as_usize)?
+    shard.with_slot key fn (slot)
+      inner = (slot.get (C.unpack_gen key))?
+      value = ptr.NonNull.app_from slot.value.unwrap
+      Some (Entry { inner: inner, value: value, shard: shard, key: key })
+
+  ## Return an owned reference to the value at the given index.
+  ##
+  ## If the slab does not contain a value for the given key, `None` is
+  ## returned instead.
+  ##
+  ## Unlike [`get`], which borrows the slab, this method _clones_ the [`Arc`]
+  ## around the slab. This means that the returned [`OwnedEntry`] can be held
+  ## for an arbitrary lifetime. However,  this method requires that the slab
+  ## itself be wrapped in an `Arc`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # use sharded_slab::Slab;
+  ## use std::sync::Arc;
+  ##
+  ## let slab: Arc<Slab<&'static str>> = Arc::new(Slab::new());
+  ## let key = slab.insert("hello world").unwrap();
+  ##
+  ## // Look up the created key, returning an `OwnedEntry`.
+  ## let value = slab.clone().get_owned(key).unwrap();
+  ##
+  ## // Now, the original `Arc` clone of the slab may be dropped, but the
+  ## // returned `OwnedEntry` can still access the value.
+  ## assert_eq!(value, "hello world");
+  ## ```
+  ##
+  ## Unlike [`Entry`], an `OwnedEntry` may be stored in a struct which must live
+  ## for the `'static` lifetime:
+  ##
+  ## ```
+  ## # use sharded_slab::Slab;
+  ## use sharded_slab::OwnedEntry;
+  ## use std::sync::Arc;
+  ##
+  ## pub struct MyStruct {
+  ## entry: OwnedEntry<&'static str>,
+  ## // ... other fields ...
+  ## }
+  ##
+  ## // Suppose this is some arbitrary function which requires a value that
+  ## // lives for the 'static lifetime...
+  ## fn function_requiring_static<T: 'static>(t: &T) {
+  ## // ... do something extremely important and interesting ...
+  ## }
+  ##
+  ## let slab: Arc<Slab<&'static str>> = Arc::new(Slab::new());
+  ## let key = slab.insert("hello world").unwrap();
+  ##
+  ## // Look up the created key, returning an `OwnedEntry`.
+  ## let entry = slab.clone().get_owned(key).unwrap();
+  ## let my_struct = MyStruct {
+  ## entry,
+  ## // ...
+  ## };
+  ##
+  ## // We can use `my_struct` anywhere where it is required to have the
+  ## // `'static` lifetime:
+  ## function_requiring_static(&my_struct);
+  ## ```
+  ##
+  ## [`OwnedEntry`]s may be sent between threads:
+  ##
+  ## ```
+  ## # use sharded_slab::Slab;
+  ## use std::{thread, sync::Arc};
+  ##
+  ## let slab: Arc<Slab<&'static str>> = Arc::new(Slab::new());
+  ## let key = slab.insert("hello world").unwrap();
+  ##
+  ## // Look up the created key, returning an `OwnedEntry`.
+  ## let value = slab.clone().get_owned(key).unwrap();
+  ##
+  ## thread::spawn(move || {
+  ## assert_eq!(value, "hello world");
+  ## // ...
+  ## }).join().unwrap();
+  ## ```
+  ##
+  ## [`get`]: Slab::get
+  ## [`Arc`]: std::sync::Arc
+  pub def get_owned self key:i64 -> Option[OwnedEntry[T, C]]
+    tid = C.unpack_tid key
+    test_println "get_owned {:?}; current={:?}" tid Tid__current[C]
+    shard = (self.shards.get tid.as_usize)?
+    shard.with_slot key fn (slot)
+      inner = (slot.get (C.unpack_gen key))?
+      value = ptr.NonNull.app_from slot.value.unwrap
+      Some (OwnedEntry { inner: inner, value: value, slab: self, key: key })
+
+  ## Returns `true` if the slab contains a value for the given key.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## let slab = sharded_slab::Slab::new();
+  ##
+  ## let key = slab.insert("hello world").unwrap();
+  ## assert!(slab.contains(key));
+  ##
+  ## slab.take(key).unwrap();
+  ## assert!(!slab.contains(key));
+  ## ```
+  pub def contains self key:i64 -> bool
+    (self.get key).is_some
+
+  ## Returns an iterator over all the items in the slab.
+  ##
+  ## Because this iterator exclusively borrows the slab (i.e. it holds an
+  ## `&mut Slab<T>`), elements will not be added or removed while the
+  ## iteration is in progress.
+  pub def unique_iter inout self -> UniqueIter[T, C]
+    mut shards = self.shards
+    match_val = match shards.next
+      Some(shard) ->
+        mut pages = shard
+        slots = pages.next.and_then Shared.iter
+        (pages, slots)
+      None -> ([], None)
+    (pages, slots) = match_val
+    iter.UniqueIter { shards: shards, pages: pages, slots: slots }
+
+
+impl[T] Slab
+  pub def default -> Slab[T]
+    Slab.new
+
+
+impl[T, C: Config] fmt.Debug for Slab[T, C]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "Slab").field "shards" self.shards).field "config" C.debug).finish
+
+impl[T, C: Config] Send for Slab[T, C]
+
+impl[T, C: Config] Sync for Slab[T, C]
+
+impl[T, C: Config] Entry[T, C]
+  ## Returns the key used to access the guard.
+  pub def key self -> i64
+    self.key
+
+  pub def value self -> T
+    self.value
+
+
+impl[T, C: Config] Deref for Entry[T, C]
+  type Target = T
+  def deref self -> Self.Target
+    self.value
+
+impl[T, C: Config] Entry[T, C]
+  pub def drop inout self -> ()
+    should_remove = self.inner.release
+    if (should_remove and true)
+      self.shard.clear_after_release self.key
+
+impl[T, C] fmt.Debug for Entry[T, C] where C: Config
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    fmt.Debug.fmt self.value f
+
+impl[T, C] PartialEq[T] for Entry[T, C] where C: Config
+  def eq self other:T -> bool
+    self.value.eq other
+
+impl[T, C: Config] VacantEntry[T, C]
+  ## Insert a value in the entry.
+  ##
+  ## To get the integer index at which this value will be inserted, use
+  ## [`key`] prior to calling `insert`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # use sharded_slab::Slab;
+  ## let mut slab = Slab::new();
+  ##
+  ## let hello = {
+  ## let entry = slab.vacant_entry().unwrap();
+  ## let key = entry.key();
+  ##
+  ## entry.insert((key, "hello"));
+  ## key
+  ## };
+  ##
+  ## assert_eq!(hello, slab.get(hello).unwrap().0);
+  ## assert_eq!("hello", slab.get(hello).unwrap().1);
+  ## ```
+  ##
+  ## [`key`]: VacantEntry::key
+  pub def insert self_in:VacantEntry val:T -> ()
+    mut self = self_in
+    mut value = self.inner.value_mut
+    assert value.is_none
+    value = Some val
+    _released = self.inner.release
+    assert (not _released)
+
+  ## Return the integer index at which this entry will be inserted.
+  ##
+  ## A value stored in this entry will be associated with this key.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## # use sharded_slab::*;
+  ## let mut slab = Slab::new();
+  ##
+  ## let hello = {
+  ## let entry = slab.vacant_entry().unwrap();
+  ## let key = entry.key();
+  ##
+  ## entry.insert((key, "hello"));
+  ## key
+  ## };
+  ##
+  ## assert_eq!(hello, slab.get(hello).unwrap().0);
+  ## assert_eq!("hello", slab.get(hello).unwrap().1);
+  ## ```
+  pub def key self -> i64
+    self.key
+
+
+impl[T, C] OwnedEntry[T, C] where C: Config
+  ## Returns the key used to access this guard
+  pub def key self -> i64
+    self.key
+
+  pub def value self -> T
+    self.value
+
+
+impl[T, C] Deref for OwnedEntry[T, C] where C: Config
+  type Target = T
+  def deref self -> Self.Target
+    self.value
+
+impl[T, C] OwnedEntry[T, C] where C: Config
+  pub def drop inout self -> ()
+    test_println "drop OwnedEntry: try clearing data"
+    should_clear = self.inner.release
+    if (should_clear and true)
+      shard_idx = Tid__from_packed[C] self.key
+      test_println "-> shard={:?}" shard_idx
+      if let Some(shard) = self.slab.shards.get shard_idx.as_usize
+        shard.clear_after_release self.key
+      else
+        test_println "-> shard={:?} does not exist! THIS IS A BUG" shard_idx
+        assert thread.panicking
+
+impl[T, C] fmt.Debug for OwnedEntry[T, C] where C: Config
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    fmt.Debug.fmt self.value f
+
+impl[T, C] PartialEq[T] for OwnedEntry[T, C] where C: Config
+  def eq self other:T -> bool
+    self.value == other
+
+impl[T, C] Sync for OwnedEntry[T, C] where C: Config
+
+impl[T, C] Send for OwnedEntry[T, C] where C: Config
+
+pub protocol Pack[C: Config]
+  ## The number of bits occupied by this type when packed into a usize.
+  ##
+  ## This must be provided to determine the number of bits into which to pack
+  ## the type.
+  const LEN: i64 = 0
+  type Prev
+  ## A number consisting of `Self::LEN` 1 bits, starting at the least
+  ## significant bit.
+  ##
+  ## This is the higest value this type can represent. This number is shifted
+  ## left by `Self::SHIFT` bits to calculate this type's `MASK`.
+  ##
+  ## This is computed automatically based on `Self::LEN`.
+  bits_init = do
+    shift = 1 << (Self.LEN - 1)
+    shift | (shift - 1)
+  pub const BITS: i64 = bits_init
+  ## The number of bits to shift a number to pack it into a usize with other
+  ## values.
+  ##
+  ## This is caculated automatically based on the `LEN` and `SHIFT` constants
+  ## of the previous value.
+  pub const SHIFT: i64 = Self.Prev.SHIFT + Self.Prev.LEN
+  ## The mask to extract only this type from a packed `usize`.
+  ##
+  ## This is calculated by shifting `Self::BITS` left by `Self::SHIFT`.
+  pub const MASK: i64 = Self.BITS << Self.SHIFT
+  pub def as_usize self -> i64
+  pub def from_usize val:i64 -> Pack
+  pub def pack self to:i64 -> i64
+    value = self.as_usize
+    assert (value <= Self.BITS)
+    (to & (not Self.MASK)) | (value << Self.SHIFT)
+  pub def from_packed r_from:i64 -> Pack
+    mut value = (r_from & Self.MASK) >> Self.SHIFT
+    assert (value <= Self.BITS)
+    Self.from_usize value
+
+impl[C: Config] Pack[C] for ()
+  pub def BITS -> i64
+    return 0
+  pub def LEN -> i64
+    return 0
+  pub def SHIFT -> i64
+    return 0
+  pub def MASK -> i64
+    return 0
+  type Prev = ()
+  def as_usize self -> i64
+    panic "unreachable"
+  def from_usize _val:i64 -> ()
+    panic "unreachable"
+  def pack self _to:i64 -> i64
+    panic "unreachable"
+  def from_packed _from:i64 -> ()
+    panic "unreachable"

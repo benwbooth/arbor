@@ -1,0 +1,420 @@
+## Auto-ported from pem.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import path
+import encoding
+import rustls_pki_types.base64 as base64
+
+## Items that can be decoded from PEM data.
+pub protocol PemObject
+  ## Decode the first section of this type from PEM contained in
+  ## a byte slice.
+  ##
+  ## [`Error::NoItemsFound`] is returned if no such items are found.
+  def from_pem_slice pem:Array[u8] -> Result[PemObject, Error]
+    (Self.pem_slice_iter pem).next ?? (Err Error.NoItemsFound)
+  ## Iterate over all sections of this type from PEM contained in
+  ## a byte slice.
+  def pem_slice_iter pem:Array[u8] -> SliceIter[PemObject]
+    SliceIter.new pem
+  ## Decode the first section of this type from the PEM contents of the named file.
+  ##
+  ## [`Error::NoItemsFound`] is returned if no such items are found.
+  def from_pem_file file_name:Path -> Result[PemObject, Error]
+    ((Self.pem_file_iter file_name)?).next ?? (Err Error.NoItemsFound)
+  ## Iterate over all sections of this type from the PEM contents of the named file.
+  ##
+  ## This reports errors in two phases:
+  ##
+  ## - errors opening the file are reported from this function directly,
+  ## - errors reading from the file are reported from the returned iterator,
+  def pem_file_iter file_name:Path -> Result[ReadIter[File, PemObject], Error]
+    Ok (ReadIter.new (io.BufReader.new (((fs.File.open file_name).map_err Error.Io)?)))
+  ## Decode the first section of this type from PEM read from an [`io::Read`].
+  def from_pem_reader rd:String -> Result[PemObject, Error]
+    (Self.pem_reader_iter rd).next ?? (Err Error.NoItemsFound)
+  ## Iterate over all sections of this type from PEM present in an [`io::Read`].
+  def pem_reader_iter[R] rd:R -> ReadIter[R, PemObject]
+    ReadIter.new (io.BufReader.new rd)
+  ## Conversion from a PEM [`SectionKind`] and body data.
+  ##
+  ## This inspects `kind`, and if it matches this type's PEM section kind,
+  ## converts `der` into this type.
+  def from_pem kind:SectionKind der:Array[u8] -> Option[PemObject]
+
+## Supertraits: PemObject
+pub protocol PemObjectFilter
+  const KIND: SectionKind = SectionKind.default_val
+
+impl[T: PemObjectFilter] PemObject for T
+  def from_pem kind:SectionKind der:Array[u8] -> Option[T]
+    match T.KIND == kind
+      true ->
+        Some (T.r_from der)
+      false ->
+        None
+
+## Extract and return all PEM sections by reading `rd`.
+pub struct ReadIter[R, T]
+  pub rd: R
+  pub _ty: ()
+  pub line: Array[u8]
+  pub b64_buf: Array[u8]
+  ## Used to fuse the iterator on I/O errors
+  pub done: bool
+
+impl[R, T: PemObject] ReadIter[R, T]
+  ## Create a new iterator.
+  pub def new rd:R -> ReadIter[R, T]
+    ReadIter { rd: rd, _ty: (), line: [], b64_buf: [], done: false }
+
+
+impl[R, T: PemObject] Iterator for ReadIter[R, T]
+  type Item = Result[T, Error]
+  def next inout self -> Option[Self.Item]
+    if self.done
+      return None
+    while true
+      self.b64_buf.clear
+      return match from_buf_inner self.rd self.line self.b64_buf
+        Ok(Some((mut sec, mut item))) ->
+          match T.from_pem sec item
+            Some(mut res) ->
+              Some (Ok res)
+            None -> continue
+        Ok(None) -> return None
+        Err(Error.Io(mut error)) ->
+          self.done = true
+          Some (Err (Error.Io error))
+        Err(mut err) -> Some (Err err)
+        _ -> panic "non-exhaustive match"
+    ()
+
+## Iterator over all PEM sections in a `&[u8]` slice.
+pub struct SliceIter[T]
+  pub current: Array[u8]
+  pub _ty: ()
+  pub b64_buf: Array[u8]
+
+impl[T: PemObject] SliceIter[T]
+  ## Create a new iterator.
+  pub def new current:Array[u8] -> SliceIter[T]
+    SliceIter { current: current, _ty: (), b64_buf: [] }
+
+  ## Extract and decode the next supported PEM section from `input`
+  ##
+  ## - `Ok(None)` is returned if there is no PEM section to read from `input`
+  ## - Syntax errors and decoding errors produce a `Err(...)`
+  ## - Otherwise each decoded section is returned with a `Ok(Some((..., remainder)))` where
+  ## `remainder` is the part of the `input` that follows the returned section
+  pub def read_section inout self -> Result[Option[(SectionKind, Array[u8])], Error]
+    self.b64_buf.clear
+    mut section = None
+    while true
+      mut next_line = do
+        if let Some(mut index) = self.current.position (fn (byte) = (byte == 10) or (byte == 13))
+          mut (line, newline_plus_remainder) = self.current.split_at index
+          self.current = newline_plus_remainder[1:]
+          Some line
+        elif not self.current.is_empty
+          mut next_line = self.current
+          self.current = []
+          Some next_line
+        else
+          None
+      match (read next_line section self.b64_buf)?
+        ControlFlow.Continue(()) -> continue
+        ControlFlow.Break(mut item) -> return Ok item
+        _ -> ()
+    ()
+
+  ## Returns the rest of the unparsed data.
+  ##
+  ## This is the slice immediately following the most
+  ## recently returned item from `next()`.
+  pub def remainder self -> Array[u8]
+    self.current
+
+
+impl[T: PemObject] Iterator for SliceIter[T]
+  type Item = Result[T, Error]
+  def next inout self -> Option[Self.Item]
+    while true
+      return match self.read_section
+        Ok(Some((mut sec, mut item))) ->
+          match T.from_pem sec item
+            Some(mut res) ->
+              Some (Ok res)
+            None -> continue
+        Ok(None) -> return None
+        Err(mut err) -> Some (Err err)
+        _ -> panic "non-exhaustive match"
+    ()
+
+impl PemObject for (SectionKind, Array[u8])
+  def from_pem kind:SectionKind der:Array[u8] -> Option[Self]
+    Some (kind, der)
+
+## Extract and decode the next supported PEM section from `rd`.
+##
+## - Ok(None) is returned if there is no PEM section read from `rd`.
+## - Underlying IO errors produce a `Err(...)`
+## - Otherwise each decoded section is returned with a `Ok(Some(...))`
+pub def from_buf inout rd:dyn BufRead -> Result[Option[(SectionKind, Array[u8])], Error]
+  mut b64buf = []
+  mut line = []
+  from_buf_inner rd line b64buf
+
+pub def from_buf_inner inout rd:dyn BufRead inout line:Array[u8] inout b64buf:Array[u8] -> Result[Option[(SectionKind, Array[u8])], Error]
+  mut section = None
+  while true
+    line.clear
+    len = ((read_until_newline rd line).map_err Error.Io)?
+    mut next_line = if (len == 0) == true then None else (Some line.as_slice)
+    match read next_line section b64buf
+      Ok(ControlFlow.Break(mut opt)) -> return Ok opt
+      Ok(ControlFlow.Continue(())) -> continue
+      Err(mut e) -> return Err e
+      _ -> ()
+  ()
+
+pub def read next_line:Option[Array[u8]] inout section:Option[SectionLabel] inout b64buf:Array[u8] -> Result[ControlFlow[Option[(SectionKind, Array[u8])], ()], Error]
+  mut line = do
+    if let Some(line) = next_line
+      line
+    else
+      return do
+        match section.take
+          Some(label) -> Err (Error.MissingSectionEnd label.to_vec)
+          None -> Ok (ControlFlow.Break None)
+      ()
+  if line.starts_with [45, 45, 45, 45, 45, 66, 69, 71, 73, 78, 32]
+    mut (trailer, pos) = (0, line.length)
+    for (mut i, mut b) in line.enumerate.rev
+      match b
+        45 ->
+          trailer += 1
+          pos = i
+        10 ->
+          continue
+        13 ->
+          continue
+        32 ->
+          continue
+        _ ->
+          break
+    if trailer != 5
+      return Err (Error.IllegalSectionStart line.to_vec)
+    mut ty = line[11:pos]
+    section = Some (SectionLabel.r_from ty)
+    return Ok (ControlFlow.Continue ())
+  if let Some(label) = section
+    if label.is_end line
+      kind = match label
+        SectionLabel.Known(kind) -> kind
+        SectionLabel.Unknown(_) ->
+          section = None
+          b64buf.clear
+          return Ok (ControlFlow.Continue ())
+          ()
+      mut der = [0; encoding.decoded_length b64buf.length]
+      match_val = match kind.secret
+        true -> encoding.decode_secret b64buf der
+        false -> encoding.decode_public b64buf der
+      mut der_len = ((match_val.map_err (fn (err) = Error.Base64Decode "$err"))?).length
+      der.truncate der_len
+      return Ok (ControlFlow.Break (Some (kind, der)))
+  if section.is_some
+    b64buf.extend line
+    if b64buf.length > MAX_PEM_SECTION_SIZE
+      return Err Error.SectionTooLarge
+  Ok (ControlFlow.Continue ())
+
+pub const MAX_PEM_SECTION_SIZE: i64 = (256 * 1024) * 1024
+pub enum SectionLabel
+  Known(SectionKind)
+  Unknown(Array[u8])
+
+impl SectionLabel
+  pub def is_end self line:Array[u8] -> bool
+    rest = do
+      text = line
+      prefix_str = [45, 45, 45, 45, 45, 69, 78, 68, 32]
+      match if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
+        Some(rest) -> rest
+        None -> return false
+    mut ty = match self
+      SectionLabel.Known(kind) -> kind.as_slice
+      SectionLabel.Unknown(ty) -> ty
+    rest_val = do
+      text_2 = rest
+      prefix_str_2 = ty
+      match if (text_2.starts_with prefix_str_2) == true then Some text_2[prefix_str_2.length:] else None
+        Some(rest) -> rest
+        None -> return false
+    rest_val.starts_with [45, 45, 45, 45, 45]
+
+
+impl From[Array[u8]] for SectionLabel
+  def r_from value:Array[u8] -> SectionLabel
+    match SectionKind.try_from value
+      Ok(mut kind) ->
+        SectionLabel.Known kind
+      Err(_) ->
+        SectionLabel.Unknown value.to_vec
+
+impl AsRef[Array[u8]] for SectionLabel
+  def as_ref self -> Array[u8]
+    match self
+      SectionLabel.Known(kind) ->
+        kind.as_slice
+      SectionLabel.Unknown(ty) ->
+        ty
+
+## A single recognised section in a PEM file.
+@derive(Debug, Eq)
+pub enum SectionKind
+  ## A DER-encoded x509 certificate.
+  ##
+  ## Appears as "CERTIFICATE" in PEM files.
+  Certificate
+  ## A DER-encoded Subject Public Key Info; as specified in RFC 7468.
+  ##
+  ## Appears as "PUBLIC KEY" in PEM files.
+  PublicKey
+  ## A DER-encoded plaintext RSA private key; as specified in PKCS #1/RFC 3447
+  ##
+  ## Appears as "RSA PRIVATE KEY" in PEM files.
+  RsaPrivateKey
+  ## A DER-encoded plaintext private key; as specified in PKCS #8/RFC 5958
+  ##
+  ## Appears as "PRIVATE KEY" in PEM files.
+  PrivateKey
+  ## A Sec1-encoded plaintext private key; as specified in RFC 5915
+  ##
+  ## Appears as "EC PRIVATE KEY" in PEM files.
+  EcPrivateKey
+  ## A Certificate Revocation List; as specified in RFC 5280
+  ##
+  ## Appears as "X509 CRL" in PEM files.
+  Crl
+  ## A Certificate Signing Request; as specified in RFC 2986
+  ##
+  ## Appears as "CERTIFICATE REQUEST" in PEM files.
+  Csr
+  ## An EchConfigList structure, as specified in
+  ## <https://www.ietf.org/archive/id/draft-farrell-tls-pemesni-05.html>.
+  ##
+  ## Appears as "ECHCONFIG" in PEM files.
+  EchConfigList
+
+impl SectionKind
+  pub def secret self -> bool
+    match self
+      SectionKind.RsaPrivateKey ->
+        true
+      SectionKind.PrivateKey ->
+        true
+      SectionKind.EcPrivateKey ->
+        true
+      SectionKind.Certificate ->
+        false
+      SectionKind.PublicKey ->
+        false
+      SectionKind.Crl ->
+        false
+      SectionKind.Csr ->
+        false
+      SectionKind.EchConfigList ->
+        false
+
+  pub def as_slice self -> Array[u8]
+    match self
+      SectionKind.Certificate ->
+        [67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69]
+      SectionKind.PublicKey ->
+        [80, 85, 66, 76, 73, 67, 32, 75, 69, 89]
+      SectionKind.RsaPrivateKey ->
+        [82, 83, 65, 32, 80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89]
+      SectionKind.PrivateKey ->
+        [80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89]
+      SectionKind.EcPrivateKey ->
+        [69, 67, 32, 80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89]
+      SectionKind.Crl ->
+        [88, 53, 48, 57, 32, 67, 82, 76]
+      SectionKind.Csr ->
+        [67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69, 32, 82, 69, 81, 85, 69, 83, 84]
+      SectionKind.EchConfigList ->
+        [69, 67, 72, 67, 79, 78, 70, 73, 71]
+
+
+impl TryFrom[Array[u8]] for SectionKind
+  type Error = ()
+  def try_from value:Array[u8] -> Result[SectionKind, Self.Error]
+    match_val = match value
+      [67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69] -> SectionKind.Certificate
+      [80, 85, 66, 76, 73, 67, 32, 75, 69, 89] -> SectionKind.PublicKey
+      [82, 83, 65, 32, 80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89] -> SectionKind.RsaPrivateKey
+      [80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89] -> SectionKind.PrivateKey
+      [69, 67, 32, 80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89] -> SectionKind.EcPrivateKey
+      [88, 53, 48, 57, 32, 67, 82, 76] -> SectionKind.Crl
+      [67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69, 32, 82, 69, 81, 85, 69, 83, 84] -> SectionKind.Csr
+      [69, 67, 72, 67, 79, 78, 70, 73, 71] -> SectionKind.EchConfigList
+      _ -> return Err ()
+    Ok match_val
+
+## Errors that may arise when parsing the contents of a PEM file
+@derive(Debug)
+pub enum Error
+  ## a section is missing its "END marker" line
+  MissingSectionEnd(end_marker: Array[u8])
+  ## syntax error found in the line that starts a new section
+  IllegalSectionStart(line: Array[u8])
+  ## base64 decode error
+  Base64Decode(String)
+  ## I/O errors, from APIs that accept `std::io` types.
+  Io(String)
+  ## No items found of desired type
+  NoItemsFound
+  ## PEM section exceeds maximum allowed size of 256 MB
+  SectionTooLarge
+
+impl fmt.Display for Error
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      Error.MissingSectionEnd(end_marker) ->
+        f += "missing section end marker: $end_marker"
+      Error.IllegalSectionStart(line) ->
+        f += "illegal section start: $line"
+      Error.Base64Decode(e) ->
+        f += "base64 decode error: $e"
+      Error.Io(e) ->
+        f += "I/O error: $e"
+      Error.NoItemsFound ->
+        f += "no items found"
+      Error.SectionTooLarge ->
+        f += "PEM section exceeds maximum allowed size of 256 MB"
+
+impl Error
+
+pub def read_until_newline[R] inout r:R inout buf:Array[u8] -> Result[i64, String]
+  mut read = 0
+  while true
+    block_val = do
+      mut available = match r.fill_buf
+        Ok(mut n) -> n
+        Err(e) if e.kind == "Interrupted" -> continue
+        Err(mut e) -> return Err e
+      match available.position (fn (b) = (b == 10) or (b == 13))
+        Some(i) ->
+          buf.extend_from_slice available[:(i + 1)]
+          (true, i + 1)
+        None ->
+          buf.extend_from_slice available
+          (false, available.length)
+    mut (done, used) = block_val
+    r.r_consume used
+    read += used
+    if done or (used == 0)
+      return Ok read
+  ()

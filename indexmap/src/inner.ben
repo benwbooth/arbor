@@ -1,0 +1,455 @@
+## Auto-ported from inner.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import inner.entry as entry
+import inner.extract as extract
+pub from hashbrown import hash_table
+pub from indexmap.util import simplify_range
+pub from lib import Bucket
+pub from lib import Equivalent
+pub from lib import HashValue
+pub from lib import TryReserveError
+pub from inner.entry  import OccupiedEntry
+pub from inner.entry  import VacantEntry
+pub from inner.extract  import ExtractCore
+
+pub def assert_send_sync[T] -> ()
+  ()
+
+
+## This is the core implementation that doesn't depend on the hasher at all.
+##
+## The methods of `Core` don't use any Hash properties of K.
+##
+## It's cleaner to separate them out, then the compiler checks that we are not
+## using Hash at all in these methods.
+##
+## However, we should probably not let this show in the public API or docs.
+pub type Indices = HashTable[i64]
+pub type Entries[K, V] = Array[Bucket[K, V]]
+## Core of the map that does not depend on S
+pub struct Core[K, V]
+  ## indices mapping from the entry hash to its index.
+  pub indices: Indices
+  ## entries is a dense vec maintaining entry order.
+  pub entries: Entries[K, V]
+
+pub def get_hash[K, V] entries:Array[Bucket[K, V]] -> fn (i64) -> u64
+  fn (i) = entries[i].hash.get
+
+pub def equivalent[K, V, Q: Equivalent] key:Q entries:Array[Bucket[K, V]] -> fn (i64) -> bool
+  fn (i) = Q.equivalent key entries[i].key
+
+pub def erase_index inout table:Indices hash:HashValue index:i64 -> ()
+  if let Ok(mut entry) = table.find_entry hash.get (fn (i) = i == index)
+    entry.remove
+  elif (false and true)
+    panic "index not found"
+
+pub def update_index inout table:Indices hash:HashValue old:i64 new:i64 -> ()
+  mut index = (table.find_mut hash.get (fn (i) = i == old)).expect "index not found"
+  index = new
+
+## Inserts many entries into the indices table without reallocating,
+## and without regard for duplication.
+##
+## ***Panics*** if there is not sufficient capacity already.
+pub def insert_bulk_no_grow[K, V] inout indices:Indices entries:Array[Bucket[K, V]] -> ()
+  assert ((indices.capacity - indices.length) >= entries.length)
+  for entry in entries
+    indices.insert_unique entry.hash.get indices.length fn (_)
+      panic "unreachable"
+
+impl[K, V] Core[K, V]
+  pub def clone self -> Core[K, V]
+    mut new = Core.new
+    new.clone_from self
+    new
+  pub def clone_from inout self other:Core[K, V] -> ()
+    self.indices.clone_from other.indices
+    if self.entries.capacity < other.entries.length
+      mut additional = other.entries.length - self.entries.length
+      self.reserve_entries additional
+    self.entries.clone_from other.entries
+
+impl[K, V] Core[K, V]
+  pub def MAX_ENTRIES_CAPACITY -> i64
+    return (trunc_i64 9223372036854775807) / (sizeof Bucket[K, V])
+  pub def new -> Core[K, V]
+    Core { indices: Indices.new, entries: [] }
+
+  pub def with_capacity n:i64 -> Core[K, V]
+    Core { indices: Indices.with_capacity n, entries: [] }
+
+  pub def into_entries self -> Entries[K, V]
+    self.entries
+
+  pub def as_entries self -> Array[Bucket[K, V]]
+    self.entries
+
+  pub def as_entries_mut inout self -> Array[Bucket[K, V]]
+    self.entries
+
+  pub def with_entries[F] inout self f:F -> ()
+    f self.entries
+    self.rebuild_hash_table
+
+  pub def len self -> i64
+    assert_eq self.entries.length self.indices.length
+    self.indices.length
+
+  pub def capacity self -> i64
+    Ord.min self.indices.capacity self.entries.capacity
+
+  pub def clear inout self -> ()
+    self.indices.clear
+    self.entries.clear
+
+  pub def truncate inout self len:i64 -> ()
+    if len < self.length
+      self.erase_indices len self.entries.length
+      self.entries.truncate len
+
+  pub def drain[R] inout self range:R -> Drain[Bucket[K, V]] where R: RangeBounds
+    mut range = simplify_range range self.entries.length
+    self.erase_indices range.start range.r_end
+    self.entries.drain range
+
+  pub def split_off inout self at:i64 -> Core[K, V]
+    len = self.entries.length
+    assert (at <= len)
+    self.erase_indices at self.entries.length
+    mut entries = self.entries.split_off at
+    mut indices = Indices.with_capacity entries.length
+    insert_bulk_no_grow indices entries
+    Core { indices: indices, entries: entries }
+
+  pub def split_splice[R] inout self range:R -> (Core[K, V], IntoIter[Bucket[K, V]]) where R: RangeBounds
+    mut range = simplify_range range self.length
+    self.erase_indices range.start self.entries.length
+    mut entries = self.entries.split_off range.r_end
+    drained = self.entries.split_off range.start
+    mut indices = Indices.with_capacity entries.length
+    insert_bulk_no_grow indices entries
+    (Core { indices: indices, entries: entries }, drained)
+
+  ## Append from another map without checking whether items already exist.
+  pub def append_unchecked inout self inout other:Core[K, V] -> ()
+    self.reserve other.length
+    insert_bulk_no_grow self.indices other.entries
+    self.entries.append other.entries
+    other.indices.clear
+
+  ## Reserve capacity for `additional` more key-value pairs.
+  pub def reserve inout self additional:i64 -> ()
+    self.indices.reserve additional (get_hash self.entries)
+    if additional > (self.entries.capacity - self.entries.length)
+      self.reserve_entries additional
+
+  ## Reserve capacity for `additional` more key-value pairs, without over-allocating.
+  pub def reserve_exact inout self additional:i64 -> ()
+    self.indices.reserve additional (get_hash self.entries)
+    self.entries.reserve_exact additional
+
+  ## Try to reserve capacity for `additional` more key-value pairs.
+  pub def try_reserve inout self additional:i64 -> Result[(), TryReserveError]
+    ((self.indices.try_reserve additional (get_hash self.entries)).map_err TryReserveError.from_hashbrown)?
+    if additional > (self.entries.capacity - self.entries.length)
+      self.try_reserve_entries additional
+    else
+      Ok ()
+
+  ## Try to reserve entries capacity, rounded up to match the indices
+  pub def try_reserve_entries inout self additional:i64 -> Result[(), TryReserveError]
+    new_capacity = Ord.min self.indices.capacity Core.MAX_ENTRIES_CAPACITY
+    mut try_add = new_capacity - self.entries.length
+    if (try_add > additional) and (self.entries.try_reserve_exact try_add).is_ok
+      return Ok ()
+    (self.entries.try_reserve_exact additional).map_err TryReserveError.from_alloc
+
+  ## Try to reserve capacity for `additional` more key-value pairs, without over-allocating.
+  pub def try_reserve_exact inout self additional:i64 -> Result[(), TryReserveError]
+    ((self.indices.try_reserve additional (get_hash self.entries)).map_err TryReserveError.from_hashbrown)?
+    (self.entries.try_reserve_exact additional).map_err TryReserveError.from_alloc
+
+  ## Shrink the capacity of the map with a lower bound
+  pub def shrink_to inout self min_capacity:i64 -> ()
+    self.indices.shrink_to min_capacity (get_hash self.entries)
+    self.entries.shrink_to min_capacity
+
+  ## Remove the last key-value pair
+  pub def pop inout self -> Option[(K, V)]
+    if let Some(mut entry) = self.entries.pop
+      mut last = self.entries.length
+      erase_index self.indices entry.hash last
+      Some (entry.key, entry.value)
+    else
+      None
+
+  ## Return the index in `entries` where an equivalent key can be found
+  pub def get_index_of[Q] self hash:HashValue key:Q -> Option[i64] where Q: Equivalent
+    mut eq = equivalent key self.entries
+    self.indices.find hash.get eq
+
+  ## Return the index in `entries` where an equivalent key can be found
+  pub def get_index_of_raw[F] self hash:HashValue is_match_in:F -> Option[i64]
+    mut is_match = is_match_in
+    mut eq = fn (i:i64) = is_match self.entries[i].key
+    self.indices.find hash.get eq
+
+  ## Append a key-value pair to `entries`,
+  ## *without* checking whether it already exists.
+  pub def push_entry inout self hash:HashValue key:K value:V -> ()
+    if self.entries.length == self.entries.capacity
+      self.reserve_entries 1
+    self.entries.push (Bucket { hash: hash, key: key, value: value })
+
+  pub def insert_full inout self hash:HashValue key:K value:V -> (i64, Option[V])
+    mut eq = equivalent key self.entries
+    mut hasher = get_hash self.entries
+    match self.indices.entry hash.get eq hasher
+      hash_table.Entry.Occupied(entry) ->
+        mut i = entry.get
+        mrp_val = self.entries[i].value
+        self.entries[i].value = value
+        (i, Some mrp_val)
+      hash_table.Entry.Vacant(mut entry) ->
+        mut i = self.entries.length
+        entry.insert i
+        self.push_entry hash key value
+        assert_eq self.indices.length self.entries.length
+        (i, None)
+
+  ## Same as `insert_full`, except it also replaces the key
+  pub def replace_full inout self hash:HashValue key:K value:V -> (i64, Option[(K, V)])
+    mut eq = equivalent key self.entries
+    mut hasher = get_hash self.entries
+    match self.indices.entry hash.get eq hasher
+      hash_table.Entry.Occupied(mut entry) ->
+        mut i = entry.get
+        mut entry = self.entries[i]
+        mrp_val = entry.key
+        entry.key = key
+        mrp_val_2 = entry.value
+        entry.value = value
+        mut kv = (mrp_val, mrp_val_2)
+        (i, Some kv)
+      hash_table.Entry.Vacant(mut entry) ->
+        mut i = self.entries.length
+        entry.insert i
+        self.push_entry hash key value
+        assert_eq self.indices.length self.entries.length
+        (i, None)
+
+  ## Remove an entry by shifting all entries that follow it
+  pub def shift_remove_full[Q] inout self hash:HashValue key:Q -> Option[(i64, K, V)] where Q: Equivalent
+    mut eq = equivalent key self.entries
+    mut (index, _) = ((self.indices.find_entry hash.get eq).ok?).remove
+    mut (key, value) = self.shift_remove_finish index
+    Some (index, key, value)
+
+  ## Remove an entry by swapping it with the last
+  pub def swap_remove_full[Q] inout self hash:HashValue key:Q -> Option[(i64, K, V)] where Q: Equivalent
+    mut eq = equivalent key self.entries
+    mut (index, _) = ((self.indices.find_entry hash.get eq).ok?).remove
+    mut (key, value) = self.swap_remove_finish index
+    Some (index, key, value)
+
+  ## Erase `start..end` from `indices`, and shift `end..` indices down to `start..`
+  ##
+  ## All of these items should still be at their original location in `entries`.
+  ## This is used by `drain`, which will let `Vec::drain` do the work on `entries`.
+  pub def erase_indices inout self start:i64 r_end:i64 -> ()
+    mut (init, shifted_entries) = self.entries.split_at r_end
+    mut (start_entries, erased_entries) = init.split_at start
+    erased = erased_entries.length
+    shifted = shifted_entries.length
+    half_capacity = self.indices.capacity / 2
+    if erased == 0
+      ()
+    elif ((start + shifted) < half_capacity) and (start < erased)
+      self.indices.clear
+      insert_bulk_no_grow self.indices start_entries
+      insert_bulk_no_grow self.indices shifted_entries
+    elif (erased + shifted) < half_capacity
+      for (mut i, mut entry) in ((start..9223372036854775807).zip) erased_entries
+        erase_index self.indices entry.hash i
+      for entry_2 in ((((start..9223372036854775807).zip) (r_end..9223372036854775807)).zip) shifted_entries
+        mut new = (entry_2.0).0
+        mut old = (entry_2.0).1
+        mut entry = entry_2.1
+        update_index self.indices entry.hash old new
+    else
+      offset = r_end - start
+      self.indices.retain fn (i_in)
+        mut i = i_in
+        if i >= r_end
+          i -= offset
+          true
+        else
+          i < start
+    assert_eq self.indices.length (start + shifted)
+
+  pub def retain_in_order[F] inout self keep_in:F -> ()
+    mut keep = keep_in
+    helper = fn (entry_in)
+      mut entry = entry_in
+      keep entry.key entry.value
+    self.entries.retain_mut fn (entry_in)
+      mut entry = entry_in
+      keep entry.key entry.value
+    if self.entries.length < self.indices.length
+      self.rebuild_hash_table
+
+  pub def rebuild_hash_table inout self -> ()
+    self.indices.clear
+    insert_bulk_no_grow self.indices self.entries
+
+  pub def reverse inout self -> ()
+    self.entries.reverse
+    len = self.entries.length
+    for _i in self.indices
+      mut i = _i
+      i = (len - i) - 1
+
+  ## Reserve entries capacity, rounded up to match the indices
+  pub def reserve_entries inout self additional:i64 -> ()
+    try_capacity = Ord.min self.indices.capacity Core.MAX_ENTRIES_CAPACITY
+    mut try_add = try_capacity - self.entries.length
+    if (try_add > additional) and (self.entries.try_reserve_exact try_add).is_ok
+      return ()
+    self.entries.reserve_exact additional
+
+  ## Insert a key-value pair in `entries`,
+  ## *without* checking whether it already exists.
+  pub def insert_unique inout self hash:HashValue key:K value:V -> Bucket[K, V]
+    mut i = self.indices.length
+    assert_eq i self.entries.length
+    self.indices.insert_unique hash.get i (get_hash self.entries)
+    self.push_entry hash key value
+    self.entries[i]
+
+  ## Replaces the key at the given index,
+  ## *without* checking whether it already exists.
+  pub def replace_index_unique inout self index:i64 hash:HashValue key:K -> K
+    erase_index self.indices self.entries[index].hash index
+    self.indices.insert_unique hash.get index (get_hash self.entries)
+    mut entry = self.entries[index]
+    entry.hash = hash
+    mrp_val = entry.key
+    entry.key = key
+    mrp_val
+
+  ## Insert a key-value pair in `entries` at a particular index,
+  ## *without* checking whether it already exists.
+  pub def shift_insert_unique inout self index:i64 hash:HashValue key:K value:V -> Bucket[K, V]
+    mut r_end = self.indices.length
+    assert (index <= r_end)
+    self.increment_indices index r_end
+    entries = self.entries
+    self.indices.insert_unique hash.get index fn (i)
+      assert_ne i index
+      i_val = if (i < index) == true then i else (i - 1)
+      entries[i_val].hash.get
+    if self.entries.length == self.entries.capacity
+      self.reserve_entries 1
+    self.entries.insert index (Bucket { hash: hash, key: key, value: value })
+    self.entries[index]
+
+  ## Remove an entry by shifting all entries that follow it
+  pub def shift_remove_index inout self index:i64 -> Option[(K, V)]
+    match self.entries.get index
+      Some(mut entry) ->
+        erase_index self.indices entry.hash index
+        Some (self.shift_remove_finish index)
+      None ->
+        None
+
+  ## Remove an entry by shifting all entries that follow it
+  ##
+  ## The index should already be removed from `self.indices`.
+  pub def shift_remove_finish inout self index:i64 -> (K, V)
+    self.decrement_indices (index + 1) self.entries.length
+    entry = self.entries.remove index
+    (entry.key, entry.value)
+
+  ## Remove an entry by swapping it with the last
+  pub def swap_remove_index inout self index:i64 -> Option[(K, V)]
+    match self.entries.get index
+      Some(mut entry) ->
+        erase_index self.indices entry.hash index
+        Some (self.swap_remove_finish index)
+      None ->
+        None
+
+  ## Finish removing an entry by swapping it with the last
+  ##
+  ## The index should already be removed from `self.indices`.
+  pub def swap_remove_finish inout self index:i64 -> (K, V)
+    mut entry = self.entries.swap_remove index
+    if let Some(mut entry) = self.entries.get index
+      mut last = self.entries.length
+      update_index self.indices entry.hash last index
+    (entry.key, entry.value)
+
+  ## Decrement all indices in the range `start..end`.
+  ##
+  ## The index `start - 1` should not exist in `self.indices`.
+  ## All entries should still be in their original positions.
+  pub def decrement_indices inout self start:i64 r_end:i64 -> ()
+    mut shifted_entries = self.entries[start:r_end]
+    if shifted_entries.length > (self.indices.capacity / 2)
+      for _i in self.indices
+        mut i = _i
+        if (start <= i) and (i < r_end)
+          i -= 1
+    else
+      for (mut i, mut entry) in ((start..r_end).zip) shifted_entries
+        update_index self.indices entry.hash i (i - 1)
+
+  ## Increment all indices in the range `start..end`.
+  ##
+  ## The index `end` should not exist in `self.indices`.
+  ## All entries should still be in their original positions.
+  pub def increment_indices inout self start:i64 r_end:i64 -> ()
+    mut shifted_entries = self.entries[start:r_end]
+    if shifted_entries.length > (self.indices.capacity / 2)
+      for _i in self.indices
+        mut i = _i
+        if (start <= i) and (i < r_end)
+          i += 1
+    else
+      for (mut i, mut entry) in (((start..r_end).zip) shifted_entries).rev
+        update_index self.indices entry.hash i (i + 1)
+
+  pub def move_index inout self r_from:i64 to:i64 -> ()
+    from_hash = self.entries[r_from].hash
+    if r_from != to
+      self.entries[to]
+      mut bucket = (self.indices.find_bucket_index from_hash.get (fn (i) = i == r_from)).expect "index not found"
+      self.move_index_inner r_from to
+      (self.indices.get_bucket_mut bucket).unwrap = to
+
+  pub def move_index_inner inout self r_from:i64 to:i64 -> ()
+    if r_from < to
+      self.decrement_indices (r_from + 1) (to + 1)
+      self.entries[r_from:(to + 1)].rotate_left 1
+    elif to < r_from
+      self.increment_indices to r_from
+      self.entries[to:(r_from + 1)].rotate_right 1
+
+  pub def swap_indices inout self a:i64 b:i64 -> ()
+    if (a == b) and (a < self.entries.length)
+      return ()
+    match self.indices.get_disjoint_mut [self.entries[a].hash.get, self.entries[b].hash.get] (fn (i, x) = if (i == 0) == true then (x == a) else (x == b))
+      [Some(mut ref_a), Some(mut ref_b)] ->
+        msw_val = ref_a
+        ref_a = ref_b
+        ref_b = msw_val
+        self.entries.swap a b
+      _ -> panic "indices not found"
+@test
+pub def test_assert_send_sync -> ()
+  assert_send_sync[Core[i32, i32]]
+
+test "assert_send_sync"
+  test_assert_send_sync

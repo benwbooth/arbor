@@ -1,0 +1,631 @@
+## Auto-ported from frame_result.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import thiserror.__private21
+import tracing
+import tracing.metadata
+import tracing.callsite
+import tracing.level_filters
+import tracing.__macro_support
+import tracing.log
+import tracing.dispatcher
+import backend
+pub from smithay.backend.allocator import Buffer
+pub from smithay.backend.allocator import Slot
+pub from smithay.backend.allocator.dmabuf import AsDmabuf
+pub from smithay.backend.allocator.dmabuf import Dmabuf
+pub from smithay.backend.drm import Framebuffer
+pub from smithay.backend.renderer import Bind
+pub from smithay.backend.renderer import Blit
+pub from smithay.backend.renderer import Color32F
+pub from smithay.backend.renderer import Frame
+pub from smithay.backend.renderer import Renderer
+pub from smithay.backend.renderer.damage import OutputDamageTracker
+pub from smithay.backend.renderer.element import Element
+pub from smithay.backend.renderer.element import Id
+pub from smithay.backend.renderer.element import RenderElement
+pub from smithay.backend.renderer.element import RenderElementStates
+pub from smithay.backend.renderer.app_sync import SyncPoint
+pub from smithay.backend.renderer.utils import CommitCounter
+pub from smithay.backend.renderer.utils import DamageSet
+pub from smithay.backend.renderer.utils import DamageSnapshot
+pub from smithay.backend.renderer.utils import OpaqueRegions
+pub from smithay.output import OutputNoMode
+pub from smithay.utils import Buffer as BufferCoords
+pub from smithay.utils import Physical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Scale
+pub from smithay.utils import Size
+pub from smithay.utils import Transform
+pub from backend.drm.compositor import DrmScanoutBuffer
+pub from backend.drm.compositor import ScanoutBuffer
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from tracing import Level
+pub from tracing import Event
+
+## Result for [`DrmCompositor::render_frame`][super::DrmCompositor::render_frame]
+##
+## **Note**: This struct may contain a reference to the composited buffer
+## of the primary display plane. Dropping it will remove said reference and
+## allows the buffer to be reused.
+##
+## Keeping the buffer longer may cause the following issues:
+## - **Too much damage** - until the buffer is marked free it is not considered
+## submitted by the swapchain, causing the age value of newly queried buffers
+## to be lower than necessary, potentially resulting in more rendering than necessary.
+## To avoid this make sure the buffer is dropped before starting the next render.
+## - **Exhaustion of swapchain images** - Continuing rendering while holding on
+## to too many buffers may cause the swapchain to run out of images, returning errors
+## on rendering until buffers are freed again. The exact amount of images in a
+## swapchain is an implementation detail, but should generally be expect to be
+## large enough to hold onto at least one `RenderFrameResult`.
+pub struct RenderFrameResult[B: Buffer, F: Framebuffer, E]
+  ## If this frame contains any changes and should be submitted
+  pub is_empty: bool
+  ## The render element states of this frame
+  pub states: RenderElementStates
+  ## Element for the primary plane
+  pub primary_element: PrimaryPlaneElement[B, F, E]
+  ## Overlay elements in front to back order
+  pub overlay_elements: Array[E]
+  ## Optional cursor plane element
+  ##
+  ## If set always above all other elements
+  pub cursor_element: Option[E]
+  pub primary_plane_element_id: Id
+  pub supports_fencing: bool
+
+impl[B: Buffer, F: Framebuffer, E] RenderFrameResult[B, F, E]
+  ## Returns if synchronization with kms submission can't be guaranteed through the available apis.
+  pub def needs_sync self -> bool
+    if let PrimaryPlaneElement.Swapchain(element) = self.primary_element
+      (not self.supports_fencing) or (not element.sync.is_exportable)
+    else
+      false
+
+
+pub struct SwapchainElement[B: Buffer]
+  pub id: Id
+  pub slot: Slot[B]
+  pub transform: Transform
+  pub damage: DamageSnapshot[i32, BufferCoords]
+
+impl[B: Buffer] Element for SwapchainElement[B]
+  def id self -> Id
+    self.id
+  def current_commit self -> CommitCounter
+    self.damage.current_commit
+  def src self -> Rectangle[f64, BufferCoords]
+    (Rectangle.from_size self.slot.size).to_f64
+  def geometry self _scale:Scale[f64] -> Rectangle[i32, Physical]
+    Rectangle.from_size ((self.slot.size.to_logical 1 self.transform).to_physical 1)
+  def transform self -> Transform
+    self.transform
+  def damage_since self scale:Scale[f64] commit:Option[CommitCounter] -> DamageSet[i32, Physical]
+    call_res = (self.damage.damage_since commit).map fn (d)
+      d.map (fn (d) = (d.to_logical 1 self.transform self.slot.size).to_physical 1)
+    call_res ?? (DamageSet.from_slice [self.geometry scale])
+  def opaque_regions self scale:Scale[f64] -> OpaqueRegions[i32, Physical]
+    OpaqueRegions.from_slice [self.geometry scale]
+
+pub enum FrameResultDamageElement[E, B: Buffer]
+  Element(E)
+  Swapchain(SwapchainElement[B])
+
+impl[E, B] Element for FrameResultDamageElement[E, B] where E: Element, B: Buffer
+  def id self -> Id
+    match self
+      FrameResultDamageElement.Element(e) ->
+        e.id
+      FrameResultDamageElement.Swapchain(e) ->
+        e.id
+  def current_commit self -> CommitCounter
+    match self
+      FrameResultDamageElement.Element(e) ->
+        e.current_commit
+      FrameResultDamageElement.Swapchain(e) ->
+        e.current_commit
+  def src self -> Rectangle[f64, BufferCoords]
+    match self
+      FrameResultDamageElement.Element(e) ->
+        e.src
+      FrameResultDamageElement.Swapchain(e) ->
+        e.src
+  def geometry self scale:Scale[f64] -> Rectangle[i32, Physical]
+    match self
+      FrameResultDamageElement.Element(e) ->
+        e.geometry scale
+      FrameResultDamageElement.Swapchain(e) ->
+        e.geometry scale
+  def location self scale:Scale[f64] -> Point[i32, Physical]
+    match self
+      FrameResultDamageElement.Element(e) ->
+        e.location scale
+      FrameResultDamageElement.Swapchain(e) ->
+        e.location scale
+  def transform self -> Transform
+    match self
+      FrameResultDamageElement.Element(e) ->
+        e.transform
+      FrameResultDamageElement.Swapchain(e) ->
+        e.transform
+  def damage_since self scale:Scale[f64] commit:Option[CommitCounter] -> DamageSet[i32, Physical]
+    match self
+      FrameResultDamageElement.Element(e) ->
+        e.damage_since scale commit
+      FrameResultDamageElement.Swapchain(e) ->
+        e.damage_since scale commit
+  def opaque_regions self scale:Scale[f64] -> OpaqueRegions[i32, Physical]
+    match self
+      FrameResultDamageElement.Element(e) ->
+        e.opaque_regions scale
+      FrameResultDamageElement.Swapchain(e) ->
+        e.opaque_regions scale
+
+## Defines the element for the primary plane
+pub enum PrimaryPlaneElement[B: Buffer, F: Framebuffer, E]
+  ## A slot from the swapchain was used for rendering
+  ## the primary plane
+  Swapchain(PrimarySwapchainElement[B, F])
+  ## An element has been assigned for direct scan-out
+  Element(E)
+
+impl[B: Buffer, F: Framebuffer, E] Debug for PrimaryPlaneElement[B, F, E]
+  def fmt self inout f:Formatter -> Result
+    match self
+      PrimaryPlaneElement.Swapchain(mut __self_0) ->
+        Formatter.debug_tuple_field1_finish f "Swapchain" __self_0
+      PrimaryPlaneElement.Element(mut __self_0) ->
+        Formatter.debug_tuple_field1_finish f "Element" __self_0
+
+## Error for [`RenderFrameResult::blit_frame_result`]
+pub enum BlitFrameResultError[R, E]
+  ## A render error occurred
+  Rendering(R)
+  ## A error occurred during exporting the buffer
+  Export(E)
+
+impl[R, E] Debug for BlitFrameResultError[R, E]
+  def fmt self inout f:Formatter -> Result
+    match self
+      BlitFrameResultError.Rendering(mut __self_0) ->
+        Formatter.debug_tuple_field1_finish f "Rendering" __self_0
+      BlitFrameResultError.Export(mut __self_0) ->
+        Formatter.debug_tuple_field1_finish f "Export" __self_0
+
+impl[R, E] Error for BlitFrameResultError[R, E]
+  def source self -> Option[String]
+    match self
+      BlitFrameResultError.Rendering(transparent) ->
+        thiserror.__private21.Error.source transparent.as_dyn_error
+      BlitFrameResultError.Export(transparent) ->
+        thiserror.__private21.Error.source transparent.as_dyn_error
+
+impl[R, E] Display for BlitFrameResultError[R, E]
+  def fmt self inout __formatter:Formatter -> Result
+    match self
+      BlitFrameResultError.Rendering(mut _0) ->
+        Display.fmt _0 __formatter
+      BlitFrameResultError.Export(mut _0) ->
+        Display.fmt _0 __formatter
+
+impl[B, F, E] RenderFrameResult[B, F, E] where B: Buffer, F: Framebuffer
+  ## Get the damage of this frame for the specified dtr and age
+  pub def damage_from_age self inout damage_tracker:OutputDamageTracker age:i64 filter:IntoIterator -> Result[(Option[Array[Rectangle[i32, Physical]]], RenderElementStates), OutputNoMode] where E: Element
+    filter_ids: Set[Id] = filter
+    mut elements: Array[FrameResultDamageElement[E, B]] = []
+    if let Some(mut cursor) = self.cursor_element
+      if not (filter_ids.contains cursor.id)
+        elements.push (FrameResultDamageElement.Element cursor)
+    call_res = (self.overlay_elements.filter (fn (e:E) = not (filter_ids.contains e.id))).map fn (e_in:E)
+      mut e = e_in
+      FrameResultDamageElement.Element e
+    elements.extend call_res
+    mut primary_render_element = do
+      scrutinee = self.primary_element
+      mut matched = false
+      mut match_result = None
+      if not matched
+        match scrutinee
+          PrimaryPlaneElement.Swapchain(inner) ->
+            mut slot = inner.slot
+            mut transform = inner.transform
+            mut damage = inner.damage
+            matched = true
+            match_val = match slot.buffer
+              ScanoutBuffer.Swapchain(slot) -> slot
+              _ -> panic "internal error: entered unreachable code"
+            match_result = Some (FrameResultDamageElement.Swapchain (SwapchainElement { id: self.primary_plane_element_id, transform: transform, slot: match_val, damage: damage }))
+          _ -> ()
+      if not matched
+        match scrutinee
+          PrimaryPlaneElement.Element(inner_2) ->
+            mut e = inner_2
+            matched = true
+            match_result = Some (FrameResultDamageElement.Element e)
+          _ -> ()
+      match_result.unwrap
+    elements.push primary_render_element
+    damage_tracker.damage_output age elements
+
+
+impl[B, F, E] RenderFrameResult[B, F, E] where B: Buffer + AsDmabuf, F: Framebuffer
+  ## Blit the frame result
+  pub def blit_frame_result[R] self size:Size[i32, Physical] transform:Transform scale:Scale[f64] inout renderer:R inout framebuffer:Framebuffer damage:IntoIterator filter:IntoIterator -> Result[SyncPoint, BlitFrameResultError[Error, Error]] where R: Renderer + Bind + Blit, E: Element + RenderElement
+    filter_ids: Set[Id] = filter
+    if damage.is_empty
+      return Ok SyncPoint.signaled
+    mut opaque_regions: Array[Rectangle[i32, Physical]] = []
+    mut elements_to_render: Array[E] = []
+    if let Some(mut cursor_element) = self.cursor_element
+      if not (filter_ids.contains cursor_element.id)
+        elements_to_render.push cursor_element
+        opaque_regions.extend (cursor_element.opaque_regions scale)
+    for _element in self.overlay_elements.filter (fn (e:E) = not (filter_ids.contains e.id))
+      mut element = _element
+      elements_to_render.push element
+      opaque_regions.extend (element.opaque_regions scale)
+    primary_dmabuf = do
+      scrutinee = self.primary_element
+      mut matched = false
+      mut match_result = None
+      if not matched
+        match scrutinee
+          PrimaryPlaneElement.Swapchain(inner) ->
+            mut slot = inner.slot
+            mut sync = inner.sync
+            matched = true
+            mut dmabuf = match slot.buffer
+              ScanoutBuffer.Swapchain(slot) -> (slot.export.map_err BlitFrameResultError.Export)?
+              _ -> panic "internal error: entered unreachable code"
+            mut size = dmabuf.size
+            mut geometry = Rectangle.from_size ((size.to_logical 1 Transform.Normal).to_physical 1)
+            opaque_regions.push geometry
+            match_result = Some (Some (sync, dmabuf, geometry))
+          _ -> ()
+      if not matched
+        match scrutinee
+          PrimaryPlaneElement.Element(inner_2) ->
+            mut e = inner_2
+            matched = true
+            elements_to_render.push e
+            opaque_regions.extend (e.opaque_regions scale)
+            match_result = Some (None)
+          _ -> ()
+      match_result.unwrap
+    mut clear_damage = Rectangle.subtract_rects_many_in_place damage opaque_regions
+    mut sync: Option[SyncPoint] = None
+    if not clear_damage.is_empty
+      __CALLSITE: DefaultCallsite = do
+        META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/compositor/frame_result.rs:336" "smithay::backend::drm::compositor::frame_result" tracing.Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/compositor/frame_result.rs") (tracing_core.__macro_support.Option.Some 336) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::compositor::frame_result") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+        tracing.callsite.DefaultCallsite.new META
+      mut cond = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+      if cond
+        cond = do
+          mut interest = __CALLSITE.interest
+          (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+      mut enabled = cond
+      if (enabled and true)
+        block_val = do
+          __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "clearing frame damage $clear_damage"]
+        helper = fn (value_set_in:ValueSet)
+          mut value_set = value_set_in
+          mut meta = __CALLSITE.metadata
+          Event.dispatch meta value_set
+          match_val = match Level.TRACE
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.TRACE
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  tracing.__macro_support.__tracing_log meta logger log_meta value_set
+            else
+              ()
+          else
+            ()
+          ()
+        helper block_val
+      else
+        match_val_2 = match Level.TRACE
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.TRACE
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                block_val_2 = do
+                  __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "clearing frame damage $clear_damage"]
+                tracing.__macro_support.__tracing_log meta logger log_meta block_val_2
+          else
+            ()
+        else
+          ()
+      mut frame = ((renderer.render framebuffer size transform).map_err BlitFrameResultError.Rendering)?
+      ((frame.clear Color32F.BLACK clear_damage).map_err BlitFrameResultError.Rendering)?
+      sync = Some ((frame.finish.map_err BlitFrameResultError.Rendering)?)
+    if let Some((mut primary_dmabuf_sync, mut dmabuf, mut geometry)) = primary_dmabuf
+      blit_damage = damage.filter_map (fn (d) = d.intersection geometry)
+      __CALLSITE: DefaultCallsite = do
+        META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/compositor/frame_result.rs:356" "smithay::backend::drm::compositor::frame_result" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/compositor/frame_result.rs") (tracing_core.__macro_support.Option.Some 356) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::compositor::frame_result") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+        tracing.callsite.DefaultCallsite.new META
+      mut cond_2 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+      if cond_2
+        cond_2 = do
+          mut interest = __CALLSITE.interest
+          (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+      mut enabled = cond_2
+      if (enabled and true)
+        block_val_3 = do
+          __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "blitting frame with damage: $blit_damage"]
+        helper_2 = fn (value_set_in:ValueSet)
+          mut value_set = value_set_in
+          mut meta = __CALLSITE.metadata
+          Event.dispatch meta value_set
+          match_val_3 = match Level.TRACE
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_3 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.TRACE
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  tracing.__macro_support.__tracing_log meta logger log_meta value_set
+            else
+              ()
+          else
+            ()
+          ()
+        helper_2 block_val_3
+      else
+        match_val_4 = match Level.TRACE
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_4 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.TRACE
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                block_val_4 = do
+                  __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "blitting frame with damage: $blit_damage"]
+                tracing.__macro_support.__tracing_log meta logger log_meta block_val_4
+          else
+            ()
+        else
+          ()
+      ((renderer.wait primary_dmabuf_sync).map_err BlitFrameResultError.Rendering)?
+      mut fb = ((renderer.bind dmabuf).map_err BlitFrameResultError.Rendering)?
+      for _rect in blit_damage
+        mut rect = _rect
+        sync = Some (((renderer.blit fb framebuffer rect rect backend.renderer.TextureFilter.Linear).map_err BlitFrameResultError.Rendering)?)
+    if not elements_to_render.is_empty
+      __CALLSITE: DefaultCallsite = do
+        META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/compositor/frame_result.rs:382" "smithay::backend::drm::compositor::frame_result" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/compositor/frame_result.rs") (tracing_core.__macro_support.Option.Some 382) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::compositor::frame_result") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+        tracing.callsite.DefaultCallsite.new META
+      mut cond_3 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+      if cond_3
+        cond_3 = do
+          mut interest = __CALLSITE.interest
+          (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+      mut enabled = cond_3
+      if (enabled and true)
+        block_val_5 = do
+          __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "drawing ${elements_to_render.length} frame element(s)"]
+        helper_3 = fn (value_set_in:ValueSet)
+          mut value_set = value_set_in
+          mut meta = __CALLSITE.metadata
+          Event.dispatch meta value_set
+          match_val_5 = match Level.TRACE
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_5 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.TRACE
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  tracing.__macro_support.__tracing_log meta logger log_meta value_set
+            else
+              ()
+          else
+            ()
+          ()
+        helper_3 block_val_5
+      else
+        match_val_6 = match Level.TRACE
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_6 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.TRACE
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                block_val_6 = do
+                  __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "drawing ${elements_to_render.length} frame element(s)"]
+                tracing.__macro_support.__tracing_log meta logger log_meta block_val_6
+          else
+            ()
+        else
+          ()
+      mut frame = ((renderer.render framebuffer size transform).map_err BlitFrameResultError.Rendering)?
+      for element in elements_to_render.rev
+        mut src = element.src
+        mut dst = element.geometry scale
+        mut element_damage = damage.filter_map fn (d)
+          (d.intersection dst).map fn (d_in)
+            mut d = d_in
+            d.loc -= dst.loc
+            d
+        if element_damage.is_empty
+          continue
+        __CALLSITE: DefaultCallsite = do
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/compositor/frame_result.rs:406" "smithay::backend::drm::compositor::frame_result" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/compositor/frame_result.rs") (tracing_core.__macro_support.Option.Some 406) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::compositor::frame_result") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        mut cond_4 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+        if cond_4
+          cond_4 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut enabled = cond_4
+        if (enabled and true)
+          block_val_7 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "drawing frame element with damage: $element_damage"]
+          helper_4 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            match_val_7 = match Level.TRACE
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if match_val_7 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                mut level = match Level.TRACE
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          helper_4 block_val_7
+        else
+          match_val_8 = match Level.TRACE
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_8 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.TRACE
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  block_val_8 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "drawing frame element with damage: $element_damage"]
+                  tracing.__macro_support.__tracing_log meta logger log_meta block_val_8
+            else
+              ()
+          else
+            ()
+        ((element.draw frame src dst element_damage [] None).map_err BlitFrameResultError.Rendering)?
+      Ok ((frame.finish.map_err BlitFrameResultError.Rendering)?)
+    else
+      Ok (sync ?? SyncPoint.default_val)
+
+
+impl[B: Buffer, F: Framebuffer, E] Debug for RenderFrameResult[B, F, E]
+  def fmt self inout f:Formatter -> Result
+    ((((((f.debug_struct "RenderFrameResult").field "is_empty" self.is_empty).field "states" self.states).field "primary_element" self.primary_element).field "overlay_elements" self.overlay_elements).field "cursor_element" self.cursor_element).finish
+
+## Defines the element for the primary plane in cases where a composited buffer was used.
+pub struct PrimarySwapchainElement[B: Buffer, F: Framebuffer]
+  ## The slot from the swapchain
+  pub slot: DrmScanoutBuffer[B, F]
+  ## Sync point
+  pub sync: SyncPoint
+  ## The transform applied during rendering
+  pub transform: Transform
+  ## The damage on the primary plane
+  pub damage: DamageSnapshot[i32, BufferCoords]
+
+impl[B: Buffer, F: Framebuffer] Debug for PrimarySwapchainElement[B, F]
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field4_finish f "PrimarySwapchainElement" "slot" self.slot "sync" self.sync "transform" self.transform "damage" self.damage
+
+impl[B: Buffer, F: Framebuffer] PrimarySwapchainElement[B, F]
+  ## Access the underlying swapchain buffer
+  pub def buffer self -> B
+    match self.slot.buffer
+      ScanoutBuffer.Swapchain(slot) ->
+        slot
+      _ ->
+        panic "internal error: entered unreachable code"

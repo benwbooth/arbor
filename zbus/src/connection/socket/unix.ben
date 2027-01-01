@@ -1,0 +1,143 @@
+## Auto-ported from unix.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import libc
+import log
+import net
+import connection
+import fdo
+pub from async_io import Async
+pub from net import UnixStream
+pub from rustix.app_net import RecvAncillaryBuffer
+pub from rustix.app_net import RecvAncillaryMessage
+pub from rustix.app_net import RecvFlags
+pub from rustix.app_net import SendAncillaryBuffer
+pub from rustix.app_net import SendAncillaryMessage
+pub from rustix.app_net import SendFlags
+pub from rustix.app_net import recvmsg
+pub from rustix.app_net import sendmsg
+pub from zbus.utils import FDS_MAX
+pub from fdo import ConnectionCredentials
+pub from rustix.app_net.sockopt import socket_peercred
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+impl ReadHalf for Async[UnixStream]
+  def recvmsg inout self inout buf:Array[u8] -> RecvmsgResult
+    poll_fn fn (cx_in)
+      mut cx = cx_in
+      mut match_result = None
+      while true
+        match fd_recvmsg self.as_fd buf
+          Err(e) if e.kind == "Interrupted" -> ()
+          Err(e) if e.kind == "WouldBlock" ->
+            match self.poll_readable cx
+              Poll.Pending ->
+                return Poll.Pending
+              Poll.Ready(res) ->
+                res?
+          mut v ->
+            match_result = Some (v?)
+            break
+      (len, fds) = match_result.unwrap
+      Poll.Ready (Ok (len, fds))
+  ## Supports passing file descriptors.
+  def can_pass_unix_fd self -> bool
+    true
+  def peer_credentials inout self -> Result[ConnectionCredentials, String]
+    get_unix_peer_creds self
+
+impl WriteHalf for Async[UnixStream]
+  def sendmsg inout self buffer:Array[u8] fds:Array[BorrowedFd] -> Result[i64, String]
+    poll_fn fn (cx_in)
+      mut cx = cx_in
+      while true
+        match fd_sendmsg self.as_fd buffer fds
+          Err(e) if e.kind == "Interrupted" -> ()
+          Err(e) if e.kind == "WouldBlock" ->
+            match self.poll_writable cx
+              Poll.Pending ->
+                return Poll.Pending
+              Poll.Ready(res) ->
+                res?
+          mut v -> return Poll.Ready v
+      ()
+  def close inout self -> Result[(), String]
+    stream = self
+    (Task.spawn_blocking (fn () = stream.get_ref.shutdown Shutdown.Both) "close socket")?
+  ## Supports passing file descriptors.
+  def can_pass_unix_fd self -> bool
+    true
+  def peer_credentials inout self -> Result[ConnectionCredentials, String]
+    connection.socket.ReadHalf.peer_credentials self
+
+pub def fd_recvmsg fd:BorrowedFd inout buffer:Array[u8] -> Result[(i64, Array[OwnedFd]), String]
+  mut iov = [IoSliceMut.new buffer]
+  mut cmsg_buffer = [panic "MaybeUninit without type"; rustix.cmsg_space (ScmRights FDS_MAX)]
+  mut ancillary = RecvAncillaryBuffer.new cmsg_buffer
+  msg = (recvmsg fd iov ancillary RecvFlags.empty)?
+  if msg.bytes == 0
+    return Err "failed to read from socket"
+  mut fds = []
+  for msg in ancillary.drain
+    match msg
+      RecvAncillaryMessage.ScmRights(mut iter) ->
+        fds.extend iter
+      RecvAncillaryMessage.ScmCredentials(_) ->
+        continue
+      _ ->
+        return Err "unexpected CMSG kind"
+  Ok (msg.bytes, fds)
+
+pub def fd_sendmsg fd:BorrowedFd buffer:Array[u8] fds:Array[BorrowedFd] -> Result[i64, String]
+  mut iov = [IoSlice.new buffer]
+  mut cmsg_buffer = [panic "MaybeUninit without type"; rustix.cmsg_space (ScmRights FDS_MAX)]
+  mut ancillary = SendAncillaryBuffer.new cmsg_buffer
+  if (not fds.is_empty) and (not (ancillary.push (SendAncillaryMessage.ScmRights fds)))
+    return Err "too many file descriptors"
+  mut flags = SendFlags.NOSIGNAL
+  mut sent = (sendmsg fd iov ancillary flags)?
+  if sent == 0
+    return Err "failed to write to buffer"
+  Ok sent
+
+pub def get_unix_peer_creds fd:AsFd -> Result[ConnectionCredentials, String]
+  fd_val = 0
+  (Task.spawn_blocking (fn () = get_unix_peer_creds_blocking fd_val) "peer credentials")?
+
+pub def get_unix_peer_creds_blocking fd:RawFd -> Result[ConnectionCredentials, String]
+  mut fd = BorrowedFd.borrow_raw fd
+  mut creds = ConnectionCredentials.default_val
+  ucred = (socket_peercred fd)?
+  mut uid = ucred.uid.as_raw
+  mut gid = ucred.gid.as_raw
+  mut pid = trunc_u32 ucred.pid.as_raw_nonzero.get
+  creds = (creds.set_unix_user_id uid).set_process_id pid
+  mut passwd: libc.passwd = libc.passwd {}
+  mut buf = [0; 16384]
+  mut result: i64 = 0
+  libc.getpwuid_r uid passwd (trunc_i64 0) buf.length result
+  if not (result == 0)
+    c_str = do
+      unsafe
+        ffi.read_cstr result.pw_name
+    username = c_str
+    mut ngroups = 64
+    mut groups = [0; trunc_i64 ngroups]
+    if (libc.getgrouplist username gid (trunc_i64 0) ngroups) >= 0
+      groups.truncate (trunc_i64 ngroups)
+      groups.sort
+      for _group in groups
+        mut group = _group
+        creds = creds.add_unix_group_id group
+    else
+      log.debug "Group lookup failed for user $username"
+  mut pidfd = 0
+  mut len = trunc_u32 (sizeof i32)
+  ret = libc.getsockopt 0 libc.SOL_SOCKET libc.SO_PEERPIDFD (ffi.addr_of pidfd) len
+  if ret == 0
+    creds = creds.set_process_fd (OwnedFd.from_raw_fd pidfd)
+  elif ret < 0
+    mut err = libc.strerror libc.errno
+    if (Some libc.errno) != (Some libc.ENOPROTOOPT)
+      return Err err
+  Ok creds

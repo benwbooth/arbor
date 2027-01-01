@@ -1,0 +1,275 @@
+## Auto-ported from app_state.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+pub from objc2.rc import Retained
+pub from objc2 import declare_class
+pub from objc2 import msg_send_id
+pub from objc2 import mutability
+pub from objc2 import ClassType
+pub from objc2 import DeclaredClass
+pub from objc2_app_kit import NSApplication
+pub from objc2_app_kit import NSApplicationActivationPolicy
+pub from objc2_app_kit import NSApplicationDelegate
+pub from objc2_app_kit import NSRunningApplication
+pub from objc2_foundation import MainThreadMarker
+pub from objc2_foundation import NSNotification
+pub from objc2_foundation import NSObject
+pub from objc2_foundation import NSObjectProtocol
+pub from platform_impl.macos.event_handler import EventHandler
+pub from platform_impl.macos.event_loop import notify_windows_of_exit
+pub from platform_impl.macos.event_loop import stop_app_immediately
+pub from platform_impl.macos.event_loop import ActiveEventLoop
+pub from platform_impl.macos.event_loop import PanicInfo
+pub from platform_impl.macos.observer import EventLoopWaker
+pub from platform_impl.macos.observer import RunLoop
+import platform_impl.macos.menu as menu
+pub from platform_impl.macos import WindowId
+pub from platform_impl.macos import DEVICE_ID
+pub from winit.event import DeviceEvent
+pub from winit.event import Event
+pub from winit.event import StartCause
+pub from winit.event import WindowEvent
+pub from winit.event_loop import ActiveEventLoop as RootActiveEventLoop
+pub from winit.event_loop import ControlFlow
+pub from winit.window import WindowId as RootWindowId
+
+@derive(Debug)
+pub struct AppState
+  pub activation_policy: Option[NSApplicationActivationPolicy]
+  pub default_menu: bool
+  pub activate_ignoring_other_apps: bool
+  pub run_loop: RunLoop
+  pub event_handler: EventHandler
+  pub stop_on_launch: Mutex[bool]
+  pub stop_before_wait: Mutex[bool]
+  pub stop_after_wait: Mutex[bool]
+  pub stop_on_redraw: Mutex[bool]
+  ## Whether `applicationDidFinishLaunching:` has been run or not.
+  pub is_launched: Mutex[bool]
+  ## Whether an `EventLoop` is currently running.
+  pub is_running: Mutex[bool]
+  ## Whether the user has requested the event loop to exit.
+  pub exit: Mutex[bool]
+  pub control_flow: Mutex[ControlFlow]
+  pub waker: EventLoopWaker
+  pub start_time: Mutex[Option[i64]]
+  pub wait_timeout: Mutex[Option[i64]]
+  pub pending_redraw: Array[WindowId]
+
+impl ApplicationDelegate
+  pub def new mtm:MainThreadMarker activation_policy:Option[NSApplicationActivationPolicy] default_menu:bool activate_ignoring_other_apps:bool -> Retained[ApplicationDelegate]
+    mut this = mtm.alloc.set_ivars (AppState { activation_policy: activation_policy, default_menu: default_menu, activate_ignoring_other_apps: activate_ignoring_other_apps, run_loop: RunLoop.main mtm, event_handler: EventHandler.new, stop_on_launch: Mutex.new false, stop_before_wait: Mutex.new false, stop_after_wait: Mutex.new false, stop_on_redraw: Mutex.new false, is_launched: Mutex.new false, is_running: Mutex.new false, exit: Mutex.new false, control_flow: Mutex.new ControlFlow.default_val, waker: EventLoopWaker.new, start_time: Mutex.new None, wait_timeout: Mutex.new None, pending_redraw: [] })
+    msg_send_id (super this) init
+
+  pub def did_finish_launching self _notification:NSNotification -> ()
+    trace_scope "applicationDidFinishLaunching:"
+    self.ivars.is_launched.set true
+    mut mtm = MainThreadMarker.r_from self
+    mut app = NSApplication.sharedApplication mtm
+    if let Some(mut activation_policy) = self.ivars.activation_policy
+      app.setActivationPolicy activation_policy
+    else
+      is_bundled = NSRunningApplication.currentApplication.bundleIdentifier.is_some
+      if not is_bundled
+        app.setActivationPolicy NSApplicationActivationPolicy.Regular
+    window_activation_hack app
+    app.activateIgnoringOtherApps self.ivars.activate_ignoring_other_apps
+    if self.ivars.default_menu
+      menu.initialize app
+    self.ivars.waker.start
+    self.set_is_running true
+    self.dispatch_init_events
+    if self.ivars.stop_on_launch.get
+      mut app = NSApplication.sharedApplication mtm
+      stop_app_immediately app
+
+  pub def will_terminate self _notification:NSNotification -> ()
+    trace_scope "applicationWillTerminate:"
+    mut mtm = MainThreadMarker.r_from self
+    mut app = NSApplication.sharedApplication mtm
+    notify_windows_of_exit app
+    self.internal_exit
+
+  pub def get mtm:MainThreadMarker -> Retained[ApplicationDelegate]
+    app = NSApplication.sharedApplication mtm
+    mut delegate = app.delegate.expect "a delegate was not configured on the application"
+    if delegate.is_kind_of
+      Retained.cast delegate
+    else
+      panic "tried to get a delegate that was not the one Winit has registered"
+
+  ## Place the event handler in the application delegate for the duration
+  ## of the given closure.
+  pub def set_event_handler[R] self handler:fn (Event[HandlePendingUserEvents], RootActiveEventLoop) -> () closure:fn () -> R -> R
+    self.ivars.event_handler.set handler closure
+
+  ## If `pump_events` is called to progress the event loop then we
+  ## bootstrap the event loop via `-[NSApplication run]` but will use
+  ## `CFRunLoopRunInMode` for subsequent calls to `pump_events`.
+  pub def set_stop_on_launch self -> ()
+    self.ivars.stop_on_launch.set true
+
+  pub def set_stop_before_wait self value:bool -> ()
+    self.ivars.stop_before_wait.set value
+
+  pub def set_stop_after_wait self value:bool -> ()
+    self.ivars.stop_after_wait.set value
+
+  pub def set_stop_on_redraw self value:bool -> ()
+    self.ivars.stop_on_redraw.set value
+
+  pub def set_wait_timeout self value:Option[i64] -> ()
+    self.ivars.wait_timeout.set value
+
+  ## Clears the `running` state and resets the `control_flow` state when an `EventLoop` exits.
+  ##
+  ## NOTE: that if the `NSApplication` has been launched then that state is preserved,
+  ## and we won't need to re-launch the app if subsequent EventLoops are run.
+  pub def internal_exit self -> ()
+    self.handle_event Event.LoopExiting
+    self.set_is_running false
+    self.set_stop_on_redraw false
+    self.set_stop_before_wait false
+    self.set_stop_after_wait false
+    self.set_wait_timeout None
+
+  pub def is_launched self -> bool
+    self.ivars.is_launched.get
+
+  pub def set_is_running self value:bool -> ()
+    self.ivars.is_running.set value
+
+  pub def is_running self -> bool
+    self.ivars.is_running.get
+
+  pub def exit self -> ()
+    self.ivars.exit.set true
+
+  pub def clear_exit self -> ()
+    self.ivars.exit.set false
+
+  pub def exiting self -> bool
+    self.ivars.exit.get
+
+  pub def set_control_flow self value:ControlFlow -> ()
+    self.ivars.control_flow.set value
+
+  pub def control_flow self -> ControlFlow
+    self.ivars.control_flow.get
+
+  pub def maybe_queue_window_event self window_id:WindowId event:WindowEvent -> ()
+    self.maybe_queue_event (Event.WindowEvent { window_id: RootWindowId window_id, event: event })
+
+  pub def handle_window_event self window_id:WindowId event:WindowEvent -> ()
+    self.handle_event (Event.WindowEvent { window_id: RootWindowId window_id, event: event })
+
+  pub def maybe_queue_device_event self event:DeviceEvent -> ()
+    self.maybe_queue_event (Event.DeviceEvent { device_id: DEVICE_ID, event: event })
+
+  pub def handle_redraw self window_id:WindowId -> ()
+    mut mtm = MainThreadMarker.r_from self
+    if not self.ivars.event_handler.in_use
+      self.handle_event (Event.WindowEvent { window_id: RootWindowId window_id, event: WindowEvent.RedrawRequested })
+      if self.ivars.stop_on_redraw.get
+        mut app = NSApplication.sharedApplication mtm
+        stop_app_immediately app
+
+  pub def queue_redraw self window_id:WindowId -> ()
+    mut pending_redraw = self.ivars.pending_redraw
+    if not (pending_redraw.contains window_id)
+      pending_redraw.push window_id
+    self.ivars.run_loop.wakeup
+
+  pub def maybe_queue_event self event:Event[HandlePendingUserEvents] -> ()
+    if not self.ivars.event_handler.in_use
+      self.handle_event event
+    else
+      log.debug ("event=$event " + "had to queue event since another is currently being handled")
+      this = self.retain
+      self.ivars.run_loop.queue_closure (fn () = this.handle_event event)
+
+  pub def handle_event self event:Event[HandlePendingUserEvents] -> ()
+    self.ivars.event_handler.handle_event event (ActiveEventLoop.new_root self.retain)
+
+  ## dispatch `NewEvents(Init)` + `Resumed`
+  pub def dispatch_init_events self -> ()
+    self.handle_event (Event.NewEvents StartCause.Init)
+    self.handle_event Event.Resumed
+
+  pub def wakeup self panic_info:Weak[PanicInfo] -> ()
+    mut mtm = MainThreadMarker.r_from self
+    _panic_info1 = panic_info.upgrade.expect "The panic info must exist here. This failure indicates a developer error."
+    if (_panic_info1.is_panicking or (not self.ivars.event_handler.ready)) or (not self.is_running)
+      return ()
+    if self.ivars.stop_after_wait.get
+      mut app = NSApplication.sharedApplication mtm
+      stop_app_immediately app
+    start = self.ivars.start_time.get.unwrap
+    mut cause = match self.control_flow
+      ControlFlow.Poll -> StartCause.Poll
+      ControlFlow.Wait -> StartCause.WaitCancelled { start: start, requested_resume: None }
+      ControlFlow.WaitUntil(mut requested_resume) ->
+        if os_monotonic_ms >= requested_resume
+          StartCause.ResumeTimeReached { start: start, requested_resume: requested_resume }
+        else
+          StartCause.WaitCancelled { start: start, requested_resume: Some requested_resume }
+    self.handle_event (Event.NewEvents cause)
+
+  pub def cleared self panic_info:Weak[PanicInfo] -> ()
+    mut mtm = MainThreadMarker.r_from self
+    _panic_info4 = panic_info.upgrade.expect "The panic info must exist here. This failure indicates a developer error."
+    if (_panic_info4.is_panicking or (not self.ivars.event_handler.ready)) or (not self.is_running)
+      return ()
+    self.handle_event (Event.UserEvent HandlePendingUserEvents)
+    redraw = self.ivars.pending_redraw
+    for _window_id in redraw
+      mut window_id = _window_id
+      self.handle_event (Event.WindowEvent { window_id: RootWindowId window_id, event: WindowEvent.RedrawRequested })
+    self.handle_event Event.AboutToWait
+    if self.exiting
+      mut app = NSApplication.sharedApplication mtm
+      stop_app_immediately app
+      notify_windows_of_exit app
+    if self.ivars.stop_before_wait.get
+      mut app = NSApplication.sharedApplication mtm
+      stop_app_immediately app
+    self.ivars.start_time.set (Some os_monotonic_ms)
+    mut wait_timeout = self.ivars.wait_timeout.get
+    mut app_timeout = match self.control_flow
+      ControlFlow.Wait -> None
+      ControlFlow.Poll -> Some os_monotonic_ms
+      ControlFlow.WaitUntil(mut instant) ->
+        Some instant
+    self.ivars.waker.start_at (min_timeout wait_timeout app_timeout)
+
+
+@derive(Debug)
+pub struct HandlePendingUserEvents
+
+## Returns the minimum `Option<Instant>`, taking into account that `None`
+## equates to an infinite timeout, not a zero timeout (so can't just use
+## `Option::min`)
+pub def min_timeout a:Option[i64] b:Option[i64] -> Option[i64]
+  a.map_or b fn (a_timeout_in)
+    mut a_timeout = a_timeout_in
+    b.map_or (Some a_timeout) fn (b_timeout_in)
+      mut b_timeout = b_timeout_in
+      Some (if (a_timeout < b_timeout) == true then a_timeout else b_timeout)
+
+## A hack to make activation of multiple windows work when creating them before
+## `applicationDidFinishLaunching:` / `Event::Event::NewEvents(StartCause::Init)`.
+##
+## Alternative to this would be the user calling `window.set_visible(true)` in
+## `StartCause::Init`.
+##
+## If this becomes too bothersome to maintain, it can probably be removed
+## without too much damage.
+pub def window_activation_hack app:NSApplication -> ()
+  app.windows.for_each fn (window)
+    if window.isVisible
+      log.trace "Activating visible window"
+      window.makeKeyAndOrderFront None
+      ()
+    else
+      log.trace "Skipping activating invisible window"
+      ()

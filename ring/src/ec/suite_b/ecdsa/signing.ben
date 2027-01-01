@@ -1,0 +1,272 @@
+## Auto-ported from signing.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import ring.arithmetic.montgomery
+import ring.cpu as cpu
+import ring.digest as digest
+import ring.ec as ec
+import ring.ec.suite_b.ops
+import ring.limb as limb
+import ring.pkcs8 as pkcs8
+import ring.sealed as sealed
+import ring.signature as signature
+import untrusted
+pub from ec.suite_b.ecdsa.digest_scalar import digest_scalar
+import ring.ec.suite_b.private_key as private_key
+pub from lib import app_error
+import ring.io.der as der
+pub from lib import app_rand
+pub from untrusted import Input
+
+pub def format_integer_tlv ops:ScalarOps a:Scalar inout out:Array[u8] -> i64
+  mut fixed = [0; ec.SCALAR_MAX_BYTES + 1]
+  fixed_val = fixed[:(ops.scalar_bytes_len + 1)]
+  limb.big_endian_from_limbs (ops.leak_limbs a) fixed_val[1:]
+  assert_eq fixed_val[0] 0
+  first_index = (fixed_val.position (fn (b) = b != 0)).unwrap
+  _first_index4 = if ((fixed_val[first_index] & 0x80) != 0) == true then (first_index - 1) else first_index
+  mut value = fixed_val[_first_index4:]
+  out[0] = der.Tag.Integer
+  assert (value.length < 128)
+  out[1] = trunc_u8 value.length
+  out[2:][:value.length].copy_from_slice value
+  2 + value.length
+
+
+## An ECDSA signing algorithm.
+pub struct EcdsaSigningAlgorithm
+  pub curve: ec.Curve
+  pub private_scalar_ops: PrivateScalarOps
+  pub private_key_ops: PrivateKeyOps
+  pub digest_alg: digest.Algorithm
+  pub pkcs8_template: pkcs8.Template
+  pub format_rs: fn (ScalarOps, Scalar, Scalar, Array[u8]) -> i64
+  pub id: AlgorithmID
+
+@derive(Debug, Eq)
+pub enum AlgorithmID
+  ECDSA_P256_SHA256_FIXED_SIGNING
+  ECDSA_P384_SHA384_FIXED_SIGNING
+  ECDSA_P256_SHA256_ASN1_SIGNING
+  ECDSA_P384_SHA384_ASN1_SIGNING
+
+impl PartialEq for EcdsaSigningAlgorithm
+  def eq self other:EcdsaSigningAlgorithm -> bool
+    self.id == other.id
+
+impl Eq for EcdsaSigningAlgorithm
+
+impl sealed.Sealed for EcdsaSigningAlgorithm
+
+## An ECDSA key pair, used for signing.
+pub struct EcdsaKeyPair
+  pub d: Scalar[R]
+  pub nonce_key: NonceRandomKey
+  pub alg: EcdsaSigningAlgorithm
+  pub public_key: PublicKey
+
+impl EcdsaKeyPair
+  ## Generates a new key pair and returns the key pair serialized as a
+  ## PKCS#8 document.
+  ##
+  ## The PKCS#8 document will be a v1 `OneAsymmetricKey` with the public key
+  ## included in the `ECPrivateKey` structure, as described in
+  ## [RFC 5958 Section 2] and [RFC 5915]. The `ECPrivateKey` structure will
+  ## not have a `parameters` field so the generated key is compatible with
+  ## PKCS#11.
+  ##
+  ## [RFC 5915]: https://tools.ietf.org/html/rfc5915
+  ## [RFC 5958 Section 2]: https://tools.ietf.org/html/rfc5958#section-2
+  pub def generate_pkcs8 alg:EcdsaSigningAlgorithm rng:dyn SecureRandom -> Result[pkcs8.Document, error.Unspecified]
+    mut cpu = cpu.features
+    private_key = (ec.Seed.generate alg.curve rng cpu)?
+    public_key = (private_key.compute_public_key cpu)?
+    Ok (pkcs8.wrap_key alg.pkcs8_template private_key.bytes_less_safe public_key)
+
+  ## Constructs an ECDSA key pair by parsing an unencrypted PKCS#8 v1
+  ## id-ecPublicKey `ECPrivateKey` key.
+  ##
+  ## The input must be in PKCS#8 v1 format. It must contain the public key in
+  ## the `ECPrivateKey` structure; `from_pkcs8()` will verify that the public
+  ## key and the private key are consistent with each other. The algorithm
+  ## identifier must identify the curve by name; it must not use an
+  ## "explicit" encoding of the curve. The `parameters` field of the
+  ## `ECPrivateKey`, if present, must be the same named curve that is in the
+  ## algorithm identifier in the PKCS#8 header.
+  pub def from_pkcs8 alg:EcdsaSigningAlgorithm pkcs8:Array[u8] rng:dyn SecureRandom -> Result[EcdsaKeyPair, error.KeyRejected]
+    mut key_pair = (ec.suite_b.key_pair_from_pkcs8 alg.curve alg.pkcs8_template (untrusted.Input.r_from pkcs8) cpu.features)?
+    EcdsaKeyPair.new alg key_pair rng
+
+  ## Constructs an ECDSA key pair from the private key and public key bytes
+  ##
+  ## The private key must encoded as a big-endian fixed-length integer. For
+  ## example, a P-256 private key must be 32 bytes prefixed with leading
+  ## zeros as needed.
+  ##
+  ## The public key is encoding in uncompressed form using the
+  ## Octet-String-to-Elliptic-Curve-Point algorithm in
+  ## [SEC 1: Elliptic Curve Cryptography, Version 2.0].
+  ##
+  ## This is intended for use by code that deserializes key pairs. It is
+  ## recommended to use `EcdsaKeyPair::from_pkcs8()` (with a PKCS#8-encoded
+  ## key) instead.
+  ##
+  ## [SEC 1: Elliptic Curve Cryptography, Version 2.0]:
+  ## http://www.secg.org/sec1-v2.pdf
+  pub def from_private_key_and_public_key alg:EcdsaSigningAlgorithm private_key:Array[u8] public_key:Array[u8] rng:dyn SecureRandom -> Result[EcdsaKeyPair, error.KeyRejected]
+    mut key_pair = (ec.suite_b.key_pair_from_bytes alg.curve (Input.r_from private_key) (Input.r_from public_key) cpu.features)?
+    EcdsaKeyPair.new alg key_pair rng
+
+  pub def new alg:EcdsaSigningAlgorithm key_pair:ec.KeyPair rng:dyn SecureRandom -> Result[EcdsaKeyPair, error.KeyRejected]
+    mut cpu = cpu.features
+    mut (seed, public_key) = key_pair.split
+    mut n = alg.private_scalar_ops.scalar_ops.scalar_modulus cpu
+    mut d = private_key.private_key_as_scalar n seed
+    mut d = alg.private_scalar_ops.to_mont d cpu
+    nonce_key = (NonceRandomKey.new alg seed rng)?
+    Ok (EcdsaKeyPair { d: d, nonce_key: nonce_key, alg: alg, public_key: PublicKey public_key })
+
+  ## Returns the signature of the `message` using a random nonce generated by `rng`.
+  pub def sign self rng:dyn SecureRandom message:Array[u8] -> Result[signature.Signature, error.Unspecified]
+    mut cpu = cpu.features
+    mut h = digest.digest self.alg.digest_alg message
+    mut nonce_rng = NonceRandom { key: self.nonce_key, message_digest: h, rng: rng }
+    self.sign_digest h nonce_rng cpu
+
+  ## Returns the signature of message digest `h` using a "random" nonce
+  ## generated by `rng`.
+  pub def sign_digest self h:digest.Digest rng:dyn SecureRandom cpu:cpu.Features -> Result[signature.Signature, error.Unspecified]
+    ops = self.alg.private_scalar_ops
+    scalar_ops = ops.scalar_ops
+    cops = scalar_ops.common
+    mut private_key_ops = self.alg.private_key_ops
+    mut q = cops.elem_modulus cpu
+    mut n = scalar_ops.scalar_modulus cpu
+    for _ in 0..100
+      mut k = (private_key.random_scalar self.alg.private_key_ops n rng)?
+      mut k_inv = ops.scalar_inv_to_mont k cpu
+      mut r = private_key_ops.point_mul_base k cpu
+      mut r = do
+        mut (x, _) = (private_key.affine_from_jacobian private_key_ops q r)?
+        mut x = q.elem_unencoded x
+        n.elem_reduced_to_scalar x
+      if n.is_zero r
+        continue
+      mut e = digest_scalar n h
+      mut s = do
+        mut e_plus_dr = scalar_ops.scalar_product self.d r cpu
+        n.add_assign e_plus_dr e
+        scalar_ops.scalar_product k_inv e_plus_dr cpu
+      if n.is_zero s
+        continue
+      call_res = signature.Signature.new fn (sig_bytes_in)
+        mut sig_bytes = sig_bytes_in
+        self.alg.format_rs scalar_ops r s sig_bytes
+      return Ok call_res
+    Err error.Unspecified
+
+
+## Generates an ECDSA nonce in a way that attempts to protect against a faulty
+## `SecureRandom`.
+pub struct NonceRandom
+  pub key: NonceRandomKey
+  pub message_digest: digest.Digest
+  pub rng: dyn SecureRandom
+
+impl Debug for NonceRandom
+  def fmt self inout f:Formatter -> Result
+    (f.debug_struct "NonceRandom").finish
+
+impl sealed.SecureRandom for NonceRandom
+  def fill_impl self inout dest:Array[u8] -> Result[(), error.Unspecified]
+    mut digest_alg = self.key._0.algorithm
+    mut ctx = digest.Context.new digest_alg
+    mut key = self.key._0
+    ctx.update key
+    assert (key.length <= (digest_alg.block_len / 2))
+    mut rand = [0; digest.MAX_BLOCK_LEN]
+    mut rand = rand[:(digest_alg.block_len - key.length)]
+    assert (rand.length >= dest.length)
+    (self.rng.fill rand)?
+    ctx.update rand
+    ctx.update self.message_digest
+    nonce = ctx.finish
+    dest.copy_from_slice nonce
+    Ok ()
+
+impl sealed.Sealed for NonceRandom
+
+pub struct NonceRandomKey
+  pub _0: digest.Digest
+
+pub def NonceRandomKey _0:digest.Digest -> NonceRandomKey
+  NonceRandomKey { _0 }
+
+impl NonceRandomKey
+  pub def new alg:EcdsaSigningAlgorithm seed:ec.Seed rng:dyn SecureRandom -> Result[NonceRandomKey, error.KeyRejected]
+    mut rand = [0; digest.MAX_OUTPUT_LEN]
+    mut rand = rand[0:alg.curve.elem_scalar_seed_len]
+    ((rng.fill rand).map_err (fn (pair:error.Unspecified) = app_error.KeyRejected.rng_failed))?
+    mut ctx = digest.Context.new alg.digest_alg
+    ctx.update rand
+    ctx.update seed.bytes_less_safe
+    Ok (NonceRandomKey ctx.finish)
+
+
+impl signature.KeyPair for EcdsaKeyPair
+  type PublicKey = PublicKey
+  def public_key self -> Self.PublicKey
+    self.public_key
+
+pub struct PublicKey
+  pub _0: ec.PublicKey
+
+pub def PublicKey _0:ec.PublicKey -> PublicKey
+  PublicKey { _0 }
+
+impl AsRef[Array[u8]] for PublicKey
+  def as_ref self -> Array[u8]
+    self._0
+
+pub def format_rs_fixed ops:ScalarOps r:Scalar s:Scalar inout out:Array[u8] -> i64
+  mut scalar_len = ops.scalar_bytes_len
+  mut (r_out, rest) = out.split_at_mut scalar_len
+  limb.big_endian_from_limbs (ops.leak_limbs r) r_out
+  mut (s_out, _) = rest.split_at_mut scalar_len
+  limb.big_endian_from_limbs (ops.leak_limbs s) s_out
+  2 * scalar_len
+
+pub def format_rs_asn1 ops:ScalarOps r:Scalar s:Scalar inout out:Array[u8] -> i64
+  out[0] = der.Tag.Sequence
+  r_tlv_len = format_integer_tlv ops r out[2:]
+  s_tlv_len = format_integer_tlv ops s out[2:][r_tlv_len:]
+  value_len = r_tlv_len + s_tlv_len
+  assert (value_len < 128)
+  out[1] = trunc_u8 value_len
+  2 + value_len
+
+## Signing of fixed-length (PKCS#11 style) ECDSA signatures using the
+## P-256 curve and SHA-256.
+##
+## See "`ECDSA_*_FIXED` Details" in `ring::signature`'s module-level
+## documentation for more details.
+pub static mut ECDSA_P256_SHA256_FIXED_SIGNING: EcdsaSigningAlgorithm = EcdsaSigningAlgorithm { curve: ec.suite_b.curve.P256, private_scalar_ops: p256.PRIVATE_SCALAR_OPS, private_key_ops: p256.PRIVATE_KEY_OPS, digest_alg: digest.SHA256, pkcs8_template: EC_PUBLIC_KEY_P256_PKCS8_V1_TEMPLATE, format_rs: format_rs_fixed, id: AlgorithmID.ECDSA_P256_SHA256_FIXED_SIGNING }
+## Signing of fixed-length (PKCS#11 style) ECDSA signatures using the
+## P-384 curve and SHA-384.
+##
+## See "`ECDSA_*_FIXED` Details" in `ring::signature`'s module-level
+## documentation for more details.
+pub static mut ECDSA_P384_SHA384_FIXED_SIGNING: EcdsaSigningAlgorithm = EcdsaSigningAlgorithm { curve: ec.suite_b.curve.P384, private_scalar_ops: p384.PRIVATE_SCALAR_OPS, private_key_ops: p384.PRIVATE_KEY_OPS, digest_alg: digest.SHA384, pkcs8_template: EC_PUBLIC_KEY_P384_PKCS8_V1_TEMPLATE, format_rs: format_rs_fixed, id: AlgorithmID.ECDSA_P384_SHA384_FIXED_SIGNING }
+## Signing of ASN.1 DER-encoded ECDSA signatures using the P-256 curve and
+## SHA-256.
+##
+## See "`ECDSA_*_ASN1` Details" in `ring::signature`'s module-level
+## documentation for more details.
+pub static mut ECDSA_P256_SHA256_ASN1_SIGNING: EcdsaSigningAlgorithm = EcdsaSigningAlgorithm { curve: ec.suite_b.curve.P256, private_scalar_ops: p256.PRIVATE_SCALAR_OPS, private_key_ops: p256.PRIVATE_KEY_OPS, digest_alg: digest.SHA256, pkcs8_template: EC_PUBLIC_KEY_P256_PKCS8_V1_TEMPLATE, format_rs: format_rs_asn1, id: AlgorithmID.ECDSA_P256_SHA256_ASN1_SIGNING }
+## Signing of ASN.1 DER-encoded ECDSA signatures using the P-384 curve and
+## SHA-384.
+##
+## See "`ECDSA_*_ASN1` Details" in `ring::signature`'s module-level
+## documentation for more details.
+pub static mut ECDSA_P384_SHA384_ASN1_SIGNING: EcdsaSigningAlgorithm = EcdsaSigningAlgorithm { curve: ec.suite_b.curve.P384, private_scalar_ops: p384.PRIVATE_SCALAR_OPS, private_key_ops: p384.PRIVATE_KEY_OPS, digest_alg: digest.SHA384, pkcs8_template: EC_PUBLIC_KEY_P384_PKCS8_V1_TEMPLATE, format_rs: format_rs_asn1, id: AlgorithmID.ECDSA_P384_SHA384_ASN1_SIGNING }
+pub static mut EC_PUBLIC_KEY_P256_PKCS8_V1_TEMPLATE: pkcs8.Template = pkcs8.Template { bytes: @embed_bytes("ecPublicKey_p256_pkcs8_v1_template.der"), alg_id_range: ops.Range { start: 8, r_end: 27 }, curve_id_index: 9, private_key_index: 0x24 }
+pub static mut EC_PUBLIC_KEY_P384_PKCS8_V1_TEMPLATE: pkcs8.Template = pkcs8.Template { bytes: @embed_bytes("ecPublicKey_p384_pkcs8_v1_template.der"), alg_id_range: ops.Range { start: 8, r_end: 24 }, curve_id_index: 9, private_key_index: 0x23 }

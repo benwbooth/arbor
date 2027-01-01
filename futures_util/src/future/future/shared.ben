@@ -1,0 +1,289 @@
+## Auto-ported from shared.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+pub from futures_util.task import waker_ref
+pub from futures_util.task import ArcWake
+pub from sync import AtomicUsize
+pub from futures_core.future import FusedFuture
+pub from futures_core.future import Future
+pub from futures_core.task import Context
+pub from futures_core.task import Poll
+pub from futures_core.task import Waker
+pub from slab import Slab
+
+pub struct Reset
+  pub state: sync.AtomicUsize
+  pub did_not_panic: bool
+
+
+impl Reset
+  pub def drop inout self -> ()
+    if not self.did_not_panic
+      self.state.store POISONED SeqCst
+
+
+pub type Mutex[T] = Mutex[T]
+## Future for the [`shared`](super::FutureExt::shared) method.
+pub struct Shared[Fut]
+  pub inner: Option[Inner[Fut]]
+  pub waker_key: i64
+
+pub struct Inner[Fut]
+  pub future_or_output: FutureOrOutput[Fut]
+  pub notifier: Notifier
+
+pub struct Notifier
+  pub state: sync.AtomicUsize
+  pub wakers: Mutex[Option[Slab[Option[Waker]]]]
+
+## A weak reference to a [`Shared`] that can be upgraded much like an `Arc`.
+pub struct WeakShared[Fut]
+  pub _0: Weak[Inner[Fut]]
+
+pub def WeakShared[Fut] _0:Weak[Inner[Fut]] -> WeakShared[Fut]
+  WeakShared { _0 }
+
+impl[Fut] WeakShared[Fut]
+  pub def clone self -> WeakShared[Fut]
+    WeakShared self._0
+
+impl[Fut] fmt.Debug for Shared[Fut]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "Shared").field "inner" self.inner).field "waker_key" self.waker_key).finish
+
+impl[Fut] fmt.Debug for Inner[Fut]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "Inner").finish
+
+impl[Fut] fmt.Debug for WeakShared[Fut]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (f.debug_struct "WeakShared").finish
+
+pub enum FutureOrOutput[Fut]
+  Future(Fut)
+  Output(Output)
+
+impl[Fut] Send for Inner[Fut]
+
+impl[Fut] Sync for Inner[Fut]
+
+pub const IDLE: i64 = 0
+pub const POLLING: i64 = 1
+pub const COMPLETE: i64 = 2
+pub const POISONED: i64 = 3
+pub const NULL_WAKER_KEY: i64 = 9223372036854775807
+impl[Fut] Shared[Fut]
+  pub def new future:Fut -> Shared[Fut]
+    mut inner = Inner { future_or_output: UnsafeCell.new (FutureOrOutput.Future future), notifier: Notifier { state: sync.AtomicUsize.new IDLE, wakers: Mutex.new (Some Slab.new) } }
+    Shared { inner: Some inner, waker_key: NULL_WAKER_KEY }
+
+
+impl[Fut] Shared[Fut]
+  ## Returns [`Some`] containing a reference to this [`Shared`]'s output if
+  ## it has already been computed by a clone or [`None`] if it hasn't been
+  ## computed yet or this [`Shared`] already returned its output from
+  ## [`poll`](Future::poll).
+  pub def peek self -> Option[Output]
+    if let Some(inner) = self.inner
+      match inner.notifier.state.load SeqCst
+        COMPLETE ->
+          return Some inner.output
+        POISONED ->
+          panic "inner future panicked during poll"
+        _ ->
+          ()
+    None
+
+  ## Creates a new [`WeakShared`] for this [`Shared`].
+  ##
+  ## Returns [`None`] if it has already been polled to completion.
+  pub def downgrade self -> Option[WeakShared[Fut]]
+    if let Some(mut inner) = self.inner
+      return Some (WeakShared (Arc.downgrade inner))
+    None
+
+  ## Gets the number of strong pointers to this allocation.
+  ##
+  ## Returns [`None`] if it has already been polled to completion.
+  ##
+  ## # Safety
+  ##
+  ## This method by itself is safe, but using it correctly requires extra care. Another thread
+  ## can change the strong count at any time, including potentially between calling this method
+  ## and acting on the result.
+  pub def strong_count self -> Option[i64]
+    self.inner.map fn (arc_in:Inner[Fut])
+      mut arc = arc_in
+      Arc.strong_count arc
+
+  ## Gets the number of weak pointers to this allocation.
+  ##
+  ## Returns [`None`] if it has already been polled to completion.
+  ##
+  ## # Safety
+  ##
+  ## This method by itself is safe, but using it correctly requires extra care. Another thread
+  ## can change the weak count at any time, including potentially between calling this method
+  ## and acting on the result.
+  pub def weak_count self -> Option[i64]
+    self.inner.map fn (arc_in:Inner[Fut])
+      mut arc = arc_in
+      Arc.weak_count arc
+
+  ## Hashes the internal state of this `Shared` in a way that's compatible with `ptr_eq`.
+  pub def ptr_hash[H] self inout state:H -> ()
+    match self.inner
+      Some(mut arc) ->
+        state.write_u8 1
+        ptr.hash (Arc.as_ptr arc) state
+      None ->
+        state.write_u8 0
+
+  ## Returns `true` if the two `Shared`s point to the same future (in a vein similar to
+  ## `Arc::ptr_eq`).
+  ##
+  ## Returns `false` if either `Shared` has terminated.
+  pub def ptr_eq self rhs:Shared[Fut] -> bool
+    mut lhs = match self.inner
+      Some(lhs) -> lhs
+      None -> return false
+    mut rhs = match rhs.inner
+      Some(rhs) -> rhs
+      None -> return false
+    Arc.ptr_eq lhs rhs
+
+
+impl[Fut] Inner[Fut]
+  ## Safety: callers must first ensure that `self.inner.state`
+  ## is `COMPLETE`
+  pub def output self -> Output
+    match self.future_or_output.get
+      FutureOrOutput.Output(item) ->
+        item
+      FutureOrOutput.Future(_) ->
+        panic "unreachable"
+
+
+impl[Fut] Inner[Fut]
+  ## Registers the current task to receive a wakeup when we are awoken.
+  pub def record_waker self inout waker_key:i64 inout cx:Context -> ()
+    lock = self.notifier.wakers
+    mut wakers_guard = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store wakers_guard
+        lock.unlock
+    mut wakers = match wakers_guard
+      Some(wakers) -> wakers
+      None -> return ()
+    new_waker = cx.waker
+    if waker_key == NULL_WAKER_KEY
+      waker_key = wakers.insert (Some new_waker)
+    else
+      match wakers[waker_key]
+        Some(mut old_waker) if new_waker.will_wake old_waker -> ()
+        mut slot -> slot = Some new_waker
+    assert (waker_key != NULL_WAKER_KEY)
+
+  ## Safety: callers must first ensure that `inner.state`
+  ## is `COMPLETE`
+  pub def take_or_clone_output self -> Output
+    match Arc.try_unwrap self
+      Ok(inner) ->
+        match inner.future_or_output.into_inner
+          FutureOrOutput.Output(item) -> item
+          FutureOrOutput.Future(_) -> panic "unreachable"
+      Err(inner) ->
+        inner.output
+
+
+impl[Fut] FusedFuture for Shared[Fut]
+  def is_terminated self -> bool
+    self.inner.is_none
+
+impl[Fut] Future for Shared[Fut]
+  type Output = Output
+  def poll inout self inout cx:Context -> Poll[Self.Output]
+    mut this = self
+    mut inner = this.inner.take.expect "Shared future polled again after completion"
+    if (inner.notifier.state.load Acquire) == COMPLETE
+      return Poll.Ready inner.take_or_clone_output
+    inner.record_waker this.waker_key cx
+    match (inner.notifier.state.compare_exchange IDLE POLLING SeqCst SeqCst).unwrap_or_else (fn (x) = x)
+      IDLE ->
+        ()
+      POLLING ->
+        this.inner = Some inner
+        return Poll.Pending
+      COMPLETE ->
+        return Poll.Ready inner.take_or_clone_output
+      POISONED ->
+        panic "inner future panicked during poll"
+      _ ->
+        panic "unreachable"
+    mut waker = waker_ref inner.notifier
+    mut cx = Context.from_waker waker
+    mut reset = Reset { state: inner.notifier.state, did_not_panic: false }
+    mut output = do
+      future = match inner.future_or_output.get
+        FutureOrOutput.Future(mut fut) ->
+          Pin.new_unchecked fut
+        _ -> panic "unreachable"
+      poll_result = future.poll cx
+      reset.did_not_panic = true
+      match poll_result
+        Poll.Pending ->
+          if (inner.notifier.state.compare_exchange POLLING IDLE SeqCst SeqCst).is_ok
+            this.inner = Some inner
+            return Poll.Pending
+            ()
+          else
+            panic "unreachable"
+        Poll.Ready(output) ->
+          output
+    inner.future_or_output.get = FutureOrOutput.Output output
+    inner.notifier.state.store COMPLETE SeqCst
+    lock = inner.notifier.wakers
+    mut wakers_guard = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store wakers_guard
+        lock.unlock
+    mut wakers = wakers_guard.take.unwrap
+    for waker in wakers.drain.flatten
+      waker.wake
+    if lock_held
+      lock.raw_store wakers_guard
+      lock.unlock
+      lock_held = false
+    Poll.Ready inner.take_or_clone_output
+
+impl[Fut] Shared[Fut]
+  pub def clone self -> Shared[Fut]
+    Shared { inner: self.inner, waker_key: NULL_WAKER_KEY }
+
+impl[Fut] Shared[Fut]
+  pub def drop inout self -> ()
+    if self.waker_key != NULL_WAKER_KEY
+      if let Some(inner) = self.inner
+        if let Ok(mut wakers) = Ok (inner.notifier.wakers.get)
+          if let Some(mut wakers) = wakers
+            wakers.remove self.waker_key
+
+impl ArcWake for Notifier
+  def wake_by_ref arc_self:Notifier -> ()
+    wakers = arc_self.wakers.get
+    if let Some(mut wakers) = wakers
+      for (mut _key, mut opt_waker) in wakers
+        if let Some(waker) = opt_waker.take
+          waker.wake
+
+impl[Fut] WeakShared[Fut]
+  ## Attempts to upgrade this [`WeakShared`] into a [`Shared`].
+  ##
+  ## Returns [`None`] if all clones of the [`Shared`] have been dropped or polled
+  ## to completion.
+  pub def upgrade self -> Option[Shared[Fut]]
+    Some (Shared { inner: Some (self._0.upgrade?), waker_key: NULL_WAKER_KEY })

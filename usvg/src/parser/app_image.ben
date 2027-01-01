@@ -1,0 +1,240 @@
+## Auto-ported from image.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import imagesize
+import path
+import log
+import lib
+import tiny_skia_path
+import data_url
+import svgtypes
+pub from svgtypes import AspectRatio
+pub from svgtypes import Length
+pub from parser.svgtree import AId
+pub from parser.svgtree import SvgNode
+pub from parser import OptionLog
+pub from parser import Options
+import parser.converter as converter
+pub from usvg.tree import GroupBoundingBoxes
+pub from lib import ClipPath
+pub from lib import Group
+pub from lib import Image
+pub from lib import ImageKind
+pub from lib import ImageRendering
+pub from lib import Node
+pub from lib import NonZeroRect
+pub from lib import Path as TreePath
+pub from lib import Size
+pub from lib import Transform
+pub from lib import Tree
+pub from lib import Visibility
+pub from lib import Fill
+pub from lib import GroupBoundingBoxes
+
+## A shorthand for [ImageHrefResolver]'s data function.
+pub type ImageHrefDataResolverFn = fn (String, Array[u8], Options) -> Option[ImageKind]
+## A shorthand for [ImageHrefResolver]'s string function.
+pub type ImageHrefStringResolverFn = fn (String, Options) -> Option[ImageKind]
+## An `xlink:href` resolver for `<image>` elements.
+##
+## This type can be useful if you want to have an alternative `xlink:href` handling
+## to the default one. For example, you can forbid access to local files (which is allowed by default)
+## or add support for resolving actual URLs (usvg doesn't do any network requests).
+pub struct ImageHrefResolver
+  ## Resolver function that will be used when `xlink:href` contains a
+  ## [Data URL](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/Data_URIs).
+  ##
+  ## A function would be called with mime, decoded base64 data and parsing options.
+  pub resolve_data: ImageHrefDataResolverFn
+  ## Resolver function that will be used to handle an arbitrary string in `xlink:href`.
+  pub resolve_string: ImageHrefStringResolverFn
+
+impl ImageHrefResolver
+  pub def default -> ImageHrefResolver
+    ImageHrefResolver { resolve_data: ImageHrefResolver.default_data_resolver, resolve_string: ImageHrefResolver.default_string_resolver }
+
+  pub def default_val -> ImageHrefResolver = ImageHrefResolver.default
+
+impl ImageHrefResolver
+  ## Creates a default
+  ## [Data URL](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/Data_URIs)
+  ## resolver closure.
+  ##
+  ## base64 encoded data is already decoded.
+  ##
+  ## The default implementation would try to load JPEG, PNG, GIF, WebP, SVG and SVGZ types.
+  ## Note that it will simply match the `mime` or data's magic.
+  ## The actual images would not be decoded. It's up to the renderer.
+  pub def default_data_resolver -> ImageHrefDataResolverFn
+    fn (mime:String, data_in:Array[u8], opts_in:Options)
+      mut data = data_in
+      mut opts = opts_in
+      match mime
+        "image/jpg" -> Some (ImageKind.JPEG data)
+        "image/jpeg" -> Some (ImageKind.JPEG data)
+        "image/png" -> Some (ImageKind.PNG data)
+        "image/gif" -> Some (ImageKind.GIF data)
+        "image/webp" -> Some (ImageKind.WEBP data)
+        "image/svg+xml" -> load_sub_svg data opts
+        "text/plain" ->
+          match get_image_data_format data
+            Some(ImageFormat.JPEG) -> Some (ImageKind.JPEG data)
+            Some(ImageFormat.PNG) -> Some (ImageKind.PNG data)
+            Some(ImageFormat.GIF) -> Some (ImageKind.GIF data)
+            Some(ImageFormat.WEBP) -> Some (ImageKind.WEBP data)
+            _ -> load_sub_svg data opts
+        _ -> None
+
+  ## Creates a default string resolver.
+  ##
+  ## The default implementation treats an input string as a file path and tries to open.
+  ## If a string is an URL or something else it would be ignored.
+  ##
+  ## Paths have to be absolute or relative to the input SVG file or relative to
+  ## [Options::resources_dir](crate::Options::resources_dir).
+  pub def default_string_resolver -> ImageHrefStringResolverFn
+    fn (href_in:String, opts_in:Options)
+      mut href = href_in
+      mut opts = opts_in
+      path = opts.get_abs_path (Path href)
+      if path.exists
+        data = match fs.read_bytes path
+          Ok(data) -> data
+          Err(_) ->
+            log.warn "Failed to load '{}'. Skipped." href
+            return None
+            ()
+        match get_image_file_format path data
+          Some(ImageFormat.JPEG) -> Some (ImageKind.JPEG data)
+          Some(ImageFormat.PNG) -> Some (ImageKind.PNG data)
+          Some(ImageFormat.GIF) -> Some (ImageKind.GIF data)
+          Some(ImageFormat.WEBP) -> Some (ImageKind.WEBP data)
+          Some(ImageFormat.SVG) -> load_sub_svg data opts
+          _ ->
+            log.warn "'{}' is not a PNG, JPEG, GIF, WebP or SVG(Z) image." href
+            None
+      else
+        log.warn "'{}' is not a path to an image." href
+        None
+
+
+impl Debug for ImageHrefResolver
+  def fmt self inout f:Formatter -> Result
+    f.write_str ("ImageHrefResolver { .. }")
+
+@derive(Eq, Debug)
+pub enum ImageFormat
+  PNG
+  JPEG
+  GIF
+  WEBP
+  SVG
+
+pub def convert node:SvgNode state:converter.State inout cache:converter.Cache inout parent:Group -> Option[()]
+  mut href = ((node.try_attribute AId.Href).log_none (fn () = log.warn "Image lacks the 'xlink:href' attribute. Skipped."))?
+  mut kind = (get_href_data href state)?
+  visibility: Visibility = (node.find_attribute AId.Visibility) ?? Visibility.default_val
+  mut visible = visibility == Visibility.Visible
+  mut rendering_mode = (node.find_attribute AId.ImageRendering) ?? state.opt.image_rendering
+  mut id = if (not state.inside_marker) == true then "${node.element_id}" else ""
+  mut actual_size = kind.actual_size?
+  mut x = node.convert_user_length AId.X state Length.zero
+  mut y = node.convert_user_length AId.Y state Length.zero
+  mut width = node.convert_user_length AId.Width state (Length.new_number ((trunc_i64 actual_size.width) as f64))
+  mut height = node.convert_user_length AId.Height state (Length.new_number ((trunc_i64 actual_size.height) as f64))
+  match (node.attribute AId.Width, node.attribute AId.Height)
+    (Some(_), None) -> height = actual_size.height * (width / actual_size.width)
+    (None, Some(_)) -> width = actual_size.width * (height / actual_size.height)
+    _ -> ()
+  mut aspect: AspectRatio = (node.attribute AId.PreserveAspectRatio) ?? AspectRatio.default_val
+  mut rect = NonZeroRect.from_xywh x y width height
+  mut rect = (rect.log_none (fn () = log.warn "Image has an invalid size. Skipped."))?
+  convert_inner kind id visible rendering_mode aspect actual_size rect cache parent
+
+pub def convert_inner kind:ImageKind id:String visible:bool rendering_mode:ImageRendering aspect:AspectRatio actual_size:Size rect:NonZeroRect inout cache:converter.Cache inout parent:Group -> Option[()]
+  aligned_size = fit_view_box actual_size rect aspect
+  mut (aligned_x, aligned_y) = lib.aligned_pos aspect.align rect.x rect.y (rect.width - aligned_size.width) (rect.height - aligned_size.height)
+  view_box = aligned_size.to_non_zero_rect aligned_x aligned_y
+  mut image_ts = Transform.from_row (view_box.width / actual_size.width) 0.0 0.0 (view_box.height / actual_size.height) view_box.x view_box.y
+  abs_transform = parent.abs_transform.pre_concat image_ts
+  abs_bounding_box = (view_box.transform parent.abs_transform)?
+  mut g = Group.empty
+  g.id = id
+  g.children.push (Node.Image (Image { id: "", visible: visible, size: actual_size, rendering_mode: rendering_mode, kind: kind, abs_transform: abs_transform, abs_bounding_box_nz: abs_bounding_box }))
+  g.transform = image_ts
+  g.abs_transform = abs_transform
+  if aspect.slice
+    mut path = TreePath.new_simple (tiny_skia_path.PathBuilder.from_rect rect.to_rect)
+    path.fill = Some Fill.default_val
+    mut clip = ClipPath.empty cache.gen_clip_path_id
+    clip.root.children.push (Node.Path path)
+    mut g2 = Group.empty
+    msw_val = g.id
+    g.id = g2.id
+    g2.id = msw_val
+    g2.abs_transform = parent.abs_transform
+    g2.clip_path = Some clip
+    g2.children.push (Node.Group g)
+    mut bbox = rect.to_rect
+    mut updated = GroupBoundingBoxes.default
+    updated.bounding_box = Some (Some bbox)
+    updated.stroke_bounding_box = Some (Some bbox)
+    mut bounding_boxes = updated
+    if let Some(mut abs) = bbox.transform g2.abs_transform
+      bounding_boxes.abs_bounding_box = Some (Some abs)
+      bounding_boxes.abs_stroke_bounding_box = Some (Some abs)
+    g2.bounding_boxes = Some bounding_boxes
+    parent.children.push (Node.Group g2)
+  else
+    parent.children.push (Node.Group g)
+  Some ()
+
+pub def get_href_data href:String state:converter.State -> Option[ImageKind]
+  if let Ok(url) = data_url.DataUrl.process href
+    mut (data, _) = url.decode_to_vec.ok?
+    mut mime = "${url.mime_type.type_}/${url.mime_type.subtype}"
+    state.opt.image_href_resolver.resolve_data mime data state.opt
+  else
+    state.opt.image_href_resolver.resolve_string href state.opt
+
+## Checks that file has a PNG, a GIF, a JPEG or a WebP magic bytes.
+## Or an SVG(Z) extension.
+pub def get_image_file_format path:Path data:Array[u8] -> Option[ImageFormat]
+  ext_2 = path.extension
+  ext = (((if (ext_2.is_empty) == true then None else Some ext_2).and_then (fn (e:String) = Some e))?).to_lower
+  if (ext == "svg") or (ext == "svgz")
+    return Some ImageFormat.SVG
+  get_image_data_format data
+
+## Checks that file has a PNG, a GIF, a JPEG or a WebP magic bytes.
+pub def get_image_data_format data:Array[u8] -> Option[ImageFormat]
+  match (imagesize.image_type data).ok?
+    imagesize.ImageType.Gif ->
+      Some ImageFormat.GIF
+    imagesize.ImageType.Jpeg ->
+      Some ImageFormat.JPEG
+    imagesize.ImageType.Png ->
+      Some ImageFormat.PNG
+    imagesize.ImageType.Webp ->
+      Some ImageFormat.WEBP
+    _ ->
+      None
+
+## Tries to load the `ImageData` content as an SVG image or emits a warning and returns `None`.
+pub def load_sub_svg data:Array[u8] opt:Options -> Option[ImageKind]
+  match Tree.from_data_nested data opt
+    Ok(mut tree) ->
+      Some (ImageKind.SVG tree)
+    Err(_) ->
+      log.warn "Failed to load nested SVG image."
+      None
+
+## Fits size into a viewbox.
+pub def fit_view_box size:Size rect:NonZeroRect aspect:AspectRatio -> Size
+  mut s = rect.size
+  if aspect.align == svgtypes.Align.None
+    s
+  elif aspect.slice
+    size.expand_to s
+  else
+    size.scale_to s

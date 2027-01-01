@@ -1,0 +1,708 @@
+## Auto-ported from event.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import process
+import log
+import platform_impl.platform
+pub from core_foundation.base import CFRelease
+pub from core_foundation.data import CFDataGetBytePtr
+pub from core_foundation.data import CFDataRef
+pub from objc2.rc import Retained
+pub from objc2_app_kit import NSEvent
+pub from objc2_app_kit import NSEventModifierFlags
+pub from objc2_app_kit import NSEventSubtype
+pub from objc2_app_kit import NSEventType
+pub from objc2_foundation import run_on_main
+pub from objc2_foundation import NSPoint
+pub from smol_str import SmolStr
+pub from winit.event import ElementState
+pub from winit.event import KeyEvent
+pub from winit.event import Modifiers
+pub from winit.keyboard import Key
+pub from winit.keyboard import KeyCode
+pub from winit.keyboard import KeyLocation
+pub from winit.keyboard import ModifiersKeys
+pub from winit.keyboard import ModifiersState
+pub from winit.keyboard import NamedKey
+pub from winit.keyboard import NativeKey
+pub from winit.keyboard import NativeKeyCode
+pub from winit.keyboard import PhysicalKey
+pub from ElementState import Pressed
+pub from ElementState import Released
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub def _ben_encode_utf16 s:String -> Array[u16]
+  mut out: Array[u16] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b0 = str_byte_at s i
+    mut cp: i64 = b0
+    mut step: i64 = 1
+    if (b0 & 224) == 192 and i + 1 < n
+      cp = ((b0 & 31) << 6) | ((str_byte_at s (i + 1)) & 63)
+      step = 2
+    elif (b0 & 240) == 224 and i + 2 < n
+      cp = ((b0 & 15) << 12) | (((str_byte_at s (i + 1)) & 63) << 6) | ((str_byte_at s (i + 2)) & 63)
+      step = 3
+    elif (b0 & 248) == 240 and i + 3 < n
+      cp = ((b0 & 7) << 18) | (((str_byte_at s (i + 1)) & 63) << 12) | (((str_byte_at s (i + 2)) & 63) << 6) | ((str_byte_at s (i + 3)) & 63)
+      step = 4
+    if cp <= 65535
+      out.push (trunc_u16 cp)
+    else
+      u = cp - 65536
+      out.push (trunc_u16 (55296 + (u >> 10)))
+      out.push (trunc_u16 (56320 + (u & 1023)))
+    i += step
+  out
+@derive(Debug, Eq, Hash)
+pub struct KeyEventExtra
+  pub text_with_all_modifiers: Option[SmolStr]
+  pub key_without_modifiers: Key
+
+## Ignores ALL modifiers.
+pub def get_modifierless_char scancode:u16 -> Key
+  mut string = [0; 16]
+  mut input_source = 0
+  mut layout = 0
+  input_source = TISCopyCurrentKeyboardLayoutInputSource
+  if input_source == 0
+    log.error "`TISCopyCurrentKeyboardLayoutInputSource` returned null ptr"
+    return Key.Unidentified (NativeKey.MacOS scancode)
+  layout_data = TISGetInputSourceProperty input_source kTISPropertyUnicodeKeyLayoutData
+  if layout_data == 0
+    CFRelease (trunc_i64 input_source)
+    log.error "`TISGetInputSourceProperty` returned null ptr"
+    return Key.Unidentified (NativeKey.MacOS scancode)
+  layout = (CFDataGetBytePtr (layout_data as CFDataRef)) as Ptr[UCKeyboardLayout]
+  keyboard_type = run_on_main fn (_mtm)
+    LMGetKbdType
+  mut result_len = 0
+  mut dead_keys = 0
+  mut modifiers = 0
+  translate_result = UCKeyTranslate layout scancode kUCKeyActionDisplay modifiers (trunc_u32 keyboard_type) kUCKeyTranslateNoDeadKeysMask dead_keys (string.length as UniCharCount) result_len 0
+  CFRelease (trunc_i64 input_source)
+  if translate_result != 0
+    log.error "`UCKeyTranslate` returned with the non-zero value: $translate_result"
+    return Key.Unidentified (NativeKey.MacOS scancode)
+  if result_len == 0
+    return Key.Unidentified (NativeKey.MacOS scancode)
+  mut chars = string[0:(trunc_i64 result_len)]
+  Key.Character (SmolStr.new chars)
+
+pub def get_logical_key_char ns_event:NSEvent modifierless_chars:String -> Key
+  mut string = (ns_event.charactersIgnoringModifiers.map (fn (s) = "$s")) ?? ""
+  if string.is_empty
+    mut first_char = (_ben_utf8_chars modifierless_chars).next
+    return Key.Dead first_char
+  Key.Character (SmolStr.new string)
+
+## Create `KeyEvent` for the given `NSEvent`.
+##
+## This function shouldn't be called when the IME input is in process.
+pub def create_key_event ns_event:NSEvent is_press:bool is_repeat:bool -> KeyEvent
+  state = if (is_press) == true then Pressed else Released
+  mut scancode = ns_event.keyCode
+  mut physical_key = scancode_to_physicalkey (trunc_u32 scancode)
+  mut characters = (ns_event.characters.map (fn (s) = "$s")) ?? ""
+  text_with_all_modifiers = do
+    if characters.is_empty
+      None
+    else
+      mut match_result: Option[bool] = Some false
+      mut matched = false
+      if not matched
+        match physical_key
+          PhysicalKey.Unidentified(_) ->
+            matched = true
+            match_result = Some (true)
+          _ -> ()
+      if match_result ?? false
+        physical_key = extra_function_key_to_code scancode characters
+      Some (SmolStr.new characters)
+  key_from_code = code_to_key physical_key scancode
+  branch_val = do
+    mut match_result_2: Option[bool] = Some false
+    mut matched_2 = false
+    if not matched_2
+      match key_from_code
+        Key.Unidentified(_) ->
+          matched_2 = true
+          match_result_2 = Some (true)
+        _ -> ()
+    if match_result_2 ?? false
+      key_without_modifiers = get_modifierless_char scancode
+      modifiers = ns_event.modifierFlags
+      has_ctrl = modifiers.contains NSEventModifierFlags.NSEventModifierFlagControl
+      has_cmd = modifiers.contains NSEventModifierFlags.NSEventModifierFlagCommand
+      logical_key = match text_with_all_modifiers
+        Some(mut text) if not has_ctrl and not has_cmd -> Key.Character text
+        _ ->
+          match key_without_modifiers
+            Key.Character(mut ch) ->
+              get_logical_key_char ns_event ch
+            _ -> key_without_modifiers
+      (logical_key, key_without_modifiers)
+    else
+      (key_from_code, key_from_code)
+  mut (logical_key, key_without_modifiers) = branch_val
+  text = if (is_press) == true then (logical_key.to_text.map SmolStr.new) else None
+  location = code_to_location physical_key
+  KeyEvent { location: location, logical_key: logical_key, physical_key: physical_key, repeat: is_repeat, state: state, text: text, platform_specific: KeyEventExtra { text_with_all_modifiers: text_with_all_modifiers, key_without_modifiers: key_without_modifiers } }
+
+pub def code_to_key key:PhysicalKey scancode:u16 -> Key
+  code = match key
+    PhysicalKey.Code(code) -> code
+    PhysicalKey.Unidentified(code) -> return Key.Unidentified code
+  match_val = match code
+    KeyCode.Enter -> NamedKey.Enter
+    KeyCode.Tab -> NamedKey.Tab
+    KeyCode.Space -> NamedKey.Space
+    KeyCode.Backspace -> NamedKey.Backspace
+    KeyCode.Escape -> NamedKey.Escape
+    KeyCode.SuperRight -> NamedKey.Super
+    KeyCode.SuperLeft -> NamedKey.Super
+    KeyCode.ShiftLeft -> NamedKey.Shift
+    KeyCode.AltLeft -> NamedKey.Alt
+    KeyCode.ControlLeft -> NamedKey.Control
+    KeyCode.ShiftRight -> NamedKey.Shift
+    KeyCode.AltRight -> NamedKey.Alt
+    KeyCode.ControlRight -> NamedKey.Control
+    KeyCode.NumLock -> NamedKey.NumLock
+    KeyCode.AudioVolumeUp -> NamedKey.AudioVolumeUp
+    KeyCode.AudioVolumeDown -> NamedKey.AudioVolumeDown
+    KeyCode.NumpadEnter -> NamedKey.Enter
+    KeyCode.F1 -> NamedKey.F1
+    KeyCode.F2 -> NamedKey.F2
+    KeyCode.F3 -> NamedKey.F3
+    KeyCode.F4 -> NamedKey.F4
+    KeyCode.F5 -> NamedKey.F5
+    KeyCode.F6 -> NamedKey.F6
+    KeyCode.F7 -> NamedKey.F7
+    KeyCode.F8 -> NamedKey.F8
+    KeyCode.F9 -> NamedKey.F9
+    KeyCode.F10 -> NamedKey.F10
+    KeyCode.F11 -> NamedKey.F11
+    KeyCode.F12 -> NamedKey.F12
+    KeyCode.F13 -> NamedKey.F13
+    KeyCode.F14 -> NamedKey.F14
+    KeyCode.F15 -> NamedKey.F15
+    KeyCode.F16 -> NamedKey.F16
+    KeyCode.F17 -> NamedKey.F17
+    KeyCode.F18 -> NamedKey.F18
+    KeyCode.F19 -> NamedKey.F19
+    KeyCode.F20 -> NamedKey.F20
+    KeyCode.Insert -> NamedKey.Insert
+    KeyCode.Home -> NamedKey.Home
+    KeyCode.PageUp -> NamedKey.PageUp
+    KeyCode.Delete -> NamedKey.Delete
+    KeyCode.End -> NamedKey.End
+    KeyCode.PageDown -> NamedKey.PageDown
+    KeyCode.ArrowLeft -> NamedKey.ArrowLeft
+    KeyCode.ArrowRight -> NamedKey.ArrowRight
+    KeyCode.ArrowDown -> NamedKey.ArrowDown
+    KeyCode.ArrowUp -> NamedKey.ArrowUp
+    _ -> return Key.Unidentified (NativeKey.MacOS scancode)
+  Key.Named match_val
+
+pub def code_to_location key:PhysicalKey -> KeyLocation
+  code = match key
+    PhysicalKey.Code(code) -> code
+    PhysicalKey.Unidentified(_) -> return KeyLocation.Standard
+  match code
+    KeyCode.SuperRight ->
+      KeyLocation.Right
+    KeyCode.SuperLeft ->
+      KeyLocation.Left
+    KeyCode.ShiftLeft ->
+      KeyLocation.Left
+    KeyCode.AltLeft ->
+      KeyLocation.Left
+    KeyCode.ControlLeft ->
+      KeyLocation.Left
+    KeyCode.ShiftRight ->
+      KeyLocation.Right
+    KeyCode.AltRight ->
+      KeyLocation.Right
+    KeyCode.ControlRight ->
+      KeyLocation.Right
+    KeyCode.NumLock ->
+      KeyLocation.Numpad
+    KeyCode.NumpadDecimal ->
+      KeyLocation.Numpad
+    KeyCode.NumpadMultiply ->
+      KeyLocation.Numpad
+    KeyCode.NumpadAdd ->
+      KeyLocation.Numpad
+    KeyCode.NumpadDivide ->
+      KeyLocation.Numpad
+    KeyCode.NumpadEnter ->
+      KeyLocation.Numpad
+    KeyCode.NumpadSubtract ->
+      KeyLocation.Numpad
+    KeyCode.NumpadEqual ->
+      KeyLocation.Numpad
+    KeyCode.Numpad0 ->
+      KeyLocation.Numpad
+    KeyCode.Numpad1 ->
+      KeyLocation.Numpad
+    KeyCode.Numpad2 ->
+      KeyLocation.Numpad
+    KeyCode.Numpad3 ->
+      KeyLocation.Numpad
+    KeyCode.Numpad4 ->
+      KeyLocation.Numpad
+    KeyCode.Numpad5 ->
+      KeyLocation.Numpad
+    KeyCode.Numpad6 ->
+      KeyLocation.Numpad
+    KeyCode.Numpad7 ->
+      KeyLocation.Numpad
+    KeyCode.Numpad8 ->
+      KeyLocation.Numpad
+    KeyCode.Numpad9 ->
+      KeyLocation.Numpad
+    _ ->
+      KeyLocation.Standard
+
+pub def extra_function_key_to_code scancode:u16 string:String -> PhysicalKey
+  if let Some(ch) = (_ben_encode_utf16 string).next
+    match ch
+      0xf718 ->
+        PhysicalKey.Code KeyCode.F21
+      0xf719 ->
+        PhysicalKey.Code KeyCode.F22
+      0xf71a ->
+        PhysicalKey.Code KeyCode.F23
+      0xf71b ->
+        PhysicalKey.Code KeyCode.F24
+      _ ->
+        PhysicalKey.Unidentified (NativeKeyCode.MacOS scancode)
+  else
+    PhysicalKey.Unidentified (NativeKeyCode.MacOS scancode)
+
+pub const NX_DEVICELCTLKEYMASK: NSEventModifierFlags = NSEventModifierFlags 0x00000001
+pub const NX_DEVICELSHIFTKEYMASK: NSEventModifierFlags = NSEventModifierFlags 0x00000002
+pub const NX_DEVICERSHIFTKEYMASK: NSEventModifierFlags = NSEventModifierFlags 0x00000004
+pub const NX_DEVICELCMDKEYMASK: NSEventModifierFlags = NSEventModifierFlags 0x00000008
+pub const NX_DEVICERCMDKEYMASK: NSEventModifierFlags = NSEventModifierFlags 0x00000010
+pub const NX_DEVICELALTKEYMASK: NSEventModifierFlags = NSEventModifierFlags 0x00000020
+pub const NX_DEVICERALTKEYMASK: NSEventModifierFlags = NSEventModifierFlags 0x00000040
+pub const NX_DEVICERCTLKEYMASK: NSEventModifierFlags = NSEventModifierFlags 0x00002000
+pub def lalt_pressed event:NSEvent -> bool
+  event.modifierFlags.contains NX_DEVICELALTKEYMASK
+
+pub def ralt_pressed event:NSEvent -> bool
+  event.modifierFlags.contains NX_DEVICERALTKEYMASK
+
+pub def event_mods event:NSEvent -> Modifiers
+  flags = event.modifierFlags
+  mut state = 0
+  mut pressed_mods = 0
+  bff_val = 4
+  bfb_val = flags.contains NSEventModifierFlags.NSEventModifierFlagShift
+  state = if bfb_val == true then (state | bff_val) else (state & (4294964955 | ((2340 ^ bff_val) & 2340)))
+  bff_val_2 = 1
+  bfb_val_2 = flags.contains NX_DEVICELSHIFTKEYMASK
+  pressed_mods = if bfb_val_2 == true then (pressed_mods | bff_val_2) else (pressed_mods & (0 | ((255 ^ bff_val_2) & 255)))
+  bff_val_3 = 2
+  bfb_val_3 = flags.contains NX_DEVICERSHIFTKEYMASK
+  pressed_mods = if bfb_val_3 == true then (pressed_mods | bff_val_3) else (pressed_mods & (0 | ((255 ^ bff_val_3) & 255)))
+  bff_val_4 = 32
+  bfb_val_4 = flags.contains NSEventModifierFlags.NSEventModifierFlagControl
+  state = if bfb_val_4 == true then (state | bff_val_4) else (state & (4294964955 | ((2340 ^ bff_val_4) & 2340)))
+  bff_val_5 = 4
+  bfb_val_5 = flags.contains NX_DEVICELCTLKEYMASK
+  pressed_mods = if bfb_val_5 == true then (pressed_mods | bff_val_5) else (pressed_mods & (0 | ((255 ^ bff_val_5) & 255)))
+  bff_val_6 = 8
+  bfb_val_6 = flags.contains NX_DEVICERCTLKEYMASK
+  pressed_mods = if bfb_val_6 == true then (pressed_mods | bff_val_6) else (pressed_mods & (0 | ((255 ^ bff_val_6) & 255)))
+  bff_val_7 = 256
+  bfb_val_7 = flags.contains NSEventModifierFlags.NSEventModifierFlagOption
+  state = if bfb_val_7 == true then (state | bff_val_7) else (state & (4294964955 | ((2340 ^ bff_val_7) & 2340)))
+  bff_val_8 = 16
+  bfb_val_8 = flags.contains NX_DEVICELALTKEYMASK
+  pressed_mods = if bfb_val_8 == true then (pressed_mods | bff_val_8) else (pressed_mods & (0 | ((255 ^ bff_val_8) & 255)))
+  bff_val_9 = 32
+  bfb_val_9 = flags.contains NX_DEVICERALTKEYMASK
+  pressed_mods = if bfb_val_9 == true then (pressed_mods | bff_val_9) else (pressed_mods & (0 | ((255 ^ bff_val_9) & 255)))
+  bff_val_10 = 2048
+  bfb_val_10 = flags.contains NSEventModifierFlags.NSEventModifierFlagCommand
+  state = if bfb_val_10 == true then (state | bff_val_10) else (state & (4294964955 | ((2340 ^ bff_val_10) & 2340)))
+  bff_val_11 = 64
+  bfb_val_11 = flags.contains NX_DEVICELCMDKEYMASK
+  pressed_mods = if bfb_val_11 == true then (pressed_mods | bff_val_11) else (pressed_mods & (0 | ((255 ^ bff_val_11) & 255)))
+  bff_val_12 = 128
+  bfb_val_12 = flags.contains NX_DEVICERCMDKEYMASK
+  pressed_mods = if bfb_val_12 == true then (pressed_mods | bff_val_12) else (pressed_mods & (0 | ((255 ^ bff_val_12) & 255)))
+  Modifiers { state: state, pressed_mods: pressed_mods }
+
+pub def dummy_event -> Option[Retained[NSEvent]]
+  NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2 NSEventType.ApplicationDefined (NSPoint.new 0.0 0.0) (NSEventModifierFlags 0) 0.0 0 None NSEventSubtype.WindowExposed.0 0 0
+
+pub def physicalkey_to_scancode physical_key:PhysicalKey -> Option[u32]
+  code = match physical_key
+    PhysicalKey.Code(code) -> code
+    PhysicalKey.Unidentified(_) -> return None
+  match code
+    KeyCode.KeyA ->
+      Some 0x00
+    KeyCode.KeyS ->
+      Some 0x01
+    KeyCode.KeyD ->
+      Some 0x02
+    KeyCode.KeyF ->
+      Some 0x03
+    KeyCode.KeyH ->
+      Some 0x04
+    KeyCode.KeyG ->
+      Some 0x05
+    KeyCode.KeyZ ->
+      Some 0x06
+    KeyCode.KeyX ->
+      Some 0x07
+    KeyCode.KeyC ->
+      Some 0x08
+    KeyCode.KeyV ->
+      Some 0x09
+    KeyCode.KeyB ->
+      Some 0x0b
+    KeyCode.KeyQ ->
+      Some 0x0c
+    KeyCode.KeyW ->
+      Some 0x0d
+    KeyCode.KeyE ->
+      Some 0x0e
+    KeyCode.KeyR ->
+      Some 0x0f
+    KeyCode.KeyY ->
+      Some 0x10
+    KeyCode.KeyT ->
+      Some 0x11
+    KeyCode.Digit1 ->
+      Some 0x12
+    KeyCode.Digit2 ->
+      Some 0x13
+    KeyCode.Digit3 ->
+      Some 0x14
+    KeyCode.Digit4 ->
+      Some 0x15
+    KeyCode.Digit6 ->
+      Some 0x16
+    KeyCode.Digit5 ->
+      Some 0x17
+    KeyCode.Equal ->
+      Some 0x18
+    KeyCode.Digit9 ->
+      Some 0x19
+    KeyCode.Digit7 ->
+      Some 0x1a
+    KeyCode.Minus ->
+      Some 0x1b
+    KeyCode.Digit8 ->
+      Some 0x1c
+    KeyCode.Digit0 ->
+      Some 0x1d
+    KeyCode.BracketRight ->
+      Some 0x1e
+    KeyCode.KeyO ->
+      Some 0x1f
+    KeyCode.KeyU ->
+      Some 0x20
+    KeyCode.BracketLeft ->
+      Some 0x21
+    KeyCode.KeyI ->
+      Some 0x22
+    KeyCode.KeyP ->
+      Some 0x23
+    KeyCode.Enter ->
+      Some 0x24
+    KeyCode.KeyL ->
+      Some 0x25
+    KeyCode.KeyJ ->
+      Some 0x26
+    KeyCode.Quote ->
+      Some 0x27
+    KeyCode.KeyK ->
+      Some 0x28
+    KeyCode.Semicolon ->
+      Some 0x29
+    KeyCode.Backslash ->
+      Some 0x2a
+    KeyCode.Comma ->
+      Some 0x2b
+    KeyCode.Slash ->
+      Some 0x2c
+    KeyCode.KeyN ->
+      Some 0x2d
+    KeyCode.KeyM ->
+      Some 0x2e
+    KeyCode.Period ->
+      Some 0x2f
+    KeyCode.Tab ->
+      Some 0x30
+    KeyCode.Space ->
+      Some 0x31
+    KeyCode.Backquote ->
+      Some 0x32
+    KeyCode.Backspace ->
+      Some 0x33
+    KeyCode.Escape ->
+      Some 0x35
+    KeyCode.SuperRight ->
+      Some 0x36
+    KeyCode.SuperLeft ->
+      Some 0x37
+    KeyCode.ShiftLeft ->
+      Some 0x38
+    KeyCode.AltLeft ->
+      Some 0x3a
+    KeyCode.ControlLeft ->
+      Some 0x3b
+    KeyCode.ShiftRight ->
+      Some 0x3c
+    KeyCode.AltRight ->
+      Some 0x3d
+    KeyCode.ControlRight ->
+      Some 0x3e
+    KeyCode.F17 ->
+      Some 0x40
+    KeyCode.NumpadDecimal ->
+      Some 0x41
+    KeyCode.NumpadMultiply ->
+      Some 0x43
+    KeyCode.NumpadAdd ->
+      Some 0x45
+    KeyCode.NumLock ->
+      Some 0x47
+    KeyCode.AudioVolumeUp ->
+      Some 0x49
+    KeyCode.AudioVolumeDown ->
+      Some 0x4a
+    KeyCode.NumpadDivide ->
+      Some 0x4b
+    KeyCode.NumpadEnter ->
+      Some 0x4c
+    KeyCode.NumpadSubtract ->
+      Some 0x4e
+    KeyCode.F18 ->
+      Some 0x4f
+    KeyCode.F19 ->
+      Some 0x50
+    KeyCode.NumpadEqual ->
+      Some 0x51
+    KeyCode.Numpad0 ->
+      Some 0x52
+    KeyCode.Numpad1 ->
+      Some 0x53
+    KeyCode.Numpad2 ->
+      Some 0x54
+    KeyCode.Numpad3 ->
+      Some 0x55
+    KeyCode.Numpad4 ->
+      Some 0x56
+    KeyCode.Numpad5 ->
+      Some 0x57
+    KeyCode.Numpad6 ->
+      Some 0x58
+    KeyCode.Numpad7 ->
+      Some 0x59
+    KeyCode.F20 ->
+      Some 0x5a
+    KeyCode.Numpad8 ->
+      Some 0x5b
+    KeyCode.Numpad9 ->
+      Some 0x5c
+    KeyCode.IntlYen ->
+      Some 0x5d
+    KeyCode.F5 ->
+      Some 0x60
+    KeyCode.F6 ->
+      Some 0x61
+    KeyCode.F7 ->
+      Some 0x62
+    KeyCode.F3 ->
+      Some 0x63
+    KeyCode.F8 ->
+      Some 0x64
+    KeyCode.F9 ->
+      Some 0x65
+    KeyCode.F11 ->
+      Some 0x67
+    KeyCode.F13 ->
+      Some 0x69
+    KeyCode.F16 ->
+      Some 0x6a
+    KeyCode.F14 ->
+      Some 0x6b
+    KeyCode.F10 ->
+      Some 0x6d
+    KeyCode.F12 ->
+      Some 0x6f
+    KeyCode.F15 ->
+      Some 0x71
+    KeyCode.Insert ->
+      Some 0x72
+    KeyCode.Home ->
+      Some 0x73
+    KeyCode.PageUp ->
+      Some 0x74
+    KeyCode.Delete ->
+      Some 0x75
+    KeyCode.F4 ->
+      Some 0x76
+    KeyCode.End ->
+      Some 0x77
+    KeyCode.F2 ->
+      Some 0x78
+    KeyCode.PageDown ->
+      Some 0x79
+    KeyCode.F1 ->
+      Some 0x7a
+    KeyCode.ArrowLeft ->
+      Some 0x7b
+    KeyCode.ArrowRight ->
+      Some 0x7c
+    KeyCode.ArrowDown ->
+      Some 0x7d
+    KeyCode.ArrowUp ->
+      Some 0x7e
+    _ ->
+      None
+
+pub def scancode_to_physicalkey scancode:u32 -> PhysicalKey
+  match_val = match scancode
+    0x00 -> KeyCode.KeyA
+    0x01 -> KeyCode.KeyS
+    0x02 -> KeyCode.KeyD
+    0x03 -> KeyCode.KeyF
+    0x04 -> KeyCode.KeyH
+    0x05 -> KeyCode.KeyG
+    0x06 -> KeyCode.KeyZ
+    0x07 -> KeyCode.KeyX
+    0x08 -> KeyCode.KeyC
+    0x09 -> KeyCode.KeyV
+    0x0b -> KeyCode.KeyB
+    0x0c -> KeyCode.KeyQ
+    0x0d -> KeyCode.KeyW
+    0x0e -> KeyCode.KeyE
+    0x0f -> KeyCode.KeyR
+    0x10 -> KeyCode.KeyY
+    0x11 -> KeyCode.KeyT
+    0x12 -> KeyCode.Digit1
+    0x13 -> KeyCode.Digit2
+    0x14 -> KeyCode.Digit3
+    0x15 -> KeyCode.Digit4
+    0x16 -> KeyCode.Digit6
+    0x17 -> KeyCode.Digit5
+    0x18 -> KeyCode.Equal
+    0x19 -> KeyCode.Digit9
+    0x1a -> KeyCode.Digit7
+    0x1b -> KeyCode.Minus
+    0x1c -> KeyCode.Digit8
+    0x1d -> KeyCode.Digit0
+    0x1e -> KeyCode.BracketRight
+    0x1f -> KeyCode.KeyO
+    0x20 -> KeyCode.KeyU
+    0x21 -> KeyCode.BracketLeft
+    0x22 -> KeyCode.KeyI
+    0x23 -> KeyCode.KeyP
+    0x24 -> KeyCode.Enter
+    0x25 -> KeyCode.KeyL
+    0x26 -> KeyCode.KeyJ
+    0x27 -> KeyCode.Quote
+    0x28 -> KeyCode.KeyK
+    0x29 -> KeyCode.Semicolon
+    0x2a -> KeyCode.Backslash
+    0x2b -> KeyCode.Comma
+    0x2c -> KeyCode.Slash
+    0x2d -> KeyCode.KeyN
+    0x2e -> KeyCode.KeyM
+    0x2f -> KeyCode.Period
+    0x30 -> KeyCode.Tab
+    0x31 -> KeyCode.Space
+    0x32 -> KeyCode.Backquote
+    0x33 -> KeyCode.Backspace
+    0x35 -> KeyCode.Escape
+    0x36 -> KeyCode.SuperRight
+    0x37 -> KeyCode.SuperLeft
+    0x38 -> KeyCode.ShiftLeft
+    0x39 -> KeyCode.CapsLock
+    0x3a -> KeyCode.AltLeft
+    0x3b -> KeyCode.ControlLeft
+    0x3c -> KeyCode.ShiftRight
+    0x3d -> KeyCode.AltRight
+    0x3e -> KeyCode.ControlRight
+    0x3f -> KeyCode.Fn
+    0x40 -> KeyCode.F17
+    0x41 -> KeyCode.NumpadDecimal
+    0x43 -> KeyCode.NumpadMultiply
+    0x45 -> KeyCode.NumpadAdd
+    0x47 -> KeyCode.NumLock
+    0x49 -> KeyCode.AudioVolumeUp
+    0x4a -> KeyCode.AudioVolumeDown
+    0x4b -> KeyCode.NumpadDivide
+    0x4c -> KeyCode.NumpadEnter
+    0x4e -> KeyCode.NumpadSubtract
+    0x4f -> KeyCode.F18
+    0x50 -> KeyCode.F19
+    0x51 -> KeyCode.NumpadEqual
+    0x52 -> KeyCode.Numpad0
+    0x53 -> KeyCode.Numpad1
+    0x54 -> KeyCode.Numpad2
+    0x55 -> KeyCode.Numpad3
+    0x56 -> KeyCode.Numpad4
+    0x57 -> KeyCode.Numpad5
+    0x58 -> KeyCode.Numpad6
+    0x59 -> KeyCode.Numpad7
+    0x5a -> KeyCode.F20
+    0x5b -> KeyCode.Numpad8
+    0x5c -> KeyCode.Numpad9
+    0x5d -> KeyCode.IntlYen
+    0x60 -> KeyCode.F5
+    0x61 -> KeyCode.F6
+    0x62 -> KeyCode.F7
+    0x63 -> KeyCode.F3
+    0x64 -> KeyCode.F8
+    0x65 -> KeyCode.F9
+    0x67 -> KeyCode.F11
+    0x69 -> KeyCode.F13
+    0x6a -> KeyCode.F16
+    0x6b -> KeyCode.F14
+    0x6d -> KeyCode.F10
+    0x6f -> KeyCode.F12
+    0x71 -> KeyCode.F15
+    0x72 -> KeyCode.Insert
+    0x73 -> KeyCode.Home
+    0x74 -> KeyCode.PageUp
+    0x75 -> KeyCode.Delete
+    0x76 -> KeyCode.F4
+    0x77 -> KeyCode.End
+    0x78 -> KeyCode.F2
+    0x79 -> KeyCode.PageDown
+    0x7a -> KeyCode.F1
+    0x7b -> KeyCode.ArrowLeft
+    0x7c -> KeyCode.ArrowRight
+    0x7d -> KeyCode.ArrowDown
+    0x7e -> KeyCode.ArrowUp
+    0xa -> KeyCode.Backquote
+    _ -> return PhysicalKey.Unidentified (NativeKeyCode.MacOS (trunc_u16 scancode))
+  PhysicalKey.Code match_val

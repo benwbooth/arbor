@@ -1,0 +1,1704 @@
+## Auto-ported from pikevm.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import sync
+import process
+import log
+import regex
+import pty
+import regex_automata.nfa.thompson as thompson
+pub from regex_automata.nfa.thompson import BuildError
+pub from regex_automata.nfa.thompson import State
+pub from regex_automata.nfa.thompson import NFA
+pub from regex_automata.util.captures import Captures
+import regex_automata.util.empty as empty
+import regex_automata.util.iter as iter
+pub from regex_automata.util.prefilter import Prefilter
+pub from regex_automata.util.primitives import NonMaxUsize
+pub from regex_automata.util.primitives import PatternID
+pub from regex_automata.util.primitives import SmallIndex
+pub from regex_automata.util.primitives import StateID
+pub from regex_automata.util.search import Anchored
+pub from regex_automata.util.search import HalfMatch
+pub from regex_automata.util.search import Input
+pub from regex_automata.util.search import Match
+pub from regex_automata.util.search import MatchKind
+pub from regex_automata.util.search import PatternSet
+pub from regex_automata.util.search import Span
+pub from regex_automata.util.sparse_set import SparseSet
+
+## The configuration used for building a [`PikeVM`].
+##
+## A PikeVM configuration is a simple data object that is typically used with
+## [`Builder::configure`]. It can be cheaply cloned.
+##
+## A default configuration can be created either with `Config::new`, or
+## perhaps more conveniently, with [`PikeVM::config`].
+@derive(Debug, Default)
+pub struct Config
+  pub match_kind: Option[MatchKind]
+  pub pre: Option[Option[Prefilter]]
+
+impl Config
+  pub def default -> Config
+    Config
+      match_kind: None
+      pre: None
+  pub def default_val -> Config = Config.default
+
+impl Config
+  ## Return a new default PikeVM configuration.
+  pub def new -> Config
+    Config.default_val
+
+  ## Set the desired match semantics.
+  ##
+  ## The default is [`MatchKind::LeftmostFirst`], which corresponds to the
+  ## match semantics of Perl-like regex engines. That is, when multiple
+  ## patterns would match at the same leftmost position, the pattern that
+  ## appears first in the concrete syntax is chosen.
+  ##
+  ## Currently, the only other kind of match semantics supported is
+  ## [`MatchKind::All`]. This corresponds to "classical DFA" construction
+  ## where all possible matches are visited in the NFA by the `PikeVM`.
+  ##
+  ## Typically, `All` is used when one wants to execute an overlapping
+  ## search and `LeftmostFirst` otherwise. In particular, it rarely makes
+  ## sense to use `All` with the various "leftmost" find routines, since the
+  ## leftmost routines depend on the `LeftmostFirst` automata construction
+  ## strategy. Specifically, `LeftmostFirst` results in the `PikeVM`
+  ## simulating dead states as a way to terminate the search and report a
+  ## match. `LeftmostFirst` also supports non-greedy matches using this
+  ## strategy where as `All` does not.
+  pub def match_kind self_in:Config kind:MatchKind -> Config
+    mut self = self_in
+    self.match_kind = Some kind
+    self
+
+  ## Set a prefilter to be used whenever a start state is entered.
+  ##
+  ## A [`Prefilter`] in this context is meant to accelerate searches by
+  ## looking for literal prefixes that every match for the corresponding
+  ## pattern (or patterns) must start with. Once a prefilter produces a
+  ## match, the underlying search routine continues on to try and confirm
+  ## the match.
+  ##
+  ## Be warned that setting a prefilter does not guarantee that the search
+  ## will be faster. While it's usually a good bet, if the prefilter
+  ## produces a lot of false positive candidates (i.e., positions matched
+  ## by the prefilter but not by the regex), then the overall result can
+  ## be slower than if you had just executed the regex engine without any
+  ## prefilters.
+  ##
+  ## By default no prefilter is set.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## nfa::thompson::pikevm::PikeVM,
+  ## util::prefilter::Prefilter,
+  ## Input, Match, MatchKind,
+  ## };
+  ##
+  ## let pre = Prefilter::new(MatchKind::LeftmostFirst, &["foo", "bar"]);
+  ## let re = PikeVM::builder()
+  ## .configure(PikeVM::config().prefilter(pre))
+  ## .build(r"(foo|bar)[a-z]+")?;
+  ## let mut cache = re.create_cache();
+  ## let input = Input::new("foo1 barfox bar");
+  ## assert_eq!(Some(Match::must(0, 5..11)), re.find(&mut cache, input));
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## Be warned though that an incorrect prefilter can lead to incorrect
+  ## results!
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## nfa::thompson::pikevm::PikeVM,
+  ## util::prefilter::Prefilter,
+  ## Input, HalfMatch, MatchKind,
+  ## };
+  ##
+  ## let pre = Prefilter::new(MatchKind::LeftmostFirst, &["foo", "car"]);
+  ## let re = PikeVM::builder()
+  ## .configure(PikeVM::config().prefilter(pre))
+  ## .build(r"(foo|bar)[a-z]+")?;
+  ## let mut cache = re.create_cache();
+  ## let input = Input::new("foo1 barfox bar");
+  ## // No match reported even though there clearly is one!
+  ## assert_eq!(None, re.find(&mut cache, input));
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def prefilter self_in:Config pre:Option[Prefilter] -> Config
+    mut self = self_in
+    self.pre = Some pre
+    self
+
+  ## Returns the match semantics set in this configuration.
+  pub def get_match_kind self -> MatchKind
+    self.match_kind ?? MatchKind.LeftmostFirst
+
+  ## Returns the prefilter set in this configuration, if one at all.
+  pub def get_prefilter self -> Option[Prefilter]
+    self.pre ?? None
+
+  ## Overwrite the default configuration such that the options in `o` are
+  ## always used. If an option in `o` is not set, then the corresponding
+  ## option in `self` is used. If it's not set in `self` either, then it
+  ## remains not set.
+  pub def overwrite self o:Config -> Config
+    Config { match_kind: o.match_kind.or_else (fn () = self.match_kind), pre: o.pre.or_else (fn () = self.pre) }
+
+
+## A builder for a `PikeVM`.
+##
+## This builder permits configuring options for the syntax of a pattern,
+## the NFA construction and the `PikeVM` construction. This builder is
+## different from a general purpose regex builder in that it permits fine
+## grain configuration of the construction process. The trade off for this is
+## complexity, and the possibility of setting a configuration that might not
+## make sense. For example, there are two different UTF-8 modes:
+##
+## * [`util::syntax::Config::utf8`](crate::util::syntax::Config::utf8)
+## controls whether the pattern itself can contain sub-expressions that match
+## invalid UTF-8.
+## * [`thompson::Config::utf8`] controls whether empty matches that split a
+## Unicode codepoint are reported or not.
+##
+## Generally speaking, callers will want to either enable all of these or
+## disable all of these.
+##
+## # Example
+##
+## This example shows how to disable UTF-8 mode in the syntax and the regex
+## itself. This is generally what you want for matching on arbitrary bytes.
+##
+## ```
+## use regex_automata::{
+## nfa::thompson::{self, pikevm::PikeVM},
+## util::syntax,
+## Match,
+## };
+##
+## let re = PikeVM::builder()
+## .syntax(syntax::Config::new().utf8(false))
+## .thompson(thompson::Config::new().utf8(false))
+## .build(r"foo(?-u:[^b])ar.*")?;
+## let mut cache = re.create_cache();
+##
+## let haystack = b"\xFEfoo\xFFarzz\xE2\x98\xFF\n";
+## let expected = Some(Match::must(0, 1..9));
+## let got = re.find_iter(&mut cache, haystack).next();
+## assert_eq!(expected, got);
+## // Notice that `(?-u:[^b])` matches invalid UTF-8,
+## // but the subsequent `.*` does not! Disabling UTF-8
+## // on the syntax permits this.
+## //
+## // N.B. This example does not show the impact of
+## // disabling UTF-8 mode on a PikeVM Config, since that
+## // only impacts regexes that can produce matches of
+## // length 0.
+## assert_eq!(b"foo\xFFarzz", &haystack[got.unwrap().range()]);
+##
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+@derive(Debug)
+pub struct Builder
+  pub config: Config
+  pub thompson: thompson.Compiler
+
+impl Builder
+  ## Create a new PikeVM builder with its default configuration.
+  pub def new -> Builder
+    Builder { config: Config.default_val, thompson: thompson.Compiler.new }
+
+  ## Build a `PikeVM` from the given pattern.
+  ##
+  ## If there was a problem parsing or compiling the pattern, then an error
+  ## is returned.
+  pub def build self pattern:String -> Result[PikeVM, BuildError]
+    self.build_many [pattern]
+
+  ## Build a `PikeVM` from the given patterns.
+  pub def build_many[P] self patterns:Array[P] -> Result[PikeVM, BuildError]
+    mut nfa = (self.thompson.build_many patterns)?
+    self.build_from_nfa nfa
+
+  ## Build a `PikeVM` directly from its NFA.
+  ##
+  ## Note that when using this method, any configuration that applies to the
+  ## construction of the NFA itself will of course be ignored, since the NFA
+  ## given here is already built.
+  pub def build_from_nfa self nfa:NFA -> Result[PikeVM, BuildError]
+    (nfa.look_set_any.available.map_err BuildError.word)?
+    Ok (PikeVM { config: self.config, nfa: nfa })
+
+  ## Apply the given `PikeVM` configuration options to this builder.
+  pub def configure inout self config:Config -> Builder
+    self.config = self.config.overwrite config
+    self
+
+  ## Set the syntax configuration for this builder using
+  ## [`syntax::Config`](crate::util::syntax::Config).
+  ##
+  ## This permits setting things like case insensitivity, Unicode and multi
+  ## line mode.
+  ##
+  ## These settings only apply when constructing a PikeVM directly from a
+  ## pattern.
+  pub def syntax inout self config:Config -> Builder
+    self.thompson.syntax config
+    self
+
+  ## Set the Thompson NFA configuration for this builder using
+  ## [`nfa::thompson::Config`](crate::nfa::thompson::Config).
+  ##
+  ## This permits setting things like if additional time should be spent
+  ## shrinking the size of the NFA.
+  ##
+  ## These settings only apply when constructing a PikeVM directly from a
+  ## pattern.
+  pub def thompson inout self config:thompson.Config -> Builder
+    self.thompson.configure config
+    self
+
+
+## A virtual machine for executing regex searches with capturing groups.
+##
+## # Infallible APIs
+##
+## Unlike most other regex engines in this crate, a `PikeVM` never returns an
+## error at search time. It supports all [`Anchored`] configurations, never
+## quits and works on haystacks of arbitrary length.
+##
+## There are two caveats to mention though:
+##
+## * If an invalid pattern ID is given to a search via [`Anchored::Pattern`],
+## then the PikeVM will report "no match." This is consistent with all other
+## regex engines in this crate.
+## * When using [`PikeVM::which_overlapping_matches`] with a [`PatternSet`]
+## that has insufficient capacity to store all valid pattern IDs, then if a
+## match occurs for a `PatternID` that cannot be inserted, it is silently
+## dropped as if it did not match.
+##
+## # Advice
+##
+## The `PikeVM` is generally the most "powerful" regex engine in this crate.
+## "Powerful" in this context means that it can handle any regular expression
+## that is parseable by `regex-syntax` and any size haystack. Regrettably,
+## the `PikeVM` is also simultaneously often the _slowest_ regex engine in
+## practice. This results in an annoying situation where one generally tries
+## to pick any other regex engine (or perhaps none at all) before being
+## forced to fall back to a `PikeVM`.
+##
+## For example, a common strategy for dealing with capturing groups is to
+## actually look for the overall match of the regex using a faster regex
+## engine, like a [lazy DFA](crate::hybrid::regex::Regex). Once the overall
+## match is found, one can then run the `PikeVM` on just the match span to
+## find the spans of the capturing groups. In this way, the faster regex
+## engine does the majority of the work, while the `PikeVM` only lends its
+## power in a more limited role.
+##
+## Unfortunately, this isn't always possible because the faster regex engines
+## don't support all of the regex features in `regex-syntax`. This notably
+## includes (and is currently limited to) Unicode word boundaries. So if
+## your pattern has Unicode word boundaries, you typically can't use a
+## DFA-based regex engine at all (unless you [enable heuristic support for
+## it](crate::hybrid::dfa::Config::unicode_word_boundary)). (The [one-pass
+## DFA](crate::dfa::onepass::DFA) can handle Unicode word boundaries for
+## anchored searches only, but in a cruel sort of joke, many Unicode features
+## tend to result in making the regex _not_ one-pass.)
+##
+## # Example
+##
+## This example shows that the `PikeVM` implements Unicode word boundaries
+## correctly by default.
+##
+## ```
+## # if cfg!(miri) { return Ok(()); } // miri takes too long
+## use regex_automata::{nfa::thompson::pikevm::PikeVM, Match};
+##
+## let re = PikeVM::new(r"\b\w+\b")?;
+## let mut cache = re.create_cache();
+##
+## let mut it = re.find_iter(&mut cache, "Шерлок Холмс");
+## assert_eq!(Some(Match::must(0, 0..12)), it.next());
+## assert_eq!(Some(Match::must(0, 13..23)), it.next());
+## assert_eq!(None, it.next());
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+@derive(Debug)
+pub struct PikeVM
+  pub config: Config
+  pub nfa: NFA
+
+impl PikeVM
+  ## Parse the given regular expression using the default configuration and
+  ## return the corresponding `PikeVM`.
+  ##
+  ## If you want a non-default configuration, then use the [`Builder`] to
+  ## set your own configuration.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Match};
+  ##
+  ## let re = PikeVM::new("foo[0-9]+bar")?;
+  ## let mut cache = re.create_cache();
+  ## assert_eq!(
+  ## Some(Match::must(0, 3..14)),
+  ## re.find_iter(&mut cache, "zzzfoo12345barzzz").next(),
+  ## );
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def new pattern:String -> Result[PikeVM, BuildError]
+    PikeVM.builder.build pattern
+
+  ## Like `new`, but parses multiple patterns into a single "multi regex."
+  ## This similarly uses the default regex configuration.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Match};
+  ##
+  ## let re = PikeVM::new_many(&["[a-z]+", "[0-9]+"])?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## let mut it = re.find_iter(&mut cache, "abc 1 foo 4567 0 quux");
+  ## assert_eq!(Some(Match::must(0, 0..3)), it.next());
+  ## assert_eq!(Some(Match::must(1, 4..5)), it.next());
+  ## assert_eq!(Some(Match::must(0, 6..9)), it.next());
+  ## assert_eq!(Some(Match::must(1, 10..14)), it.next());
+  ## assert_eq!(Some(Match::must(1, 15..16)), it.next());
+  ## assert_eq!(Some(Match::must(0, 17..21)), it.next());
+  ## assert_eq!(None, it.next());
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def new_many[P] patterns:Array[P] -> Result[PikeVM, BuildError]
+    PikeVM.builder.build_many patterns
+
+  ## Like `new`, but builds a PikeVM directly from an NFA. This is useful
+  ## if you already have an NFA, or even if you hand-assembled the NFA.
+  ##
+  ## # Example
+  ##
+  ## This shows how to hand assemble a regular expression via its HIR,
+  ## compile an NFA from it and build a PikeVM from the NFA.
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::{NFA, pikevm::PikeVM}, Match};
+  ## use regex_syntax::hir::{Hir, Class, ClassBytes, ClassBytesRange};
+  ##
+  ## let hir = Hir::class(Class::Bytes(ClassBytes::new(vec![
+  ## ClassBytesRange::new(b'0', b'9'),
+  ## ClassBytesRange::new(b'A', b'Z'),
+  ## ClassBytesRange::new(b'_', b'_'),
+  ## ClassBytesRange::new(b'a', b'z'),
+  ## ])));
+  ##
+  ## let config = NFA::config().nfa_size_limit(Some(1_000));
+  ## let nfa = NFA::compiler().configure(config).build_from_hir(&hir)?;
+  ##
+  ## let re = PikeVM::new_from_nfa(nfa)?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ## let expected = Some(Match::must(0, 3..4));
+  ## re.captures(&mut cache, "!@#A#@!", &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def new_from_nfa nfa:NFA -> Result[PikeVM, BuildError]
+    PikeVM.builder.build_from_nfa nfa
+
+  ## Create a new `PikeVM` that matches every input.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Match};
+  ##
+  ## let re = PikeVM::always_match()?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## let expected = Match::must(0, 0..0);
+  ## assert_eq!(Some(expected), re.find_iter(&mut cache, "").next());
+  ## assert_eq!(Some(expected), re.find_iter(&mut cache, "foo").next());
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def always_match -> Result[PikeVM, BuildError]
+    mut nfa = thompson.NFA.always_match
+    PikeVM.new_from_nfa nfa
+
+  ## Create a new `PikeVM` that never matches any input.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::nfa::thompson::pikevm::PikeVM;
+  ##
+  ## let re = PikeVM::never_match()?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## assert_eq!(None, re.find_iter(&mut cache, "").next());
+  ## assert_eq!(None, re.find_iter(&mut cache, "foo").next());
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def never_match -> Result[PikeVM, BuildError]
+    mut nfa = thompson.NFA.never_match
+    PikeVM.new_from_nfa nfa
+
+  ## Return a default configuration for a `PikeVM`.
+  ##
+  ## This is a convenience routine to avoid needing to import the `Config`
+  ## type when customizing the construction of a `PikeVM`.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to disable UTF-8 mode. When UTF-8 mode is
+  ## disabled, zero-width matches that split a codepoint are allowed.
+  ## Otherwise they are never reported.
+  ##
+  ## In the code below, notice that `""` is permitted to match positions
+  ## that split the encoding of a codepoint.
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::{self, pikevm::PikeVM}, Match};
+  ##
+  ## let re = PikeVM::builder()
+  ## .thompson(thompson::Config::new().utf8(false))
+  ## .build(r"")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## let haystack = "a☃z";
+  ## let mut it = re.find_iter(&mut cache, haystack);
+  ## assert_eq!(Some(Match::must(0, 0..0)), it.next());
+  ## assert_eq!(Some(Match::must(0, 1..1)), it.next());
+  ## assert_eq!(Some(Match::must(0, 2..2)), it.next());
+  ## assert_eq!(Some(Match::must(0, 3..3)), it.next());
+  ## assert_eq!(Some(Match::must(0, 4..4)), it.next());
+  ## assert_eq!(Some(Match::must(0, 5..5)), it.next());
+  ## assert_eq!(None, it.next());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def config -> Config
+    Config.new
+
+  ## Return a builder for configuring the construction of a `PikeVM`.
+  ##
+  ## This is a convenience routine to avoid needing to import the
+  ## [`Builder`] type in common cases.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to use the builder to disable UTF-8 mode
+  ## everywhere.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## nfa::thompson::{self, pikevm::PikeVM},
+  ## util::syntax,
+  ## Match,
+  ## };
+  ##
+  ## let re = PikeVM::builder()
+  ## .syntax(syntax::Config::new().utf8(false))
+  ## .thompson(thompson::Config::new().utf8(false))
+  ## .build(r"foo(?-u:[^b])ar.*")?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ##
+  ## let haystack = b"\xFEfoo\xFFarzz\xE2\x98\xFF\n";
+  ## let expected = Some(Match::must(0, 1..9));
+  ## re.captures(&mut cache, haystack, &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def builder -> Builder
+    Builder.new
+
+  ## Create a new empty set of capturing groups that is guaranteed to be
+  ## valid for the search APIs on this `PikeVM`.
+  ##
+  ## A `Captures` value created for a specific `PikeVM` cannot be used with
+  ## any other `PikeVM`.
+  ##
+  ## This is a convenience function for [`Captures::all`]. See the
+  ## [`Captures`] documentation for an explanation of its alternative
+  ## constructors that permit the `PikeVM` to do less work during a search,
+  ## and thus might make it faster.
+  pub def create_captures self -> Captures
+    Captures.all self.get_nfa.group_info
+
+  ## Create a new cache for this `PikeVM`.
+  ##
+  ## The cache returned should only be used for searches for this
+  ## `PikeVM`. If you want to reuse the cache for another `PikeVM`, then
+  ## you must call [`Cache::reset`] with that `PikeVM` (or, equivalently,
+  ## [`PikeVM::reset_cache`]).
+  pub def create_cache self -> Cache
+    Cache.new self
+
+  ## Reset the given cache such that it can be used for searching with the
+  ## this `PikeVM` (and only this `PikeVM`).
+  ##
+  ## A cache reset permits reusing memory already allocated in this cache
+  ## with a different `PikeVM`.
+  ##
+  ## # Example
+  ##
+  ## This shows how to re-purpose a cache for use with a different `PikeVM`.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Match};
+  ##
+  ## let re1 = PikeVM::new(r"\w")?;
+  ## let re2 = PikeVM::new(r"\W")?;
+  ##
+  ## let mut cache = re1.create_cache();
+  ## assert_eq!(
+  ## Some(Match::must(0, 0..2)),
+  ## re1.find_iter(&mut cache, "Δ").next(),
+  ## );
+  ##
+  ## // Using 'cache' with re2 is not allowed. It may result in panics or
+  ## // incorrect results. In order to re-purpose the cache, we must reset
+  ## // it with the PikeVM we'd like to use it with.
+  ## //
+  ## // Similarly, after this reset, using the cache with 're1' is also not
+  ## // allowed.
+  ## re2.reset_cache(&mut cache);
+  ## assert_eq!(
+  ## Some(Match::must(0, 0..3)),
+  ## re2.find_iter(&mut cache, "☃").next(),
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def reset_cache self inout cache:Cache -> ()
+    cache.reset self
+
+  ## Returns the total number of patterns compiled into this `PikeVM`.
+  ##
+  ## In the case of a `PikeVM` that contains no patterns, this returns `0`.
+  ##
+  ## # Example
+  ##
+  ## This example shows the pattern length for a `PikeVM` that never
+  ## matches:
+  ##
+  ## ```
+  ## use regex_automata::nfa::thompson::pikevm::PikeVM;
+  ##
+  ## let re = PikeVM::never_match()?;
+  ## assert_eq!(re.pattern_len(), 0);
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## And another example for a `PikeVM` that matches at every position:
+  ##
+  ## ```
+  ## use regex_automata::nfa::thompson::pikevm::PikeVM;
+  ##
+  ## let re = PikeVM::always_match()?;
+  ## assert_eq!(re.pattern_len(), 1);
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## And finally, a `PikeVM` that was constructed from multiple patterns:
+  ##
+  ## ```
+  ## use regex_automata::nfa::thompson::pikevm::PikeVM;
+  ##
+  ## let re = PikeVM::new_many(&["[0-9]+", "[a-z]+", "[A-Z]+"])?;
+  ## assert_eq!(re.pattern_len(), 3);
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def pattern_len self -> i64
+    self.nfa.pattern_len
+
+  ## Return the config for this `PikeVM`.
+  pub def get_config self -> Config
+    self.config
+
+  ## Returns a reference to the underlying NFA.
+  pub def get_nfa self -> NFA
+    self.nfa
+
+
+impl PikeVM
+  ## Returns true if and only if this `PikeVM` matches the given haystack.
+  ##
+  ## This routine may short circuit if it knows that scanning future
+  ## input will never lead to a different result. In particular, if the
+  ## underlying NFA enters a match state, then this routine will return
+  ## `true` immediately without inspecting any future input. (Consider how
+  ## this might make a difference given the regex `a+` on the haystack
+  ## `aaaaaaaaaaaaaaa`. This routine can stop after it sees the first `a`,
+  ## but routines like `find` need to continue searching because `+` is
+  ## greedy by default.)
+  ##
+  ## # Example
+  ##
+  ## This shows basic usage:
+  ##
+  ## ```
+  ## use regex_automata::nfa::thompson::pikevm::PikeVM;
+  ##
+  ## let re = PikeVM::new("foo[0-9]+bar")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## assert!(re.is_match(&mut cache, "foo12345bar"));
+  ## assert!(!re.is_match(&mut cache, "foobar"));
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## # Example: consistency with search APIs
+  ##
+  ## `is_match` is guaranteed to return `true` whenever `find` returns a
+  ## match. This includes searches that are executed entirely within a
+  ## codepoint:
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Input};
+  ##
+  ## let re = PikeVM::new("a*")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## assert!(!re.is_match(&mut cache, Input::new("☃").span(1..2)));
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## Notice that when UTF-8 mode is disabled, then the above reports a
+  ## match because the restriction against zero-width matches that split a
+  ## codepoint has been lifted:
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::{pikevm::PikeVM, NFA}, Input};
+  ##
+  ## let re = PikeVM::builder()
+  ## .thompson(NFA::config().utf8(false))
+  ## .build("a*")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## assert!(re.is_match(&mut cache, Input::new("☃").span(1..2)));
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def is_match[I] self inout cache:Cache input:I -> bool
+    mut input = input.earliest true
+    (self.search_slots cache input []).is_some
+
+  ## Executes a leftmost forward search and returns a `Match` if one exists.
+  ##
+  ## This routine only includes the overall match span. To get access to the
+  ## individual spans of each capturing group, use [`PikeVM::captures`].
+  ##
+  ## # Example
+  ##
+  ## Leftmost first match semantics corresponds to the match with the
+  ## smallest starting offset, but where the end offset is determined by
+  ## preferring earlier branches in the original regular expression. For
+  ## example, `Sam|Samwise` will match `Sam` in `Samwise`, but `Samwise|Sam`
+  ## will match `Samwise` in `Samwise`.
+  ##
+  ## Generally speaking, the "leftmost first" match is how most backtracking
+  ## regular expressions tend to work. This is in contrast to POSIX-style
+  ## regular expressions that yield "leftmost longest" matches. Namely,
+  ## both `Sam|Samwise` and `Samwise|Sam` match `Samwise` when using
+  ## leftmost longest semantics. (This crate does not currently support
+  ## leftmost longest semantics.)
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Match};
+  ##
+  ## let re = PikeVM::new("foo[0-9]+")?;
+  ## let mut cache = re.create_cache();
+  ## let expected = Match::must(0, 0..8);
+  ## assert_eq!(Some(expected), re.find(&mut cache, "foo12345"));
+  ##
+  ## // Even though a match is found after reading the first byte (`a`),
+  ## // the leftmost first match semantics demand that we find the earliest
+  ## // match that prefers earlier parts of the pattern over later parts.
+  ## let re = PikeVM::new("abc|a")?;
+  ## let mut cache = re.create_cache();
+  ## let expected = Match::must(0, 0..3);
+  ## assert_eq!(Some(expected), re.find(&mut cache, "abc"));
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def find[I] self inout cache:Cache input:I -> Option[Match]
+    if self.get_nfa.pattern_len == 1
+      mut slots = [None, None]
+      mut pid = (self.search_slots cache input slots)?
+      start = (slots[0]?).get
+      r_end = (slots[1]?).get
+      return Some (Match.new pid (Span { start: start, r_end: r_end }))
+    ginfo = self.get_nfa.group_info
+    slots_len = ginfo.implicit_slot_len
+    mut slots = [None; slots_len]
+    mut pid = (self.search_slots cache input slots)?
+    start = (slots[pid.as_usize * 2]?).get
+    r_end = (slots[(pid.as_usize * 2) + 1]?).get
+    Some (Match.new pid (Span { start: start, r_end: r_end }))
+
+  ## Executes a leftmost forward search and writes the spans of capturing
+  ## groups that participated in a match into the provided [`Captures`]
+  ## value. If no match was found, then [`Captures::is_match`] is guaranteed
+  ## to return `false`.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Span};
+  ##
+  ## let re = PikeVM::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})$")?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ##
+  ## re.captures(&mut cache, "2010-03-14", &mut caps);
+  ## assert!(caps.is_match());
+  ## assert_eq!(Some(Span::from(0..4)), caps.get_group(1));
+  ## assert_eq!(Some(Span::from(5..7)), caps.get_group(2));
+  ## assert_eq!(Some(Span::from(8..10)), caps.get_group(3));
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def captures[I] self inout cache:Cache input:I inout caps:Captures -> ()
+    self.search cache input caps
+
+  ## Returns an iterator over all non-overlapping leftmost matches in the
+  ## given bytes. If no match exists, then the iterator yields no elements.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Match};
+  ##
+  ## let re = PikeVM::new("foo[0-9]+")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## let text = "foo1 foo12 foo123";
+  ## let matches: Vec<Match> = re.find_iter(&mut cache, text).collect();
+  ## assert_eq!(matches, vec![
+  ## Match::must(0, 0..4),
+  ## Match::must(0, 5..10),
+  ## Match::must(0, 11..17),
+  ## ]);
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def find_iter[I] self inout cache:Cache input:I -> FindMatches
+    caps = Captures.matches self.get_nfa.group_info
+    it = iter.Searcher.new input
+    FindMatches { re: self, cache: cache, caps: caps, it: it }
+
+  ## Returns an iterator over all non-overlapping `Captures` values. If no
+  ## match exists, then the iterator yields no elements.
+  ##
+  ## This yields the same matches as [`PikeVM::find_iter`], but it includes
+  ## the spans of all capturing groups that participate in each match.
+  ##
+  ## **Tip:** See [`util::iter::Searcher`](crate::util::iter::Searcher) for
+  ## how to correctly iterate over all matches in a haystack while avoiding
+  ## the creation of a new `Captures` value for every match. (Which you are
+  ## forced to do with an `Iterator`.)
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Span};
+  ##
+  ## let re = PikeVM::new("foo(?P<numbers>[0-9]+)")?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## let text = "foo1 foo12 foo123";
+  ## let matches: Vec<Span> = re
+  ## .captures_iter(&mut cache, text)
+  ## // The unwrap is OK since 'numbers' matches if the pattern matches.
+  ## .map(|caps| caps.get_group_by_name("numbers").unwrap())
+  ## .collect();
+  ## assert_eq!(matches, vec![
+  ## Span::from(3..4),
+  ## Span::from(8..10),
+  ## Span::from(14..17),
+  ## ]);
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def captures_iter[I] self inout cache:Cache input:I -> CapturesMatches
+    caps = self.create_captures
+    it = iter.Searcher.new input
+    CapturesMatches { re: self, cache: cache, caps: caps, it: it }
+
+
+impl PikeVM
+  ## Executes a leftmost forward search and writes the spans of capturing
+  ## groups that participated in a match into the provided [`Captures`]
+  ## value. If no match was found, then [`Captures::is_match`] is guaranteed
+  ## to return `false`.
+  ##
+  ## This is like [`PikeVM::captures`], but it accepts a concrete `&Input`
+  ## instead of an `Into<Input>`.
+  ##
+  ## # Example: specific pattern search
+  ##
+  ## This example shows how to build a multi-PikeVM that permits searching
+  ## for specific patterns.
+  ##
+  ## ```
+  ## use regex_automata::{
+  ## nfa::thompson::pikevm::PikeVM,
+  ## Anchored, Match, PatternID, Input,
+  ## };
+  ##
+  ## let re = PikeVM::new_many(&["[a-z0-9]{6}", "[a-z][a-z0-9]{5}"])?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ## let haystack = "foo123";
+  ##
+  ## // Since we are using the default leftmost-first match and both
+  ## // patterns match at the same starting position, only the first pattern
+  ## // will be returned in this case when doing a search for any of the
+  ## // patterns.
+  ## let expected = Some(Match::must(0, 0..6));
+  ## re.search(&mut cache, &Input::new(haystack), &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## // But if we want to check whether some other pattern matches, then we
+  ## // can provide its pattern ID.
+  ## let expected = Some(Match::must(1, 0..6));
+  ## let input = Input::new(haystack)
+  ## .anchored(Anchored::Pattern(PatternID::must(1)));
+  ## re.search(&mut cache, &input, &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  ##
+  ## # Example: specifying the bounds of a search
+  ##
+  ## This example shows how providing the bounds of a search can produce
+  ## different results than simply sub-slicing the haystack.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Match, Input};
+  ##
+  ## let re = PikeVM::new(r"\b[0-9]{3}\b")?;
+  ## let (mut cache, mut caps) = (re.create_cache(), re.create_captures());
+  ## let haystack = "foo123bar";
+  ##
+  ## // Since we sub-slice the haystack, the search doesn't know about
+  ## // the larger context and assumes that `123` is surrounded by word
+  ## // boundaries. And of course, the match position is reported relative
+  ## // to the sub-slice as well, which means we get `0..3` instead of
+  ## // `3..6`.
+  ## let expected = Some(Match::must(0, 0..3));
+  ## re.search(&mut cache, &Input::new(&haystack[3..6]), &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## // But if we provide the bounds of the search within the context of the
+  ## // entire haystack, then the search can take the surrounding context
+  ## // into account. (And if we did find a match, it would be reported
+  ## // as a valid offset into `haystack` instead of its sub-slice.)
+  ## let expected = None;
+  ## let input = Input::new(haystack).range(3..6);
+  ## re.search(&mut cache, &input, &mut caps);
+  ## assert_eq!(expected, caps.get_match());
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def search self inout cache:Cache input:Input inout caps:Captures -> ()
+    caps.set_pattern None
+    mut pid = self.search_slots cache input caps.slots_mut
+    caps.set_pattern pid
+
+  ## Executes a leftmost forward search and writes the spans of capturing
+  ## groups that participated in a match into the provided `slots`, and
+  ## returns the matching pattern ID. The contents of the slots for patterns
+  ## other than the matching pattern are unspecified. If no match was found,
+  ## then `None` is returned and the contents of `slots` is unspecified.
+  ##
+  ## This is like [`PikeVM::search`], but it accepts a raw slots slice
+  ## instead of a `Captures` value. This is useful in contexts where you
+  ## don't want or need to allocate a `Captures`.
+  ##
+  ## It is legal to pass _any_ number of slots to this routine. If the regex
+  ## engine would otherwise write a slot offset that doesn't fit in the
+  ## provided slice, then it is simply skipped. In general though, there are
+  ## usually three slice lengths you might want to use:
+  ##
+  ## * An empty slice, if you only care about which pattern matched.
+  ## * A slice with
+  ## [`pattern_len() * 2`](crate::nfa::thompson::NFA::pattern_len)
+  ## slots, if you only care about the overall match spans for each matching
+  ## pattern.
+  ## * A slice with
+  ## [`slot_len()`](crate::util::captures::GroupInfo::slot_len) slots, which
+  ## permits recording match offsets for every capturing group in every
+  ## pattern.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to find the overall match offsets in a
+  ## multi-pattern search without allocating a `Captures` value. Indeed, we
+  ## can put our slots right on the stack.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, PatternID, Input};
+  ##
+  ## let re = PikeVM::new_many(&[
+  ## r"\pL+",
+  ## r"\d+",
+  ## ])?;
+  ## let mut cache = re.create_cache();
+  ## let input = Input::new("!@#123");
+  ##
+  ## // We only care about the overall match offsets here, so we just
+  ## // allocate two slots for each pattern. Each slot records the start
+  ## // and end of the match.
+  ## let mut slots = [None; 4];
+  ## let pid = re.search_slots(&mut cache, &input, &mut slots);
+  ## assert_eq!(Some(PatternID::must(1)), pid);
+  ##
+  ## // The overall match offsets are always at 'pid * 2' and 'pid * 2 + 1'.
+  ## // See 'GroupInfo' for more details on the mapping between groups and
+  ## // slot indices.
+  ## let slot_start = pid.unwrap().as_usize() * 2;
+  ## let slot_end = slot_start + 1;
+  ## assert_eq!(Some(3), slots[slot_start].map(|s| s.get()));
+  ## assert_eq!(Some(6), slots[slot_end].map(|s| s.get()));
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def search_slots self inout cache:Cache input:Input inout slots:Array[Option[NonMaxUsize]] -> Option[PatternID]
+    utf8empty = self.get_nfa.has_empty and self.get_nfa.is_utf8
+    if not utf8empty
+      hm = (self.search_slots_imp cache input slots)?
+      return Some hm.pattern
+    min = self.get_nfa.group_info.implicit_slot_len
+    if slots.length >= min
+      hm = (self.search_slots_imp cache input slots)?
+      return Some hm.pattern
+    if self.get_nfa.pattern_len == 1
+      mut enough = [None, None]
+      got = self.search_slots_imp cache input enough
+      slots.copy_from_slice enough[:slots.length]
+      return got.map (fn (hm) = hm.pattern)
+    mut enough = [None; min]
+    got = self.search_slots_imp cache input enough
+    slots.copy_from_slice enough[:slots.length]
+    got.map (fn (hm) = hm.pattern)
+
+  ## This is the actual implementation of `search_slots_imp` that
+  ## doesn't account for the special case when 1) the NFA has UTF-8 mode
+  ## enabled, 2) the NFA can match the empty string and 3) the caller has
+  ## provided an insufficient number of slots to record match offsets.
+  pub def search_slots_imp self inout cache:Cache input:Input inout slots:Array[Option[NonMaxUsize]] -> Option[HalfMatch]
+    utf8empty = self.get_nfa.has_empty and self.get_nfa.is_utf8
+    mut hm = match self.search_imp cache input slots
+      None -> return None
+      Some(mut hm) if not utf8empty -> return Some hm
+      Some(mut hm) -> hm
+    call_res = empty.skip_splits_fwd input hm hm.offset fn (input_in)
+      mut input = input_in
+      Ok ((self.search_imp cache input slots).map (fn (hm) = (hm, hm.offset)))
+    call_res.unwrap
+
+  ## Writes the set of patterns that match anywhere in the given search
+  ## configuration to `patset`. If multiple patterns match at the same
+  ## position and this `PikeVM` was configured with [`MatchKind::All`]
+  ## semantics, then all matching patterns are written to the given set.
+  ##
+  ## Unless all of the patterns in this `PikeVM` are anchored, then
+  ## generally speaking, this will visit every byte in the haystack.
+  ##
+  ## This search routine *does not* clear the pattern set. This gives some
+  ## flexibility to the caller (e.g., running multiple searches with the
+  ## same pattern set), but does make the API bug-prone if you're reusing
+  ## the same pattern set for multiple searches but intended them to be
+  ## independent.
+  ##
+  ## If a pattern ID matched but the given `PatternSet` does not have
+  ## sufficient capacity to store it, then it is not inserted and silently
+  ## dropped.
+  ##
+  ## # Example
+  ##
+  ## This example shows how to find all matching patterns in a haystack,
+  ## even when some patterns match at the same position as other patterns.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::{
+  ## nfa::thompson::pikevm::PikeVM,
+  ## Input, MatchKind, PatternSet,
+  ## };
+  ##
+  ## let patterns = &[
+  ## r"\w+", r"\d+", r"\pL+", r"foo", r"bar", r"barfoo", r"foobar",
+  ## ];
+  ## let re = PikeVM::builder()
+  ## .configure(PikeVM::config().match_kind(MatchKind::All))
+  ## .build_many(patterns)?;
+  ## let mut cache = re.create_cache();
+  ##
+  ## let input = Input::new("foobar");
+  ## let mut patset = PatternSet::new(re.pattern_len());
+  ## re.which_overlapping_matches(&mut cache, &input, &mut patset);
+  ## let expected = vec![0, 2, 3, 4, 6];
+  ## let got: Vec<usize> = patset.iter().map(|p| p.as_usize()).collect();
+  ## assert_eq!(expected, got);
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def which_overlapping_matches self inout cache:Cache input:Input inout patset:PatternSet -> ()
+    self.which_overlapping_imp cache input patset
+
+
+impl PikeVM
+  ## The implementation of standard leftmost search.
+  ##
+  ## Capturing group spans are written to `slots`, but only if requested.
+  ## `slots` can be any length. Any slot in the NFA that is activated but
+  ## which is out of bounds for the given `slots` is ignored.
+  pub def search_imp self inout cache:Cache input:Input inout slots:Array[Option[NonMaxUsize]] -> Option[HalfMatch]
+    cache.setup_search slots.length
+    if input.is_done
+      return None
+    assert (input.haystack.length < 9223372036854775807)
+    allmatches = self.config.get_match_kind.continue_past_first_match
+    match_val = match self.start_config input
+      None -> return None
+      Some(config) -> config
+    mut (anchored, start_id) = match_val
+    pre = if (anchored) == true then None else self.get_config.get_prefilter
+    unpacked = cache
+    mut stack = unpacked.stack
+    mut curr = unpacked.curr
+    mut next = unpacked.next
+    mut hm = None
+    mut at = input.start
+    while at <= input.r_end
+      if curr.set.is_empty
+        if hm.is_some and (not allmatches)
+          break
+        if anchored and (at > input.start)
+          break
+        if let Some(mut pre) = pre
+          mut span = Span.r_from (at..input.r_end)
+          match pre.find input.haystack span
+            None ->
+              break
+            Some(span) ->
+              at = span.start
+      if (hm.is_none or allmatches) and ((not anchored) or (at == input.start))
+        mut slots = next.slot_table.all_absent
+        self.epsilon_closure stack slots curr input at start_id
+      if let Some(mut pid) = self.nexts stack curr next input at slots
+        hm = Some (HalfMatch.new pid at)
+      if input.get_earliest and hm.is_some
+        break
+      msw_val = curr
+      curr = next
+      next = msw_val
+      next.set.clear
+      at += 1
+    hm
+
+  ## The implementation for the 'which_overlapping_matches' API. Basically,
+  ## we do a single scan through the entire haystack (unless our regex
+  ## or search is anchored) and record every pattern that matched. In
+  ## particular, when MatchKind::All is used, this supports overlapping
+  ## matches. So if we have the regexes 'sam' and 'samwise', they will
+  ## *both* be reported in the pattern set when searching the haystack
+  ## 'samwise'.
+  pub def which_overlapping_imp self inout cache:Cache input:Input inout patset:PatternSet -> ()
+    cache.setup_search 0
+    if input.is_done
+      return ()
+    assert (input.haystack.length < 9223372036854775807)
+    allmatches = self.config.get_match_kind.continue_past_first_match
+    match_val = match self.start_config input
+      None -> return ()
+      Some(config) -> config
+    mut (anchored, start_id) = match_val
+    unpacked = cache
+    mut stack = unpacked.stack
+    mut curr = unpacked.curr
+    mut next = unpacked.next
+    for _at in input.start..=input.r_end
+      mut at = _at
+      any_matches = not patset.is_empty
+      if curr.set.is_empty
+        if any_matches and (not allmatches)
+          break
+        if anchored and (at > input.start)
+          break
+      if (not any_matches) or allmatches
+        mut slots = []
+        self.epsilon_closure stack slots curr input at start_id
+      self.nexts_overlapping stack curr next input at patset
+      if patset.is_full or input.get_earliest
+        break
+      msw_val = curr
+      curr = next
+      next = msw_val
+      next.set.clear
+
+  ## Process the active states in 'curr' to find the states (written to
+  ## 'next') we should process for the next byte in the haystack.
+  ##
+  ## 'stack' is used to perform a depth first traversal of the NFA when
+  ## computing an epsilon closure.
+  ##
+  ## When a match is found, the slots for that match state (in 'curr') are
+  ## copied to 'caps'. Moreover, once a match is seen, processing for 'curr'
+  ## stops (unless the PikeVM was configured with MatchKind::All semantics).
+  pub def nexts self inout stack:Array[FollowEpsilon] inout curr:ActiveStates inout next:ActiveStates input:Input at:i64 inout slots:Array[Option[NonMaxUsize]] -> Option[PatternID]
+    mut pid = None
+    unpacked = curr
+    mut set = unpacked.set
+    mut slot_table = unpacked.slot_table
+    for _sid in set
+      mut sid = _sid
+      pid = match self.next stack slot_table next input at sid
+        None -> continue
+        Some(mut pid) ->
+          Some pid
+      slots.copy_from_slice (slot_table.for_state sid)
+      if not self.config.get_match_kind.continue_past_first_match
+        break
+    pid
+
+  ## Like 'nexts', but for the overlapping case. This doesn't write any
+  ## slots, and instead just writes which pattern matched in 'patset'.
+  pub def nexts_overlapping self inout stack:Array[FollowEpsilon] inout curr:ActiveStates inout next:ActiveStates input:Input at:i64 inout patset:PatternSet -> ()
+    utf8empty = self.get_nfa.has_empty and self.get_nfa.is_utf8
+    unpacked = curr
+    mut set = unpacked.set
+    mut slot_table = unpacked.slot_table
+    for _sid in set
+      mut sid = _sid
+      mut pid = match self.next stack slot_table next input at sid
+        None -> continue
+        Some(pid) -> pid
+      if utf8empty and (not (input.is_char_boundary at))
+        continue
+      patset.try_insert pid
+      if not self.config.get_match_kind.continue_past_first_match
+        break
+
+  ## Starting from 'sid', if the position 'at' in the 'input' haystack has a
+  ## transition defined out of 'sid', then add the state transitioned to and
+  ## its epsilon closure to the 'next' set of states to explore.
+  ##
+  ## 'stack' is used by the epsilon closure computation to perform a depth
+  ## first traversal of the NFA.
+  ##
+  ## 'curr_slot_table' should be the table of slots for the current set of
+  ## states being explored. If there is a transition out of 'sid', then
+  ## sid's row in the slot table is used to perform the epsilon closure.
+  pub def next self inout stack:Array[FollowEpsilon] inout curr_slot_table:SlotTable inout next:ActiveStates input:Input at:i64 sid:StateID -> Option[PatternID]
+    match self.nfa.state sid
+      State.Fail | State.Look(_, _) | State.Union(_) | State.BinaryUnion(_, _) | State.Capture(_, _, _, _) -> None
+      State.ByteRange(mut trans) ->
+        if trans.matches input.haystack at
+          mut slots = curr_slot_table.for_state sid
+          mut at = at + 1
+          self.epsilon_closure stack slots next input at trans.next
+        None
+      State.Sparse(sparse) ->
+        if let Some(mut next_sid) = sparse.matches input.haystack at
+          mut slots = curr_slot_table.for_state sid
+          mut at = at + 1
+          self.epsilon_closure stack slots next input at next_sid
+        None
+      State.Dense(dense) ->
+        if let Some(mut next_sid) = dense.matches input.haystack at
+          mut slots = curr_slot_table.for_state sid
+          mut at = at + 1
+          self.epsilon_closure stack slots next input at next_sid
+        None
+      State.Match(mut pattern_id) -> Some pattern_id
+      _ -> panic "non-exhaustive match"
+
+  ## Compute the epsilon closure of 'sid', writing the closure into 'next'
+  ## while copying slot values from 'curr_slots' into corresponding states
+  ## in 'next'. 'curr_slots' should be the slot values corresponding to
+  ## 'sid'.
+  ##
+  ## The given 'stack' is used to perform a depth first traversal of the
+  ## NFA by recursively following all epsilon transitions out of 'sid'.
+  ## Conditional epsilon transitions are followed if and only if they are
+  ## satisfied for the position 'at' in the 'input' haystack.
+  ##
+  ## While this routine may write to 'curr_slots', once it returns, any
+  ## writes are undone and the original values (even if absent) are
+  ## restored.
+  pub def epsilon_closure self inout stack:Array[FollowEpsilon] inout curr_slots:Array[Option[NonMaxUsize]] inout next:ActiveStates input:Input at:i64 sid:StateID -> ()
+    stack.push (FollowEpsilon.Explore sid)
+    while let Some(frame) = stack.pop_opt
+      match frame
+        FollowEpsilon.RestoreCapture(slot, pos) ->
+          curr_slots[slot] = pos
+        FollowEpsilon.Explore(mut sid) ->
+          self.epsilon_closure_explore stack curr_slots next input at sid
+
+  ## Explore all of the epsilon transitions out of 'sid'. This is mostly
+  ## split out from 'epsilon_closure' in order to clearly delineate
+  ## the actual work of computing an epsilon closure from the stack
+  ## book-keeping.
+  ##
+  ## This will push any additional explorations needed on to 'stack'.
+  ##
+  ## 'curr_slots' should refer to the slots for the currently active NFA
+  ## state. That is, the current state we are stepping through. These
+  ## slots are mutated in place as new 'Captures' states are traversed
+  ## during epsilon closure, but the slots are restored to their original
+  ## values once the full epsilon closure is completed. The ultimate use of
+  ## 'curr_slots' is to copy them to the corresponding 'next_slots', so that
+  ## the capturing group spans are forwarded from the currently active state
+  ## to the next.
+  ##
+  ## 'next' refers to the next set of active states. Computing an epsilon
+  ## closure may increase the next set of active states.
+  ##
+  ## 'input' refers to the caller's input configuration and 'at' refers to
+  ## the current position in the haystack. These are used to check whether
+  ## conditional epsilon transitions (like look-around) are satisfied at
+  ## the current position. If they aren't, then the epsilon closure won't
+  ## include them.
+  pub def epsilon_closure_explore self inout stack:Array[FollowEpsilon] inout curr_slots:Array[Option[NonMaxUsize]] inout next:ActiveStates input:Input at:i64 sid_in:StateID -> ()
+    mut sid = sid_in
+    while true
+      if not (next.set.insert sid)
+        return ()
+      match self.nfa.state sid
+        State.Fail ->
+          (next.slot_table.for_state sid).copy_from_slice curr_slots
+          return ()
+        State.Match(_) ->
+          (next.slot_table.for_state sid).copy_from_slice curr_slots
+          return ()
+        State.ByteRange(_) ->
+          (next.slot_table.for_state sid).copy_from_slice curr_slots
+          return ()
+        State.Sparse(_) ->
+          (next.slot_table.for_state sid).copy_from_slice curr_slots
+          return ()
+        _ ->
+          (next.slot_table.for_state sid).copy_from_slice curr_slots
+          return ()
+        State.Look(mut look, next) ->
+          if not (self.nfa.look_matcher.matches_inline look input.haystack at)
+            return ()
+          sid = next
+        State.Union(alternates) ->
+          sid = match alternates.get 0
+            None -> return ()
+            Some(sid) -> sid
+          stack.extend (alternates[1:].rev.map FollowEpsilon.Explore)
+        State.BinaryUnion(alt1, mut alt2) ->
+          sid = alt1
+          stack.push (FollowEpsilon.Explore alt2)
+        State.Capture(next, _, _, slot) ->
+          if slot.as_usize < curr_slots.length
+            stack.push (FollowEpsilon.RestoreCapture slot curr_slots[slot])
+            curr_slots[slot] = Some (NonMaxUsize.new at).unwrap
+          sid = next
+  ## Return the starting configuration of a PikeVM search.
+  ##
+  ## The "start config" is basically whether the search should be anchored
+  ## or not and the NFA state ID at which to begin the search. The state ID
+  ## returned always corresponds to an anchored starting state even when the
+  ## search is unanchored. This is because the PikeVM search loop deals with
+  ## unanchored searches with an explicit epsilon closure out of the start
+  ## state.
+  ##
+  ## This routine accounts for both the caller's `Input` configuration
+  ## and the pattern itself. For example, even if the caller asks for an
+  ## unanchored search, if the pattern itself is anchored, then this will
+  ## always return 'true' because implementing an unanchored search in that
+  ## case would be incorrect.
+  ##
+  ## Similarly, if the caller requests an anchored search for a particular
+  ## pattern, then the starting state ID returned will reflect that.
+  ##
+  ## If a pattern ID is given in the input configuration that is not in
+  ## this regex, then `None` is returned.
+  pub def start_config self input:Input -> Option[(bool, StateID)]
+    match input.get_anchored
+      Anchored.No ->
+        Some (self.nfa.is_always_start_anchored, self.nfa.start_anchored)
+      Anchored.Yes ->
+        Some (true, self.nfa.start_anchored)
+      Anchored.Pattern(mut pid) ->
+        Some (true, (self.nfa.start_pattern pid)?)
+
+
+## An iterator over all non-overlapping matches for a particular search.
+##
+## The iterator yields a [`Match`] value until no more matches could be found.
+##
+## The lifetime parameters are as follows:
+##
+## * `'r` represents the lifetime of the PikeVM.
+## * `'c` represents the lifetime of the PikeVM's cache.
+## * `'h` represents the lifetime of the haystack being searched.
+##
+## This iterator can be created with the [`PikeVM::find_iter`] method.
+@derive(Debug)
+pub struct FindMatches
+  pub re: PikeVM
+  pub cache: Cache
+  pub caps: Captures
+  pub it: iter.Searcher
+
+impl Iterator for FindMatches
+  type Item = Match
+  def next inout self -> Option[Match]
+    unpacked = self
+    mut re = unpacked.re
+    mut cache = unpacked.cache
+    mut caps = unpacked.caps
+    mut it = unpacked.it
+    helper = fn (input_in)
+      mut input = input_in
+      re.search cache input caps
+      Ok caps.get_match
+    it.advance fn (input_in)
+      mut input = input_in
+      re.search cache input caps
+      Ok caps.get_match
+
+## An iterator over all non-overlapping leftmost matches, with their capturing
+## groups, for a particular search.
+##
+## The iterator yields a [`Captures`] value until no more matches could be
+## found.
+##
+## The lifetime parameters are as follows:
+##
+## * `'r` represents the lifetime of the PikeVM.
+## * `'c` represents the lifetime of the PikeVM's cache.
+## * `'h` represents the lifetime of the haystack being searched.
+##
+## This iterator can be created with the [`PikeVM::captures_iter`] method.
+@derive(Debug)
+pub struct CapturesMatches
+  pub re: PikeVM
+  pub cache: Cache
+  pub caps: Captures
+  pub it: iter.Searcher
+
+impl Iterator for CapturesMatches
+  type Item = Captures
+  def next inout self -> Option[Captures]
+    unpacked = self
+    mut re = unpacked.re
+    mut cache = unpacked.cache
+    mut caps = unpacked.caps
+    mut it = unpacked.it
+    helper = fn (input_in)
+      mut input = input_in
+      re.search cache input caps
+      Ok caps.get_match
+    it.advance fn (input_in)
+      mut input = input_in
+      re.search cache input caps
+      Ok caps.get_match
+    if caps.is_match
+      Some caps
+    else
+      None
+
+## A cache represents mutable state that a [`PikeVM`] requires during a
+## search.
+##
+## For a given [`PikeVM`], its corresponding cache may be created either via
+## [`PikeVM::create_cache`], or via [`Cache::new`]. They are equivalent in
+## every way, except the former does not require explicitly importing `Cache`.
+##
+## A particular `Cache` is coupled with the [`PikeVM`] from which it
+## was created. It may only be used with that `PikeVM`. A cache and its
+## allocations may be re-purposed via [`Cache::reset`], in which case, it can
+## only be used with the new `PikeVM` (and not the old one).
+@derive(Debug)
+pub struct Cache
+  ## Stack used while computing epsilon closure. This effectively lets us
+  ## move what is more naturally expressed through recursion to a stack
+  ## on the heap.
+  pub stack: Array[FollowEpsilon]
+  ## The current active states being explored for the current byte in the
+  ## haystack.
+  pub curr: ActiveStates
+  ## The next set of states we're building that will be explored for the
+  ## next byte in the haystack.
+  pub next: ActiveStates
+
+impl Cache
+  ## Create a new [`PikeVM`] cache.
+  ##
+  ## A potentially more convenient routine to create a cache is
+  ## [`PikeVM::create_cache`], as it does not require also importing the
+  ## `Cache` type.
+  ##
+  ## If you want to reuse the returned `Cache` with some other `PikeVM`,
+  ## then you must call [`Cache::reset`] with the desired `PikeVM`.
+  pub def new re:PikeVM -> Cache
+    Cache { stack: [], curr: ActiveStates.new re, next: ActiveStates.new re }
+
+  ## Reset this cache such that it can be used for searching with a
+  ## different [`PikeVM`].
+  ##
+  ## A cache reset permits reusing memory already allocated in this cache
+  ## with a different `PikeVM`.
+  ##
+  ## # Example
+  ##
+  ## This shows how to re-purpose a cache for use with a different `PikeVM`.
+  ##
+  ## ```
+  ## # if cfg!(miri) { return Ok(()); } // miri takes too long
+  ## use regex_automata::{nfa::thompson::pikevm::PikeVM, Match};
+  ##
+  ## let re1 = PikeVM::new(r"\w")?;
+  ## let re2 = PikeVM::new(r"\W")?;
+  ##
+  ## let mut cache = re1.create_cache();
+  ## assert_eq!(
+  ## Some(Match::must(0, 0..2)),
+  ## re1.find_iter(&mut cache, "Δ").next(),
+  ## );
+  ##
+  ## // Using 'cache' with re2 is not allowed. It may result in panics or
+  ## // incorrect results. In order to re-purpose the cache, we must reset
+  ## // it with the PikeVM we'd like to use it with.
+  ## //
+  ## // Similarly, after this reset, using the cache with 're1' is also not
+  ## // allowed.
+  ## cache.reset(&re2);
+  ## assert_eq!(
+  ## Some(Match::must(0, 0..3)),
+  ## re2.find_iter(&mut cache, "☃").next(),
+  ## );
+  ##
+  ## # Ok::<(), Box<dyn std::error::Error>>(())
+  ## ```
+  pub def reset inout self re:PikeVM -> ()
+    self.curr.reset re
+    self.next.reset re
+
+  ## Returns the heap memory usage, in bytes, of this cache.
+  ##
+  ## This does **not** include the stack size used up by this cache. To
+  ## compute that, use `std::mem::size_of::<Cache>()`.
+  pub def memory_usage self -> i64
+    ((self.stack.length * (sizeof FollowEpsilon)) + self.curr.memory_usage) + self.next.memory_usage
+
+  ## Clears this cache. This should be called at the start of every search
+  ## to ensure we start with a clean slate.
+  ##
+  ## This also sets the length of the capturing groups used in the current
+  ## search. This permits an optimization where by 'SlotTable::for_state'
+  ## only returns the number of slots equivalent to the number of slots
+  ## given in the 'Captures' value. This may be less than the total number
+  ## of possible slots, e.g., when one only wants to track overall match
+  ## offsets. This in turn permits less copying of capturing group spans
+  ## in the PikeVM.
+  pub def setup_search inout self captures_slot_len:i64 -> ()
+    self.stack.clear
+    self.curr.setup_search captures_slot_len
+    self.next.setup_search captures_slot_len
+
+
+## A set of active states used to "simulate" the execution of an NFA via the
+## PikeVM.
+##
+## There are two sets of these used during NFA simulation. One set corresponds
+## to the "current" set of states being traversed for the current position
+## in a haystack. The other set corresponds to the "next" set of states being
+## built, which will become the new "current" set for the next position in the
+## haystack. These two sets correspond to CLIST and NLIST in Thompson's
+## original paper regexes: https://dl.acm.org/doi/pdf/10.1145/363347.363387
+##
+## In addition to representing a set of NFA states, this also maintains slot
+## values for each state. These slot values are what turn the NFA simulation
+## into the "Pike VM." Namely, they track capturing group values for each
+## state. During the computation of epsilon closure, we copy slot values from
+## states in the "current" set to the "next" set. Eventually, once a match
+## is found, the slot values for that match state are what we write to the
+## caller provided 'Captures' value.
+@derive(Debug)
+pub struct ActiveStates
+  ## The set of active NFA states. This set preserves insertion order, which
+  ## is critical for simulating the match semantics of backtracking regex
+  ## engines.
+  pub set: SparseSet
+  ## The slots for every NFA state, where each slot stores a (possibly
+  ## absent) offset. Every capturing group has two slots. One for a start
+  ## offset and one for an end offset.
+  pub slot_table: SlotTable
+
+impl ActiveStates
+  ## Create a new set of active states for the given PikeVM. The active
+  ## states returned may only be used with the given PikeVM. (Use 'reset'
+  ## to re-purpose the allocation for a different PikeVM.)
+  pub def new re:PikeVM -> ActiveStates
+    mut active = ActiveStates { set: SparseSet.new 0, slot_table: SlotTable.new }
+    active.reset re
+    active
+
+  ## Reset this set of active states such that it can be used with the given
+  ## PikeVM (and only that PikeVM).
+  pub def reset inout self re:PikeVM -> ()
+    self.set.resize re.get_nfa.states.length
+    self.slot_table.reset re
+
+  ## Return the heap memory usage, in bytes, used by this set of active
+  ## states.
+  ##
+  ## This does not include the stack size of this value.
+  pub def memory_usage self -> i64
+    self.set.memory_usage + self.slot_table.memory_usage
+
+  ## Setup this set of active states for a new search. The given slot
+  ## length should be the number of slots in a caller provided 'Captures'
+  ## (and may be zero).
+  pub def setup_search inout self captures_slot_len:i64 -> ()
+    self.set.clear
+    self.slot_table.setup_search captures_slot_len
+
+
+## A table of slots, where each row represent a state in an NFA. Thus, the
+## table has room for storing slots for every single state in an NFA.
+##
+## This table is represented with a single contiguous allocation. In general,
+## the notion of "capturing group" doesn't really exist at this level of
+## abstraction, hence the name "slot" instead. (Indeed, every capturing group
+## maps to a pair of slots, one for the start offset and one for the end
+## offset.) Slots are indexed by the 'Captures' NFA state.
+##
+## N.B. Not every state actually needs a row of slots. Namely, states that
+## only have epsilon transitions currently never have anything written to
+## their rows in this table. Thus, the table is somewhat wasteful in its heap
+## usage. However, it is important to maintain fast random access by state
+## ID, which means one giant table tends to work well. RE2 takes a different
+## approach here and allocates each row as its own reference counted thing.
+## I explored such a strategy at one point here, but couldn't get it to work
+## well using entirely safe code. (To the ambitious reader: I encourage you to
+## re-litigate that experiment.) I very much wanted to stick to safe code, but
+## could be convinced otherwise if there was a solid argument and the safety
+## was encapsulated well.
+@derive(Debug)
+pub struct SlotTable
+  ## The actual table of offsets.
+  pub table: Array[Option[NonMaxUsize]]
+  ## The number of slots per state, i.e., the table's stride or the length
+  ## of each row.
+  pub slots_per_state: i64
+  ## The number of slots in the caller-provided 'Captures' value for the
+  ## current search. Setting this to 'slots_per_state' is always correct,
+  ## but may be wasteful.
+  pub slots_for_captures: i64
+
+impl SlotTable
+  ## Create a new slot table.
+  ##
+  ## One should call 'reset' with the corresponding PikeVM before use.
+  pub def new -> SlotTable
+    SlotTable { table: [], slots_for_captures: 0, slots_per_state: 0 }
+
+  ## Reset this slot table such that it can be used with the given PikeVM
+  ## (and only that PikeVM).
+  pub def reset inout self re:PikeVM -> ()
+    nfa = re.get_nfa
+    self.slots_per_state = nfa.group_info.slot_len
+    self.slots_for_captures = cmp.max self.slots_per_state (nfa.pattern_len.checked_mul 2).unwrap
+    mut len = ((nfa.states.length.checked_mul self.slots_per_state).and_then (fn (x) = x.checked_add self.slots_for_captures)).expect "slot table length doesn't overflow"
+    log.trace "resizing PikeVM active states table to $len entries (slots_per_state=${self.slots_per_state})"
+    self.table.resize len None
+
+  ## Return the heap memory usage, in bytes, used by this slot table.
+  ##
+  ## This does not include the stack size of this value.
+  pub def memory_usage self -> i64
+    self.table.length * (sizeof Option[NonMaxUsize])
+
+  ## Perform any per-search setup for this slot table.
+  ##
+  ## In particular, this sets the length of the number of slots used in the
+  ## 'Captures' given by the caller (if any at all). This number may be
+  ## smaller than the total number of slots available, e.g., when the caller
+  ## is only interested in tracking the overall match and not the spans of
+  ## every matching capturing group. Only tracking the overall match can
+  ## save a substantial amount of time copying capturing spans during a
+  ## search.
+  pub def setup_search inout self captures_slot_len:i64 -> ()
+    self.slots_for_captures = captures_slot_len
+
+  ## Return a mutable slice of the slots for the given state.
+  ##
+  ## Note that the length of the slice returned may be less than the total
+  ## number of slots available for this state. In particular, the length
+  ## always matches the number of slots indicated via 'setup_search'.
+  pub def for_state inout self sid:StateID -> Array[Option[NonMaxUsize]]
+    i = sid.as_usize * self.slots_per_state
+    self.table[i:(i + self.slots_for_captures)]
+
+  ## Return a slice of slots of appropriate length where every slot offset
+  ## is guaranteed to be absent. This is useful in cases where you need to
+  ## compute an epsilon closure outside of the user supplied regex, and thus
+  ## never want it to have any capturing slots set.
+  pub def all_absent inout self -> Array[Option[NonMaxUsize]]
+    i = self.table.length - self.slots_for_captures
+    self.table[i:(i + self.slots_for_captures)]
+
+
+## Represents a stack frame for use while computing an epsilon closure.
+##
+## (An "epsilon closure" refers to the set of reachable NFA states from a
+## single state without consuming any input. That is, the set of all epsilon
+## transitions not only from that single state, but from every other state
+## reachable by an epsilon transition as well. This is why it's called a
+## "closure." Computing an epsilon closure is also done during DFA
+## determinization! Compare and contrast the epsilon closure here in this
+## PikeVM and the one used for determinization in crate::util::determinize.)
+##
+## Computing the epsilon closure in a Thompson NFA proceeds via a depth
+## first traversal over all epsilon transitions from a particular state.
+## (A depth first traversal is important because it emulates the same priority
+## of matches that is typically found in backtracking regex engines.) This
+## depth first traversal is naturally expressed using recursion, but to avoid
+## a call stack size proportional to the size of a regex, we put our stack on
+## the heap instead.
+##
+## This stack thus consists of call frames. The typical call frame is
+## `Explore`, which instructs epsilon closure to explore the epsilon
+## transitions from that state. (Subsequent epsilon transitions are then
+## pushed on to the stack as more `Explore` frames.) If the state ID being
+## explored has no epsilon transitions, then the capturing group slots are
+## copied from the original state that sparked the epsilon closure (from the
+## 'step' routine) to the state ID being explored. This way, capturing group
+## slots are forwarded from the previous state to the next.
+##
+## The other stack frame, `RestoreCaptures`, instructs the epsilon closure to
+## set the position for a particular slot back to some particular offset. This
+## frame is pushed when `Explore` sees a `Capture` transition. `Explore` will
+## set the offset of the slot indicated in `Capture` to the current offset,
+## and then push the old offset on to the stack as a `RestoreCapture` frame.
+## Thus, the new offset is only used until the epsilon closure reverts back to
+## the `RestoreCapture` frame. In effect, this gives the `Capture` epsilon
+## transition its "scope" to only states that come "after" it during depth
+## first traversal.
+@derive(Debug)
+pub enum FollowEpsilon
+  ## Explore the epsilon transitions from a state ID.
+  Explore(StateID)
+  ## Reset the given `slot` to the given `offset` (which might be `None`).
+  RestoreCapture(slot: SmallIndex, offset: Option[NonMaxUsize])

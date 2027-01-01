@@ -1,0 +1,280 @@
+## Auto-ported from cursor.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import log
+import tracing
+pub from smithay.backend.allocator import Fourcc
+pub from smithay.backend.renderer.element.memory import MemoryRenderBuffer
+pub from smithay.input.pointer import CursorIcon
+pub from smithay.input.pointer import CursorImageStatus
+pub from smithay.input.pointer import CursorImageSurfaceData
+pub from smithay.reexports.wayland_server.r_protocol.wl_surface import WlSurface
+pub from smithay.utils import IsAlive
+pub from smithay.utils import Logical
+pub from smithay.utils import Physical
+pub from smithay.utils import Point
+pub from smithay.utils import Transform
+pub from smithay.app_wayland.compositor import with_states
+pub from xcursor.parser import parse_xcursor
+pub from xcursor.parser import Image
+pub from xcursor import CursorTheme
+
+## Fallback xcursor themes tried when the requested theme is missing or incomplete.
+pub const FALLBACK_THEMES: Array[String] = ["Adwaita", "default", "macOS", "breeze_cursors"]
+## Some default looking `left_ptr` icon.
+pub static mut FALLBACK_CURSOR_DATA: Array[u8] = @embed_bytes("../resources/cursor.rgba")
+pub type XCursorCache = Dict[(CursorIcon, i32), Option[XCursor]]
+pub struct CursorManager
+  pub theme_name: String
+  pub theme: CursorTheme
+  pub fallback_themes: Array[CursorTheme]
+  pub size: u8
+  pub current_cursor: CursorImageStatus
+  pub named_cursor_cache: XCursorCache
+
+impl CursorManager
+  pub def new theme:String size:u8 -> CursorManager
+    let (mut resolved_name, mut theme) = CursorManager.resolve_theme theme
+    CursorManager.ensure_env resolved_name size
+    fallback_themes = CursorManager.load_fallback_themes resolved_name
+    CursorManager { theme_name: resolved_name, theme: theme, fallback_themes: fallback_themes, size: size, current_cursor: CursorImageStatus.default_named, named_cursor_cache: Dict {} }
+
+  ## Reload the cursor theme.
+  pub def reload inout self theme:String size:u8 -> ()
+    let (mut resolved_name, mut theme) = CursorManager.resolve_theme theme
+    CursorManager.ensure_env resolved_name size
+    self.fallback_themes = CursorManager.load_fallback_themes resolved_name
+    self.theme_name = resolved_name
+    self.theme = theme
+    self.size = size
+    self.named_cursor_cache.get_mut.clear
+
+  ## The resolved active xcursor theme name.
+  pub def theme_name self -> String
+    self.theme_name
+
+  pub def theme_has_icon theme:CursorTheme icon:CursorIcon -> bool
+    (theme.load_icon icon.name).is_some or (icon.alt_names.any (fn (mut name) = (theme.load_icon name).is_some))
+
+  ## Resolve `requested` to a working `CursorTheme`.
+  ##
+  ## If `requested` cannot locate `CursorIcon::Default` (for example when the configured theme
+  ## is not installed), warn once and fall back to the first installed theme in
+  ## `FALLBACK_THEMES`. If no fallback theme exists on the system, return `requested` as-is.
+  pub def resolve_theme requested:String -> (String, CursorTheme)
+    mut primary = CursorTheme.load requested
+    if CursorManager.theme_has_icon primary CursorIcon.Default
+      return (requested, primary)
+    for fallback_item in FALLBACK_THEMES
+      mut fallback = fallback_item
+      if fallback == requested
+        continue
+      mut candidate = CursorTheme.load fallback
+      if CursorManager.theme_has_icon candidate CursorIcon.Default
+        log.warn "xcursor theme \"$requested\" could not resolve default cursor; falling back to \"$fallback\""
+        return ("$fallback", candidate)
+    log.warn "xcursor theme \"$requested\" could not resolve default cursor and no fallback theme was found"
+    (requested, primary)
+
+  ## Pre-load installed fallback themes (excluding `active_theme`) for per-icon fallback when
+  ## the active theme is incomplete.
+  pub def load_fallback_themes active_theme:String -> Array[CursorTheme]
+    ((FALLBACK_THEMES.filter (fn (name) = name != active_theme)).map CursorTheme.load).filter (fn (mut theme) = CursorManager.theme_has_icon theme CursorIcon.Default)
+
+  ## Checks if the cursor WlSurface is alive, and if not, cleans it up.
+  pub def check_cursor_image_surface_alive inout self -> ()
+    if let CursorImageStatus.Surface(mut surface) = self.current_cursor
+      if not surface.alive
+        self.current_cursor = CursorImageStatus.default_named
+
+  ## Get the current rendering cursor.
+  pub def get_render_cursor self scale:i32 -> RenderCursor
+    match self.current_cursor
+      CursorImageStatus.Hidden -> RenderCursor.Hidden
+      CursorImageStatus.Surface(mut surface) ->
+        result = with_states surface fn (mut states)
+          states.data_map.get.unwrap.get.hotspot
+        hotspot = result
+        RenderCursor.Surface hotspot surface
+      CursorImageStatus.Named(mut icon) -> self.get_render_cursor_named icon scale
+
+  pub def get_render_cursor_named self icon:CursorIcon scale:i32 -> RenderCursor
+    ((self.get_cursor_with_name icon scale).map (fn (cursor: XCursor) = RenderCursor.Named icon scale cursor)) ?? (RenderCursor.Named CursorIcon.default_val scale (self.get_default_cursor scale))
+
+  pub def is_current_cursor_animated self scale:i32 -> bool
+    match self.current_cursor
+      CursorImageStatus.Hidden -> false
+      CursorImageStatus.Surface(_) -> false
+      CursorImageStatus.Named(mut icon) -> ((self.get_cursor_with_name icon scale) ?? (self.get_default_cursor scale)).is_animated_cursor
+
+  ## Get named cursor for the given `icon` and `scale`.
+  pub def get_cursor_with_name self icon:CursorIcon scale:i32 -> Option[XCursor]
+    value = fn ((mut icon, scale))
+      mut size = (trunc_i32 self.size) * scale
+      mut cursor = CursorManager.load_icon_from_theme self.theme icon size
+      if cursor.is_err
+        for fallback_item in self.fallback_themes
+          mut fallback = fallback_item
+          if let Ok(loaded) = CursorManager.load_icon_from_theme fallback icon size
+            log.debug "xcursor ${icon.name}@$size missing from theme \"${self.theme_name}\"; loaded from fallback theme"
+            cursor = Ok loaded
+            break
+      if let Err(err) = cursor
+        log.warn "error loading xcursor ${icon.name}@$size: $err"
+      if (icon == CursorIcon.Default) and cursor.is_err
+        cursor = Ok CursorManager.fallback_cursor
+      cursor.ok.map (fn (_x) = _x)
+    result = (self.named_cursor_cache.entry (icon, scale)).or_insert_with_key fn ((mut icon, scale))
+      mut size = (trunc_i32 self.size) * scale
+      mut cursor = CursorManager.load_icon_from_theme self.theme icon size
+      if cursor.is_err
+        for fallback_item in self.fallback_themes
+          mut fallback = fallback_item
+          if let Ok(loaded) = CursorManager.load_icon_from_theme fallback icon size
+            log.debug "xcursor ${icon.name}@$size missing from theme \"${self.theme_name}\"; loaded from fallback theme"
+            cursor = Ok loaded
+            break
+      if let Err(err) = cursor
+        log.warn "error loading xcursor ${icon.name}@$size: $err"
+      if (icon == CursorIcon.Default) and cursor.is_err
+        cursor = Ok CursorManager.fallback_cursor
+      cursor.ok.map (fn (_x) = _x)
+    result
+
+  ## Try loading `icon` (primary name, then alternative names) from a single `CursorTheme`.
+  pub def load_icon_from_theme theme:CursorTheme icon:CursorIcon size:i32 -> Result[XCursor, String]
+    mut cursor = CursorManager.load_xcursor theme icon.name size
+    if cursor.is_err
+      for name_item in icon.alt_names
+        mut name = name_item
+        alt = CursorManager.load_xcursor theme name size
+        if alt.is_ok
+          cursor = alt
+          break
+    cursor
+
+  ## Get default cursor.
+  pub def get_default_cursor self scale:i32 -> XCursor
+    (self.get_cursor_with_name CursorIcon.Default scale).unwrap
+
+  ## Currently used cursor_image as a cursor provider.
+  pub def cursor_image self -> CursorImageStatus
+    self.current_cursor
+
+  ## Set new cursor image provider.
+  pub def set_cursor_image inout self cursor:CursorImageStatus -> ()
+    self.current_cursor = cursor
+
+  ## Load the cursor with the given `name` from the file system picking the closest
+  ## one to the given `size`.
+  pub def load_xcursor theme:CursorTheme name:String size:i32 -> Result[XCursor, String]
+    _span = tracing.span "load_xcursor"
+    result = match theme.load_icon name
+      Some(val) -> Ok(val)
+      None -> Err("cursor icon \"$name\" not found in theme")
+    mut path = result?
+    _ctx0 = (fs.File.open path)
+    mut file = (if (_ctx0.is_ok) == true then Ok (_ctx0.unwrap) else Err "error opening cursor icon file")?
+    mut buf = []
+    _ctx1 = (file.read_to_end buf)
+    (if (_ctx1.is_ok) == true then Ok (_ctx1.unwrap) else Err "error reading cursor icon file")?
+    _ctx2 = (parse_xcursor buf)
+    mut images = (if (_ctx2.is_ok) == true then Ok (_ctx2.unwrap) else Err "error parsing cursor icon file")?
+    value = fn (image)
+      _abs3 = size - (trunc_i32 image.size)
+      if (_abs3 < 0) == true then -_abs3 else _abs3
+    result_2 = images.min_by_key fn (image)
+      _abs3 = size - (trunc_i32 image.size)
+      if (_abs3 < 0) == true then -_abs3 else _abs3
+    result_3 = match result_2.map (fn (image) = (image.width, image.height))
+      Some(val) -> Ok(val)
+      None -> Err("cursor icon file contains no images")
+    let (width, height) = result_3?
+    images.retain (fn (image) = (image.width == width) and (image.height == height))
+    mut acc_2 = 0
+    for image in images
+      mut acc = acc_2
+      acc_2 = acc + image.delay
+    animation_duration = acc_2
+    Ok (XCursor { images: images, animation_duration: animation_duration })
+
+  ## Set the common XCURSOR env variables.
+  pub def ensure_env theme:String size:u8 -> ()
+    env.set_var "XCURSOR_THEME" theme
+    env.set_var "XCURSOR_SIZE" "$size"
+
+  pub def fallback_cursor -> XCursor
+    images = [Image { size: 32, width: 64, height: 64, xhot: 1, yhot: 1, delay: 0, pixels_rgba: Vec.r_from FALLBACK_CURSOR_DATA, pixels_argb: [] }]
+    XCursor { images: images, animation_duration: 0 }
+
+
+## The cursor prepared for renderer.
+pub enum RenderCursor
+  Hidden
+  Surface(hotspot: Point[i32, Logical], surface: WlSurface)
+  Named(icon: CursorIcon, scale: i32, cursor: XCursor)
+
+pub type TextureCache = Dict[(CursorIcon, i32), Array[MemoryRenderBuffer]]
+@derive(Default)
+pub struct CursorTextureCache
+  pub cache: TextureCache
+
+impl CursorTextureCache
+  pub def default -> CursorTextureCache
+    CursorTextureCache
+      cache: Dict {}
+  pub def default_val -> CursorTextureCache = CursorTextureCache.default
+
+impl CursorTextureCache
+  pub def clear inout self -> ()
+    self.cache.get_mut.clear
+
+  pub def get self icon:CursorIcon scale:i32 cursor:XCursor idx:i64 -> MemoryRenderBuffer
+    value = fn ()
+      result = cursor.frames.map fn (mut frame: Image)
+        MemoryRenderBuffer.from_slice frame.pixels_rgba Fourcc.Argb8888 (trunc_i32 frame.width, trunc_i32 frame.height) scale Transform.Normal None
+      result
+    result_2 = (self.cache.entry (icon, scale)).or_insert_with fn ()
+      result = cursor.frames.map fn (mut frame: Image)
+        MemoryRenderBuffer.from_slice frame.pixels_rgba Fourcc.Argb8888 (trunc_i32 frame.width, trunc_i32 frame.height) scale Transform.Normal None
+      result
+    result_2[idx]
+
+
+## The state of the `NamedCursor`.
+pub struct XCursor
+  ## The image for the underlying named cursor.
+  pub images: Array[Image]
+  ## The total duration of the animation.
+  pub animation_duration: u32
+
+impl XCursor
+  ## Given a time, calculate which frame to show, and how much time remains until the next frame.
+  ##
+  ## Time will wrap, so if for instance the cursor has an animation lasting 100ms,
+  ## then calling this function with 5ms and 105ms as input gives the same output.
+  pub def frame self millis_in:u32 -> (i64, Image)
+    mut millis = millis_in
+    if self.animation_duration == 0
+      return (0, self.images[0])
+    millis = (millis % self.animation_duration)
+    mut res = 0
+    for (i, img) in self.images.enumerate
+      if millis < img.delay
+        res = i
+        break
+      millis -= img.delay
+    (res, self.images[res])
+
+  ## Get the frames for the given `XCursor`.
+  pub def frames self -> Array[Image]
+    self.images
+
+  ## Check whether the cursor is animated.
+  pub def is_animated_cursor self -> bool
+    self.images.length > 1
+
+  ## Get hotspot for the given `image`.
+  pub def hotspot image:Image -> Point[i32, Physical]
+    (trunc_i32 image.xhot, trunc_i32 image.yhot)

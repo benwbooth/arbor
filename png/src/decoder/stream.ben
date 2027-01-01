@@ -1,0 +1,1353 @@
+## Auto-ported from stream.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import string
+import png.chunk as chunk
+import fdeflate
+pub from crc32fast import Hasher as Crc32
+pub from decoder.zlib import UnfilterBuf
+pub from decoder.zlib import ZlibStream
+pub from png.chunk import is_critical
+pub from png.chunk import ChunkType
+pub from png.chunk import IDAT
+pub from png.chunk import IEND
+pub from png.chunk import IHDR
+pub from png.common import AnimationControl
+pub from png.common import BitDepth
+pub from png.common import BlendOp
+pub from png.common import ColorType
+pub from png.common import ContentLightLevelInfo
+pub from png.common import DisposeOp
+pub from png.common import FrameControl
+pub from png.common import Info
+pub from png.common import MasteringDisplayColorVolume
+pub from png.common import ParameterError
+pub from png.common import ParameterErrorKind
+pub from png.common import PixelDimensions
+pub from png.common import ScaledFloat
+pub from png.common import SourceChromaticities
+pub from png.common import Unit
+pub from png.text_metadata import ITXtChunk
+pub from png.text_metadata import TEXtChunk
+pub from png.text_metadata import TextDecodingError
+pub from png.text_metadata import ZTXtChunk
+pub from png.traits import ReadBytesExt
+pub from lib import CodingIndependentCodePoints
+pub from lib import Limits
+
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+pub def scale chunk:u16 -> ScaledFloat
+  ScaledFloat.from_scaled ((trunc_u32 chunk) * 2)
+
+
+pub const CHUNK_BUFFER_SIZE: i64 = 128
+## Determines if checksum checks should be disabled globally.
+##
+## This is used only in fuzzing. `afl` automatically adds `--cfg fuzzing` to RUSTFLAGS which can
+## be used to detect that build.
+pub const CHECKSUM_DISABLED: bool = false
+## Kind of `u32` value that is being read via `State::U32`.
+@derive(Debug)
+pub enum U32ValueKind
+  ## First 4 bytes of the PNG signature - see
+  ## http://www.libpng.org/pub/png/spec/1.2/PNG-Structure.html#PNG-file-signature
+  Signature1stU32
+  ## Second 4 bytes of the PNG signature - see
+  ## http://www.libpng.org/pub/png/spec/1.2/PNG-Structure.html#PNG-file-signature
+  Signature2ndU32
+  ## Chunk length - see
+  ## http://www.libpng.org/pub/png/spec/1.2/PNG-Structure.html#Chunk-layout
+  Length
+  ## Chunk type - see
+  ## http://www.libpng.org/pub/png/spec/1.2/PNG-Structure.html#Chunk-layout
+  Type(length: u32)
+  ## Chunk checksum - see
+  ## http://www.libpng.org/pub/png/spec/1.2/PNG-Structure.html#Chunk-layout
+  Crc(ChunkType)
+  ## Sequence number from an `fdAT` chunk - see
+  ## https://wiki.mozilla.org/APNG_Specification#.60fdAT.60:_The_Frame_Data_Chunk
+  ApngSequenceNumber
+
+@derive(Debug)
+pub enum State
+  ## In this state we are reading a u32 value from external input.  We start with
+  ## `accumulated_count` set to `0`. After reading or accumulating the required 4 bytes we will
+  ## call `parse_32` which will then move onto the next state.
+  U32(kind: U32ValueKind, bytes: Array[u8], accumulated_count: i64)
+  ## In this state we are reading chunk data from external input, and appending it to
+  ## `ChunkState::raw_bytes`. Then if all data has been read, we parse the chunk.
+  ReadChunkData(ChunkType)
+  ## In this state we are reading image data from external input and feeding it directly into
+  ## `StreamingDecoder::inflater`.
+  ImageData(ChunkType)
+
+impl State
+  pub def new_u32 kind:U32ValueKind -> State
+    State.U32 kind [0; 4] 0
+
+
+@derive(Debug)
+pub enum Decoded
+  ## Nothing decoded yet
+  Nothing
+  ## A chunk header (length and type fields) has been read.
+  ChunkBegin(u32, ChunkType)
+  ## Chunk has been read successfully.
+  ChunkComplete(ChunkType)
+  ## An ancillary chunk has been read but it was in the wrong place, had corrupt contents, or had
+  ## an invalid CRC.
+  BadAncillaryChunk(ChunkType)
+  ## Skipped an ancillary chunk because it was unrecognized or the decoder was configured to skip
+  ## this type of chunk.
+  SkippedAncillaryChunk(ChunkType)
+  ## Decoded raw image data.
+  ImageData
+  ## The last of a consecutive chunk of IDAT was done.
+  ## This is distinct from ChunkComplete which only marks that some IDAT chunk was completed but
+  ## not that no additional IDAT chunk follows.
+  ImageDataFlushed
+
+## Any kind of error during PNG decoding.
+##
+## This enumeration provides a very rough analysis on the origin of the failure. That is, each
+## variant corresponds to one kind of actor causing the error. It should not be understood as a
+## direct blame but can inform the search for a root cause or if such a search is required.
+@derive(Debug)
+pub enum DecodingError
+  ## An error in IO of the underlying reader.
+  ##
+  ## Note that some IO errors may be recoverable - decoding may be retried after the
+  ## error is resolved.  For example, decoding from a slow stream of data (e.g. decoding from a
+  ## network stream) may occasionally result in [std::io::ErrorKind::UnexpectedEof] kind of
+  ## error, but decoding can resume when more data becomes available.
+  IoError(String)
+  ## The input image was not a valid PNG.
+  ##
+  ## There isn't a lot that can be done here, except if the program itself was responsible for
+  ## creating this image then investigate the generator. This is internally implemented with a
+  ## large Enum. If You are interested in accessing some of the more exact information on the
+  ## variant then we can discuss in an issue.
+  Format(FormatError)
+  ## An interface was used incorrectly.
+  ##
+  ## This is used in cases where it's expected that the programmer might trip up and stability
+  ## could be affected. For example when:
+  ##
+  ## * The decoder is polled for more animation frames despite being done (or not being animated
+  ## in the first place).
+  ## * The output buffer does not have the required size.
+  ##
+  ## As a rough guideline for introducing new variants parts of the requirements are dynamically
+  ## derived from the (untrusted) input data while the other half is from the caller. In the
+  ## above cases the number of frames respectively the size is determined by the file while the
+  ## number of calls
+  ##
+  ## If you're an application you might want to signal that a bug report is appreciated.
+  Parameter(ParameterError)
+  ## The image would have required exceeding the limits configured with the decoder.
+  ##
+  ## Note that Your allocations, e.g. when reading into a pre-allocated buffer, is __NOT__
+  ## considered part of the limits. Nevertheless, required intermediate buffers such as for
+  ## singular lines is checked against the limit.
+  ##
+  ## Note that this is a best-effort basis.
+  LimitsExceeded
+
+@derive(Debug)
+pub struct FormatError
+  pub inner: FormatErrorInner
+
+@derive(Debug)
+pub enum FormatErrorInner
+  ## Bad framing.
+  CrcMismatch(crc_val: u32, crc_sum: u32, chunk: ChunkType)
+  ## Not a PNG, the magic signature is missing.
+  InvalidSignature
+  ## Fctl must occur if an animated chunk occurs.
+  MissingFctl
+  ## Image data that was indicated in IHDR or acTL is missing.
+  MissingImageData
+  ## 4.3., Must be first.
+  ChunkBeforeIhdr(kind: ChunkType)
+  ## 4.3., some chunks must be before IDAT.
+  AfterIdat(kind: ChunkType)
+  BeforePlte(kind: ChunkType)
+  ## 4.3., some chunks must be before PLTE.
+  AfterPlte(kind: ChunkType)
+  ## 4.3., some chunks must be between PLTE and IDAT.
+  OutsidePlteIdat(kind: ChunkType)
+  ## 4.3., some chunks must be unique.
+  DuplicateChunk(kind: ChunkType)
+  ## Specifically for fdat there is an embedded sequence number for chunks.
+  ApngOrder(present: u32, expected: u32)
+  ## The palette did not even contain a single pixel data.
+  ShortPalette(expected: i64, len: i64)
+  ## sBIT chunk size based on color type.
+  InvalidSbitChunkSize(color_type: ColorType, expected: i64, len: i64)
+  InvalidSbit(sample_depth: BitDepth, sbit: u8)
+  ## A palletized image did not have a palette.
+  PaletteRequired
+  ## The color-depth combination is not valid according to Table 11.1.
+  InvalidColorBitDepth(color_type: ColorType, bit_depth: BitDepth)
+  ColorWithBadTrns(ColorType)
+  ## The image width or height is zero.
+  InvalidDimensions
+  InvalidBitDepth(u8)
+  InvalidColorType(u8)
+  InvalidDisposeOp(u8)
+  InvalidBlendOp(u8)
+  InvalidUnit(u8)
+  ## The rendering intent of the sRGB chunk is invalid.
+  InvalidSrgbRenderingIntent(u8)
+  UnknownCompressionMethod(u8)
+  UnknownFilterMethod(u8)
+  UnknownInterlaceMethod(u8)
+  ## The subframe is not in bounds of the image.
+  ## TODO: fields with relevant data.
+  BadSubFrameBounds()
+  ## The compression of the data stream was faulty.
+  CorruptFlateStream(err: fdeflate.DecompressionError)
+  ## The image data chunk was too short for the expected pixel count.
+  NoMoreImageData
+  ## Bad text encoding
+  BadTextEncoding(TextDecodingError)
+  ## fdAT shorter than 4 bytes
+  FdatShorterThanFourBytes
+  ## "11.2.4 IDAT Image data" section of the PNG spec says: There may be multiple IDAT chunks;
+  ## if so, they shall appear consecutively with no other intervening chunks.
+  ## `UnexpectedRestartOfDataChunkSequence{kind: IDAT}` indicates that there were "intervening
+  ## chunks".
+  ##
+  ## The APNG spec doesn't directly describe an error similar to `CantInterleaveIdatChunks`,
+  ## but we require that a new sequence of consecutive `fdAT` chunks cannot appear unless we've
+  ## seen an `fcTL` chunk.
+  UnexpectedRestartOfDataChunkSequence(kind: ChunkType)
+  ## Failure to parse a chunk, because the chunk had the wrong number of bytes.
+  ChunkLengthWrong(kind: ChunkType)
+  UnrecognizedCriticalChunk(type_str: ChunkType)
+  BadGammaValue
+
+impl error.Error for DecodingError
+  def cause self -> Option[String]
+    match self
+      DecodingError.IoError(mut err) ->
+        Some err
+      _ ->
+        None
+
+impl fmt.Display for DecodingError
+  def fmt self inout fmt:fmt.Formatter -> Result[(), fmt.Error]
+    match self
+      IoError(err) ->
+        fmt += "$err"
+      Parameter(desc) ->
+        fmt += "$desc"
+      Format(desc) ->
+        fmt += "$desc"
+      LimitsExceeded ->
+        fmt += "limits are exceeded"
+
+impl fmt.Display for FormatError
+  def fmt self inout fmt:fmt.Formatter -> fmt.Result
+    match self.inner
+      FormatErrorInner.CrcMismatch(crc_val, crc_sum, chunk) ->
+        fmt += "CRC error: expected 0x${_ben_fmt_hex (crc_val as i64) 0 false} have 0x${_ben_fmt_hex (crc_sum as i64) 0 false} while decoding $chunk chunk."
+      FormatErrorInner.MissingFctl ->
+        fmt += "fcTL chunk missing before fdAT chunk."
+      FormatErrorInner.MissingImageData ->
+        fmt += "IDAT or fdAT chunk is missing."
+      FormatErrorInner.ChunkBeforeIhdr(kind) ->
+        fmt += "$kind chunk appeared before IHDR chunk"
+      FormatErrorInner.AfterIdat(kind) ->
+        fmt += "Chunk $kind is invalid after IDAT chunk."
+      FormatErrorInner.BeforePlte(kind) ->
+        fmt += "Chunk $kind is invalid before PLTE chunk."
+      FormatErrorInner.AfterPlte(kind) ->
+        fmt += "Chunk $kind is invalid after PLTE chunk."
+      FormatErrorInner.OutsidePlteIdat(kind) ->
+        fmt += "Chunk $kind must appear between PLTE and IDAT chunks."
+      FormatErrorInner.DuplicateChunk(kind) ->
+        fmt += "Chunk $kind must appear at most once."
+      FormatErrorInner.ApngOrder(present, expected) ->
+        fmt += "Sequence is not in order, expected #$expected got #$present."
+      FormatErrorInner.ShortPalette(expected, len) ->
+        fmt += "Not enough palette entries, expect $expected got $len."
+      FormatErrorInner.InvalidSbitChunkSize(color_type, expected, len) ->
+        fmt += "The size of the sBIT chunk should be $expected byte(s), but $len byte(s) were provided for the $color_type color type."
+      FormatErrorInner.InvalidSbit(sample_depth, sbit) ->
+        fmt += "Invalid sBIT value $sbit. It must be greater than zero and less than the sample depth $sample_depth."
+      FormatErrorInner.PaletteRequired ->
+        fmt += "Missing palette of indexed image."
+      FormatErrorInner.InvalidDimensions ->
+        fmt += "Invalid image dimensions"
+      FormatErrorInner.InvalidColorBitDepth(color_type, bit_depth) ->
+        fmt += "Invalid color/depth combination in header: $color_type/$bit_depth"
+      FormatErrorInner.ColorWithBadTrns(color_type) ->
+        fmt += "Transparency chunk found for color type $color_type."
+      FormatErrorInner.InvalidBitDepth(nr) ->
+        fmt += "Invalid bit depth $nr."
+      FormatErrorInner.InvalidColorType(nr) ->
+        fmt += "Invalid color type $nr."
+      FormatErrorInner.InvalidDisposeOp(nr) ->
+        fmt += "Invalid dispose op $nr."
+      FormatErrorInner.InvalidBlendOp(nr) ->
+        fmt += "Invalid blend op $nr."
+      FormatErrorInner.InvalidUnit(nr) ->
+        fmt += "Invalid physical pixel size unit $nr."
+      FormatErrorInner.InvalidSrgbRenderingIntent(nr) ->
+        fmt += "Invalid sRGB rendering intent $nr."
+      FormatErrorInner.UnknownCompressionMethod(nr) ->
+        fmt += "Unknown compression method $nr."
+      FormatErrorInner.UnknownFilterMethod(nr) ->
+        fmt += "Unknown filter method $nr."
+      FormatErrorInner.UnknownInterlaceMethod(nr) ->
+        fmt += "Unknown interlace method $nr."
+      FormatErrorInner.BadSubFrameBounds ->
+        fmt += "Sub frame is out-of-bounds."
+      FormatErrorInner.InvalidSignature ->
+        fmt += "Invalid PNG signature."
+      FormatErrorInner.NoMoreImageData ->
+        fmt += "IDAT or fDAT chunk does not have enough data for image."
+      FormatErrorInner.CorruptFlateStream(err) ->
+        fmt += "Corrupt deflate stream. "
+        fmt += "$err"
+      FormatErrorInner.BadTextEncoding(tde) ->
+        match tde
+          TextDecodingError.Unrepresentable ->
+            fmt += "Unrepresentable data in tEXt chunk."
+          TextDecodingError.InvalidKeywordSize ->
+            fmt += "Keyword empty or longer than 79 bytes."
+          TextDecodingError.MissingNullSeparator ->
+            fmt += "No null separator in tEXt chunk."
+          TextDecodingError.InflationError ->
+            fmt += "Invalid compressed text data."
+          TextDecodingError.OutOfDecompressionSpace ->
+            fmt += "Out of decompression space. Try with a larger limit."
+          TextDecodingError.InvalidCompressionMethod ->
+            fmt += "Using an unrecognized byte as compression method."
+          TextDecodingError.InvalidCompressionFlag ->
+            fmt += "Using a flag that is not 0 or 255 as a compression flag for iTXt chunk."
+          TextDecodingError.MissingCompressionFlag ->
+            fmt += "No compression flag in the iTXt chunk."
+      FormatErrorInner.FdatShorterThanFourBytes ->
+        fmt += "fdAT chunk shorter than 4 bytes"
+      FormatErrorInner.UnexpectedRestartOfDataChunkSequence(kind) ->
+        fmt += "Unexpected restart of $kind chunk sequence"
+      FormatErrorInner.ChunkLengthWrong(kind) ->
+        fmt += "Chunk length wrong: $kind"
+      FormatErrorInner.UnrecognizedCriticalChunk(type_str) ->
+        fmt += "Unrecognized critical chunk: $type_str"
+      FormatErrorInner.BadGammaValue ->
+        fmt += "Bad gamma value."
+
+impl From[String] for DecodingError
+  def r_from err:String -> DecodingError
+    DecodingError.IoError err
+
+impl From[FormatError] for DecodingError
+  def r_from err:FormatError -> DecodingError
+    DecodingError.Format err
+
+impl From[FormatErrorInner] for FormatError
+  def r_from inner:FormatErrorInner -> FormatError
+    FormatError { inner: inner }
+
+impl From[DecodingError] for String
+  def r_from err:DecodingError -> String
+    match err
+      DecodingError.IoError(err) ->
+        err
+      _ ->
+        "$err"
+
+impl From[TextDecodingError] for DecodingError
+  def r_from tbe:TextDecodingError -> DecodingError
+    DecodingError.Format (FormatError { inner: FormatErrorInner.BadTextEncoding tbe })
+
+## Decoder configuration options
+pub struct DecodeOptions
+  pub ignore_adler32: bool
+  pub ignore_crc: bool
+  pub ignore_text_chunk: bool
+  pub ignore_iccp_chunk: bool
+  pub skip_ancillary_crc_failures: bool
+
+impl DecodeOptions
+  pub def default -> DecodeOptions
+    DecodeOptions { ignore_adler32: true, ignore_crc: false, ignore_text_chunk: false, ignore_iccp_chunk: false, skip_ancillary_crc_failures: true }
+
+  pub def default_val -> DecodeOptions = DecodeOptions.default
+
+impl DecodeOptions
+  ## When set, the decoder will not compute and verify the Adler-32 checksum.
+  ##
+  ## Defaults to `true`.
+  pub def set_ignore_adler32 inout self ignore_adler32:bool -> ()
+    self.ignore_adler32 = ignore_adler32
+
+  ## When set, the decoder will not compute and verify the CRC code.
+  ##
+  ## Defaults to `false`.
+  pub def set_ignore_crc inout self ignore_crc:bool -> ()
+    self.ignore_crc = ignore_crc
+
+  ## Flag to ignore computing and verifying the Adler-32 checksum and CRC
+  ## code.
+  pub def set_ignore_checksums inout self ignore_checksums:bool -> ()
+    self.ignore_adler32 = ignore_checksums
+    self.ignore_crc = ignore_checksums
+
+  ## Ignore text chunks while decoding.
+  ##
+  ## Defaults to `false`.
+  pub def set_ignore_text_chunk inout self ignore_text_chunk:bool -> ()
+    self.ignore_text_chunk = ignore_text_chunk
+
+  ## Ignore ICCP chunks while decoding.
+  ##
+  ## Defaults to `false`.
+  pub def set_ignore_iccp_chunk inout self ignore_iccp_chunk:bool -> ()
+    self.ignore_iccp_chunk = ignore_iccp_chunk
+
+  ## Ignore ancillary chunks if CRC fails
+  ##
+  ## Defaults to `true`
+  pub def set_skip_ancillary_crc_failures inout self skip_ancillary_crc_failures:bool -> ()
+    self.skip_ancillary_crc_failures = skip_ancillary_crc_failures
+
+
+## PNG StreamingDecoder (low-level interface)
+##
+## By default, the decoder does not verify Adler-32 checksum computation. To
+## enable checksum verification, set it with [`StreamingDecoder::set_ignore_adler32`]
+## before starting decompression.
+pub struct StreamingDecoder
+  pub state: Option[State]
+  pub current_chunk: ChunkState
+  ## The inflater state handling consecutive `IDAT` and `fdAT` chunks.
+  pub inflater: ZlibStream
+  ## The complete image info read from all prior chunks.
+  pub info: Option[Info]
+  ## The animation chunk sequence number.
+  pub current_seq_no: Option[u32]
+  ## Whether we have already seen a start of an IDAT chunk.  (Used to validate chunk ordering -
+  ## some chunk types can only appear before or after an IDAT chunk.)
+  pub have_idat: bool
+  ## Whether we are ready for a start of an `IDAT` chunk sequence.  Initially `true` and set to
+  ## `false` when the first sequence of consecutive `IDAT` chunks ends.
+  pub ready_for_idat_chunks: bool
+  ## Whether we are ready for a start of an `fdAT` chunk sequence.  Initially `false`.  Set to
+  ## `true` after encountering an `fcTL` chunk. Set to `false` when a sequence of consecutive
+  ## `fdAT` chunks ends.
+  pub ready_for_fdat_chunks: bool
+  ## Whether we have already seen an iCCP chunk. Used to prevent parsing of duplicate iCCP chunks.
+  pub have_iccp: bool
+  pub decode_options: DecodeOptions
+  pub limits: Limits
+
+pub struct ChunkState
+  ## The type of the current chunk.
+  ## Relevant for `IDAT` and `fdAT` which aggregate consecutive chunks of their own type.
+  pub type_: ChunkType
+  ## Partial crc until now.
+  pub crc: Crc32
+  ## Remaining bytes to be read.
+  pub remaining: u32
+  ## Non-decoded bytes in the chunk.
+  pub raw_bytes: Array[u8]
+  ## Whether this chunk should be skipped or decoded.
+  pub action: ChunkAction
+
+@derive(Debug, Eq)
+pub enum ChunkAction
+  Process
+  Skip
+  Reject
+
+impl StreamingDecoder
+  ## Creates a new StreamingDecoder
+  ##
+  ## Allocates the internal buffers.
+  pub def new -> StreamingDecoder
+    StreamingDecoder.new_with_options DecodeOptions.default_val
+
+  pub def new_with_options decode_options:DecodeOptions -> StreamingDecoder
+    mut inflater = ZlibStream.new
+    inflater.set_ignore_adler32 decode_options.ignore_adler32
+    StreamingDecoder { state: Some (State.new_u32 U32ValueKind.Signature1stU32), current_chunk: ChunkState { type_: ChunkType [0; 4], crc: Crc32.new, remaining: 0, raw_bytes: [], action: ChunkAction.Process }, inflater: inflater, info: None, current_seq_no: None, have_idat: false, have_iccp: false, ready_for_idat_chunks: true, ready_for_fdat_chunks: false, decode_options: decode_options, limits: Limits { bytes: 9223372036854775807 } }
+
+  ## Resets the StreamingDecoder
+  pub def reset inout self -> ()
+    self.state = Some (State.new_u32 U32ValueKind.Signature1stU32)
+    self.current_chunk.crc = Crc32.new
+    self.current_chunk.remaining = 0
+    self.current_chunk.raw_bytes.clear
+    self.inflater.reset
+    self.info = None
+    self.current_seq_no = None
+    self.have_idat = false
+
+  ## Provides access to the inner `info` field
+  pub def info self -> Option[Info]
+    self.info
+
+  pub def set_ignore_text_chunk inout self ignore_text_chunk:bool -> ()
+    self.decode_options.set_ignore_text_chunk ignore_text_chunk
+
+  pub def set_ignore_iccp_chunk inout self ignore_iccp_chunk:bool -> ()
+    self.decode_options.set_ignore_iccp_chunk ignore_iccp_chunk
+
+  ## Return whether the decoder is set to ignore the Adler-32 checksum.
+  pub def ignore_adler32 self -> bool
+    self.inflater.ignore_adler32
+
+  ## Set whether to compute and verify the Adler-32 checksum during
+  ## decompression. Return `true` if the flag was successfully set.
+  ##
+  ## The decoder defaults to `true`.
+  ##
+  ## This flag cannot be modified after decompression has started until the
+  ## [`StreamingDecoder`] is reset.
+  pub def set_ignore_adler32 inout self ignore_adler32:bool -> bool
+    self.inflater.set_ignore_adler32 ignore_adler32
+
+  ## Set whether to compute and verify the Adler-32 checksum during
+  ## decompression.
+  ##
+  ## The decoder defaults to `false`.
+  pub def set_ignore_crc inout self ignore_crc:bool -> ()
+    self.decode_options.set_ignore_crc ignore_crc
+
+  ## Ignore ancillary chunks if CRC fails
+  ##
+  ## Defaults to `true`
+  pub def set_skip_ancillary_crc_failures inout self skip_ancillary_crc_failures:bool -> ()
+    self.decode_options.set_skip_ancillary_crc_failures skip_ancillary_crc_failures
+
+  ## Low level StreamingDecoder interface.
+  ##
+  ## Allows to stream partial data to the encoder. Returns a tuple containing the bytes that have
+  ## been consumed from the input buffer and the current decoding result. If the decoded chunk
+  ## was an image data chunk, it also appends the read data to `image_data`.
+  pub def update inout self buf_in:Array[u8] image_data_in:Option[UnfilterBuf] -> Result[(i64, Decoded), DecodingError]
+    mut buf = buf_in
+    mut image_data = image_data_in
+    if self.state.is_none
+      return Err (DecodingError.Parameter ParameterErrorKind.PolledAfterFatalError)
+    len = buf.length
+    while not buf.is_empty
+      match self.next_state buf image_data
+        Ok((mut bytes, Decoded.Nothing)) -> buf = buf[bytes:]
+        Ok((mut bytes, mut result)) ->
+          buf = buf[bytes:]
+          return Ok (len - buf.length, result)
+        Err(mut err) ->
+          assert self.state.is_none
+          return Err err
+        _ -> ()
+    Ok (len - buf.length, Decoded.Nothing)
+
+  pub def next_state inout self buf:Array[u8] image_data:Option[UnfilterBuf] -> Result[(i64, Decoded), DecodingError]
+    state = self.state.take.unwrap
+    match state
+      U32(mut kind, mut bytes, mut accumulated_count) ->
+        assert (accumulated_count <= 4)
+        if (accumulated_count == 0) and (buf.length >= 4)
+          CONSUMED_BYTES: i64 = 4
+          self.parse_u32 kind buf[0:4] image_data CONSUMED_BYTES
+        else
+          mut remaining_count = 4 - accumulated_count
+          mut consumed_bytes = do
+            available_count = min remaining_count buf.length
+            bytes[accumulated_count:(accumulated_count + available_count)].copy_from_slice buf[0:available_count]
+            accumulated_count += available_count
+            available_count
+          if accumulated_count < 4
+            self.state = Some (U32 kind bytes accumulated_count)
+            Ok (consumed_bytes, Decoded.Nothing)
+          else
+            assert_eq accumulated_count 4
+            self.parse_u32 kind bytes image_data consumed_bytes
+      ReadChunkData(mut type_str) ->
+        assert ((type_str != IDAT) and (type_str != chunk.fdAT))
+        if self.current_chunk.remaining == 0
+          self.state = Some (State.new_u32 (U32ValueKind.Crc type_str))
+          Ok (0, Decoded.Nothing)
+        else
+          unpacked = self.current_chunk
+          mut crc = unpacked.crc
+          mut remaining = unpacked.remaining
+          mut raw_bytes = unpacked.raw_bytes
+          mut action = unpacked.action
+          mut buf_avail = raw_bytes.capacity - raw_bytes.length
+          bytes_avail = min buf.length buf_avail
+          n = min remaining (trunc_u32 bytes_avail)
+          mut buf = buf[:(trunc_i64 n)]
+          if not self.decode_options.ignore_crc
+            crc.update buf
+          if action == ChunkAction.Process
+            if raw_bytes.length == raw_bytes.capacity
+              if self.limits.bytes == 0
+                return Err DecodingError.LimitsExceeded
+              assert (raw_bytes.capacity > 0)
+              min_val = raw_bytes.capacity
+              min_val_2 = self.limits.bytes
+              mut reserve_size = if (min_val < min_val_2) == true then min_val else min_val_2
+              (self.limits.reserve_bytes reserve_size)?
+              raw_bytes.reserve_exact reserve_size
+            raw_bytes.extend_from_slice buf
+          remaining -= n
+          if remaining == 0
+            assert ((type_str != IDAT) and (type_str != chunk.fdAT))
+            self.state = Some (State.new_u32 (U32ValueKind.Crc type_str))
+          else
+            self.state = Some (ReadChunkData type_str)
+          Ok (trunc_i64 n, Decoded.Nothing)
+      ImageData(mut type_str) ->
+        assert ((type_str == IDAT) or (type_str == chunk.fdAT))
+        len = cmp.min buf.length (trunc_i64 self.current_chunk.remaining)
+        mut buf = buf[:len]
+        consumed = do
+          if let Some(mut image_data) = image_data
+            (self.inflater.decompress buf image_data)?
+          else
+            len
+        if not self.decode_options.ignore_crc
+          self.current_chunk.crc.update buf[:consumed]
+        self.current_chunk.remaining -= trunc_u32 consumed
+        if self.current_chunk.remaining == 0
+          self.state = Some (State.new_u32 (U32ValueKind.Crc type_str))
+        else
+          self.state = Some (ImageData type_str)
+        Ok (consumed, Decoded.ImageData)
+
+  pub def parse_u32 inout self kind:U32ValueKind u32_be_bytes:Array[u8] image_data:Option[UnfilterBuf] consumed_bytes:i64 -> Result[(i64, Decoded), DecodingError]
+    assert_eq u32_be_bytes.length 4
+    mut bytes = u32_be_bytes.try_into.unwrap
+    val = u32.from_be_bytes bytes
+    match kind
+      U32ValueKind.Signature1stU32 ->
+        if (bytes == [137, 80, 78, 71])
+          self.state = Some (State.new_u32 U32ValueKind.Signature2ndU32)
+          Ok (consumed_bytes, Decoded.Nothing)
+        else
+          Err (DecodingError.Format FormatErrorInner.InvalidSignature)
+      U32ValueKind.Signature2ndU32 ->
+        if (bytes == [13, 10, 26, 10])
+          self.state = Some (State.new_u32 U32ValueKind.Length)
+          Ok (consumed_bytes, Decoded.Nothing)
+        else
+          Err (DecodingError.Format FormatErrorInner.InvalidSignature)
+      U32ValueKind.Length ->
+        self.state = Some (State.new_u32 (U32ValueKind.Type val))
+        Ok (consumed_bytes, Decoded.Nothing)
+      U32ValueKind.Type(mut length) ->
+        mut type_str = ChunkType bytes
+        if self.info.is_none and (type_str != IHDR)
+          return Err (DecodingError.Format (FormatErrorInner.ChunkBeforeIhdr type_str))
+        if (type_str != self.current_chunk.type_) and ((self.current_chunk.type_ == IDAT) or (self.current_chunk.type_ == chunk.fdAT))
+          finished = match image_data
+            Some(mut image_data) ->
+              (self.inflater.finish image_data)?
+            None -> true
+          self.state = Some (State.U32 kind bytes (4 - consumed_bytes))
+          if (finished and true)
+            self.current_chunk.type_ = type_str
+            self.ready_for_idat_chunks = false
+            self.ready_for_fdat_chunks = false
+            return Ok (0, Decoded.ImageDataFlushed)
+          else
+            return Ok (0, Decoded.ImageData)
+        self.current_chunk.type_ = type_str
+        if not self.decode_options.ignore_crc
+          self.current_chunk.crc.reset
+          self.current_chunk.crc.update type_str.0
+        self.current_chunk.remaining = length
+        self.current_chunk.raw_bytes.clear
+        match_val = match type_str
+          chunk.fdAT ->
+            if not self.ready_for_fdat_chunks
+              return Err (DecodingError.Format (FormatErrorInner.UnexpectedRestartOfDataChunkSequence chunk.fdAT))
+            if length < 4
+              return Err (DecodingError.Format FormatErrorInner.FdatShorterThanFourBytes)
+            self.current_chunk.action = ChunkAction.Process
+            Some (State.new_u32 U32ValueKind.ApngSequenceNumber)
+          IDAT ->
+            if not self.ready_for_idat_chunks
+              return Err (DecodingError.Format (FormatErrorInner.UnexpectedRestartOfDataChunkSequence IDAT))
+            self.have_idat = true
+            self.current_chunk.action = ChunkAction.Process
+            Some (State.ImageData type_str)
+          _ -> Some ((self.start_chunk type_str length)?)
+        self.state = match_val
+        Ok (consumed_bytes, Decoded.ChunkBegin length type_str)
+      U32ValueKind.Crc(mut type_str) ->
+        sum = if (self.decode_options.ignore_crc) == true then val else self.current_chunk.crc.finalize
+        if (val == sum) or CHECKSUM_DISABLED
+          match self.current_chunk.action
+            ChunkAction.Process ->
+              assert self.state.is_none
+              decoded = (self.parse_chunk type_str)?
+              if type_str != IEND
+                self.state = Some (State.new_u32 U32ValueKind.Length)
+              Ok (consumed_bytes, decoded)
+            ChunkAction.Skip ->
+              self.state = Some (State.new_u32 U32ValueKind.Length)
+              Ok (consumed_bytes, Decoded.SkippedAncillaryChunk self.current_chunk.type_)
+            ChunkAction.Reject ->
+              self.state = Some (State.new_u32 U32ValueKind.Length)
+              Ok (consumed_bytes, Decoded.BadAncillaryChunk type_str)
+        elif self.decode_options.skip_ancillary_crc_failures and (not (chunk.is_critical type_str))
+          self.state = Some (State.new_u32 U32ValueKind.Length)
+          Ok (consumed_bytes, Decoded.BadAncillaryChunk type_str)
+        else
+          Err (DecodingError.Format (FormatErrorInner.CrcMismatch val sum type_str))
+      U32ValueKind.ApngSequenceNumber ->
+        assert_eq self.current_chunk.type_ chunk.fdAT
+        mut next_seq_no = val
+        assert (self.current_chunk.remaining >= 4)
+        self.current_chunk.remaining -= 4
+        if let Some(seq_no) = self.current_seq_no
+          if next_seq_no != (seq_no + 1)
+            return Err (DecodingError.Format (FormatErrorInner.ApngOrder next_seq_no (seq_no + 1)))
+          self.current_seq_no = Some next_seq_no
+        else
+          return Err (DecodingError.Format FormatErrorInner.MissingFctl)
+        if not self.decode_options.ignore_crc
+          mut data = next_seq_no.to_be_bytes
+          self.current_chunk.crc.update data
+        self.state = Some (State.ImageData chunk.fdAT)
+        Ok (consumed_bytes, Decoded.Nothing)
+
+  pub def start_chunk inout self type_str:ChunkType length:u32 -> Result[State, DecodingError]
+    target_length = do
+      scrutinee = type_str
+      mut matched = false
+      mut match_result = None
+      if not matched
+        if (scrutinee == IHDR)
+          matched = true
+          match_result = Some (13..=13)
+      if not matched
+        if (scrutinee == chunk.PLTE)
+          matched = true
+          match_result = Some (3..=768)
+      if not matched
+        if (scrutinee == chunk.IEND)
+          matched = true
+          match_result = Some (0..=0)
+      if not matched
+        if (scrutinee == chunk.sBIT)
+          matched = true
+          match_result = Some (1..=4)
+      if not matched
+        if (scrutinee == chunk.tRNS)
+          matched = true
+          match_result = Some (1..=256)
+      if not matched
+        if (scrutinee == chunk.pHYs)
+          matched = true
+          match_result = Some (9..=9)
+      if not matched
+        if (scrutinee == chunk.gAMA)
+          matched = true
+          match_result = Some (4..=4)
+      if not matched
+        if (scrutinee == chunk.acTL)
+          matched = true
+          match_result = Some (8..=8)
+      if not matched
+        if (scrutinee == chunk.fcTL)
+          matched = true
+          match_result = Some (26..=26)
+      if not matched
+        if (scrutinee == chunk.cHRM)
+          matched = true
+          match_result = Some (32..=32)
+      if not matched
+        if (scrutinee == chunk.sRGB)
+          matched = true
+          match_result = Some (1..=1)
+      if not matched
+        if (scrutinee == chunk.cICP)
+          matched = true
+          match_result = Some (4..=4)
+      if not matched
+        if (scrutinee == chunk.mDCV)
+          matched = true
+          match_result = Some (24..=24)
+      if not matched
+        if (scrutinee == chunk.cLLI)
+          matched = true
+          match_result = Some (8..=8)
+      if not matched
+        if (scrutinee == chunk.bKGD)
+          matched = true
+          match_result = Some (1..=6)
+      if not matched
+        if (scrutinee == chunk.eXIf)
+          matched = true
+          match_result = Some (0..=(4294967295 >> 1))
+      if not matched
+        if (scrutinee == chunk.iCCP)
+          if (not self.decode_options.ignore_iccp_chunk)
+            matched = true
+            match_result = Some (0..=(4294967295 >> 1))
+      if not matched
+        if (scrutinee == chunk.tEXt)
+          if (not self.decode_options.ignore_text_chunk)
+            matched = true
+            match_result = Some (0..=(4294967295 >> 1))
+      if not matched
+        if (scrutinee == chunk.zTXt)
+          if (not self.decode_options.ignore_text_chunk)
+            matched = true
+            match_result = Some (0..=(4294967295 >> 1))
+      if not matched
+        if (scrutinee == chunk.iTXt)
+          if (not self.decode_options.ignore_text_chunk)
+            matched = true
+            match_result = Some (0..=(4294967295 >> 1))
+      if not matched
+        if (scrutinee == chunk.IDAT)
+          matched = true
+          panic "unreachable"
+      if not matched
+        if (scrutinee == chunk.fdAT)
+          matched = true
+          panic "unreachable"
+      if not matched
+        if (is_critical type_str)
+          matched = true
+          return Err (DecodingError.Format (FormatErrorInner.UnrecognizedCriticalChunk type_str))
+          match_result = Some ()
+      if not matched
+        matched = true
+        self.current_chunk.action = ChunkAction.Skip
+        return Ok (State.ReadChunkData type_str)
+        match_result = Some ()
+      match_result.unwrap
+    if not (target_length.contains length)
+      match type_str
+        IHDR ->
+          return Err (DecodingError.Format (FormatErrorInner.ChunkLengthWrong type_str))
+        chunk.PLTE ->
+          return Err (DecodingError.Format (FormatErrorInner.ChunkLengthWrong type_str))
+        chunk.IEND ->
+          return Err (DecodingError.Format (FormatErrorInner.ChunkLengthWrong type_str))
+        chunk.fcTL ->
+          return Err (DecodingError.Format (FormatErrorInner.ChunkLengthWrong type_str))
+        _ ->
+          self.current_chunk.action = ChunkAction.Reject
+    else
+      self.current_chunk.action = ChunkAction.Process
+    Ok (State.ReadChunkData type_str)
+
+  pub def parse_chunk inout self type_str:ChunkType -> Result[Decoded, DecodingError]
+    mut parse_result = match type_str
+      IHDR -> self.parse_ihdr
+      chunk.PLTE -> self.parse_plte
+      chunk.IEND -> Ok ()
+      chunk.IDAT -> Ok ()
+      chunk.fdAT -> Ok ()
+      chunk.sBIT -> self.parse_sbit
+      chunk.tRNS -> self.parse_trns
+      chunk.pHYs -> self.parse_phys
+      chunk.gAMA -> self.parse_gama
+      chunk.acTL -> self.parse_actl
+      chunk.fcTL -> self.parse_fctl
+      chunk.cHRM -> self.parse_chrm
+      chunk.sRGB -> self.parse_srgb
+      chunk.cICP -> self.parse_cicp
+      chunk.mDCV -> self.parse_mdcv
+      chunk.cLLI -> self.parse_clli
+      chunk.bKGD -> self.parse_bkgd
+      chunk.eXIf -> self.parse_exif
+      chunk.iCCP -> self.parse_iccp
+      chunk.tEXt -> self.parse_text
+      chunk.zTXt -> self.parse_ztxt
+      chunk.iTXt -> self.parse_itxt
+      _ -> panic "Unrecognized chunk $type_str should have been caught in start_chunk"
+    parse_result = parse_result.map_err fn (e)
+      match e
+        DecodingError.IoError(e) if e.kind == "UnexpectedEof" ->
+          _fmt_err22: FormatError = FormatErrorInner.ChunkLengthWrong type_str
+          _fmt_err22
+        mut e -> e
+    match parse_result
+      Ok(()) -> Ok (Decoded.ChunkComplete type_str)
+      Err(DecodingError.Format(_)) if type_str != chunk.fcTL and not (chunk.is_critical type_str) -> Ok (Decoded.BadAncillaryChunk type_str)
+      Err(mut e) -> Err e
+      _ -> panic "non-exhaustive match"
+
+  pub def parse_fctl inout self -> Result[(), DecodingError]
+    mut buf = self.current_chunk.raw_bytes[:]
+    next_seq_no = buf.read_be?
+    branch_val = do
+      if let Some(seq_no) = self.current_seq_no
+        if next_seq_no != (seq_no + 1)
+          return Err (DecodingError.Format (FormatErrorInner.ApngOrder next_seq_no (seq_no + 1)))
+        next_seq_no
+      else
+        if next_seq_no != 0
+          return Err (DecodingError.Format (FormatErrorInner.ApngOrder next_seq_no 0))
+        0
+    self.current_seq_no = Some branch_val
+    self.inflater.reset
+    self.ready_for_fdat_chunks = self.have_idat
+    block_val = do
+      mut dispose_op = buf.read_be?
+      match DisposeOp.from_u8 dispose_op
+        Some(dispose_op) ->
+          dispose_op
+        None ->
+          return Err (DecodingError.Format (FormatErrorInner.InvalidDisposeOp dispose_op))
+    block_val_2 = do
+      mut blend_op = buf.read_be?
+      match BlendOp.from_u8 blend_op
+        Some(blend_op) ->
+          blend_op
+        None ->
+          return Err (DecodingError.Format (FormatErrorInner.InvalidBlendOp blend_op))
+    mut fc = FrameControl { sequence_number: next_seq_no, width: buf.read_be?, height: buf.read_be?, x_offset: buf.read_be?, y_offset: buf.read_be?, delay_num: buf.read_be?, delay_den: buf.read_be?, dispose_op: block_val, blend_op: block_val_2 }
+    (self.info.unwrap.validate fc)?
+    if not self.have_idat
+      (self.info.unwrap.validate_default_image fc)?
+    self.info.unwrap.frame_control = Some fc
+    Ok ()
+
+  pub def parse_actl inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if self.have_idat
+      Err (DecodingError.Format (FormatErrorInner.AfterIdat chunk.acTL))
+    elif info.animation_control.is_some
+      Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.acTL))
+    else
+      mut buf = self.current_chunk.raw_bytes[:]
+      mut actl = AnimationControl { num_frames: buf.read_be?, num_plays: buf.read_be? }
+      if actl.num_frames == 0
+        return Ok ()
+      if (actl.num_frames > 0x7FFFFFFF) or (actl.num_plays > 0x7FFFFFFF)
+        return Ok ()
+      info.animation_control = Some actl
+      Ok ()
+
+  pub def parse_plte inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if info.palette.is_some
+      Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.PLTE))
+    else
+      info.palette = Some self.current_chunk.raw_bytes
+      Ok ()
+
+  pub def parse_sbit inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if info.palette.is_some
+      return Err (DecodingError.Format (FormatErrorInner.AfterPlte chunk.sBIT))
+    if self.have_idat
+      return Err (DecodingError.Format (FormatErrorInner.AfterIdat chunk.sBIT))
+    if info.sbit.is_some
+      return Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.sBIT))
+    (color_type, bit_depth) = (info.color_type, info.bit_depth)
+    sample_depth = if (color_type == ColorType.Indexed) == true then BitDepth.Eight else bit_depth
+    mut vec = self.current_chunk.raw_bytes
+    len = vec.length
+    expected = match color_type
+      ColorType.Grayscale -> 1
+      ColorType.Rgb -> 3
+      ColorType.Indexed -> 3
+      ColorType.GrayscaleAlpha -> 2
+      ColorType.Rgba -> 4
+    if expected != len
+      return Err (DecodingError.Format (FormatErrorInner.InvalidSbitChunkSize color_type expected len))
+    for sbit in vec
+      if (sbit < 1) or (sbit > (trunc_u8 sample_depth))
+        return Err (DecodingError.Format (FormatErrorInner.InvalidSbit sample_depth sbit))
+    info.sbit = Some vec
+    Ok ()
+
+  pub def parse_trns inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if info.trns.is_some
+      return Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.PLTE))
+    (color_type, bit_depth) = (info.color_type, trunc_u8 info.bit_depth)
+    mut vec = self.current_chunk.raw_bytes
+    len = vec.length
+    match color_type
+      ColorType.Grayscale ->
+        if len < 2
+          return Err (DecodingError.Format (FormatErrorInner.ShortPalette 2 len))
+        if bit_depth < 16
+          vec[0] = vec[1]
+          vec.truncate 1
+        info.trns = Some vec
+        Ok ()
+      ColorType.Rgb ->
+        if len < 6
+          return Err (DecodingError.Format (FormatErrorInner.ShortPalette 6 len))
+        if bit_depth < 16
+          vec[0] = vec[1]
+          vec[1] = vec[3]
+          vec[2] = vec[5]
+          vec.truncate 3
+        info.trns = Some vec
+        Ok ()
+      ColorType.Indexed ->
+        if info.palette.is_none
+          return Err (DecodingError.Format (FormatErrorInner.BeforePlte chunk.tRNS))
+        elif self.have_idat
+          return Err (DecodingError.Format (FormatErrorInner.OutsidePlteIdat chunk.tRNS))
+        info.trns = Some vec
+        Ok ()
+      _ ->
+        mut c = color_type
+        Err (DecodingError.Format (FormatErrorInner.ColorWithBadTrns c))
+
+  pub def parse_phys inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if self.have_idat
+      Err (DecodingError.Format (FormatErrorInner.AfterIdat chunk.pHYs))
+    elif info.pixel_dims.is_some
+      Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.pHYs))
+    else
+      mut buf = self.current_chunk.raw_bytes[:]
+      xppu = buf.read_be?
+      yppu = buf.read_be?
+      mut unit = buf.read_be?
+      mut unit = match Unit.from_u8 unit
+        Some(unit) -> unit
+        None ->
+          return Err (DecodingError.Format (FormatErrorInner.InvalidUnit unit))
+      mut pixel_dims = PixelDimensions { xppu: xppu, yppu: yppu, unit: unit }
+      info.pixel_dims = Some pixel_dims
+      Ok ()
+
+  pub def parse_chrm inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if self.have_idat
+      Err (DecodingError.Format (FormatErrorInner.AfterIdat chunk.cHRM))
+    elif info.chrm_chunk.is_some
+      Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.cHRM))
+    else
+      mut buf = self.current_chunk.raw_bytes[:]
+      mut white_x: u32 = buf.read_be?
+      mut white_y: u32 = buf.read_be?
+      mut red_x: u32 = buf.read_be?
+      mut red_y: u32 = buf.read_be?
+      mut green_x: u32 = buf.read_be?
+      mut green_y: u32 = buf.read_be?
+      mut blue_x: u32 = buf.read_be?
+      mut blue_y: u32 = buf.read_be?
+      mut source_chromaticities = SourceChromaticities { white: (ScaledFloat.from_scaled white_x, ScaledFloat.from_scaled white_y), red: (ScaledFloat.from_scaled red_x, ScaledFloat.from_scaled red_y), green: (ScaledFloat.from_scaled green_x, ScaledFloat.from_scaled green_y), blue: (ScaledFloat.from_scaled blue_x, ScaledFloat.from_scaled blue_y) }
+      info.chrm_chunk = Some source_chromaticities
+      Ok ()
+
+  pub def parse_gama inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if self.have_idat
+      Err (DecodingError.Format (FormatErrorInner.AfterIdat chunk.gAMA))
+    elif info.gama_chunk.is_some
+      Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.gAMA))
+    else
+      mut buf = self.current_chunk.raw_bytes[:]
+      mut source_gamma: u32 = buf.read_be?
+      if source_gamma == 0
+        return Err (DecodingError.Format FormatErrorInner.BadGammaValue)
+      mut source_gamma = ScaledFloat.from_scaled source_gamma
+      info.gama_chunk = Some source_gamma
+      Ok ()
+
+  pub def parse_srgb inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if self.have_idat
+      Err (DecodingError.Format (FormatErrorInner.AfterIdat chunk.sRGB))
+    elif info.srgb.is_some
+      Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.sRGB))
+    else
+      mut buf = self.current_chunk.raw_bytes[:]
+      mut raw: u8 = buf.read_be?
+      helper = fn ()
+        FormatError.r_from (FormatErrorInner.InvalidSrgbRenderingIntent raw)
+      let Some(mut rendering_intent) = SrgbRenderingIntent.from_raw raw else
+        return Err (FormatError.r_from (FormatErrorInner.InvalidSrgbRenderingIntent raw))
+      info.srgb = Some rendering_intent
+      Ok ()
+
+  pub def parse_cicp inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if info.coding_independent_code_points.is_some
+      return Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.cICP))
+    elif info.palette.is_some
+      return Err (DecodingError.Format (FormatErrorInner.AfterPlte chunk.cICP))
+    elif self.have_idat
+      return Err (DecodingError.Format (FormatErrorInner.AfterIdat chunk.cICP))
+    mut buf = self.current_chunk.raw_bytes
+    color_primaries: u8 = buf.read_be?
+    transfer_function: u8 = buf.read_be?
+    matrix_coefficients: u8 = buf.read_be?
+    is_video_full_range_image = do
+      flag: u8 = buf.read_be?
+      match flag
+        0 ->
+          false
+        1 ->
+          true
+        _ ->
+          return Err (DecodingError.IoError "InvalidData")
+          ()
+    if matrix_coefficients != 0
+      return Err (DecodingError.IoError "InvalidData")
+    if not buf.is_empty
+      return Err (DecodingError.IoError "InvalidData")
+    info.coding_independent_code_points = Some (CodingIndependentCodePoints { color_primaries: color_primaries, transfer_function: transfer_function, matrix_coefficients: matrix_coefficients, is_video_full_range_image: is_video_full_range_image })
+    Ok ()
+
+  pub def parse_mdcv inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if info.mastering_display_color_volume.is_some
+      return Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.mDCV))
+    elif info.palette.is_some
+      return Err (DecodingError.Format (FormatErrorInner.AfterPlte chunk.mDCV))
+    elif self.have_idat
+      return Err (DecodingError.Format (FormatErrorInner.AfterIdat chunk.mDCV))
+    mut buf = self.current_chunk.raw_bytes
+    mut red_x: u16 = buf.read_be?
+    mut red_y: u16 = buf.read_be?
+    mut green_x: u16 = buf.read_be?
+    mut green_y: u16 = buf.read_be?
+    mut blue_x: u16 = buf.read_be?
+    mut blue_y: u16 = buf.read_be?
+    mut white_x: u16 = buf.read_be?
+    mut white_y: u16 = buf.read_be?
+    chromaticities = SourceChromaticities { white: (scale white_x, scale white_y), red: (scale red_x, scale red_y), green: (scale green_x, scale green_y), blue: (scale blue_x, scale blue_y) }
+    max_luminance: u32 = buf.read_be?
+    min_luminance: u32 = buf.read_be?
+    if not buf.is_empty
+      return Err (DecodingError.IoError "InvalidData")
+    info.mastering_display_color_volume = Some (MasteringDisplayColorVolume { chromaticities: chromaticities, max_luminance: max_luminance, min_luminance: min_luminance })
+    Ok ()
+
+  pub def parse_clli inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if info.content_light_level.is_some
+      return Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.cLLI))
+    mut buf = self.current_chunk.raw_bytes
+    max_content_light_level: u32 = buf.read_be?
+    max_frame_average_light_level: u32 = buf.read_be?
+    if not buf.is_empty
+      return Err (DecodingError.IoError "InvalidData")
+    info.content_light_level = Some (ContentLightLevelInfo { max_content_light_level: max_content_light_level, max_frame_average_light_level: max_frame_average_light_level })
+    Ok ()
+
+  pub def parse_exif inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if info.exif_metadata.is_some
+      return Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.eXIf))
+    info.exif_metadata = Some self.current_chunk.raw_bytes
+    Ok ()
+
+  pub def parse_iccp inout self -> Result[(), DecodingError]
+    if self.have_idat
+      Err (DecodingError.Format (FormatErrorInner.AfterIdat chunk.iCCP))
+    elif self.have_iccp
+      Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.iCCP))
+    else
+      self.have_iccp = true
+      self.parse_iccp_raw
+      Ok ()
+
+  pub def parse_iccp_raw inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    mut buf = self.current_chunk.raw_bytes[:]
+    for len in 0..=80
+      raw: u8 = buf.read_be?
+      if ((raw == 0) and (len == 0)) or ((raw != 0) and (len == 80))
+        return Err (DecodingError.r_from TextDecodingError.InvalidKeywordSize)
+      if raw == 0
+        break
+    scrutinee = buf.read_be?
+    match scrutinee
+      0 ->
+        ()
+      _ ->
+        mut n = scrutinee
+        return Err (DecodingError.Format (FormatErrorInner.UnknownCompressionMethod n))
+    scrutinee_2 = fdeflate.decompress_to_vec_bounded buf self.limits.bytes
+    mut matched = false
+    if not matched
+      if (scrutinee_2.is_ok)
+        mut profile = (scrutinee_2.unwrap)
+        matched = true
+        (self.limits.reserve_bytes profile.length)?
+        info.icc_profile = Some profile
+    if not matched
+      match scrutinee_2
+        Err(inner_2) ->
+          mut err = inner_2.inner
+          matched = true
+          return Err (DecodingError.Format (FormatErrorInner.CorruptFlateStream err))
+        _ -> ()
+    if not matched
+      match scrutinee_2
+        Err(inner_3) ->
+          matched = true
+          return Err DecodingError.LimitsExceeded
+        _ -> ()
+    Ok ()
+
+  pub def parse_ihdr inout self -> Result[(), DecodingError]
+    if self.info.is_some
+      return Err (DecodingError.Format (FormatErrorInner.DuplicateChunk IHDR))
+    mut buf = self.current_chunk.raw_bytes[:]
+    width = buf.read_be?
+    height = buf.read_be?
+    if (width == 0) or (height == 0)
+      return Err (DecodingError.Format FormatErrorInner.InvalidDimensions)
+    mut bit_depth = buf.read_be?
+    mut bit_depth = match BitDepth.from_u8 bit_depth
+      Some(bits) -> bits
+      None ->
+        return Err (DecodingError.Format (FormatErrorInner.InvalidBitDepth bit_depth))
+    mut color_type = buf.read_be?
+    mut color_type = match ColorType.from_u8 color_type
+      Some(color_type) ->
+        if color_type.is_combination_invalid bit_depth
+          return Err (DecodingError.Format (FormatErrorInner.InvalidColorBitDepth color_type bit_depth))
+          ()
+        else
+          color_type
+      None ->
+        return Err (DecodingError.Format (FormatErrorInner.InvalidColorType color_type))
+    scrutinee = buf.read_be?
+    match scrutinee
+      0 ->
+        ()
+      _ ->
+        mut n = scrutinee
+        return Err (DecodingError.Format (FormatErrorInner.UnknownCompressionMethod n))
+    scrutinee_2 = buf.read_be?
+    match scrutinee_2
+      0 ->
+        ()
+      _ ->
+        mut n = scrutinee_2
+        return Err (DecodingError.Format (FormatErrorInner.UnknownFilterMethod n))
+    interlaced = do
+      scrutinee_3 = buf.read_be?
+      match scrutinee_3
+        0 -> false
+        1 -> true
+        _ ->
+          mut n = scrutinee_3
+          return Err (DecodingError.Format (FormatErrorInner.UnknownInterlaceMethod n))
+    mut updated = Info.default
+    updated.width = width
+    updated.height = height
+    updated.bit_depth = bit_depth
+    updated.color_type = color_type
+    updated.interlaced = interlaced
+    self.info = Some updated
+    Ok ()
+
+  pub def split_keyword buf:Array[u8] -> Result[(Array[u8], Array[u8]), DecodingError]
+    let Some(null_byte_index) = buf.position (fn (b) = b == 0) else
+      return Err (DecodingError.r_from TextDecodingError.MissingNullSeparator)
+    if (null_byte_index == 0) or (null_byte_index > 79)
+      return Err (DecodingError.r_from TextDecodingError.InvalidKeywordSize)
+    Ok (buf[:null_byte_index], buf[(null_byte_index + 1):])
+
+  pub def parse_text inout self -> Result[(), DecodingError]
+    mut buf = self.current_chunk.raw_bytes[:]
+    (self.limits.reserve_bytes buf.length)?
+    mut (keyword_slice, value_slice) = (StreamingDecoder.split_keyword buf)?
+    self.info.unwrap.uncompressed_latin1_text.push (((TEXtChunk.decode keyword_slice value_slice).map_err DecodingError.r_from)?)
+    Ok ()
+
+  pub def parse_ztxt inout self -> Result[(), DecodingError]
+    mut buf = self.current_chunk.raw_bytes[:]
+    (self.limits.reserve_bytes buf.length)?
+    mut (keyword_slice, value_slice) = (StreamingDecoder.split_keyword buf)?
+    let Some(mut compression_method) = value_slice.first else
+      return Err (DecodingError.r_from TextDecodingError.InvalidCompressionMethod)
+    mut text_slice = value_slice[1:]
+    self.info.unwrap.compressed_latin1_text.push (((ZTXtChunk.decode keyword_slice compression_method text_slice).map_err DecodingError.r_from)?)
+    Ok ()
+
+  pub def parse_itxt inout self -> Result[(), DecodingError]
+    mut buf = self.current_chunk.raw_bytes[:]
+    (self.limits.reserve_bytes buf.length)?
+    mut (keyword_slice, value_slice) = (StreamingDecoder.split_keyword buf)?
+    let Some(mut compression_flag) = value_slice.first else
+      return Err (DecodingError.r_from TextDecodingError.MissingCompressionFlag)
+    let Some(mut compression_method) = value_slice.get 1 else
+      return Err (DecodingError.r_from TextDecodingError.InvalidCompressionMethod)
+    opt_val = value_slice[2:].position (fn (b) = b == 0)
+    second_null_byte_index = ((if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err (DecodingError.r_from TextDecodingError.MissingNullSeparator))?) + 2
+    mut language_tag_slice = value_slice[2:second_null_byte_index]
+    opt_val_2 = value_slice[(second_null_byte_index + 1):].position (fn (b) = b == 0)
+    third_null_byte_index = ((if (opt_val_2.is_some) == true then Ok (opt_val_2.unwrap) else Err (DecodingError.r_from TextDecodingError.MissingNullSeparator))?) + (second_null_byte_index + 1)
+    mut translated_keyword_slice = value_slice[(second_null_byte_index + 1):third_null_byte_index]
+    mut text_slice = value_slice[(third_null_byte_index + 1):]
+    self.info.unwrap.utf8_text.push (((ITXtChunk.decode keyword_slice compression_flag compression_method language_tag_slice translated_keyword_slice text_slice).map_err DecodingError.r_from)?)
+    Ok ()
+
+  pub def parse_bkgd inout self -> Result[(), DecodingError]
+    mut info = self.info.unwrap
+    if info.bkgd.is_some
+      return Err (DecodingError.Format (FormatErrorInner.DuplicateChunk chunk.bKGD))
+    elif self.have_idat
+      return Err (DecodingError.Format (FormatErrorInner.AfterIdat chunk.bKGD))
+    expected = match info.color_type
+      ColorType.Indexed ->
+        if info.palette.is_none
+          return Err (DecodingError.IoError "InvalidData")
+        1
+      ColorType.Grayscale -> 2
+      ColorType.GrayscaleAlpha -> 2
+      ColorType.Rgb -> 6
+      ColorType.Rgba -> 6
+    mut vec = self.current_chunk.raw_bytes
+    if vec.length != expected
+      return Err (DecodingError.Format (FormatErrorInner.ChunkLengthWrong chunk.bKGD))
+    info.bkgd = Some vec
+    Ok ()
+
+
+impl Info
+  pub def validate_default_image self fc:FrameControl -> Result[(), DecodingError]
+    if (((fc.x_offset != 0) or (fc.y_offset != 0)) or (fc.width != self.width)) or (fc.height != self.height)
+      return Err (DecodingError.Format FormatErrorInner.BadSubFrameBounds)
+    Ok ()
+
+  pub def validate self fc:FrameControl -> Result[(), DecodingError]
+    if (fc.width == 0) or (fc.height == 0)
+      return Err (DecodingError.Format FormatErrorInner.InvalidDimensions)
+    in_x_bounds = (Some fc.width) <= (self.width.checked_sub fc.x_offset)
+    in_y_bounds = (Some fc.height) <= (self.height.checked_sub fc.y_offset)
+    if (not in_x_bounds) or (not in_y_bounds)
+      return Err (DecodingError.Format FormatErrorInner.BadSubFrameBounds)
+    Ok ()
+
+
+impl StreamingDecoder
+  pub def default -> StreamingDecoder
+    StreamingDecoder.new
+
+  pub def default_val -> StreamingDecoder = StreamingDecoder.default

@@ -1,0 +1,234 @@
+## Auto-ported from unzip.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import iter.plumbing
+import iter
+
+pub def identity[T] x:T -> T
+  x
+
+
+## This trait abstracts the different ways we can "unzip" one parallel
+## iterator into two distinct consumers, which we can handle almost
+## identically apart from how to process the individual items.
+pub protocol UnzipOp[T]
+  type Left
+  type Right
+  ## Consumes one item and feeds it to one or both of the underlying folders.
+  def r_consume[FA, FB] self item:T left:FA right:FB -> (FA, FB) where FA: Folder, FB: Folder
+  ## Reports whether this op may support indexed consumers.
+  ## - e.g. true for `unzip` where the item count passed through directly.
+  ## - e.g. false for `partition` where the sorting is not yet known.
+  def indexable -> bool
+    false
+
+## Runs an unzip-like operation into default `ParallelExtend` collections.
+pub def execute[I, OP, FromA, FromB] pi:I op:OP -> (FromA, FromB) where I: ParallelIterator, OP: UnzipOp, FromA: ParallelExtend, FromB: ParallelExtend
+  mut a = FromA.default_val
+  mut b = FromB.default_val
+  execute_into a b pi op
+  (a, b)
+
+## Runs an unzip-like operation into `ParallelExtend` collections.
+pub def execute_into[I, OP, FromA, FromB] inout a:FromA inout b:FromB pi:I op:OP -> () where I: ParallelIterator, OP: UnzipOp, FromA: ParallelExtend, FromB: ParallelExtend
+  mut iter = UnzipA { base: pi, op: op, b: b }
+  a.par_extend iter
+
+## Unzips the items of a parallel iterator into a pair of arbitrary
+## `ParallelExtend` containers.
+##
+## This is called by `ParallelIterator::unzip`.
+pub def unzip[I, A, B, FromA, FromB] pi:I -> (FromA, FromB) where I: ParallelIterator, FromA: ParallelExtend, FromB: ParallelExtend
+  execute pi Unzip
+
+## Unzips an `IndexedParallelIterator` into two arbitrary `Consumer`s.
+##
+## This is called by `super::collect::unzip_into_vecs`.
+pub def unzip_indexed[I, A, B, CA, CB] pi:I left:CA right:CB -> (Result, Result) where I: IndexedParallelIterator, CA: Consumer, CB: Consumer
+  mut consumer = UnzipConsumer { op: Unzip, left: left, right: right }
+  pi.drive consumer
+
+## An `UnzipOp` that splits a tuple directly into the two consumers.
+pub struct Unzip
+
+impl[A, B] UnzipOp[(A, B)] for Unzip
+  type Left = A
+  type Right = B
+  def r_consume[FA, FB] self item:(A, B) left:FA right:FB -> (FA, FB) where FA: Folder, FB: Folder
+    (left.r_consume item.0, right.r_consume item.1)
+  def indexable -> bool
+    true
+
+## Partitions the items of a parallel iterator into a pair of arbitrary
+## `ParallelExtend` containers.
+##
+## This is called by `ParallelIterator::partition`.
+pub def partition[I, A, B, P] pi:I predicate:P -> (A, B) where I: ParallelIterator, A: ParallelExtend, B: ParallelExtend
+  execute pi (Partition { predicate: predicate })
+
+## An `UnzipOp` that routes items depending on a predicate function.
+pub struct Partition[P]
+  pub predicate: P
+
+impl[P, T] UnzipOp[T] for Partition[P]
+  type Left = T
+  type Right = T
+  def r_consume[FA, FB] self item:T left:FA right:FB -> (FA, FB) where FA: Folder, FB: Folder
+    if self.predicate item
+      (left.r_consume item, right)
+    else
+      (left, right.r_consume item)
+
+## Partitions and maps the items of a parallel iterator into a pair of
+## arbitrary `ParallelExtend` containers.
+##
+## This called by `ParallelIterator::partition_map`.
+pub def partition_map[I, A, B, P, L, R] pi:I predicate:P -> (A, B) where I: ParallelIterator, A: ParallelExtend, B: ParallelExtend
+  execute pi (PartitionMap { predicate: predicate })
+
+## An `UnzipOp` that routes items depending on how they are mapped `Either`.
+pub struct PartitionMap[P]
+  pub predicate: P
+
+impl[P, L, R, T] UnzipOp[T] for PartitionMap[P]
+  type Left = L
+  type Right = R
+  def r_consume[FA, FB] self item:T left:FA right:FB -> (FA, FB) where FA: Folder, FB: Folder
+    match self.predicate item
+      Either.Left(mut item) ->
+        (left.r_consume item, right)
+      Either.Right(mut item) ->
+        (left, right.r_consume item)
+
+## A fake iterator to intercept the `Consumer` for type `A`.
+pub struct UnzipA[I, OP, FromB]
+  pub base: I
+  pub op: OP
+  pub b: FromB
+
+impl[I, OP, FromB] ParallelIterator for UnzipA[I, OP, FromB] where I: ParallelIterator, OP: UnzipOp, FromB: ParallelExtend
+  type Item = Left
+  def drive_unindexed[C] self consumer:C -> Result where C: UnindexedConsumer
+    mut result = None
+    mut iter = UnzipB { base: self.base, op: self.op, left_consumer: consumer, left_result: result }
+    self.b.par_extend iter
+    result.expect "unzip consumers didn't execute!"
+  def opt_len self -> Option[i64]
+    if OP.indexable
+      self.base.opt_len
+    else
+      None
+
+## A fake iterator to intercept the `Consumer` for type `B`.
+pub struct UnzipB[I, OP, CA] where I: ParallelIterator, OP: UnzipOp, CA: UnindexedConsumer
+  pub base: I
+  pub op: OP
+  pub left_consumer: CA
+  pub left_result: Option[Result]
+
+impl[I, OP, CA] ParallelIterator for UnzipB[I, OP, CA] where I: ParallelIterator, OP: UnzipOp, CA: UnindexedConsumer
+  type Item = Right
+  def drive_unindexed[C] self consumer:C -> Result where C: UnindexedConsumer
+    mut consumer = UnzipConsumer { op: self.op, left: self.left_consumer, right: consumer }
+    mut result = self.base.drive_unindexed consumer
+    self.left_result = Some result.0
+    result.1
+  def opt_len self -> Option[i64]
+    if OP.indexable
+      self.base.opt_len
+    else
+      None
+
+## `Consumer` that unzips into two other `Consumer`s
+pub struct UnzipConsumer[OP, CA, CB]
+  pub op: OP
+  pub left: CA
+  pub right: CB
+
+impl[T, OP, CA, CB] Consumer[T] for UnzipConsumer[OP, CA, CB] where OP: UnzipOp, CA: Consumer, CB: Consumer
+  type Folder = UnzipFolder[OP, Folder, Folder]
+  type Reducer = UnzipReducer[Reducer, Reducer]
+  type Result = (Result, Result)
+  def split_at self index:i64 -> (UnzipConsumer[OP, CA, CB], UnzipConsumer[OP, CA, CB], Self.Reducer)
+    (left1, left2, left_reducer) = self.left.split_at index
+    (right1, right2, right_reducer) = self.right.split_at index
+    (UnzipConsumer { op: self.op, left: left1, right: right1 }, UnzipConsumer { op: self.op, left: left2, right: right2 }, UnzipReducer { left: left_reducer, right: right_reducer })
+  def into_folder self -> Self.Folder
+    UnzipFolder { op: self.op, left: self.left.into_folder, right: self.right.into_folder }
+  def full self -> bool
+    self.left.full and self.right.full
+
+impl[T, OP, CA, CB] UnindexedConsumer[T] for UnzipConsumer[OP, CA, CB] where OP: UnzipOp, CA: UnindexedConsumer, CB: UnindexedConsumer
+  def split_off_left self -> UnzipConsumer[OP, CA, CB]
+    UnzipConsumer { op: self.op, left: self.left.split_off_left, right: self.right.split_off_left }
+  def to_reducer self -> Self.Reducer
+    UnzipReducer { left: self.left.to_reducer, right: self.right.to_reducer }
+
+## `Folder` that unzips into two other `Folder`s
+pub struct UnzipFolder[OP, FA, FB]
+  pub op: OP
+  pub left: FA
+  pub right: FB
+
+impl[T, OP, FA, FB] Folder[T] for UnzipFolder[OP, FA, FB] where OP: UnzipOp, FA: Folder, FB: Folder
+  type Result = (Result, Result)
+  def r_consume self item:T -> UnzipFolder[OP, FA, FB]
+    (left, right) = self.op.r_consume item self.left self.right
+    UnzipFolder { op: self.op, left: left, right: right }
+  def complete self -> Self.Result
+    (self.left.complete, self.right.complete)
+  def full self -> bool
+    self.left.full and self.right.full
+
+## `Reducer` that unzips into two other `Reducer`s
+pub struct UnzipReducer[RA, RB]
+  pub left: RA
+  pub right: RB
+
+impl[A, B, RA, RB] Reducer[(A, B)] for UnzipReducer[RA, RB] where RA: Reducer, RB: Reducer
+  def reduce self left:(A, B) right:(A, B) -> (A, B)
+    (self.left.reduce left.0 right.0, self.right.reduce left.1 right.1)
+
+impl[A, B, FromA, FromB] ParallelExtend[(A, B)] for (FromA, FromB) where FromA: ParallelExtend, FromB: ParallelExtend
+  def par_extend[I] inout self pi:I -> () where I: IntoParallelIterator
+    execute_into self.0 self.1 pi.into_par_iter Unzip
+
+impl[L, R, A, B] ParallelExtend[Either[L, R]] for (A, B) where A: ParallelExtend, B: ParallelExtend
+  def par_extend[I] inout self pi:I -> () where I: IntoParallelIterator
+    execute_into self.0 self.1 pi.into_par_iter UnEither
+
+## An `UnzipOp` that routes items depending on their `Either` variant.
+pub struct UnEither
+
+impl[L, R] UnzipOp[Either[L, R]] for UnEither
+  type Left = L
+  type Right = R
+  def r_consume[FL, FR] self item:Either[L, R] left:FL right:FR -> (FL, FR) where FL: Folder, FR: Folder
+    match item
+      Either.Left(mut item) ->
+        (left.r_consume item, right)
+      Either.Right(mut item) ->
+        (left, right.r_consume item)
+
+impl[A, B, FromA, FromB] FromParallelIterator[(A, B)] for (FromA, FromB) where FromA: FromParallelIterator, FromB: FromParallelIterator
+  def from_par_iter[I] pi:I -> Self where I: IntoParallelIterator
+    (a, b) = pi.into_par_iter.unzip
+    (a.result.unwrap, b.result.unwrap)
+
+impl[L, R, A, B] FromParallelIterator[Either[L, R]] for (A, B) where A: FromParallelIterator, B: FromParallelIterator
+  def from_par_iter[I] pi:I -> Self where I: IntoParallelIterator
+    (a, b) = pi.into_par_iter.partition_map identity
+    (a.result.unwrap, b.result.unwrap)
+
+## Shim to implement a one-time `ParallelExtend` using `FromParallelIterator`.
+pub struct Collector[FromT]
+  pub result: Option[FromT]
+
+impl[FromT] Collector
+  pub def default -> Collector[FromT]
+    Collector { result: None }
+
+
+impl[T, FromT] ParallelExtend[T] for Collector[FromT] where FromT: FromParallelIterator
+  def par_extend[I] inout self pi:I -> () where I: IntoParallelIterator
+    assert self.result.is_none
+    self.result = Some pi.into_par_iter

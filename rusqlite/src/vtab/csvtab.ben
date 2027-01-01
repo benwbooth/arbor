@@ -1,0 +1,215 @@
+## Auto-ported from csvtab.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import path
+import sqlite
+import csv
+pub from lib import app_ffi
+pub from rusqlite.types import Null
+pub from rusqlite.vtab import Context
+pub from rusqlite.vtab import CreateVTab
+pub from rusqlite.vtab import Filters
+pub from rusqlite.vtab import IndexInfo
+pub from rusqlite.vtab import Module
+pub from rusqlite.vtab import VTab
+pub from rusqlite.vtab import VTabConfig
+pub from rusqlite.vtab import VTabConnection
+pub from rusqlite.vtab import VTabCursor
+pub from rusqlite.vtab import VTabKind
+pub from rusqlite.vtab import escape_double_quote
+pub from rusqlite.vtab import parse_boolean
+pub from lib import Connection
+pub from lib import Error
+pub from lib import Result
+pub from csv import Position
+pub from csv import ByteRecord
+pub from csv import StringRecord
+
+pub const MODULE_NAME: String = "csv"
+## Register the "csv" module.
+## ```sql
+## CREATE VIRTUAL TABLE vtab USING csv(
+## filename=FILENAME -- Name of file containing CSV content
+## [, schema=SCHEMA] -- Alternative CSV schema. 'CREATE TABLE x(col1 TEXT NOT NULL, col2 INT, ...);'
+## [, header=YES|NO] -- First row of CSV defines the names of columns if "yes". Default "no".
+## [, columns=N] -- Assume the CSV file contains N columns.
+## [, delimiter=C] -- CSV delimiter. Default ','.
+## [, quote=C] -- CSV quote. Default '"'. 0 means no quote.
+## );
+## ```
+pub def load_module conn:sqlite.Connection -> Result[(), String]
+  MODULE: Module[CsvTab] = Module.read_only_module
+  mut aux: Option[()] = None
+  conn.create_module MODULE_NAME MODULE aux
+
+## An instance of the CSV virtual table
+@repr(C)
+pub struct CsvTab
+  ## Base class. Must be first
+  pub base: sqlite3_vtab
+  ## Name of the CSV file
+  pub filename: String
+  pub has_headers: bool
+  pub delimiter: u8
+  pub quote: u8
+  ## Offset to start of data
+  pub offset_first_row: csv.Position
+
+impl CsvTab
+  pub def reader self -> Result[Reader[File], csv.Error]
+    (((csv.ReaderBuilder.new.has_headers self.has_headers).delimiter self.delimiter).quote self.quote).from_path self.filename
+
+  pub def parse_byte arg:String -> Option[u8]
+    if arg.length == 1
+      arg.bytes.next
+    else
+      None
+
+
+impl VTab for CsvTab
+  type Aux = ()
+  type Cursor = CsvTabCursor
+  def connect inout db:VTabConnection aux:Option[()] module_name:Array[u8] _database_name:Array[u8] _table_name:Array[u8] args:Array[Array[u8]] -> Result[(String, CsvTab), String]
+    assert_eq aux None
+    assert_eq module_name MODULE_NAME.to_bytes
+    if args.is_empty
+      return Err (Error.ModuleError "no CSV file specified")
+    mut vtab = CsvTab { base: app_ffi.sqlite3_vtab.default_val, filename: "", has_headers: false, delimiter: 44, quote: 34, offset_first_row: Position.new }
+    mut schema = None
+    mut n_col = None
+    for _c_slice in args
+      mut c_slice = _c_slice
+      mut (param, value) = (parameter c_slice)?
+      match param
+        "filename" ->
+          if not (Path value).exists
+            return Err (Error.ModuleError "file '$value' does not exist")
+          value.clone_into vtab.filename
+        "schema" ->
+          schema = Some ((Ok value)?)
+        "columns" ->
+          parsed = value.parse[u16]
+          if let Ok(mut n) = if (parsed.is_some) == true then Ok (parsed.unwrap) else Err "parse error"
+            if n_col.is_some
+              return Err (Error.ModuleError "more than one 'columns' parameter")
+            elif n == 0
+              return Err (Error.ModuleError "must have at least one column")
+            n_col = Some n
+          else
+            return Err (Error.ModuleError "unrecognized argument to 'columns': $value")
+        "header" ->
+          if let Some(b) = parse_boolean value
+            vtab.has_headers = b
+          else
+            return Err (Error.ModuleError "unrecognized argument to 'header': $value")
+        "delimiter" ->
+          if let Some(b) = CsvTab.parse_byte value
+            vtab.delimiter = b
+          else
+            return Err (Error.ModuleError "unrecognized argument to 'delimiter': $value")
+        "quote" ->
+          if let Some(b) = CsvTab.parse_byte value
+            if b == 48
+              vtab.quote = 0
+            else
+              vtab.quote = b
+          else
+            return Err (Error.ModuleError "unrecognized argument to 'quote': $value")
+        _ ->
+          return Err (Error.ModuleError "unrecognized parameter '$param'")
+    if vtab.filename.is_empty
+      return Err (Error.ModuleError "no CSV file specified")
+    mut cols: Array[String] = []
+    if vtab.has_headers or (n_col.is_none and schema.is_none)
+      mut reader = vtab.reader?
+      if vtab.has_headers
+        headers = reader.headers?
+        if n_col.is_none and schema.is_none
+          cols = headers.map fn (r_header_in)
+            mut r_header = r_header_in
+            escape_double_quote r_header
+        vtab.offset_first_row = reader.position
+      else
+        mut record = ByteRecord.new
+        if (reader.read_byte_record record)?
+          for entry in record.enumerate
+            mut i = entry.0
+            cols.push "c$i"
+    elif let Some(mut n_col) = n_col
+      for i in 0..n_col
+        cols.push "c$i"
+    if cols.is_empty and schema.is_none
+      return Err (Error.ModuleError "no column specified")
+    if schema.is_none
+      mut sql = "CREATE TABLE x("
+      for (mut i, mut col) in cols.enumerate
+        sql += "\""
+        sql += col
+        sql += "\" TEXT"
+        if i == (cols.length - 1)
+          sql += ");"
+        else
+          sql += ", "
+      schema = Some ((Ok sql)?)
+    (db.config VTabConfig.DirectOnly)?
+    Ok (schema.unwrap, vtab)
+  def best_index self inout info:IndexInfo -> Result[bool, String]
+    info.set_estimated_cost 1000000.0
+    Ok true
+  def open inout self -> Result[CsvTabCursor, String]
+    Ok (CsvTabCursor.new (self.reader?))
+
+impl CreateVTab for CsvTab
+  pub def KIND -> VTabKind
+    return VTabKind.Default
+
+## A cursor for the CSV virtual table
+@repr(C)
+pub struct CsvTabCursor
+  ## Base class. Must be first
+  pub base: sqlite3_vtab_cursor
+  ## The CSV reader object
+  pub reader: Reader[File]
+  ## Current cursor position used as rowid
+  pub row_number: i64
+  ## Values of the current row
+  pub cols: csv.StringRecord
+  pub eof: bool
+  pub phantom: ()
+
+impl CsvTabCursor
+  pub def new reader:Reader[File] -> CsvTabCursor
+    CsvTabCursor { base: app_ffi.sqlite3_vtab_cursor.default_val, reader: reader, row_number: 0, cols: StringRecord.new, eof: false, phantom: () }
+
+  ## Accessor to the associated virtual table.
+  pub def vtab self -> CsvTab
+    ffi.addr_of self.base.pVtab
+
+
+impl VTabCursor for CsvTabCursor
+  def filter inout self _idx_num:i32 _idx_str:Option[String] _args:Filters -> Result[(), String]
+    mut offset_first_row = self.vtab.offset_first_row
+    (self.reader.seek offset_first_row)?
+    self.row_number = 0
+    self.next
+  def next inout self -> Result[(), String]
+    self.eof = self.reader.is_done
+    if self.eof
+      return Ok ()
+    self.eof = not ((self.reader.read_record self.cols)?)
+    self.row_number += 1
+    Ok ()
+  def eof self -> bool
+    self.eof
+  def column self inout ctx:Context col:i32 -> Result[(), String]
+    if (col < 0) or ((trunc_i64 col) >= self.cols.length)
+      return Err (Error.ModuleError "column index out of bounds: $col")
+    if self.cols.is_empty
+      return ctx.set_result Null
+    ctx.set_result self.cols[trunc_i64 col]
+  def rowid self -> Result[i64, String]
+    Ok (trunc_i64 self.row_number)
+
+impl From[csv.Error] for Error
+  def r_from err:csv.Error -> Error
+    Error.ModuleError "$err"

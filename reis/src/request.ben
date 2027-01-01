@@ -1,0 +1,1413 @@
+## Auto-ported from request.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import reis.eis as eis
+pub from enumflags2 import BitFlag
+pub from enumflags2 import BitFlags
+pub from reis.ei.connection import DisconnectReason
+pub from reis.handshake import EisHandshakeResp
+pub from reis.wire import Interface
+pub from lib import Error
+pub from lib import Object
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from reis.event import DeviceCapability
+pub from reis.util import now_micros as eis_now
+
+pub const EIS_MAX_TOUCHES: i64 = 16
+pub const EI_TEXT_MAX_UTF8_LEN: i64 = 254
+## Protocol errors of the client.
+@derive(Debug)
+pub enum RequestError
+  ## Invalid capabilities in `ei_seat.bind`.
+  InvalidCapabilities
+  ## Touch down even duplicated
+  DuplicatedTouchDown
+  ## Too many touches
+  TooManyTouches
+  ## Empty or too long text in `ei_text.utf8`
+  InvalidTextLength
+
+impl fmt.Display for RequestError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      RequestError.InvalidCapabilities ->
+        f += "Invalid capabilities"
+      RequestError.DuplicatedTouchDown ->
+        f += "Touch down event for duplicated touch ID"
+      RequestError.TooManyTouches ->
+        f += "Too many simultaneous touch events"
+      RequestError.InvalidTextLength ->
+        f += "Empty or too long text string"
+
+@derive(Debug)
+pub struct ConnectionInner
+  pub context: eis.Context
+  pub handshake_resp: EisHandshakeResp
+  pub seats: Mutex[Dict[eis.Seat, Seat]]
+  pub devices: Mutex[Dict[eis.Device, Device]]
+  pub device_for_interface: Mutex[Dict[Object, Device]]
+  pub last_serial: Mutex[u32]
+  pub disconnected: sync.AtomicBool
+
+## High-level server-side wrapper for `ei_connection`.
+@derive(Debug)
+pub struct Connection
+  pub _0: ConnectionInner
+
+pub def Connection _0:ConnectionInner -> Connection
+  Connection { _0 }
+
+impl Connection
+  ## Returns the interface proxy for the underlying `ei_connection` object.
+  pub def connection self -> Connection
+    self._0.handshake_resp.connection
+
+  ## Notifies the client that the connection will close.
+  ##
+  ## When a client is disconnected due to an error, `reason` must be something other than
+  ## [`DisconnectReason::Disconnected`], and `explanation` may contain a string explaining
+  ## why.
+  ##
+  ## When a client is disconnected on purpose, for example after a user interaction,
+  ## `reason` must be [`DisconnectReason::Disconnected`], and `explanation` must be `None`.
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned.
+  pub def disconnected self reason:DisconnectReason explanation:Option[String] -> ()
+    seats = self._0.seats.with_lock (fn (guard) = guard.values)
+    for _seat in seats
+      mut seat = _seat
+      seat.remove
+    self.connection.disconnected self.last_serial reason explanation
+    self.flush
+    self._0.disconnected.store true 0
+    self._0.context.0.shutdown_read
+
+  pub def has_sent_disconnected self -> bool
+    self._0.disconnected.load 0
+
+  ## Sends buffered messages. Call after you're finished with sending events.
+  ##
+  ## # Errors
+  ##
+  ## An error will be returned if sending the buffered messages fails.
+  pub def flush self -> Result[(), String]
+    self._0.context.flush
+
+  ## Returns the context type of this this connection.
+  ##
+  ## That is — whether the client emulates input events via requests or receives
+  ## input events.
+  pub def context_type self -> handshake.ContextType
+    self._0.handshake_resp.context_type
+
+  ## Returns the human-readable name of the client.
+  pub def name self -> Option[String]
+    self._0.handshake_resp.name
+
+  ## Returns `true` if the connection has negotiated support for the named interface.
+  pub def has_interface self interface:String -> bool
+    self._0.handshake_resp.negotiated_interfaces.contains_key interface
+
+  ## Returns the version of the named interface if it's supported on this
+  ## connection. Otherwise returns `None`.
+  pub def interface_version self interface:String -> Option[u32]
+    self._0.handshake_resp.negotiated_interfaces.get interface
+
+  ## Returns the last serial used in an event sent by the server.
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned.
+  pub def last_serial self -> u32
+    self._0.last_serial.get
+
+  ## Increments the current serial and runs the provided callback with it.
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned.
+  pub def with_next_serial[T, F] self cb:F -> T
+    lock = self._0.last_serial
+    mut last_serial = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store last_serial
+        lock.unlock
+    mut serial = last_serial + 1
+    res = cb serial
+    last_serial = serial
+    res
+
+  pub def device_for_interface[T: DeviceInterface] inout self interface:T -> Option[Device]
+    self._0.device_for_interface.with_lock (fn (guard) = guard.get interface.as_object)
+
+  ## Adds a seat to the connection.
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned.
+  pub def add_seat self name:Option[String] capabilities:BitFlags[DeviceCapability] -> Seat
+    mut seat_version = (self.interface_version eis.Seat.NAME) ?? 1
+    seat = self.connection.seat seat_version
+    if let Some(mut name) = name
+      seat.name name
+    for capability in capabilities
+      mut interface_name = capability.interface_name
+      if not (self.has_interface interface_name)
+        continue
+      seat.capability (trunc_u64 capability) interface_name
+    seat.done
+    seat_val = Seat (SeatInner { seat: seat, name: name.map ToOwned.to_owned, handle: Arc.downgrade self._0, advertised_capabilities: capabilities })
+    self._0.seats.with_lock (fn (guard) = guard.insert seat_val._0.seat seat_val)
+    seat_val
+
+
+## Utility that converts low-level protocol-level requests into high-level requests defined in
+## this module.
+@derive(Debug)
+pub struct EisRequestConverter
+  pub requests: Array[EisRequest]
+  pub connection: Connection
+
+impl EisRequestConverter
+  pub def drop inout self -> ()
+    for device in self.connection._0.devices.with_lock (fn (guard) = guard.values)
+      device.0.pending_requests.with_lock (fn (guard_2) = guard_2.clear)
+
+impl EisRequestConverter
+  ## Creates a new converter.
+  pub def new context:eis.Context handshake_resp:EisHandshakeResp initial_serial:u32 -> EisRequestConverter
+    EisRequestConverter { requests: [], connection: Connection (ConnectionInner { context: context, handshake_resp: handshake_resp, seats: Mutex.default_val, devices: Mutex.default_val, device_for_interface: Mutex.default_val, last_serial: Mutex.new initial_serial, disconnected: sync.AtomicBool.new false }) }
+
+  ## Returns a handle to the connection used by this converer.
+  pub def handle self -> Connection
+    self.connection
+
+  pub def queue_frame_event inout self device:Device -> ()
+    self.queue_request (EisRequest.Frame (Frame Frame.default_val))
+
+  pub def queue_request inout self request_in:EisRequest -> ()
+    mut request = request_in
+    if request.time_mut.is_some
+      mut device = request.device.expect "timestamped request without a device"
+      device.0.pending_requests.with_lock (fn (guard) = guard.push_back request)
+    else
+      if let EisRequest.Frame(Frame(_)) = request
+        mut (device, time) = (device, time)
+        taken = device._0.pending_requests.get
+        pending = taken
+        if pending.is_empty
+          return ()
+        for _pending_request in pending
+          mut pending_request = _pending_request
+          pending_request.time_mut.unwrap = time
+          self.requests.push_back pending_request
+        self.requests.push_back request
+      else
+        if let Some(mut device) = request.device
+          has_pending = not (device.0.pending_requests.with_lock (fn (guard_2) = guard_2.is_empty))
+          if (has_pending and true)
+            self.queue_frame_event device
+        self.requests.push_back request
+  ## Returns the next queued request if one exists.
+  pub def next_request inout self -> Option[EisRequest]
+    self.requests.pop_front
+
+  ## Handles a low-level protocol-level [`eis::Request`], possibly converting it into
+  ## a high-level [`EisRequest`].
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned, or if a request carrying a timestamp
+  ## has no device
+  ##
+  ## # Errors
+  ##
+  ## The errors returned are protocol violations.
+  pub def handle_request inout self request:eis.Request -> Result[(), Error]
+    mut matched = false
+    if not matched
+      match request
+        eis.Request.Handshake(_handshake, _request) ->
+          matched = true
+          return Err Error.UnexpectedHandshakeEvent
+        _ -> ()
+    if not matched
+      mut _connection = request._0
+      mut request = request._1
+      matched = true
+      (self.handle_connection_request request)?
+    if not matched
+      match request
+        eis.Request.Callback(_callback, request) ->
+          matched = true
+        _ -> ()
+    if not matched
+      match request
+        eis.Request.Pingpong(_ping_pong, request) ->
+          matched = true
+          mut matched_2 = false
+          if not matched_2
+            matched_2 = true
+            ()
+        _ -> ()
+    if not matched
+      mut seat = request._0
+      mut request = request._1
+      matched = true
+      (self.handle_seat_request seat request)?
+    if not matched
+      mut device = request._0
+      mut request = request._1
+      matched = true
+      self.handle_device_request device request
+    if not matched
+      match request
+        eis.Request.Keyboard(inner, inner_2) ->
+          mut keyboard = inner
+          mut request = inner_2
+          matched = true
+          self.handle_keyboard_request keyboard request
+        _ -> ()
+    if not matched
+      match request
+        eis.Request.Pointer(inner_3, inner_4) ->
+          mut pointer = inner_3
+          mut request = inner_4
+          matched = true
+          self.handle_pointer_request pointer request
+        _ -> ()
+    if not matched
+      match request
+        eis.Request.PointerAbsolute(inner_5, inner_6) ->
+          mut pointer_absolute = inner_5
+          mut request = inner_6
+          matched = true
+          self.handle_pointer_absolute_request pointer_absolute request
+        _ -> ()
+    if not matched
+      match request
+        eis.Request.Scroll(inner_7, inner_8) ->
+          mut scroll = inner_7
+          mut request = inner_8
+          matched = true
+          self.handle_scroll_request scroll request
+        _ -> ()
+    if not matched
+      match request
+        eis.Request.Button(inner_9, inner_10) ->
+          mut button = inner_9
+          mut request = inner_10
+          matched = true
+          self.handle_button_request button request
+        _ -> ()
+    if not matched
+      match request
+        eis.Request.Touchscreen(inner_11, inner_12) ->
+          mut touchscreen = inner_11
+          mut request = inner_12
+          matched = true
+          (self.handle_touchscreen_request touchscreen request)?
+        _ -> ()
+    if not matched
+      match request
+        eis.Request.Text(inner_13, inner_14) ->
+          mut text = inner_13
+          mut request = inner_14
+          matched = true
+          (self.handle_text_request text request)?
+        _ -> ()
+    Ok ()
+
+  pub def handle_connection_request inout self request:connection.Request -> Result[(), Error]
+    mut matched = false
+    if not matched
+      mut callback = request.callback
+      matched = true
+      if callback.version != 1
+        return Err (Error.InvalidInterfaceVersion "ei_callback" callback.version)
+      callback.done 0
+      if let Some(mut backend) = callback.0.backend
+        backend.flush
+    if not matched
+      if (request == eis.connection.Request.Disconnect)
+        matched = true
+        self.queue_request EisRequest.Disconnect
+    Ok ()
+
+  pub def handle_seat_request inout self seat:eis.Seat request:seat.Request -> Result[(), Error]
+    mut matched = false
+    if not matched
+      if (request == eis.seat.Request.Release)
+        matched = true
+        helper = fn (serial_in)
+          mut serial = serial_in
+          seat.destroyed serial
+        self.connection.with_next_serial fn (serial_in)
+          mut serial = serial_in
+          seat.destroyed serial
+    if not matched
+      mut capabilities = request.capabilities
+      matched = true
+      let Some(mut seat) = self.connection._0.seats.with_lock (fn (guard) = guard.get seat) else
+        return Ok ()
+      mut capabilities = ((DeviceCapability.from_bits capabilities).map_err (fn (_err) = RequestError.InvalidCapabilities))?
+      if not (seat._0.advertised_capabilities.contains capabilities)
+        return Err RequestError.InvalidCapabilities
+      self.queue_request (EisRequest.Bind (Bind Bind.default_val))
+      return Ok ()
+    if not matched
+      mut capabilities = request.capabilities
+      matched = true
+      let Some(mut seat) = self.connection._0.seats.with_lock (fn (guard_2) = guard_2.get seat) else
+        return Ok ()
+      mut capabilities = ((DeviceCapability.from_bits capabilities).map_err (fn (_err) = RequestError.InvalidCapabilities))?
+      if not (seat._0.advertised_capabilities.contains capabilities)
+        return Err RequestError.InvalidCapabilities
+      self.queue_request (EisRequest.RequestDevice (RequestDevice RequestDevice.default_val))
+    Ok ()
+
+  pub def handle_device_request inout self device:eis.Device request:device.Request -> ()
+    let Some(mut device) = self.connection._0.devices.with_lock (fn (guard) = guard.get device) else
+      return ()
+    mut matched = false
+    if not matched
+      if (request == eis.device.Request.Release)
+        matched = true
+        self.queue_request (EisRequest.DeviceClosed (DeviceClosed DeviceClosed.default_val))
+    if not matched
+      mut last_serial = request.last_serial
+      mut sequence = request.sequence
+      matched = true
+      self.queue_request (EisRequest.DeviceStartEmulating (DeviceStartEmulating DeviceStartEmulating.default_val))
+    if not matched
+      mut last_serial = request.last_serial
+      matched = true
+      self.queue_request (EisRequest.DeviceStopEmulating (DeviceStopEmulating DeviceStopEmulating.default_val))
+    if not matched
+      mut last_serial = request.last_serial
+      mut timestamp = request.timestamp
+      matched = true
+      self.queue_request (EisRequest.Frame (Frame Frame.default_val))
+    if not matched
+      if (request == eis.device.Request.Ready)
+        matched = true
+        self.queue_request (EisRequest.Ready (Ready Ready.default_val))
+
+  pub def handle_keyboard_request inout self keyboard:eis.Keyboard request:keyboard.Request -> ()
+    let Some(mut device) = self.connection.device_for_interface keyboard else
+      return ()
+    mut matched = false
+    if not matched
+      if (request == eis.keyboard.Request.Release)
+        matched = true
+        self.connection._0.device_for_interface.with_lock (fn (guard) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (guard.remove _rk)) (guard.get _rk)) keyboard.as_object)
+        helper = fn (serial_in)
+          mut serial = serial_in
+          keyboard.destroyed serial
+        self.connection.with_next_serial fn (serial_in)
+          mut serial = serial_in
+          keyboard.destroyed serial
+    if not matched
+      mut key = request.key
+      mut state = request.state
+      matched = true
+      self.queue_request (EisRequest.KeyboardKey (KeyboardKey KeyboardKey.default_val))
+
+  pub def handle_pointer_request inout self pointer:eis.Pointer request:pointer.Request -> ()
+    let Some(mut device) = self.connection.device_for_interface pointer else
+      return ()
+    mut matched = false
+    if not matched
+      if (request == eis.pointer.Request.Release)
+        matched = true
+        self.connection._0.device_for_interface.with_lock (fn (guard) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (guard.remove _rk)) (guard.get _rk)) pointer.as_object)
+        helper = fn (serial_in)
+          mut serial = serial_in
+          pointer.destroyed serial
+        self.connection.with_next_serial fn (serial_in)
+          mut serial = serial_in
+          pointer.destroyed serial
+    if not matched
+      mut x = request.x
+      mut y = request.y
+      matched = true
+      self.queue_request (EisRequest.PointerMotion (PointerMotion PointerMotion.default_val))
+
+  pub def handle_pointer_absolute_request inout self pointer_absolute:eis.PointerAbsolute request:pointer_absolute.Request -> ()
+    let Some(mut device) = self.connection.device_for_interface pointer_absolute else
+      return ()
+    mut matched = false
+    if not matched
+      if (request == eis.pointer_absolute.Request.Release)
+        matched = true
+        self.connection._0.device_for_interface.with_lock (fn (guard) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (guard.remove _rk)) (guard.get _rk)) pointer_absolute.as_object)
+        helper = fn (serial_in)
+          mut serial = serial_in
+          pointer_absolute.destroyed serial
+        self.connection.with_next_serial fn (serial_in)
+          mut serial = serial_in
+          pointer_absolute.destroyed serial
+    if not matched
+      mut x = request.x
+      mut y = request.y
+      matched = true
+      self.queue_request (EisRequest.PointerMotionAbsolute (PointerMotionAbsolute PointerMotionAbsolute.default_val))
+
+  pub def handle_button_request inout self button:eis.Button request:button.Request -> ()
+    let Some(mut device) = self.connection.device_for_interface button else
+      return ()
+    mut matched = false
+    if not matched
+      if (request == eis.button.Request.Release)
+        matched = true
+        self.connection._0.device_for_interface.with_lock (fn (guard) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (guard.remove _rk)) (guard.get _rk)) button.as_object)
+        helper = fn (serial_in)
+          mut serial = serial_in
+          button.destroyed serial
+        self.connection.with_next_serial fn (serial_in)
+          mut serial = serial_in
+          button.destroyed serial
+    if not matched
+      mut button = request.button
+      mut state = request.state
+      matched = true
+      self.queue_request (EisRequest.Button (Button Button.default_val))
+
+  pub def handle_scroll_request inout self scroll:eis.Scroll request:scroll.Request -> ()
+    let Some(mut device) = self.connection.device_for_interface scroll else
+      return ()
+    mut matched = false
+    if not matched
+      if (request == eis.scroll.Request.Release)
+        matched = true
+        self.connection._0.device_for_interface.with_lock (fn (guard) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (guard.remove _rk)) (guard.get _rk)) scroll.as_object)
+        helper = fn (serial_in)
+          mut serial = serial_in
+          scroll.destroyed serial
+        self.connection.with_next_serial fn (serial_in)
+          mut serial = serial_in
+          scroll.destroyed serial
+    if not matched
+      mut x = request.x
+      mut y = request.y
+      matched = true
+      self.queue_request (EisRequest.ScrollDelta (ScrollDelta ScrollDelta.default_val))
+    if not matched
+      mut x = request.x
+      mut y = request.y
+      matched = true
+      self.queue_request (EisRequest.ScrollDiscrete (ScrollDiscrete ScrollDiscrete.default_val))
+    if not matched
+      mut x = request.x
+      mut y = request.y
+      mut is_cancel = request.is_cancel
+      matched = true
+      if is_cancel != 0
+        self.queue_request (EisRequest.ScrollCancel (ScrollCancel ScrollCancel.default_val))
+      else
+        self.queue_request (EisRequest.ScrollStop (ScrollStop ScrollStop.default_val))
+
+  pub def handle_touchscreen_request inout self touchscreen:eis.Touchscreen request:touchscreen.Request -> Result[(), Error]
+    let Some(mut device) = self.connection.device_for_interface touchscreen else
+      return Ok ()
+    mut matched = false
+    if not matched
+      if (request == eis.touchscreen.Request.Release)
+        matched = true
+        self.connection._0.device_for_interface.with_lock (fn (guard) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (guard.remove _rk)) (guard.get _rk)) touchscreen.as_object)
+        helper = fn (serial_in)
+          mut serial = serial_in
+          touchscreen.destroyed serial
+        self.connection.with_next_serial fn (serial_in)
+          mut serial = serial_in
+          touchscreen.destroyed serial
+    if not matched
+      mut touchid = request.touchid
+      mut x = request.x
+      mut y = request.y
+      matched = true
+      lock = device.0.down_touch_ids
+      mut down_touch_ids = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store down_touch_ids
+          lock.unlock
+      if down_touch_ids.length == EIS_MAX_TOUCHES
+        return Err RequestError.TooManyTouches
+      if not (down_touch_ids.insert touchid)
+        return Err RequestError.DuplicatedTouchDown
+      if lock_held
+        lock.raw_store down_touch_ids
+        lock.unlock
+        lock_held = false
+      self.queue_request (EisRequest.TouchDown (TouchDown TouchDown.default_val))
+    if not matched
+      mut touchid = request.touchid
+      mut x = request.x
+      mut y = request.y
+      matched = true
+      if device.0.down_touch_ids.with_lock (fn (guard_2) = guard_2.contains touchid)
+        self.queue_request (EisRequest.TouchMotion (TouchMotion TouchMotion.default_val))
+    if not matched
+      mut touchid = request.touchid
+      matched = true
+      if device.0.down_touch_ids.with_lock (fn (guard_3) = guard_3.remove touchid)
+        self.queue_request (EisRequest.TouchUp (TouchUp TouchUp.default_val))
+    if not matched
+      mut touchid = request.touchid
+      matched = true
+      if touchscreen.version < 2
+        return Err (Error.InvalidInterfaceVersion "ei_touchscreen" touchscreen.version)
+      if device.0.down_touch_ids.with_lock (fn (guard_4) = guard_4.remove touchid)
+        self.queue_request (EisRequest.TouchCancel (TouchCancel TouchCancel.default_val))
+    Ok ()
+
+  pub def handle_text_request inout self text:eis.Text request:text.Request -> Result[(), Error]
+    let Some(mut device) = self.connection.device_for_interface text else
+      return Ok ()
+    mut matched = false
+    if not matched
+      if (request == eis.text.Request.Release)
+        matched = true
+        self.connection._0.device_for_interface.with_lock (fn (guard) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (guard.remove _rk)) (guard.get _rk)) text.as_object)
+        helper = fn (serial_in)
+          mut serial = serial_in
+          text.destroyed serial
+        self.connection.with_next_serial fn (serial_in)
+          mut serial = serial_in
+          text.destroyed serial
+    if not matched
+      mut keysym = request.keysym
+      mut state = request.state
+      matched = true
+      self.queue_request (EisRequest.TextKeysym (TextKeysym TextKeysym.default_val))
+    if not matched
+      mut string = request.text
+      matched = true
+      if string.is_empty or (string.length > EI_TEXT_MAX_UTF8_LEN)
+        return Err RequestError.InvalidTextLength
+      self.queue_request (EisRequest.TextUtf8 (TextUtf8 TextUtf8.default_val))
+    Ok ()
+
+
+pub struct SeatInner
+  pub seat: eis.Seat
+  pub name: Option[String]
+  pub handle: Weak[ConnectionInner]
+  pub advertised_capabilities: BitFlags[DeviceCapability]
+
+## High-level server-side wrapper for `ei_seat`.
+pub struct Seat
+  pub _0: SeatInner
+
+pub def Seat _0:SeatInner -> Seat
+  Seat { _0 }
+
+pub def add_interface[I: Interface] device:eis.Device connection:Option[Connection] -> Object
+  mut version = (connection.and_then (fn (c:Connection) = c.interface_version I.NAME)) ?? 1
+  (device.interface version).as_object
+
+impl Seat
+  ## Returns the interface proxy for the underlying `ei_seat` object.
+  pub def eis_seat self -> eis.Seat
+    self._0.seat
+
+  ## Adds a device to the connection.
+  ##
+  ## Capabilities that were not advertised on the seat will be ignored. An interface
+  ## will be created for all capabilities that do exist on the seat.
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned.
+  pub def add_device self name:Option[String] device_type:device.DeviceType capabilities:BitFlags[DeviceCapability] before_done_cb:fn (Device) -> () -> Device
+    connection = self._0.handle.upgrade.map Connection
+    mut device_version = (connection.and_then (fn (c) = c.interface_version eis.Device.NAME)) ?? 1
+    mut device = self._0.seat.device device_version
+    if let Some(mut name) = name
+      device.name name
+    device.device_type device_type
+    mut interfaces = Dict {}
+    for _capability in capabilities
+      mut capability = _capability
+      if not (self._0.advertised_capabilities.contains capability)
+        continue
+      mut object = match capability
+        DeviceCapability.Pointer ->
+          add_interface[eis.Pointer] device connection
+        DeviceCapability.PointerAbsolute ->
+          add_interface[eis.PointerAbsolute] device connection
+        DeviceCapability.Keyboard ->
+          add_interface[eis.Keyboard] device connection
+        DeviceCapability.Touch ->
+          add_interface[eis.Touchscreen] device connection
+        DeviceCapability.Scroll ->
+          add_interface[eis.Scroll] device connection
+        DeviceCapability.Button ->
+          add_interface[eis.Button] device connection
+        DeviceCapability.Text -> add_interface[eis.Text] device connection
+      interfaces.insert object.interface object
+    mut device = Device (DeviceInner { device: device, seat: self, name: name.map (fn (_x) = _x), interfaces: Mutex.new interfaces, handle: self._0.handle, down_touch_ids: Mutex.new (Set {}), pending_requests: Mutex.new [] })
+    if let Some(handle) = connection
+      for interface in device._0.interfaces.with_lock (fn (guard) = guard.values)
+        handle.0.device_for_interface.with_lock (fn (guard_2) = guard_2.insert interface device)
+      handle.0.devices.with_lock (fn (guard_3) = guard_3.insert device._0.device device)
+    before_done_cb device
+    device.device.done
+    device
+
+  ## Removes this seat and associated devices from the connection.
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned.
+  pub def remove self -> ()
+    if let Some(handle) = self._0.handle.upgrade.map Connection
+      devices = (handle.0.devices.with_lock (fn (guard) = guard.values)).filter (fn (device) = device.0.seat == self)
+      for _device in devices
+        mut device = _device
+        device.remove
+      helper = fn (serial_in)
+        mut serial = serial_in
+        self._0.seat.destroyed serial
+      handle.with_next_serial fn (serial_in)
+        mut serial = serial_in
+        self._0.seat.destroyed serial
+      handle.0.seats.with_lock (fn (guard_2) = guard_2.remove self._0.seat)
+
+
+impl fmt.Debug for Seat
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    if let Some(name) = self._0.name
+      f += "Seat(\"$name\")"
+    else
+      f += "Seat(None)"
+
+impl PartialEq for Seat
+  def eq self rhs:Seat -> bool
+    Arc.ptr_eq self._0 rhs._0
+
+impl Eq for Seat
+
+impl Hash for Seat
+  def hash[H] self inout state:H -> ()
+    (Arc.as_ptr self._0).hash state
+
+## Trait marking interfaces that can be on devices.
+## Supertraits: Interface
+pub protocol DeviceInterface
+
+impl DeviceInterface for eis.Pointer
+
+impl DeviceInterface for eis.PointerAbsolute
+
+impl DeviceInterface for eis.Scroll
+
+impl DeviceInterface for eis.Button
+
+impl DeviceInterface for eis.Keyboard
+
+impl DeviceInterface for eis.Touchscreen
+
+impl DeviceInterface for eis.Text
+
+pub def destroy_interface object:Object serial:u32 -> ()
+  match object.interface
+    eis.Pointer.NAME ->
+      object.downcast_unchecked.destroyed serial
+    eis.PointerAbsolute.NAME ->
+      object.downcast_unchecked.destroyed serial
+    eis.Scroll.NAME ->
+      object.downcast_unchecked.destroyed serial
+    eis.Button.NAME ->
+      object.downcast_unchecked.destroyed serial
+    eis.Keyboard.NAME ->
+      object.downcast_unchecked.destroyed serial
+    eis.Touchscreen.NAME ->
+      object.downcast_unchecked.destroyed serial
+    eis.Text.NAME ->
+      object.downcast_unchecked.destroyed serial
+    _ ->
+      panic "unreachable"
+
+pub struct DeviceInner
+  pub device: eis.Device
+  pub seat: Seat
+  pub name: Option[String]
+  pub interfaces: Mutex[Dict[String, Object]]
+  pub handle: Weak[ConnectionInner]
+  pub down_touch_ids: Mutex[Set[u32]]
+  pub pending_requests: Mutex[Array[EisRequest]]
+
+## High-level server-side wrapper for `ei_device`.
+pub struct Device
+  pub _0: DeviceInner
+
+pub def Device _0:DeviceInner -> Device
+  Device { _0 }
+
+impl fmt.Debug for Device
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    if let Some(name) = self.name
+      f += "Device(\"$name\")"
+    else
+      f += "Device(None)"
+
+impl Device
+  ## Returns the high-level [`Seat`] wrapper for this device.
+  pub def seat self -> Seat
+    self._0.seat
+
+  ## Returns the interface proxy for the underlying `ei_device` object.
+  pub def device self -> eis.Device
+    self._0.device
+
+  ## Returns the name of the device.
+  pub def name self -> Option[String]
+    self._0.name
+
+  ## Returns an interface proxy if it is implemented for this device.
+  ##
+  ## Interfaces of devices are implemented, such that there is one `ei_device` object and
+  ## other objects (for example `ei_keyboard`) denoting capabilities. An interface is removed
+  ## when the device is [`remove`](Self::remove)d.
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned.
+  pub def interface[T: DeviceInterface] self -> Option[T]
+    ((self._0.interfaces.with_lock (fn (guard) = guard.get T.NAME))?).downcast
+
+  ## Returns `true` if this device has an interface matching the provided capability.
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned.
+  pub def has_capability self capability:DeviceCapability -> bool
+    self._0.interfaces.with_lock (fn (guard) = guard.contains_key capability.interface_name)
+
+  ## Removes this device and associated interfaces from the connection.
+  ##
+  ## After removal, [`interface`](Self::interface) returns `None` and
+  ## [`has_capability`](Self::has_capability) returns `false` for all capabilities.
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned.
+  pub def remove self -> ()
+    self._0.pending_requests.with_lock (fn (guard) = guard.clear)
+    if let Some(handle) = self._0.handle.upgrade.map Connection
+      interfaces = (self._0.interfaces.with_lock (fn (guard_2) = guard_2.drain)).map (fn (pair) = pair.1)
+      for _interface in interfaces
+        mut interface = _interface
+        handle.0.device_for_interface.with_lock (fn (guard_3) = guard_3.remove interface)
+        helper = fn (serial_in)
+          mut serial = serial_in
+          destroy_interface interface serial
+        handle.with_next_serial fn (serial_in)
+          mut serial = serial_in
+          destroy_interface interface serial
+      helper_2 = fn (serial_in)
+        mut serial = serial_in
+        self._0.device.destroyed serial
+      handle.with_next_serial fn (serial_in)
+        mut serial = serial_in
+        self._0.device.destroyed serial
+      handle.0.devices.with_lock (fn (guard_4) = guard_4.remove self._0.device)
+
+  ## Notifies to the client that, depending on the context type, it may request to start emulating or receiving input events. A newly advertised device is in the [`paused`](Self::paused) state.
+  ##
+  ## See [`eis::Device::resumed`] for documentation from the protocol specification.
+  pub def resumed self -> ()
+    if let Some(handle) = self._0.handle.upgrade.map Connection
+      helper = fn (serial_in)
+        mut serial = serial_in
+        self.device.resumed serial
+      handle.with_next_serial fn (serial_in)
+        mut serial = serial_in
+        self.device.resumed serial
+
+  ## Notifies to the client that, depending on the context type, no further input events
+  ## will be accepted for emulation or no further input events will be sent.
+  ##
+  ## See [`eis::Device::paused`] for documentation from the protocol specification.
+  ##
+  ## # Panics
+  ##
+  ## Will panic if an internal Mutex is poisoned.
+  pub def paused self -> ()
+    if let Some(handle) = self._0.handle.upgrade.map Connection
+      helper = fn (serial_in)
+        mut serial = serial_in
+        self.device.paused serial
+      handle.with_next_serial fn (serial_in)
+        mut serial = serial_in
+        self.device.paused serial
+    self._0.down_touch_ids.with_lock (fn (guard) = guard.clear)
+
+  ## Notifies the client that the given device is about to start sending events.
+  ##
+  ## **Note:** Must only be sent in a receiver context.
+  ##
+  ## See [`eis::Device::start_emulating`] for documentation from the protocol specification.
+  pub def start_emulating self sequence:u32 -> ()
+    if let Some(handle) = self._0.handle.upgrade.map Connection
+      helper = fn (serial_in)
+        mut serial = serial_in
+        self.device.start_emulating serial sequence
+      handle.with_next_serial fn (serial_in)
+        mut serial = serial_in
+        self.device.start_emulating serial sequence
+
+  ## Notifies the client that the given device is no longer sending events.
+  ##
+  ## **Note:** Must only be sent in a receiver context.
+  ##
+  ## See [`eis::Device::stop_emulating`] for documentation from the protocol specification.
+  pub def stop_emulating self -> ()
+    if let Some(handle) = self._0.handle.upgrade.map Connection
+      helper = fn (serial_in)
+        mut serial = serial_in
+        self.device.stop_emulating serial
+      handle.with_next_serial fn (serial_in)
+        mut serial = serial_in
+        self.device.stop_emulating serial
+
+  ## Notifies the client to group the current set of events into a logical hardware
+  ## event.
+  ##
+  ## **Note:** Must only be sent in a receiver context.
+  ##
+  ## See [`eis::Device::frame`] for documentation from the protocol specification.
+  pub def frame self time:u64 -> ()
+    if let Some(handle) = self._0.handle.upgrade.map Connection
+      helper = fn (serial_in)
+        mut serial = serial_in
+        self.device.frame serial time
+      handle.with_next_serial fn (serial_in)
+        mut serial = serial_in
+        self.device.frame serial time
+
+
+impl PartialEq for Device
+  def eq self rhs:Device -> bool
+    Arc.ptr_eq self._0 rhs._0
+
+impl Eq for Device
+
+impl Hash for Device
+  def hash[H] self inout state:H -> ()
+    (Arc.as_ptr self._0).hash state
+
+## Enum containing all possible requests the high-level utilities will give for a server implementation to handle.
+@derive(Debug, Eq)
+pub enum EisRequest
+  Disconnect
+  Bind(Bind)
+  DeviceClosed(DeviceClosed)
+  RequestDevice(RequestDevice)
+  Frame(Frame)
+  Ready(Ready)
+  DeviceStartEmulating(DeviceStartEmulating)
+  DeviceStopEmulating(DeviceStopEmulating)
+  PointerMotion(PointerMotion)
+  PointerMotionAbsolute(PointerMotionAbsolute)
+  Button(Button)
+  ScrollDelta(ScrollDelta)
+  ScrollStop(ScrollStop)
+  ScrollCancel(ScrollCancel)
+  ScrollDiscrete(ScrollDiscrete)
+  KeyboardKey(KeyboardKey)
+  TouchDown(TouchDown)
+  TouchUp(TouchUp)
+  TouchMotion(TouchMotion)
+  TouchCancel(TouchCancel)
+  TextKeysym(TextKeysym)
+  TextUtf8(TextUtf8)
+
+impl EisRequest
+  ## Returns the `time` property of this request, if applicable.
+  pub def time_mut inout self -> Option[u64]
+    match self
+      EisRequest.PointerMotion(mut evt) ->
+        Some evt.time
+      EisRequest.PointerMotionAbsolute(mut evt) ->
+        Some evt.time
+      EisRequest.Button(mut evt) ->
+        Some evt.time
+      EisRequest.ScrollDelta(mut evt) ->
+        Some evt.time
+      EisRequest.ScrollStop(mut evt) ->
+        Some evt.time
+      EisRequest.ScrollCancel(mut evt) ->
+        Some evt.time
+      EisRequest.ScrollDiscrete(mut evt) ->
+        Some evt.time
+      EisRequest.KeyboardKey(mut evt) ->
+        Some evt.time
+      EisRequest.TouchDown(mut evt) ->
+        Some evt.time
+      EisRequest.TouchUp(mut evt) ->
+        Some evt.time
+      EisRequest.TouchMotion(mut evt) ->
+        Some evt.time
+      EisRequest.TouchCancel(mut evt) ->
+        Some evt.time
+      EisRequest.TextKeysym(mut evt) ->
+        Some evt.time
+      EisRequest.TextUtf8(mut evt) ->
+        Some evt.time
+      EisRequest.Disconnect ->
+        None
+      EisRequest.Bind(_) ->
+        None
+      EisRequest.RequestDevice(_) ->
+        None
+      EisRequest.DeviceClosed(_) ->
+        None
+      EisRequest.Frame(_) ->
+        None
+      EisRequest.Ready(_) ->
+        None
+      EisRequest.DeviceStartEmulating(_) ->
+        None
+      EisRequest.DeviceStopEmulating(_) ->
+        None
+
+  ## Returns the high-level [`Device`] wrapper for this request, if applicable.
+  pub def device self -> Option[Device]
+    match self
+      EisRequest.DeviceClosed(mut evt) ->
+        Some evt.device
+      EisRequest.Frame(mut evt) ->
+        Some evt.device
+      EisRequest.Ready(mut evt) ->
+        Some evt.device
+      EisRequest.DeviceStartEmulating(mut evt) ->
+        Some evt.device
+      EisRequest.DeviceStopEmulating(mut evt) ->
+        Some evt.device
+      EisRequest.PointerMotion(mut evt) ->
+        Some evt.device
+      EisRequest.PointerMotionAbsolute(mut evt) ->
+        Some evt.device
+      EisRequest.Button(mut evt) ->
+        Some evt.device
+      EisRequest.ScrollDelta(mut evt) ->
+        Some evt.device
+      EisRequest.ScrollStop(mut evt) ->
+        Some evt.device
+      EisRequest.ScrollCancel(mut evt) ->
+        Some evt.device
+      EisRequest.ScrollDiscrete(mut evt) ->
+        Some evt.device
+      EisRequest.KeyboardKey(mut evt) ->
+        Some evt.device
+      EisRequest.TouchDown(mut evt) ->
+        Some evt.device
+      EisRequest.TouchUp(mut evt) ->
+        Some evt.device
+      EisRequest.TouchMotion(mut evt) ->
+        Some evt.device
+      EisRequest.TouchCancel(mut evt) ->
+        Some evt.device
+      EisRequest.TextKeysym(mut evt) ->
+        Some evt.device
+      EisRequest.TextUtf8(mut evt) ->
+        Some evt.device
+      EisRequest.Disconnect ->
+        None
+      EisRequest.Bind(_) ->
+        None
+      EisRequest.RequestDevice(_) ->
+        None
+
+
+## High-level translation of [`ei_seat.bind`](eis::seat::Request::Bind).
+@derive(Debug, Eq)
+pub struct Bind
+  ## High-level [`Seat`] wrapper.
+  pub seat: Seat
+  ## Capabilities requested by the client.
+  pub capabilities: BitFlags[DeviceCapability]
+
+## High-level translation of [`ei_seat.bind`](eis::seat::Request::RequestDevice).
+@derive(Debug, Eq)
+pub struct RequestDevice
+  ## High-level [`Seat`] wrapper.
+  pub seat: Seat
+  ## Capabilities requested by the client.
+  pub capabilities: BitFlags[DeviceCapability]
+
+## High-level translation of [`ei_device.frame`](eis::device::Request::Frame).
+@derive(Debug, Eq)
+pub struct Frame
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Last serial sent by the EIS implementation.
+  pub last_serial: u32
+  ## Timestamp in microseconds.
+  pub time: u64
+
+## High-level translation of [`ei_device.ready`](eis::device::Request::Ready).
+@derive(Debug, Eq)
+pub struct Ready
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+
+## High-level translation of [`ei_device.start_emulating`](eis::device::Request::StartEmulating).
+@derive(Debug, Eq)
+pub struct DeviceStartEmulating
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Last serial sent by the EIS implementation.
+  pub last_serial: u32
+  ## The event's sequence number.
+  pub sequence: u32
+
+## High-level translation of [`ei_device.stop_emulating`](eis::device::Request::StopEmulating).
+@derive(Debug, Eq)
+pub struct DeviceStopEmulating
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Last serial sent by the EIS implementation.
+  pub last_serial: u32
+
+## The client has released a device via [`ei_device.release`](eis::device::Request::Release).
+##
+## This is the libei equivalent of `EIS_EVENT_DEVICE_CLOSED`. The server
+## should perform any cleanup, then call [`Device::remove`] to complete
+## the teardown and send the protocol `destroyed` events.
+@derive(Debug, Eq)
+pub struct DeviceClosed
+  ## The device the client released.
+  pub device: Device
+
+## High-level translation of [`ei_pointer.motion_relative`](eis::pointer::Request::MotionRelative).
+@derive(Debug, Eq)
+pub struct PointerMotion
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Relative motion on the X axis.
+  pub dx: f32
+  ## Relative motion on the Y axis.
+  pub dy: f32
+
+## High-level translation of [`ei_pointer_absolute.motion_absolute`](eis::pointer_absolute::Request::MotionAbsolute).
+@derive(Debug, Eq)
+pub struct PointerMotionAbsolute
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Absolute position on the X axis.
+  pub dx_absolute: f32
+  ## Absolute position on the Y axis.
+  pub dy_absolute: f32
+
+## High-level translation of [`ei_button.button`](eis::button::Request::Button).
+@derive(Debug, Eq)
+pub struct Button
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Button code, as in Linux's `input-event-codes.h`.
+  pub button: u32
+  ## State of the button.
+  pub state: button.ButtonState
+
+## High-level translation of [`ei_scroll.scroll`](eis::scroll::Request::Scroll).
+@derive(Debug, Eq)
+pub struct ScrollDelta
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Motion on the X axis.
+  pub dx: f32
+  ## Motion on the Y axis.
+  pub dy: f32
+
+## High-level translation of [`ei_scroll.scroll_stop`](eis::scroll::Request::ScrollStop) when its `is_cancel` is zero.
+@derive(Debug, Eq)
+pub struct ScrollStop
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Whether motion on the X axis stopped.
+  pub x: bool
+  ## Whether motion on the Y axis stopped.
+  pub y: bool
+
+## High-level translation of [`ei_scroll.scroll_stop`](eis::scroll::Request::ScrollStop) when its `is_cancel` is nonzero.
+@derive(Debug, Eq)
+pub struct ScrollCancel
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Whether motion on the X axis was canceled.
+  pub x: bool
+  ## Whether motion on the Y axis was canceled.
+  pub y: bool
+
+## High-level translation of [`ei_scroll.scroll_discrete`](eis::scroll::Request::ScrollDiscrete).
+@derive(Debug, Eq)
+pub struct ScrollDiscrete
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Discrete motion on the X axis.
+  pub discrete_dx: i32
+  ## Discrete motion on the Y axis.
+  pub discrete_dy: i32
+
+## High-level translation of [`ei_keyboard.key`](eis::keyboard::Request::Key).
+@derive(Debug, Eq)
+pub struct KeyboardKey
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Key code (according to the current keymap, if any).
+  pub key: u32
+  ## Logical key state.
+  pub state: keyboard.KeyState
+
+## High-level translation of [`ei_touchscreen.down`](eis::touchscreen::Request::Down).
+@derive(Debug, Eq)
+pub struct TouchDown
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Unique touch ID, defined in this request.
+  pub touch_id: u32
+  ## Absolute position on the X axis.
+  pub x: f32
+  ## Absolute position on the Y axis.
+  pub y: f32
+
+## High-level translation of [`ei_touchscreen.motion`](eis::touchscreen::Request::Motion).
+@derive(Debug, Eq)
+pub struct TouchMotion
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Unique touch ID, defined in [`TouchDown`].
+  pub touch_id: u32
+  ## Absolute position on the X axis.
+  pub x: f32
+  ## Absolute position on the Y axis.
+  pub y: f32
+
+## High-level translation of [`ei_touchscreen.up`](eis::touchscreen::Request::Up).
+@derive(Debug, Eq)
+pub struct TouchUp
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Unique touch ID, defined in [`TouchDown`]. It may be reused after this request.
+  pub touch_id: u32
+
+## High-level translation of [`ei_touchscreen.chcancel`](eis::touchscreen::Request::Cancel).
+@derive(Debug, Eq)
+pub struct TouchCancel
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## Unique touch ID, defined in [`TouchDown`].
+  pub touch_id: u32
+
+## High-level translation of [`ei_text.keysym`](eis::text::Request::Keysym).
+@derive(Debug, Eq)
+pub struct TextKeysym
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## XKB keysym.
+  pub keysym: u32
+  ## Logical state of the keysym.
+  pub state: keyboard.KeyState
+
+## High-level translation of [`ei_text.utf8`](eis::text::Request::Utf8).
+@derive(Debug, Eq)
+pub struct TextUtf8
+  ## High-level [`Device`] wrapper.
+  pub device: Device
+  ## Timestamp in microseconds.
+  pub time: u64
+  ## The UTF-8 compatible text.
+  pub text: String
+
+## Trait marking events that happen on a seat.
+pub protocol SeatEvent
+  ## Returns the high-level [`Seat`] wrapper for this event.
+  def seat self -> Seat
+
+## Trait marking events that happen on a device.
+## Supertraits: SeatEvent
+pub protocol DeviceEvent
+  ## Returns the high-level [`Device`] wrapper for this event.
+  def device self -> Device
+
+## Trait marking events that have microsecond-precision timestamps.
+## Supertraits: DeviceEvent
+pub protocol EventTime
+  ## Returns the timestamp in microseconds of `CLOCK_MONOTONIC`.
+  def time self -> u64
+
+impl SeatEvent for Bind
+  def seat self -> Seat
+    self.seat
+
+impl[T: DeviceEvent] SeatEvent for T
+  def seat self -> Seat
+    self.device.0.seat
+
+impl DeviceEvent for Frame
+  def device self -> Device
+    self.device
+
+impl EventTime for Frame
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for DeviceClosed
+  def device self -> Device
+    self.device
+
+impl DeviceEvent for DeviceStartEmulating
+  def device self -> Device
+    self.device
+
+impl DeviceEvent for DeviceStopEmulating
+  def device self -> Device
+    self.device
+
+impl DeviceEvent for PointerMotion
+  def device self -> Device
+    self.device
+
+impl EventTime for PointerMotion
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for PointerMotionAbsolute
+  def device self -> Device
+    self.device
+
+impl EventTime for PointerMotionAbsolute
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for Button
+  def device self -> Device
+    self.device
+
+impl EventTime for Button
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for ScrollDelta
+  def device self -> Device
+    self.device
+
+impl EventTime for ScrollDelta
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for ScrollStop
+  def device self -> Device
+    self.device
+
+impl EventTime for ScrollStop
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for ScrollCancel
+  def device self -> Device
+    self.device
+
+impl EventTime for ScrollCancel
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for ScrollDiscrete
+  def device self -> Device
+    self.device
+
+impl EventTime for ScrollDiscrete
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for KeyboardKey
+  def device self -> Device
+    self.device
+
+impl EventTime for KeyboardKey
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for TouchDown
+  def device self -> Device
+    self.device
+
+impl EventTime for TouchDown
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for TouchUp
+  def device self -> Device
+    self.device
+
+impl EventTime for TouchUp
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for TouchMotion
+  def device self -> Device
+    self.device
+
+impl EventTime for TouchMotion
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for TouchCancel
+  def device self -> Device
+    self.device
+
+impl EventTime for TouchCancel
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for TextKeysym
+  def device self -> Device
+    self.device
+
+impl EventTime for TextKeysym
+  def time self -> u64
+    self.time
+
+impl DeviceEvent for TextUtf8
+  def device self -> Device
+    self.device
+
+impl EventTime for TextUtf8
+  def time self -> u64
+    self.time

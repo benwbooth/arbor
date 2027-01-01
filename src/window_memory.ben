@@ -1,0 +1,530 @@
+## Auto-ported from window_memory.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import fs
+import env
+import path
+import sync
+import datetime
+import sqlite
+import log
+pub from arbor_config.utils import FloatOrInt
+pub from arbor_config import FloatingPosition
+pub from arbor_config import PresetSize
+pub from arbor_config import RelativeTo
+pub from sqlite import Connection
+pub from smithay.reexports.wayland_server.r_protocol.wl_surface import WlSurface
+pub from smithay.app_wayland.compositor import with_states
+pub from arbor.layout.workspace import WorkspaceId
+pub from arbor.window import ResolvedWindowRules
+pub from smithay.desktop import Window
+pub from smithay.app_wayland.shell.xdg import ToplevelSurface
+pub from arbor.arbor import State
+pub from arbor.utils import with_toplevel_role
+
+## Where an app's window was.
+@derive(Debug, Eq, Json, FromJson)
+pub struct Placement
+  ## Output (connector) name.
+  pub output: String
+  ## Named workspace, if the window was on a named workspace.
+  @serde(default)
+  pub workspace_name: Option[String]
+  ## 0-based workspace index on `output` when saved.
+  @serde(default)
+  pub workspace_idx: Option[i64]
+  ## Whether it was docked (in the dock tree) rather than floating.
+  @serde(default)
+  pub docked: bool
+  ## Floating: top-left of the tile, relative to the working area's top-left.
+  @serde(default)
+  pub pos: Option[(f64, f64)]
+  ## Floating: window size (without arbor's title bar and border).
+  @serde(default)
+  pub size: Option[(i32, i32)]
+  ## Docked: window size (width, height) when docked.
+  @serde(default)
+  pub dock_size: Option[(i32, i32)]
+  ## Whether the window was maximized to edges when closed.
+  @serde(default)
+  pub maximized: bool
+  ## Whether the window was fullscreen when closed.
+  @serde(default)
+  pub fullscreen: bool
+
+## Ephemeral workspace info kept in memory for the current compositor session (not persisted to
+## SQLite): lets a restarted window return to its exact workspace even if workspace indices shift
+## or its unnamed workspace temporarily collapsed when it closed.
+@derive(Debug, Eq)
+pub struct RememberedWorkspace
+  pub workspace_id: Option[WorkspaceId]
+  pub workspace_idx: Option[i64]
+  pub was_alone: bool
+  pub recorded_at: Option[i64]
+
+impl RememberedWorkspace
+  ## True when the window closed recently enough that reopening it is likely an app restart
+  ## (`ben dev`, `devloop`, crash relaunch) rather than a fresh launch hours later.
+  pub def is_recent_restart self -> bool
+    self.recorded_at.is_some_and (fn (mut t) = (os_monotonic_ms - t) < (60 * 1000))
+
+
+## How many window titles are remembered per app (most recent kept).
+pub const TITLES_PER_APP: i64 = 16
+## The old JSON store (`windows.json`), imported once into the database.
+@derive(Debug, Default, FromJson)
+pub struct JsonFile
+  @serde(default)
+  pub apps: Dict[String, Placement]
+  @serde(default)
+  pub titles: Dict[String, Array[(String, Placement)]]
+
+impl JsonFile
+  pub def default -> JsonFile
+    JsonFile
+      apps: Dict {}
+      titles: Dict {}
+  pub def default_val -> JsonFile = JsonFile.default
+
+## The stored placements: an in-memory copy for lookups while windows open, written through to
+## SQLite on a background thread so the compositor never waits for the disk.
+@derive(Debug, Default)
+pub struct WindowMemory
+  pub writer: Option[Channel[Write]]
+  pub writer_thread: Option[JoinHandle[()]]
+  pub apps: Dict[String, Placement]
+  ## Per app, the last placement of each window title, oldest first.
+  pub titles: Dict[String, Array[(String, Placement)]]
+  ## Per `(app_id, title)` ephemeral workspace metadata for the running compositor session.
+  pub ephemeral_ws: Dict[(String, String), RememberedWorkspace]
+
+impl WindowMemory
+  pub def default -> WindowMemory
+    WindowMemory
+      writer: None
+      writer_thread: None
+      apps: Dict {}
+      titles: Dict {}
+      ephemeral_ws: Dict {}
+  pub def default_val -> WindowMemory = WindowMemory.default
+
+## One change for the writer thread.
+@derive(Debug)
+pub enum Write
+  ## The app's last window (`title` empty) or one of its titles, at `seq` (recency).
+  Upsert(app_id: String, title: String, placement: Placement, seq: i64)
+  ## Forget an app's title (dropped from the most recent `TITLES_PER_APP`).
+  Delete(app_id: String, title: String)
+
+## `$XDG_STATE_HOME/arbor/windows.db`.
+pub def default_path -> Option[Path]
+  result = (((env.get "XDG_STATE_HOME").map (fn (_p) = Path _p)).filter (fn (mut p) = p.is_absolute)).or_else fn ()
+    (env.get "HOME").map (fn (mut h) = (Path h).join ".local/state")
+  mut state = result?
+  Some ((state.join "arbor").join "windows.db")
+
+pub const SCHEMA: String = "\n    PRAGMA journal_mode = WAL;\n    PRAGMA synchronous = NORMAL;\n    CREATE TABLE IF NOT EXISTS placements (\n        app_id TEXT NOT NULL,\n        title  TEXT NOT NULL,          -- '' = the app's last window\n        output TEXT NOT NULL,\n        docked INTEGER NOT NULL,\n        x REAL, y REAL,                -- floating: tile position in the working area\n        w INTEGER, h INTEGER,          -- floating: window size\n        seq INTEGER NOT NULL,          -- recency (higher = newer)\n        ws_name TEXT,                  -- named workspace, if any\n        ws_idx INTEGER,                -- 0-based workspace index on output\n        dock_w INTEGER, dock_h INTEGER,-- docked: window size\n        maximized INTEGER NOT NULL DEFAULT 0,\n        fullscreen INTEGER NOT NULL DEFAULT 0,\n        PRIMARY KEY (app_id, title)\n    );"
+pub def migrate_schema conn:sqlite.Connection -> Result[(), String]
+  mut stmt = (conn.prepare "PRAGMA table_info(placements)")?
+  cols: Array[String] = (stmt.query_map [] (fn (mut row) = Ok (row.get_text 1)))?
+  additions = [("ws_name", "ALTER TABLE placements ADD COLUMN ws_name TEXT"), ("ws_idx", "ALTER TABLE placements ADD COLUMN ws_idx INTEGER"), ("dock_w", "ALTER TABLE placements ADD COLUMN dock_w INTEGER"), ("dock_h", "ALTER TABLE placements ADD COLUMN dock_h INTEGER"), ("maximized", "ALTER TABLE placements ADD COLUMN maximized INTEGER NOT NULL DEFAULT 0"), ("fullscreen", "ALTER TABLE placements ADD COLUMN fullscreen INTEGER NOT NULL DEFAULT 0")]
+  for (col, mut sql) in additions
+    if not (cols.any (fn (c: String) = c == col))
+      (conn.execute sql [])?
+  Ok ()
+
+pub def open path:Path -> Result[sqlite.Connection, String]
+  if let Some(mut dir) = Some (path.parent)
+    fs.mkdir_p dir
+  mut conn = (sqlite.Connection.open path)?
+  (conn.execute_batch SCHEMA)?
+  (migrate_schema conn)?
+  Ok conn
+
+pub def row_placement row:sqlite.Row -> Result[Placement, String]
+  mut x: Option[f64] = (row.get_opt_float_by "x")?
+  mut y: Option[f64] = (row.get_opt_float_by "y")?
+  mut w: Option[i32] = (row.get_opt_int_by "w")?
+  mut h: Option[i32] = (row.get_opt_int_by "h")?
+  mut ws_name: Option[String] = (row.get_opt_text_by "ws_name")?
+  ws_idx: Option[i64] = (row.get_opt_int_by "ws_idx")?
+  mut dock_w: Option[i32] = (row.get_opt_int_by "dock_w")?
+  mut dock_h: Option[i32] = (row.get_opt_int_by "dock_h")?
+  maximized: bool = (row.get_bool_by "maximized")?
+  fullscreen: bool = (row.get_bool_by "fullscreen")?
+  Ok (Placement { output: (row.get_text_by "output")?, workspace_name: ws_name.filter (fn (s: String) = not s.is_empty), workspace_idx: ws_idx.and_then (fn (mut i) = (usize.try_from i).ok), docked: (row.get_bool_by "docked")?, pos: x.zip y, size: w.zip h, dock_size: dock_w.zip dock_h, maximized: maximized, fullscreen: fullscreen })
+
+pub def upsert conn:sqlite.Connection app_id:String title:String p:Placement seq:i64 -> Result[(), String]
+  (conn.execute "INSERT INTO placements (app_id, title, output, docked, x, y, w, h, seq, ws_name, ws_idx, dock_w, dock_h, maximized, fullscreen)\n         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)\n         ON CONFLICT (app_id, title) DO UPDATE SET\n           output = excluded.output, docked = excluded.docked, x = excluded.x, y = excluded.y,\n           w = excluded.w, h = excluded.h, seq = excluded.seq,\n           ws_name = excluded.ws_name, ws_idx = excluded.ws_idx,\n           dock_w = excluded.dock_w, dock_h = excluded.dock_h,\n           maximized = excluded.maximized, fullscreen = excluded.fullscreen" [sqlite.to_val app_id, sqlite.to_val title, sqlite.to_val p.output, sqlite.to_val p.docked, sqlite.to_val (p.pos.map (fn (p: (f64, f64)) = p.0)), sqlite.to_val (p.pos.map (fn (p) = p.1)), sqlite.to_val (p.size.map (fn (s) = s.0)), sqlite.to_val (p.size.map (fn (s) = s.1)), sqlite.to_val seq, sqlite.to_val p.workspace_name, sqlite.to_val (p.workspace_idx.map (fn (i) = trunc_i64 i)), sqlite.to_val (p.dock_size.map (fn (s) = s.0)), sqlite.to_val (p.dock_size.map (fn (s) = s.1)), sqlite.to_val p.maximized, sqlite.to_val p.fullscreen])?
+  Ok ()
+
+## Copies the old `windows.json` next to `db` into the database, once (it's renamed after).
+pub def import_json conn:sqlite.Connection db:Path -> ()
+  mut _json_l0 = db.with_extension "json"
+  let Ok(mut data) = fs.read_bytes _json_l0 else
+    return ()
+  let Ok(file) = json.try_parse[JsonFile] data else
+    log.warn "window memory: couldn't read ${_json_l0.display}"
+    return ()
+  mut seq = 0
+  value = fn () -> Result[(), String]
+    mut tx = conn.unchecked_transaction?
+    for (mut app_id, mut p) in file.apps
+      (upsert tx app_id "" p seq)?
+    for (mut app_id, list) in file.titles
+      for (mut title, mut p) in list
+        seq += 1
+        (upsert tx app_id title p seq)?
+    tx.commit
+  res = value
+  match res
+    Ok(()) ->
+      log.info "window memory: imported ${_json_l0.display}"
+      fs.rename _json_l0 (_json_l0.with_extension "json.imported")
+    Err(err) -> log.warn "window memory: couldn't import ${_json_l0.display}: $err"
+
+pub def read_all conn:sqlite.Connection -> Result[Array[(String, String, Placement, i64)], String]
+  mut stmt = (conn.prepare "SELECT * FROM placements ORDER BY seq")?
+  result = stmt.query_map_rows [] fn (mut row)
+    Ok ((row.get_text_by "app_id")?, (row.get_text_by "title")?, (row_placement row)?, (row.get_int_by "seq")?)
+  mut rows = result?
+  _crs1 = rows
+  _crv2 = do
+    mut _cro3: Array[(String, String, Placement, i64)] = []
+    mut _cre4: Option[String] = None
+    for _crx5 in _crs1
+      if _crx5.is_err
+        _cre4 = Some (_crx5.unwrap_err)
+        break
+      _cro3.push _crx5.unwrap
+    if (_cre4.is_some) == true then Err (_cre4.unwrap) else Ok _cro3
+  _crv2
+
+impl WindowMemory
+  ## Opens the database at `path` (`None`: in memory only, for tests).
+  pub def load path:Option[Path] -> WindowMemory
+    mut mem = WindowMemory.default_val
+    let Some(mut path) = path else
+      return mem
+    mut conn = match open path
+      Ok(conn) -> conn
+      Err(err) ->
+        log.warn "window memory: couldn't open ${path.display}: $err"
+        return mem
+    _qopt6 = conn.query_row "SELECT 1 FROM placements LIMIT 1" [] (fn (_) = Ok ())
+    empty: bool = ((if (_qopt6.is_ok) == true then Ok (Some (_qopt6.unwrap)) else (if ((_qopt6.unwrap_err) == "QueryReturnedNoRows") == true then Ok None else Err (_qopt6.unwrap_err))).map (fn (r) = r.is_none)) ?? true
+    if (empty and true)
+      import_json conn path
+    match read_all conn
+      Ok(rows) ->
+        for (mut app_id, title, mut placement, _) in rows
+          if title.is_empty
+            mem.apps.insert app_id placement
+          else
+            (mem.titles.entry app_id).or_default.push (title, placement)
+      Err(err) -> log.warn "window memory: couldn't read ${path.display}: $err"
+    _ch7 = make_chan[Write] 0
+    let (tx, rx) = (_ch7, _ch7)
+    value = fn ()
+      for write in rx
+        res = match write
+          Write.Upsert { mut app_id, mut title, mut placement, mut seq } -> upsert conn app_id title placement seq
+          Write.Delete { app_id, title } -> (conn.execute "DELETE FROM placements WHERE app_id = ?1 AND title = ?2" [sqlite.to_val app_id, sqlite.to_val title]).map (fn (_) = ())
+        if let Err(err) = res
+          log.warn "window memory: couldn't store $write: $err"
+      ()
+    result = (sync.ThreadBuilder.new.name "window-memory").spawn fn ()
+      for write in rx
+        res = match write
+          Write.Upsert { mut app_id, mut title, mut placement, mut seq } -> upsert conn app_id title placement seq
+          Write.Delete { app_id, title } -> (conn.execute "DELETE FROM placements WHERE app_id = ?1 AND title = ?2" [sqlite.to_val app_id, sqlite.to_val title]).map (fn (_) = ())
+        if let Err(err) = res
+          log.warn "window memory: couldn't store $write: $err"
+      ()
+    spawned = result
+    match spawned
+      Ok(handle) ->
+        mem.writer = Some tx
+        mem.writer_thread = Some handle
+      Err(err) -> log.warn "window memory: couldn't start the writer thread: $err"
+    mem
+
+  ## Where `app_id`'s window titled `title` was, else where its last window was.
+  pub def get self app_id:String title:Option[String] -> Option[Placement]
+    (self.get_with_workspace app_id title).map (fn ((p, _)) = p)
+
+  ## Like [`Self::get`], also returning the ephemeral workspace metadata from the current
+  ## compositor session (falling back to the persisted `workspace_idx` when loaded from disk).
+  pub def get_with_workspace self app_id:String title:Option[String] -> Option[(Placement, Option[RememberedWorkspace])]
+    result = (title.filter (fn (t: String) = not t.is_empty)).and_then fn (title: String)
+      (((self.titles.get app_id)?).find (fn ((t, _)) = t == title)).map (fn ((t, p)) = (t, p))
+    matched = result
+    matched_2 = match matched
+      Some(pair) -> pair
+      None -> ("", (self.apps.get app_id)?)
+    let (key_title, placement) = matched_2
+    result_2 = (self.ephemeral_ws.get (app_id, key_title)).or_else fn ()
+      placement.workspace_idx.map (fn (idx) = RememberedWorkspace { workspace_id: None, workspace_idx: Some idx, was_alone: false, recorded_at: None })
+    ws = result_2
+    Some (placement, ws)
+
+  pub def write self write:Write -> ()
+    if let Some(mut writer) = self.writer
+      if (writer.send write) == true then Ok () else Err "closed"
+
+  ## Stores `placement` for `app_id` and its window `title` (written to the database when it
+  ## changed).
+  pub def record inout self app_id:String title:Option[String] placement:Placement -> ()
+    self.record_full app_id title None placement None false
+
+  ## Stores `placement` (and ephemeral workspace info) for `app_id`, updating `opening_title`,
+  ## `closing_title` (if different), and when `single_window` is true also updating any older
+  ## title entries in the same dynamic document-title family (e.g. `"Kog"` <->
+  ## `"Start Jingle — Kog"`, `"Mail — Almanac"` <-> `"Calendar — Almanac"`).
+  pub def record_full inout self app_id:String opening_title:Option[String] closing_title:Option[String] placement:Placement ephemeral_ws:Option[RememberedWorkspace] single_window:bool -> ()
+    if app_id.is_empty
+      return ()
+    seq = ((Ok (datetime.now_utc.timestamp_millis - 0)).map (fn (mut d) = trunc_i64 d)) ?? 0
+    mut changed = false
+    if let Some(mut ws) = ephemeral_ws
+      self.ephemeral_ws.insert (app_id, "") ws
+    if (self.apps.get app_id) != (Some placement)
+      self.apps.insert app_id placement
+      self.write (Write.Upsert app_id "" placement seq)
+      changed = true
+    mut titles_to_record: Array[String] = []
+    if let Some(t) = opening_title.filter (fn (t: String) = not t.is_empty)
+      titles_to_record.push t
+    if let Some(t) = closing_title.filter (fn (t: String) = not t.is_empty)
+      if not (titles_to_record.any (fn (x: String) = x == t))
+        titles_to_record.push t
+    if single_window and (not titles_to_record.is_empty)
+      if let Some(existing) = self.titles.get app_id
+        mut family_matches: Array[String] = []
+        for (mut et, _) in existing
+          if (not (titles_to_record.any (fn (x: String) = x == et))) and (titles_to_record.any (fn (mut rt: String) = same_title_family et rt))
+            family_matches.push et
+        titles_to_record.extend family_matches
+    for title in titles_to_record
+      if let Some(mut ws) = ephemeral_ws
+        self.ephemeral_ws.insert (app_id, title) ws
+      mut list = (self.titles.entry app_id).or_default
+      idx = list.position (fn ((t, _)) = t == title)
+      if ((idx.map (fn (i) = list[i].1)) != (Some placement)) or (idx != (Some (list.length - 1)))
+        if let Some(mut i) = idx
+          list.remove i
+        list.push (title, placement)
+        mut dropped = []
+        while list.length > TITLES_PER_APP
+          dropped.push (list.remove 0).0
+        self.write (Write.Upsert app_id title placement seq)
+        for dtitle in dropped
+          _ = self.ephemeral_ws.remove (app_id, dtitle)
+          self.write (Write.Delete app_id dtitle)
+        changed = true
+    if (changed and true)
+      log.debug "window memory: $app_id $opening_title -> $placement"
+
+  ## Waits until everything recorded so far is in the database, then stops writing (arbor is
+  ## quitting or restarting in place, which exits without running destructors).
+  pub def flush inout self -> ()
+    if let Some(mut handle) = self.writer_thread.take
+      handle.join
+
+
+## Extracts the app-name suffix from a document title like `"Start Jingle — Kog"` or
+## `"Untitled - Turbine"`, returning the trimmed suffix after the last `" — "` or `" - "`,
+## or the whole title if it has no separator.
+pub def title_family_suffix title:String -> Option[String]
+  _rfi8 = str_rfind title " — "
+  result = ((if _rfi8 >= 0 then Some _rfi8 else None).map (fn (i) = (i, " — ".length))).or_else fn ()
+    _rfi9 = str_rfind title " - "
+    (if _rfi9 >= 0 then Some _rfi9 else None).map (fn (i) = (i, " - ".length))
+  sep = result
+  mut suffix = match sep
+    Some((i, len)) -> title[(i + len):].trim
+    None -> title.trim
+  if ((not suffix.is_empty)) == true then Some suffix else None
+
+## True when two titles of the same app are dynamic document/view variants of the same main window
+## (e.g. `"Kog"` and `"Start Jingle — Kog"`, or `"Mail — Almanac"` and `"Calendar — Almanac"`),
+## rather than distinct windows like `"Settings"` and `"Screenshot — Region"` or `"Main"` and
+## `"Settings"`.
+pub def same_title_family a:String b:String -> bool
+  if a == b
+    return true
+  a_has_sep = (a.contains " — ") or (a.contains " - ")
+  b_has_sep = (b.contains " — ") or (b.contains " - ")
+  if (not a_has_sep) and (not b_has_sep)
+    return false
+  let (Some(sa), Some(sb)) = (title_family_suffix a, title_family_suffix b) else
+    return false
+  sa.eq_ignore_ascii_case sb
+
+## The placement a new toplevel should open with, kept in its surface's data map so that every
+## window-rule computation (initial configure, later recomputes) sees it.
+@derive(Default)
+pub struct RememberedPlacement
+  pub _0: Option[(Placement, Option[RememberedWorkspace])]
+
+pub def RememberedPlacement _0:Option[(Placement, Option[RememberedWorkspace])] -> RememberedPlacement
+  RememberedPlacement { _0 }
+
+impl RememberedPlacement
+  pub def default -> RememberedPlacement
+    RememberedPlacement
+      _0: None
+  pub def default_val -> RememberedPlacement = RememberedPlacement.default
+
+## Attaches `placement` (or clears it with `None`) to a toplevel's surface.
+pub def set_for_surface surface:WlSurface placement:Option[(Placement, Option[RememberedWorkspace])] -> ()
+  with_states surface fn (mut states)
+    mut data = states.data_map.get_or_insert RememberedPlacement.default
+    data.0 = placement
+    ()
+
+## Returns the remembered workspace attached to `surface`, if any.
+pub def remembered_workspace surface:WlSurface -> Option[RememberedWorkspace]
+  with_states surface fn (mut states)
+    states.data_map.get.and_then fn (mut data)
+      data.0.and_then (fn ((_, ws)) = ws)
+
+## The title a toplevel had when it first opened. Its placement is stored under that title,
+## not the title it has when it closes: apps put the folder or command in the title (grove,
+## tessera), and the next window opens with its startup title again, so that's what lookups use.
+@derive(Default)
+pub struct OpeningTitle
+  pub _0: Option[String]
+
+pub def OpeningTitle _0:Option[String] -> OpeningTitle
+  OpeningTitle { _0 }
+
+impl OpeningTitle
+  pub def default -> OpeningTitle
+    OpeningTitle
+      _0: None
+  pub def default_val -> OpeningTitle = OpeningTitle.default
+
+## Remembers `title` as the toplevel's opening title, unless it already has one.
+pub def set_opening_title surface:WlSurface title:Option[String] -> ()
+  with_states surface fn (mut states)
+    mut data = states.data_map.get_or_insert OpeningTitle.default
+    mut data_2 = data.0
+    if data_2.is_none
+      data_2 = title
+      ()
+    else
+      ()
+
+## The toplevel's opening title (see [`OpeningTitle`]).
+pub def opening_title surface:WlSurface -> Option[String]
+  with_states surface fn (mut states)
+    states.data_map.get.and_then (fn (mut data) = data.0)
+
+## Fills the rule fields the user's window rules left unset from the surface's placement.
+pub def apply_to_rules surface:WlSurface inout rules:ResolvedWindowRules -> ()
+  result = with_states surface fn (mut states)
+    states.data_map.get.and_then fn (mut data)
+      data.0.map (fn ((p, _)) = p)
+  mut placement = result
+  if let Some(mut placement) = placement
+    fill_rules placement rules
+
+pub def fill_rules placement:Placement inout rules:ResolvedWindowRules -> ()
+  if rules.open_on_output.is_none and (not placement.output.is_empty)
+    rules.open_on_output = Some placement.output
+  if rules.open_on_workspace.is_none
+    if let Some(name) = placement.workspace_name
+      if not name.is_empty
+        rules.open_on_workspace = Some name
+  if placement.fullscreen and rules.open_fullscreen.is_none
+    rules.open_fullscreen = Some true
+  elif placement.maximized and rules.open_maximized_to_edges.is_none
+    rules.open_maximized_to_edges = Some true
+  if placement.docked
+    if rules.open_docked.is_none and rules.open_floating.is_none
+      rules.open_docked = Some true
+    if let Some((w, h)) = placement.dock_size
+      if rules.default_width.is_none and (w > 0)
+        _mx10 = 1
+        rules.default_width = Some (Some (PresetSize.Fixed (if (w > _mx10) == true then w else _mx10)))
+      if rules.default_height.is_none and (h > 0)
+        _mx11 = 1
+        rules.default_height = Some (Some (PresetSize.Fixed (if (h > _mx11) == true then h else _mx11)))
+    return ()
+  if let Some((w, h)) = placement.size
+    if rules.default_width.is_none
+      _mx12 = 1
+      rules.default_width = Some (Some (PresetSize.Fixed (if (w > _mx12) == true then w else _mx12)))
+    if rules.default_height.is_none
+      _mx13 = 1
+      rules.default_height = Some (Some (PresetSize.Fixed (if (h > _mx13) == true then h else _mx13)))
+  if let Some((x, y)) = placement.pos
+    if rules.default_floating_position.is_none
+      rules.default_floating_position = Some (FloatingPosition { x: FloatOrInt (if (x < -65535.0) == true then -65535.0 else (if (x > 65535.0) == true then 65535.0 else x)), y: FloatOrInt (if (y < -65535.0) == true then -65535.0 else (if (y > 65535.0) == true then 65535.0 else y)), relative_to: RelativeTo.TopLeft })
+
+pub def app_id_of toplevel:ToplevelSurface -> String
+  (with_toplevel_role toplevel (fn (role) = role.app_id)) ?? ""
+
+pub def title_of toplevel:ToplevelSurface -> Option[String]
+  with_toplevel_role toplevel (fn (role) = role.title)
+
+impl State
+  ## Before a toplevel's initial configure: attach where its app's window was last time.
+  pub def window_memory_prepare inout self toplevel:ToplevelSurface -> ()
+    mut app_id = app_id_of toplevel
+    mut placement = if app_id.is_empty or (Some (toplevel.parent)).is_some
+      None
+    else
+      title = title_of toplevel
+      set_opening_title toplevel.wl_surface title
+      ((self.arbor.window_memory.get_with_workspace app_id title).map (fn ((p, ws)) = (p, ws))).map fn ((mut p, mut ws))
+        result = self.arbor.layout.windows.any fn ((_, mut mapped))
+          (mapped.toplevel != toplevel) and ((app_id_of mapped.toplevel) == app_id)
+        other_open = result
+        if (other_open and true)
+          p.pos = None
+          p.workspace_name = None
+          p.workspace_idx = None
+          p.maximized = false
+          p.fullscreen = false
+          ws = None
+        (p, ws)
+    set_for_surface toplevel.wl_surface placement
+
+  ## Remembers where `window` is (before it closes or unmaps).
+  pub def window_memory_record inout self window:Window -> ()
+    let Some(mut toplevel) = window.toplevel else
+      return ()
+    if (Some (toplevel.parent)).is_some
+      return ()
+    mut app_id = app_id_of toplevel
+    if app_id.is_empty
+      return ()
+    let Some((mut placement, rem_ws)) = self.arbor.layout.window_placement window else
+      return ()
+    open_title = opening_title toplevel.wl_surface
+    close_title = title_of toplevel
+    mut lookup_title = open_title.or_else (fn () = close_title)
+    if let Some(prev) = self.arbor.window_memory.get app_id lookup_title
+      if placement.maximized or placement.fullscreen
+        placement.docked = prev.docked
+        placement.pos = prev.pos
+        placement.size = prev.size
+        placement.dock_size = prev.dock_size
+      elif placement.docked
+        placement.pos = prev.pos
+        placement.size = prev.size
+      else
+        placement.dock_size = prev.dock_size
+    result = self.arbor.layout.windows.any fn ((_, mut mapped))
+      (mapped.window != window) and ((app_id_of mapped.toplevel) == app_id)
+    other_open = result
+    self.arbor.window_memory.record_full app_id open_title close_title placement (Some rem_ws) (not other_open)
+
+  ## Remembers every open window (arbor is quitting or restarting).
+  pub def window_memory_record_all inout self -> ()
+    windows: Array[Window] = self.arbor.layout.windows.map (fn ((_, mapped)) = mapped.window)
+    for window_item in windows
+      mut window = window_item
+      self.window_memory_record window

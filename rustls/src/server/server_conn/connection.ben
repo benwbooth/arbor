@@ -1,0 +1,296 @@
+## Auto-ported from connection.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import pty
+import net
+pub from server.server_conn import Accepted
+pub from server.server_conn import Accepting
+pub from server.server_conn import EarlyDataState
+pub from server.server_conn import ServerConfig
+pub from server.server_conn import ServerConnectionData
+pub from server.server_conn import ServerExtensionsInput
+pub from rustls.common_state import CommonState
+pub from rustls.common_state import Context
+pub from rustls.common_state import Side
+pub from rustls.conn import ConnectionCommon
+pub from rustls.conn import ConnectionCore
+pub from rustls.app_error import Error
+import rustls.server.hs as hs
+pub from rustls.suites import ExtractedSecrets
+pub from rustls.app_sync import Arc
+pub from rustls.vecbuf import ChunkVecBuffer
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+## Allows reading of early data in resumed TLS1.3 connections.
+##
+## "Early data" is also known as "0-RTT data".
+##
+## This structure implements [`std::io::Read`].
+pub struct ReadEarlyData
+  pub early_data: EarlyDataState
+
+impl ReadEarlyData
+  pub def new inout early_data:EarlyDataState -> ReadEarlyData
+    ReadEarlyData { early_data: early_data }
+
+
+impl ReadEarlyData
+  pub def read inout self inout buf:Array[u8] -> Result[i64, String]
+    self.early_data.read buf
+
+## This represents a single TLS server connection.
+##
+## Send TLS-protected data to the peer using the `io::Write` trait implementation.
+## Read data from the peer using the `io::Read` trait implementation.
+pub struct ServerConnection
+  pub inner: ConnectionCommon[ServerConnectionData]
+
+impl ServerConnection
+  ## Make a new ServerConnection.  `config` controls how
+  ## we behave in the TLS protocol.
+  pub def new config:ServerConfig -> Result[ServerConnection, Error]
+    Ok (ServerConnection { inner: ConnectionCommon.r_from ((ConnectionCore.for_server config ServerExtensionsInput.default_val)?) })
+
+  ## Retrieves the server name, if any, used to select the certificate and
+  ## private key.
+  ##
+  ## This returns `None` until some time after the client's server name indication
+  ## (SNI) extension value is processed during the handshake. It will never be
+  ## `None` when the connection is ready to send or process application data,
+  ## unless the client does not support SNI.
+  ##
+  ## This is useful for application protocols that need to enforce that the
+  ## server name matches an application layer protocol hostname. For
+  ## example, HTTP/1.1 servers commonly expect the `Host:` header field of
+  ## every request on a connection to match the hostname in the SNI extension
+  ## when the client provides the SNI extension.
+  ##
+  ## The server name is also used to match sessions during session resumption.
+  pub def server_name self -> Option[String]
+    self.inner.core.get_sni_str
+
+  ## Application-controlled portion of the resumption ticket supplied by the client, if any.
+  ##
+  ## Recovered from the prior session's `set_resumption_data`. Integrity is guaranteed by rustls.
+  ##
+  ## Returns `Some` if and only if a valid resumption ticket has been received from the client.
+  pub def received_resumption_data self -> Option[Array[u8]]
+    self.inner.core.data.received_resumption_data.map (fn (x) = x[:])
+
+  ## Set the resumption data to embed in future resumption tickets supplied to the client.
+  ##
+  ## Defaults to the empty byte string. Must be less than 2^15 bytes to allow room for other
+  ## data. Should be called while `is_handshaking` returns true to ensure all transmitted
+  ## resumption tickets are affected.
+  ##
+  ## Integrity will be assured by rustls, but the data will be visible to the client. If secrecy
+  ## from the client is desired, encrypt the data separately.
+  pub def set_resumption_data inout self data:Array[u8] -> ()
+    assert (data.length < (2.pow 15))
+    self.inner.core.data.resumption_data = data
+
+  ## Explicitly discard early data, notifying the client
+  ##
+  ## Useful if invariants encoded in `received_resumption_data()` cannot be respected.
+  ##
+  ## Must be called while `is_handshaking` is true.
+  pub def reject_early_data inout self -> ()
+    self.inner.core.reject_early_data
+
+  ## Returns an `io::Read` implementer you can read bytes from that are
+  ## received from a client as TLS1.3 0RTT/"early" data, during the handshake.
+  ##
+  ## This returns `None` in many circumstances, such as :
+  ##
+  ## - Early data is disabled if [`ServerConfig::max_early_data_size`] is zero (the default).
+  ## - The session negotiated with the client is not TLS1.3.
+  ## - The client just doesn't support early data.
+  ## - The connection doesn't resume an existing session.
+  ## - The client hasn't sent a full ClientHello yet.
+  pub def early_data inout self -> Option[ReadEarlyData]
+    mut data = self.inner.core.data
+    if data.early_data.was_accepted
+      Some (ReadEarlyData.new data.early_data)
+    else
+      None
+
+  ## Return true if the connection was made with a `ServerConfig` that is FIPS compatible.
+  ##
+  ## This is different from [`crate::crypto::CryptoProvider::fips()`]:
+  ## it is concerned only with cryptography, whereas this _also_ covers TLS-level
+  ## configuration that NIST recommends, as well as ECH HPKE suites if applicable.
+  pub def fips self -> bool
+    self.inner.core.common_state.fips
+
+  ## Extract secrets, so they can be used when configuring kTLS, for example.
+  ## Should be used with care as it exposes secret key material.
+  pub def dangerous_extract_secrets self -> Result[ExtractedSecrets, Error]
+    self.inner.dangerous_extract_secrets
+
+
+impl Debug for ServerConnection
+  def fmt self inout f:Formatter -> fmt.Result
+    (f.debug_struct "ServerConnection").finish
+
+impl Deref for ServerConnection
+  type Target = ConnectionCommon[ServerConnectionData]
+  def deref self -> Self.Target
+    self.inner
+
+impl DerefMut for ServerConnection
+  def deref_mut inout self -> Self.Target
+    self.inner
+
+impl From[ServerConnection] for Connection
+  def r_from conn:ServerConnection -> Connection
+    Connection.Server conn
+
+## Handle a server-side connection before configuration is available.
+##
+## `Acceptor` allows the caller to choose a [`ServerConfig`] after reading
+## the [`super::ClientHello`] of an incoming connection. This is useful for servers
+## that choose different certificates or cipher suites based on the
+## characteristics of the `ClientHello`. In particular it is useful for
+## servers that need to do some I/O to load a certificate and its private key
+## and don't want to use the blocking interface provided by
+## [`super::ResolvesServerCert`].
+##
+## Create an Acceptor with [`Acceptor::default()`].
+##
+## # Example
+##
+## ```no_run
+## # #[cfg(feature = "aws_lc_rs")] {
+## # fn choose_server_config(
+## #     _: rustls::server::ClientHello,
+## # ) -> std::sync::Arc<rustls::ServerConfig> {
+## #     unimplemented!();
+## # }
+## # #[allow(unused_variables)]
+## # fn main() {
+## use rustls::server::{Acceptor, ServerConfig};
+## let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+## for stream in listener.incoming() {
+## let mut stream = stream.unwrap();
+## let mut acceptor = Acceptor::default();
+## let accepted = loop {
+## acceptor.read_tls(&mut stream).unwrap();
+## if let Some(accepted) = acceptor.accept().unwrap() {
+## break accepted;
+## }
+## };
+##
+## // For some user-defined choose_server_config:
+## let config = choose_server_config(accepted.client_hello());
+## let conn = accepted
+## .into_connection(config)
+## .unwrap();
+##
+## // Proceed with handling the ServerConnection.
+## }
+## # }
+## # }
+## ```
+pub struct Acceptor
+  pub inner: Option[ConnectionCommon[ServerConnectionData]]
+
+impl Acceptor
+  ## Return an empty Acceptor, ready to receive bytes from a new client connection.
+  pub def default -> Acceptor
+    Acceptor { inner: Some (ConnectionCore.new Accepting ServerConnectionData.default_val (CommonState.new Side.Server)) }
+
+  pub def default_val -> Acceptor = Acceptor.default
+
+impl Acceptor
+  ## Read TLS content from `rd`.
+  ##
+  ## Returns an error if this `Acceptor` has already yielded an [`Accepted`]. For more details,
+  ## refer to [`Connection::read_tls()`].
+  ##
+  ## [`Connection::read_tls()`]: crate::Connection::read_tls
+  pub def read_tls inout self inout rd:dyn Read -> Result[i64, String]
+    match self.inner
+      Some(conn) ->
+        conn.read_tls rd
+      None ->
+        Err "acceptor cannot read after successful acceptance"
+
+  ## Check if a `ClientHello` message has been received.
+  ##
+  ## Returns `Ok(None)` if the complete `ClientHello` has not yet been received.
+  ## Do more I/O and then call this function again.
+  ##
+  ## Returns `Ok(Some(accepted))` if the connection has been accepted. Call
+  ## `accepted.into_connection()` to continue. Do not call this function again.
+  ##
+  ## Returns `Err((err, alert))` if an error occurred. If an alert is returned, the
+  ## application should call `alert.write()` to send the alert to the client. It should
+  ## not call `accept()` again.
+  pub def accept inout self -> Result[Option[Accepted], (Error, AcceptedAlert)]
+    let Some(mut connection) = self.inner.take else
+      return Err (Error.General "Acceptor polled after completion", AcceptedAlert.empty)
+    mut message = match connection.first_handshake_message
+      Ok(Some(mut msg)) -> msg
+      Ok(None) ->
+        self.inner = Some connection
+        return Ok None
+        ()
+      Err(err) -> return Err (err, AcceptedAlert.r_from connection)
+      _ -> panic "non-exhaustive match"
+    mut cx = Context.r_from connection
+    sig_schemes = do
+      scrutinee = hs.process_client_hello message false cx
+      mut matched = false
+      mut match_result = None
+      if not matched
+        if (scrutinee.is_ok)
+          mut sig_schemes = ((scrutinee.unwrap)).1
+          matched = true
+          match_result = Some (sig_schemes)
+      if not matched
+        match scrutinee
+          Err(err) ->
+            matched = true
+            return Err (err, AcceptedAlert.r_from connection)
+            match_result = Some ()
+          _ -> ()
+      match_result.unwrap
+    Ok (Some (Accepted ChunkVecBuffer.default_val 0))
+
+
+## Represents a TLS alert resulting from handling the client's `ClientHello` message.
+##
+## When [`Acceptor::accept()`] returns an error, it yields an `AcceptedAlert` such that the
+## application can communicate failure to the client via [`AcceptedAlert::write()`].
+pub struct AcceptedAlert
+  pub _0: ChunkVecBuffer
+
+pub def AcceptedAlert _0:ChunkVecBuffer -> AcceptedAlert
+  AcceptedAlert { _0 }
+
+impl AcceptedAlert
+  pub def empty -> AcceptedAlert
+    AcceptedAlert (ChunkVecBuffer.new None)
+
+  ## Send the alert to the client.
+  ##
+  ## To account for short writes this function should be called repeatedly until it
+  ## returns `Ok(0)` or an error.
+  pub def write inout self inout wr:dyn Write -> Result[i64, String]
+    self._0.write_to wr
+
+  ## Send the alert to the client.
+  ##
+  ## This function will invoke the writer until the buffer is empty.
+  pub def write_all inout self inout wr:dyn Write -> Result[(), String]
+    while ((self.write wr)?) != 0
+      ()
+    Ok ()
+
+
+impl From[ConnectionCommon[ServerConnectionData]] for AcceptedAlert
+  def r_from conn:ConnectionCommon[ServerConnectionData] -> AcceptedAlert
+    AcceptedAlert conn.core.common_state.sendable_tls
+
+impl Debug for AcceptedAlert
+  def fmt self inout f:Formatter -> fmt.Result
+    (f.debug_struct "AcceptedAlert").finish

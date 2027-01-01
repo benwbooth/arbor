@@ -1,0 +1,152 @@
+## Auto-ported from replay.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import path
+pub from proptest.test_runner import Seed
+pub from proptest.test_runner import TestCaseError
+pub from proptest.test_runner import TestCaseResult
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub const SENTINEL: String = "proptest-forkfile"
+## A "replay" of a `TestRunner` invocation.
+##
+## The replay mechanism is used to support forking. When a child process
+## exits, the parent can read the replay to reproduce the state the child had;
+## similarly, if a child crashes, a new one can be started and given a replay
+## which steps it one complication past the input that caused the crash.
+##
+## The replay system is tightly coupled to the `TestRunner` itself. It does
+## not carry enough information to be used in different builds of the same
+## application, or even two different runs of the test process since changes
+## to the persistence file will perturb the replay.
+##
+## `Replay` has a special string format for being stored in files. It starts
+## with a line just containing the text in `SENTINEL`, then 16 lines
+## containing the values of `seed`, then an unterminated line consisting of
+## `+`, `-`, and `!` characters to indicate test case passes/failures/rejects,
+## `.` to indicate termination of the test run, or ` ` as a dummy "I'm alive"
+## signal. This format makes it easy for the child process to blindly append
+## to the file without having to worry about the possibility of appends being
+## non-atomic.
+@derive(Debug)
+pub struct Replay
+  ## The seed of the RNG used to start running the test cases.
+  pub seed: Seed
+  ## A log of whether certain test cases passed or failed. The runner will
+  ## assume the same results occur without actually running the test cases.
+  pub steps: Array[TestCaseResult]
+
+impl Replay
+  ## If `other` is longer than `self`, add the extra elements to `self`.
+  pub def merge inout self other:Replay -> ()
+    if other.steps.length > self.steps.length
+      sl = self.steps.length
+      self.steps.extend_from_slice other.steps[sl:]
+
+
+## Result of loading a replay file.
+@derive(Debug)
+pub enum ReplayFileStatus
+  ## The file is valid and represents a currently-in-progress test.
+  InProgress(Replay)
+  ## The file is valid, but indicates that all testing has completed.
+  Terminated(Replay)
+  ## The file is not parsable.
+  Corrupt
+
+## Open the file in the usual read+append+create mode.
+pub def open_file path:Path -> Result[fs.File, String]
+  ((((app_fs.OpenOptions.new.read true).append true).create true).truncate false).open path
+
+pub def step_to_char step:TestCaseResult -> String
+  match step
+    Ok(_) -> "+"
+    Err(TestCaseError.Reject(_)) -> "!"
+    Err(TestCaseError.Fail(_)) -> "-"
+    _ -> panic "non-exhaustive match"
+
+## Append the given step to the given output.
+pub def append file_in:String step:TestCaseResult -> Result[(), String]
+  mut file = file_in
+  file += "${step_to_char step}"
+
+## Append a no-op step to the given output.
+pub def ping file_in:String -> Result[(), String]
+  mut file = file_in
+  file += " "
+
+## Append a termination mark to the given output.
+pub def terminate file_in:String -> Result[(), String]
+  mut file = file_in
+  file += "."
+
+impl Replay
+  ## Write the full state of this `Replay` to the given output.
+  pub def init_file self file_in:String -> Result[(), String]
+    mut file = file_in
+    file += "$SENTINEL" + "\n"
+    file += "${self.seed.to_persistence}" + "\n"
+    mut step_data = Vec__new[u8]
+    for _step in self.steps
+      mut step = _step
+      step_data.push (trunc_u8 (step_to_char step))
+    (file.write_all step_data)?
+    Ok ()
+
+  ## Mark the replay as complete in the file.
+  pub def complete file_in:String -> Result[(), String]
+    mut file = file_in
+    file += "."
+
+  ## Parse a `Replay` out of the given file.
+  ##
+  ## The reader is implicitly seeked to the beginning before reading.
+  pub def parse_from file_in:String -> Result[ReplayFileStatus, String]
+    mut file = file_in
+    (file.seek (io.SeekFrom.Start 0))?
+    mut reader = io.BufReader.new file
+    mut line = ""
+    (reader.read_line line)?
+    if SENTINEL != line.trim
+      return Ok ReplayFileStatus.Corrupt
+    line = ""
+    (reader.read_line line)?
+    seed = match Seed.from_persistence line
+      Some(seed) -> seed
+      None -> return Ok ReplayFileStatus.Corrupt
+    line = ""
+    (reader.read_line line)?
+    mut steps: Array[Result[(), String]] = []
+    for ch in _ben_utf8_chars line
+      match ch
+        "+" ->
+          steps.push (Ok ())
+        "-" ->
+          steps.push (Err (TestCaseError.r_fail "failed in other process"))
+        "!" ->
+          steps.push (Err (TestCaseError.reject "rejected in other process"))
+        "." ->
+          return Ok (ReplayFileStatus.Terminated (Replay { seed: seed, steps: steps }))
+        " " ->
+          ()
+        _ ->
+          return Ok ReplayFileStatus.Corrupt
+    Ok (ReplayFileStatus.InProgress (Replay { seed: seed, steps: steps }))

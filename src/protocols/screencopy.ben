@@ -1,0 +1,397 @@
+## Auto-ported from screencopy.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import pty
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from calloop.generic import Generic
+pub from calloop import Interest
+pub from calloop import LoopHandle
+pub from calloop import Mode
+pub from calloop import PostAction
+pub from smithay.backend.allocator.dmabuf import Dmabuf
+pub from smithay.backend.allocator import Buffer
+pub from smithay.backend.allocator import Fourcc
+pub from smithay.backend.renderer.damage import OutputDamageTracker
+pub from smithay.backend.renderer.app_sync import SyncPoint
+pub from smithay.output import Output
+pub from smithay.output import WeakOutput
+pub from smithay.reexports.wayland_protocols_wlr.screencopy.v1.server import zwlr_screencopy_frame_v1
+pub from smithay.reexports.wayland_protocols_wlr.screencopy.v1.server import zwlr_screencopy_manager_v1
+pub from smithay.reexports.wayland_server.r_protocol.wl_buffer import WlBuffer
+pub from smithay.reexports.wayland_server.r_protocol.wl_shm import Format
+pub from smithay.reexports.wayland_server import Client
+pub from smithay.reexports.wayland_server import DataInit
+pub from smithay.reexports.wayland_server import Dispatch
+pub from smithay.reexports.wayland_server import DisplayHandle
+pub from smithay.reexports.wayland_server import GlobalDispatch
+pub from smithay.reexports.wayland_server import New
+pub from smithay.reexports.wayland_server import Resource
+pub from smithay.utils import Physical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Size
+pub from smithay.utils import Transform
+pub from smithay.app_wayland import dmabuf
+pub from smithay.app_wayland import shm
+pub from wayland_backend.server import Credentials
+pub from smithay.reexports.wayland_protocols_wlr.screencopy.v1.server.zwlr_screencopy_frame_v1 import Flags
+pub from smithay.reexports.wayland_protocols_wlr.screencopy.v1.server.zwlr_screencopy_frame_v1 import ZwlrScreencopyFrameV1
+pub from smithay.reexports.wayland_protocols_wlr.screencopy.v1.server.zwlr_screencopy_manager_v1 import ZwlrScreencopyManagerV1
+pub from arbor.utils import get_credentials_for_client
+pub from arbor.utils import get_monotonic_time
+pub from arbor.utils import CastSessionId
+pub from arbor.utils import CastStreamId
+
+pub const VERSION: u32 = 3
+## Inactivity timeout for considering a screencopy cast as stopped.
+##
+## xdg-desktop-portal-wlr keeps the screencopy manager alive across casts, so there's no way to
+## tell that a screencast had stopped. So we use a timeout: if no new with_damage frames are
+## requested for this timeout, consider the screencast finished.
+pub const CAST_TIMEOUT: i64 = 10 * 1000
+pub struct ScreencopyQueue
+  ## Credentials of this wlr-screencopy client, if known.
+  pub credentials: Option[Credentials]
+  pub damage_tracker: OutputDamageTracker
+  ## Frames waiting for the client to call copy or destroy.
+  pub pending_frames: Set[ZwlrScreencopyFrameV1]
+  ## Queue of screencopies waiting for a corresponding output redraw with damage.
+  pub screencopies: Array[Screencopy]
+  ## Cast tracking, set when the first with_damage request arrives.
+  pub cast: Option[ScreencopyCast]
+
+pub struct ScreencopyCast
+  pub session_id: CastSessionId
+  pub stream_id: CastStreamId
+  ## Output being captured.
+  ##
+  ## Generally equal to the front entry in the queue, and persisted here when the queue becomes
+  ## empty.
+  pub output: WeakOutput
+  ## Cached name of the output.
+  pub output_name: String
+  ## Deadline after which this cast is considered stopped if no new frames arrive.
+  pub deadline: i64
+
+impl ScreencopyCast
+  pub def new output:Output -> ScreencopyCast
+    ScreencopyCast { session_id: CastSessionId.next, stream_id: CastStreamId.next, output: output.downgrade, output_name: output.name, deadline: get_monotonic_time + CAST_TIMEOUT }
+
+  pub def update_deadline inout self -> ()
+    self.deadline = get_monotonic_time + CAST_TIMEOUT
+
+  pub def update_output inout self output:Output -> ()
+    r_weak = output.downgrade
+    if self.output != r_weak
+      self.output = r_weak
+      self.output_name = output.name
+
+
+impl ScreencopyQueue
+  pub def new credentials:Option[Credentials] -> ScreencopyQueue
+    ScreencopyQueue { damage_tracker: OutputDamageTracker.new (0, 0) 1.0 Transform.Normal, pending_frames: Set {}, screencopies: [], cast: None, credentials: credentials }
+
+  pub def is_empty self -> bool
+    self.pending_frames.is_empty and self.screencopies.is_empty
+
+  ## Get the cast tracking info, if this queue is tracking a cast.
+  pub def cast self -> Option[ScreencopyCast]
+    self.cast
+
+  pub def credentials self -> Option[Credentials]
+    self.credentials
+
+  pub def split inout self -> (OutputDamageTracker, Option[Screencopy])
+    let ScreencopyQueue { damage_tracker, screencopies, .. } = self
+    (damage_tracker, screencopies.first)
+
+  pub def push inout self screencopy:Screencopy -> ()
+    if not screencopy.with_damage
+      log.error "only screencopy with damage can be pushed in the queue"
+    if let Some(mut cast) = self.cast
+      if self.screencopies.is_empty
+        cast.update_output screencopy.output
+    else
+      mut output = screencopy.output
+      self.cast = Some (ScreencopyCast.new output)
+    self.screencopies.push screencopy
+
+  pub def pop inout self -> Screencopy
+    rv = self.screencopies.remove 0
+    mut cast = self.cast.unwrap
+    if let Some(mut first) = self.screencopies.first
+      cast.update_output first.output
+    else
+      cast.update_deadline
+    rv
+
+  pub def clear_expired_cast inout self -> ()
+    if let Some(cast) = self.cast
+      if self.screencopies.is_empty and (cast.deadline <= get_monotonic_time)
+        self.cast = None
+
+  pub def remove_output inout self output:Output -> ()
+    if self.screencopies.is_empty
+      return ()
+    self.screencopies.retain (fn (mut screencopy) = screencopy.output != output)
+    if let Some(mut cast) = self.cast
+      if self.screencopies.is_empty
+        cast.update_deadline
+
+  pub def remove_frame inout self frame:ZwlrScreencopyFrameV1 -> ()
+    self.pending_frames.remove frame
+    if self.screencopies.is_empty
+      return ()
+    self.screencopies.retain (fn (screencopy) = screencopy.frame != frame)
+    if let Some(mut cast) = self.cast
+      if self.screencopies.is_empty
+        cast.update_deadline
+
+
+@derive(Default)
+pub struct ScreencopyManagerState
+  pub queues: Dict[ZwlrScreencopyManagerV1, ScreencopyQueue]
+
+impl ScreencopyManagerState
+  pub def default -> ScreencopyManagerState
+    ScreencopyManagerState
+      queues: Dict {}
+  pub def default_val -> ScreencopyManagerState = ScreencopyManagerState.default
+
+pub struct ScreencopyManagerGlobalData
+  pub filter: fn (Client) -> bool
+
+impl ScreencopyManagerState
+  pub def new[D, F] display:DisplayHandle filter:F -> ScreencopyManagerState where D: GlobalDispatch, D: Dispatch, D: Dispatch, D: ScreencopyHandler, F: for
+    mut global_data = ScreencopyManagerGlobalData { filter: filter }
+    display.create_global VERSION global_data
+    ScreencopyManagerState { queues: Dict {} }
+
+  pub def push inout self manager:ZwlrScreencopyManagerV1 screencopy:Screencopy -> ()
+    let Some(mut queue) = self.queues.get_mut manager else
+      log.error "screencopy queue must not be deleted as long as frames exist"
+      return ()
+    queue.push screencopy
+
+  pub def damage_tracker inout self manager:ZwlrScreencopyManagerV1 -> Option[OutputDamageTracker]
+    queue = (self.queues.get_mut manager)?
+    Some queue.damage_tracker
+
+  pub def remove_output inout self output:Output -> ()
+    for key in self.queues.keys
+      self.queues[key].remove_output output
+    self.cleanup_queues
+
+  pub def queues self -> Iterator
+    self.queues.values
+
+  pub def with_queues_mut inout self f_in:fn (inout ScreencopyQueue) -> () -> ()
+    mut f = f_in
+    for key in self.queues.keys
+      f self.queues[key]
+    self.cleanup_queues
+
+  pub def cleanup_queues inout self -> ()
+    self.queues.retain (fn (mut manager, queue) = manager.is_alive or (not queue.is_empty))
+
+  pub def clear_expired_casts inout self -> ()
+    for key in self.queues.keys
+      self.queues[key].clear_expired_cast
+
+
+impl[D] GlobalDispatch[ZwlrScreencopyManagerV1, ScreencopyManagerGlobalData, D] for ScreencopyManagerState where D: GlobalDispatch, D: Dispatch, D: Dispatch, D: ScreencopyHandler
+  def bind inout state:D dh:DisplayHandle client:Client manager:New[ZwlrScreencopyManagerV1] _manager_state:ScreencopyManagerGlobalData inout data_init:DataInit[D] -> ()
+    mut manager_2 = data_init.init manager ()
+    mut state_2 = state.screencopy_state
+    mut credentials = get_credentials_for_client dh client
+    mut queue = ScreencopyQueue.new credentials
+    state_2.queues.insert manager_2 queue
+  def can_view client:Client global_data:ScreencopyManagerGlobalData -> bool
+    global_data.filter client
+
+impl[D] Dispatch[ZwlrScreencopyManagerV1, (), D] for ScreencopyManagerState where D: GlobalDispatch, D: Dispatch, D: Dispatch, D: ScreencopyHandler
+  def request inout state:D _client:Client manager:ZwlrScreencopyManagerV1 request:zwlr_screencopy_manager_v1.Request _data:() _display:DisplayHandle inout data_init:DataInit[D] -> ()
+    matched = match request
+      zwlr_screencopy_manager_v1.Request.CaptureOutput { mut frame, overlay_cursor, mut output } ->
+        let Some(mut output) = Output.from_resource output else
+          log.trace "screencopy client requested non-existent output"
+          mut frame_2 = data_init.init frame ScreencopyFrameState.Failed
+          frame_2.failed
+          return ()
+        buffer_size = output.current_mode.unwrap.size
+        region_loc = Point.r_from (0, 0)
+        (frame, overlay_cursor, buffer_size, region_loc, output)
+      zwlr_screencopy_manager_v1.Request.CaptureOutputRegion { mut frame, overlay_cursor, x, y, width, height, mut output } ->
+        if (width <= 0) or (height <= 0)
+          log.trace "screencopy client requested invalid sized region"
+          mut frame_3 = data_init.init frame ScreencopyFrameState.Failed
+          frame_3.failed
+          return ()
+        let Some(mut output) = Output.from_resource output else
+          log.trace "screencopy client requested non-existent output"
+          mut frame_4 = data_init.init frame ScreencopyFrameState.Failed
+          frame_4.failed
+          return ()
+        mut output_transform = output.current_transform
+        mut output_physical_size = output_transform.transform_size output.current_mode.unwrap.size
+        mut output_rect = Rectangle.from_size output_physical_size
+        mut rect = Rectangle.new (Point.r_from (x, y)) (Size.r_from (width, height))
+        mut output_scale = output.current_scale.fractional_scale
+        mut physical_rect = rect.to_physical_precise_round output_scale
+        let Some(mut clamped_rect) = physical_rect.intersection output_rect else
+          log.trace "screencopy client requested region outside of output"
+          mut frame_5 = data_init.init frame ScreencopyFrameState.Failed
+          frame_5.failed
+          return ()
+        untransformed_rect = output_transform.invert.transform_rect_in clamped_rect output_physical_size
+        (frame, overlay_cursor, untransformed_rect.size, clamped_rect.loc, output)
+      zwlr_screencopy_manager_v1.Request.Destroy -> return ()
+      _ -> panic "unreachable"
+    let (mut frame, overlay_cursor, buffer_size, region_loc, mut output) = matched
+    overlay_cursor_2 = overlay_cursor != 0
+    info = ScreencopyFrameInfo { output: output, overlay_cursor: overlay_cursor_2, buffer_size: buffer_size, region_loc: region_loc }
+    mut frame_6 = data_init.init frame (ScreencopyFrameState.Pending manager info (sync.AtomicBool.new false))
+    frame_6.buffer Format.Xrgb8888 (trunc_u32 buffer_size.w) (trunc_u32 buffer_size.h) ((trunc_u32 buffer_size.w) * 4)
+    if frame_6.version >= 3
+      frame_6.linux_dmabuf (trunc_u32 Fourcc.Xrgb8888) (trunc_u32 buffer_size.w) (trunc_u32 buffer_size.h)
+      frame_6.buffer_done
+    mut state_2 = state.screencopy_state
+    mut queue = (state_2.queues.get_mut manager).unwrap
+    queue.pending_frames.insert frame_6
+  def destroyed inout state:D _client:server.ClientId manager:ZwlrScreencopyManagerV1 _data:() -> ()
+    mut state_2 = state.screencopy_state
+    let Some(queue) = state_2.queues.get_mut manager else
+      return ()
+    if queue.is_empty
+      state_2.queues.remove manager
+
+## Handler trait for wlr-screencopy.
+pub protocol ScreencopyHandler
+  ## Handle new screencopy request.
+  ##
+  ## The handler must synchronously either ready/fail the screencopy, or submit it to the
+  ## manager queue.
+  def frame inout self manager:ZwlrScreencopyManagerV1 screencopy:Screencopy -> ()
+  def screencopy_state inout self -> ScreencopyManagerState
+
+pub struct ScreencopyFrameInfo
+  pub output: Output
+  pub buffer_size: Size[i32, Physical]
+  pub region_loc: Point[i32, Physical]
+  pub overlay_cursor: bool
+
+pub enum ScreencopyFrameState
+  Failed
+  Pending(manager: ZwlrScreencopyManagerV1, info: ScreencopyFrameInfo, copied: sync.AtomicBool)
+
+impl[D] Dispatch[ZwlrScreencopyFrameV1, ScreencopyFrameState, D] for ScreencopyManagerState where D: Dispatch, D: ScreencopyHandler
+  def request inout state:D _client:Client frame:ZwlrScreencopyFrameV1 request:zwlr_screencopy_frame_v1.Request data:ScreencopyFrameState _display:DisplayHandle inout _data_init:DataInit[D] -> ()
+    if request is zwlr_screencopy_frame_v1.Request.Destroy
+      return ()
+    let ScreencopyFrameState.Pending { mut manager, info, mut copied } = data else
+      return ()
+    if copied.load 0
+      frame.post_error zwlr_screencopy_frame_v1.Error.AlreadyUsed "copy was already requested"
+      return ()
+    matched = match request
+      zwlr_screencopy_frame_v1.Request.Copy { buffer } -> (buffer, false)
+      zwlr_screencopy_frame_v1.Request.CopyWithDamage { buffer } -> (buffer, true)
+      _ -> panic "unreachable"
+    let (mut buffer, with_damage) = matched
+    size = info.buffer_size
+    mut buffer_2 = if let Ok(mut dmabuf) = dmabuf.get_dmabuf buffer
+      if ((dmabuf.format.code == Fourcc.Xrgb8888) and (dmabuf.width == (trunc_u32 size.w))) and (dmabuf.height == (trunc_u32 size.h))
+        ScreencopyBuffer.Dmabuf dmabuf
+      else
+        frame.post_error zwlr_screencopy_frame_v1.Error.InvalidBuffer "invalid dmabuf parameters"
+        return ()
+    else
+      result = shm.with_buffer_contents buffer fn (_, shm_len, buffer_data)
+        ((((buffer_data.format == Format.Xrgb8888) and (buffer_data.width == size.w)) and (buffer_data.height == size.h)) and (buffer_data.stride == (size.w * 4))) and (shm_len == ((trunc_i64 buffer_data.stride) * (trunc_i64 buffer_data.height)))
+      if result ?? false
+        ScreencopyBuffer.Shm buffer
+      else
+        frame.post_error zwlr_screencopy_frame_v1.Error.InvalidBuffer "invalid buffer"
+        return ()
+    copied.store true 0
+    state.frame manager (Screencopy { buffer: buffer_2, frame: frame, info: info, with_damage: with_damage, submitted: false })
+    mut state_2 = state.screencopy_state
+    mut queue = (state_2.queues.get_mut manager).unwrap
+    queue.pending_frames.remove frame
+    if queue.is_empty and (not manager.is_alive)
+      state_2.queues.remove manager
+  def destroyed inout state:D _client:server.ClientId frame:ZwlrScreencopyFrameV1 data:ScreencopyFrameState -> ()
+    let ScreencopyFrameState.Pending { mut manager, .. } = data else
+      return ()
+    mut state_2 = state.screencopy_state
+    let Some(mut queue) = state_2.queues.get_mut manager else
+      return ()
+    queue.remove_frame frame
+    if queue.is_empty and (not manager.is_alive)
+      state_2.queues.remove manager
+
+## Screencopy buffer.
+pub enum ScreencopyBuffer
+  Dmabuf(Dmabuf)
+  Shm(WlBuffer)
+
+## Screencopy frame.
+pub struct Screencopy
+  pub info: ScreencopyFrameInfo
+  pub frame: ZwlrScreencopyFrameV1
+  pub buffer: ScreencopyBuffer
+  pub with_damage: bool
+  pub submitted: bool
+
+impl Screencopy
+  pub def drop inout self -> ()
+    if not self.submitted
+      self.frame.failed
+
+impl Screencopy
+  ## Get the target buffer to copy to.
+  pub def buffer self -> ScreencopyBuffer
+    self.buffer
+
+  pub def region_loc self -> Point[i32, Physical]
+    self.info.region_loc
+
+  pub def buffer_size self -> Size[i32, Physical]
+    self.info.buffer_size
+
+  pub def output self -> Output
+    self.info.output
+
+  pub def overlay_cursor self -> bool
+    self.info.overlay_cursor
+
+  pub def with_damage self -> bool
+    self.with_damage
+
+  pub def damage self damages:Iterator -> ()
+    for Rectangle { loc, size } in damages
+      self.frame.damage (trunc_u32 loc.x) (trunc_u32 loc.y) (trunc_u32 size.w) (trunc_u32 size.h)
+
+  ## Submit the copied content.
+  pub def submit self_in:Screencopy y_invert:bool timestamp:i64 -> ()
+    mut self = self_in
+    self.frame.flags (if (y_invert) == true then Flags.YInvert else Flags.empty)
+    mut tv_sec_hi = trunc_u32 ((timestamp / 1000) >> 32)
+    mut tv_sec_lo = trunc_u32 ((timestamp / 1000) & 0xFFFFFFFF)
+    mut tv_nsec = (timestamp % 1000) * 1000000
+    self.frame.ready tv_sec_hi tv_sec_lo tv_nsec
+    self.submitted = true
+
+  pub def submit_after_sync[T] self y_invert:bool sync_point:Option[SyncPoint] event_loop:LoopHandle[T] -> ()
+    mut timestamp = get_monotonic_time
+    match sync_point.and_then (fn (mut s: SyncPoint) = s.export)
+      None -> self.submit y_invert timestamp
+      Some(mut sync_fd) ->
+        mut source = Generic.new sync_fd Interest.READ Mode.OneShot
+        mut screencopy = Some self
+        result = event_loop.insert_source source fn (_, _, _)
+          screencopy.take.unwrap.submit y_invert timestamp
+          Ok PostAction.Remove
+        result.unwrap

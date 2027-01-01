@@ -1,0 +1,359 @@
+## Auto-ported from env.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import path
+import process
+import pty
+import content
+pub from insta.utils import is_ci
+import insta.content.yaml as yaml
+pub from insta.content import Content
+pub from lib import elog
+pub from once_cell.sync import Lazy
+
+pub static mut WORKSPACES: Mutex[Dict[String, Path]] = Mutex.new (Dict {})
+pub static mut TOOL_CONFIGS: Mutex[Dict[Path, ToolConfig]] = Mutex.new (Dict {})
+pub def get_tool_config workspace_dir:Path -> ToolConfig
+  helper = fn ()
+    helper_2 = fn (e)
+      panic "Error building config from $workspace_dir: $e"
+    (ToolConfig.from_workspace workspace_dir).unwrap_or_else helper_2
+  (TOOL_CONFIGS.with_lock (fn (guard) = guard.entry workspace_dir.to_path_buf)).or_insert_with fn ()
+    helper_2 = fn (e)
+      panic "Error building config from $workspace_dir: $e"
+    (ToolConfig.from_workspace workspace_dir).unwrap_or_else helper_2
+
+## Controls how information is supposed to be displayed.
+@derive(Debug, Eq)
+pub enum OutputBehavior
+  ## Diff only
+  Diff
+  ## Short summary
+  Summary
+  ## The most minimal output
+  Minimal
+  ## No output at all
+  Nothing
+
+## Snapshot update flag
+@derive(Debug, Eq)
+pub enum SnapshotUpdate
+  Always
+  Auto
+  Unseen
+  New
+  No
+  Force
+
+@derive(Debug)
+pub enum Error
+  Deserialize(Error)
+  Env(String)
+  Config(String)
+
+impl fmt.Display for Error
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      Error.Deserialize(_) ->
+        f += "failed to deserialize tool config"
+      Error.Env(var) ->
+        f += "invalid value for env var '$var'"
+      Error.Config(var) ->
+        f += "invalid value for config '$var'"
+
+impl Error
+  pub def source self -> Option[String]
+    match self
+      Error.Deserialize(mut err) ->
+        Some err
+      _ ->
+        None
+
+## Represents a tool configuration.
+@derive(Debug)
+pub struct ToolConfig
+  pub force_pass: bool
+  pub require_full_match: bool
+  pub output: OutputBehavior
+  pub snapshot_update: SnapshotUpdate
+
+impl ToolConfig
+  ## Loads the tool config from a cargo workspace.
+  pub def from_workspace workspace_dir:Path -> Result[ToolConfig, Error]
+    mut cfg = None
+    for _choice in [".config/insta.yaml", "insta.yaml", ".insta.yaml"]
+      mut choice = _choice
+      mut path = workspace_dir.join choice
+      match fs.read_to_string path
+        Ok(mut s) ->
+          cfg = Some (((yaml.parse_str s path).map_err Error.Deserialize)?)
+          break
+        Err(_) ->
+          continue
+    mut cfg = cfg ?? (Content.Map ())
+    force_update_old_env_vars = do
+      if let Ok("1") = env.var "INSTA_FORCE_UPDATE"
+        true
+      else
+        if let Ok("1") = env.var "INSTA_FORCE_UPDATE_SNAPSHOTS"
+          elog "INSTA_FORCE_UPDATE_SNAPSHOTS is deprecated, use INSTA_UPDATE=force. (If running from `cargo insta`, no action is required; upgrading `cargo-insta` will silence this warning.)"
+          true
+        else
+          false
+    if (force_update_old_env_vars and true)
+      env.set_var "INSTA_UPDATE" "force"
+    match_val = match env.var "INSTA_REQUIRE_FULL_MATCH"
+      Err(_) | Ok("") ->
+        ((resolve cfg ["behavior", "require_full_match"]).and_then (fn (x:Content) = x.as_bool)) ?? false
+      Ok("0") -> false
+      Ok("1") -> true
+      _ -> return Err (Error.Env "INSTA_REQUIRE_FULL_MATCH")
+    match_val_2 = match env.var "INSTA_FORCE_PASS"
+      Err(_) | Ok("") ->
+        ((resolve cfg ["behavior", "force_pass"]).and_then (fn (x:Content) = x.as_bool)) ?? false
+      Ok("0") -> false
+      Ok("1") -> true
+      _ -> return Err (Error.Env "INSTA_FORCE_PASS")
+    block_val = do
+      env_var = env.var "INSTA_OUTPUT"
+      val = match env_var
+        Err(_) | Ok("") -> ((resolve cfg ["behavior", "output"]).and_then (fn (x:Content) = x)) ?? "diff"
+        Ok(mut val) -> val
+        _ -> panic "non-exhaustive match"
+      match val
+        "diff" ->
+          OutputBehavior.Diff
+        "summary" ->
+          OutputBehavior.Summary
+        "minimal" ->
+          OutputBehavior.Minimal
+        "none" ->
+          OutputBehavior.Nothing
+        _ ->
+          return Err (Error.Env "INSTA_OUTPUT")
+    block_val_2 = do
+      env_var = env.var "INSTA_UPDATE"
+      val = match env_var
+        Err(_) ->
+          call_res = (resolve cfg ["behavior", "force_update"]).and_then fn (x:Content)
+            elog "`force_update: true` is deprecated in insta config files, use `update: force`"
+            match x.as_bool
+              Some(true) -> Some "force"
+              _ -> None
+          (((resolve cfg ["behavior", "update"]).and_then (fn (x:Content) = x)).or_else (fn () = call_res)) ?? "auto"
+        Ok("") ->
+          call_res_2 = (resolve cfg ["behavior", "force_update"]).and_then fn (x:Content)
+            elog "`force_update: true` is deprecated in insta config files, use `update: force`"
+            match x.as_bool
+              Some(true) -> Some "force"
+              _ -> None
+          (((resolve cfg ["behavior", "update"]).and_then (fn (x:Content) = x)).or_else (fn () = call_res_2)) ?? "auto"
+        Ok(mut val) -> val
+      match val
+        "auto" ->
+          SnapshotUpdate.Auto
+        "always" ->
+          SnapshotUpdate.Always
+        "1" ->
+          SnapshotUpdate.Always
+        "new" ->
+          SnapshotUpdate.New
+        "unseen" ->
+          SnapshotUpdate.Unseen
+        "no" ->
+          SnapshotUpdate.No
+        "force" ->
+          SnapshotUpdate.Force
+        _ ->
+          return Err (Error.Env "INSTA_UPDATE")
+    Ok (ToolConfig { require_full_match: match_val, force_pass: match_val_2, output: block_val, snapshot_update: block_val_2, &: & })["behavior"] "glob_fail_fast"
+    (().and_then (fn (x) = x.as_bool)) ?? false
+    Ok "1"
+    true
+    Ok "0"
+    false
+    _
+    return Err (Error.Env "INSTA_GLOB_FAIL_FAST")
+    ()
+
+  ## Is insta instructed to fail in tests?
+  pub def force_pass self -> bool
+    self.force_pass
+
+  ## Returns the intended output behavior for insta.
+  pub def output_behavior self -> OutputBehavior
+    self.output
+
+  ## Returns the intended snapshot update behavior.
+  pub def snapshot_update self -> SnapshotUpdate
+    self.snapshot_update
+
+
+## How snapshots are supposed to be updated
+@derive(Debug, Eq)
+pub enum SnapshotUpdateBehavior
+  ## Snapshots are updated in-place
+  InPlace
+  ## Snapshots are placed in a new file with a .new suffix
+  NewFile
+  ## Snapshots are not updated at all.
+  NoUpdate
+
+## Returns the intended snapshot update behavior.
+pub def snapshot_update_behavior tool_config:ToolConfig unseen:bool -> SnapshotUpdateBehavior
+  match tool_config.snapshot_update
+    SnapshotUpdate.Always ->
+      SnapshotUpdateBehavior.InPlace
+    SnapshotUpdate.Auto ->
+      if (is_ci and true)
+        SnapshotUpdateBehavior.NoUpdate
+      else
+        SnapshotUpdateBehavior.NewFile
+    SnapshotUpdate.Unseen ->
+      if (unseen and true)
+        SnapshotUpdateBehavior.NewFile
+      else
+        SnapshotUpdateBehavior.InPlace
+    SnapshotUpdate.New ->
+      SnapshotUpdateBehavior.NewFile
+    SnapshotUpdate.No ->
+      SnapshotUpdateBehavior.NoUpdate
+    SnapshotUpdate.Force ->
+      SnapshotUpdateBehavior.InPlace
+
+pub enum Workspace
+  DetectWithCargo(String)
+  UseAsIs(String)
+
+## Returns the cargo workspace path for a crate manifest, like
+## `/Users/janedoe/projects/insta` when passed
+## `/Users/janedoe/projects/insta/insta/Cargo.toml`.
+##
+## If `INSTA_WORKSPACE_ROOT` environment variable is set at runtime, use the value as-is.
+## If `INSTA_WORKSPACE_ROOT` environment variable is set at compile time, use the value as-is.
+## If `INSTA_WORKSPACE_ROOT` environment variable is not set, use `cargo metadata` to find the workspace root.
+pub def get_cargo_workspace workspace:Workspace -> Path
+  if let Ok(mut workspace_root) = env.var "INSTA_WORKSPACE_ROOT"
+    return Path workspace_root
+  manifest_dir = match workspace
+    Workspace.UseAsIs(mut workspace_root) ->
+      return Path workspace_root
+    Workspace.DetectWithCargo(manifest_dir) -> manifest_dir
+  helper = fn ()
+    helper_2 = fn (e)
+      eprint "cargo metadata failed in $manifest_dir: $e"
+      eprint "will use manifest directory as fallback"
+      Path manifest_dir
+    (get_cargo_workspace_from_metadata manifest_dir).unwrap_or_else helper_2
+  (WORKSPACES.with_lock (fn (guard) = guard.entry "$manifest_dir")).or_insert_with fn ()
+    helper_2 = fn (e)
+      eprint "cargo metadata failed in $manifest_dir: $e"
+      eprint "will use manifest directory as fallback"
+      Path manifest_dir
+    (get_cargo_workspace_from_metadata manifest_dir).unwrap_or_else helper_2
+
+pub def get_cargo_workspace_from_metadata manifest_dir:String -> Result[Path, String]
+  mut output = (((process.Command.new ((env.var "CARGO") ?? "cargo")).args ["metadata", "--format-version=1", "--no-deps"]).current_dir manifest_dir).output?
+  if not output.status.success
+    stderr = output.stderr
+    return Err "command failed with ${output.status}: $stderr"
+  mut stdout = ((Ok output.stdout).map_err (fn (e) = "invalid UTF-8 in output: $e"))?
+  docs = ((content.yaml.vendored.yaml.YamlLoader.load_from_str stdout).map_err (fn (e) = "failed to parse YAML: $e"))?
+  let Some(metadata) = docs.next else
+    return Err "no content found in YAML"
+  let Some(workspace_root) = metadata["workspace_root"].into_string else
+    return Err "couldn't find 'workspace_root' in metadata"
+  Ok workspace_root
+
+@test
+pub def test_get_cargo_workspace_manifest_dir -> ()
+  mut workspace = get_cargo_workspace (Workspace.DetectWithCargo (env.get "CARGO_MANIFEST_DIR" ?? ""))
+  manifest_dir = Path (env.get "CARGO_MANIFEST_DIR" ?? "")
+  assert (manifest_dir.starts_with workspace)
+
+test "test_get_cargo_workspace_manifest_dir"
+  test_get_cargo_workspace_manifest_dir
+
+@test
+pub def test_get_cargo_workspace_insta_workspace -> ()
+  workspace = get_cargo_workspace (Workspace.UseAsIs "/tmp/insta_workspace_root")
+  assert (workspace.ends_with "insta_workspace_root")
+
+test "test_get_cargo_workspace_insta_workspace"
+  test_get_cargo_workspace_insta_workspace
+
+## Memoizes a snapshot file in the reference file, as part of removing unreferenced snapshots.
+pub def memoize_snapshot_file snapshot_file:Path -> ()
+  if let Ok(mut path) = env.var "INSTA_SNAPSHOT_REFERENCES_FILE"
+    mut f = (((app_fs.OpenOptions.new.append true).create true).open path).unwrap
+    (f.write_all "${snapshot_file.display}\n".bytes).unwrap
+
+## Appends a warning to the warnings file for cargo-insta to display after tests.
+## Best-effort: does nothing if `INSTA_WARNINGS_FILE` is not set or IO fails.
+pub def memoize_warning message:String -> ()
+  if let Ok(mut path) = env.var "INSTA_WARNINGS_FILE"
+    if let Ok(mut f) = ((app_fs.OpenOptions.new.append true).create true).open path
+      f += "$message" + "\n"
+      Ok ()
+
+## Returns the pending directory if `INSTA_PENDING_DIR` is set and non-empty.
+pub def get_pending_dir -> Option[Path]
+  ((env.var "INSTA_PENDING_DIR").ok.filter (fn (s:String) = not s.is_empty)).map (fn (_p) = Path _p)
+
+## Tries to strip a prefix from a path, with optional normalization fallback.
+##
+## First attempts direct `strip_prefix` (preserves symlinks, works for Bazel).
+## If that fails, tries normalizing both paths with `canonicalize()` and
+## retrying (handles Windows path format differences like `\\?\` prefix).
+pub def strip_prefix_with_fallback path:Path prefix:Path -> Result[Path, StripPrefixError]
+  text = path
+  prefix_str = prefix
+  if let Ok(mut relative) = if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
+    return Ok relative
+  if let (Ok(mut normalized_path), Ok(mut normalized_prefix)) = (path.canonicalize, prefix.canonicalize)
+    text_2 = normalized_path
+    prefix_str_2 = normalized_prefix
+    if let Ok(mut relative) = if (text_2.starts_with prefix_str_2) == true then Some text_2[prefix_str_2.length:] else None
+      return Ok relative.to_path_buf
+  text_3 = path
+  prefix_str_3 = prefix
+  (if (text_3.starts_with prefix_str_3) == true then Some text_3[prefix_str_3.length:] else None).map Cow.Borrowed
+
+## Computes the path for a pending snapshot file.
+##
+## If `INSTA_PENDING_DIR` is set, returns a path within that directory
+## preserving the relative structure from the workspace. Otherwise returns
+## the original path unchanged.
+##
+## # Panics
+##
+## Panics if `INSTA_PENDING_DIR` is set but the snapshot path is outside the
+## workspace (e.g., external test paths like `../tests/lib.rs`). This is because
+## such paths would escape the pending directory.
+pub def pending_snapshot_path workspace:Path original_path:Path -> Path
+  match get_pending_dir
+    Some(pending_dir) ->
+      helper = fn (_)
+        panic "INSTA_PENDING_DIR is set but snapshot path $original_path is outside workspace $workspace. External test paths (e.g., path = \"../tests/lib.rs\" in Cargo.toml) are not compatible with INSTA_PENDING_DIR because the relative path would escape the pending directory."
+        ()
+      opt_val = strip_prefix_with_fallback original_path workspace
+      block_val = do
+        panic "INSTA_PENDING_DIR is set but snapshot path $original_path is outside workspace $workspace. External test paths (e.g., path = \"../tests/lib.rs\" in Cargo.toml) are not compatible with INSTA_PENDING_DIR because the relative path would escape the pending directory."
+        ()
+      mut relative = opt_val ?? block_val
+      if relative.components.any (fn (c) = c == Component.ParentDir)
+        panic "INSTA_PENDING_DIR is set but snapshot path $original_path would escape the pending directory (relative path contains \"..\"). External test paths (e.g., path = \"../tests/lib.rs\" in Cargo.toml) are not compatible with INSTA_PENDING_DIR."
+      pending_dir.join relative
+    None ->
+      original_path.to_path_buf
+
+pub def resolve value:Content path:Array[String] -> Option[Content]
+  path.try_fold value fn (node, segment)
+    match node.resolve_inner
+      Content.Map(fields) -> (fields.find (fn (x) = x.0 == (Some segment))).map (fn (x) = x.1)
+      Content.Struct(_, fields) ->
+        (fields.find (fn (x) = x.0 == segment)).map (fn (x) = x.1)
+      Content.StructVariant(_, _, _, fields) ->
+        (fields.find (fn (x) = x.0 == segment)).map (fn (x) = x.1)
+      _ -> None

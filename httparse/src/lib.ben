@@ -1,0 +1,1110 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import iter
+import macros
+import app_simd as simd
+pub from httparse.iter import Bytes
+
+pub struct ShrinkOnDrop
+  pub headers: Array[Header]
+  pub num_headers: i64
+
+
+impl ShrinkOnDrop
+  pub def drop inout self -> ()
+    headers_val = self.headers
+    headers_val_2 = headers_val.get_unchecked_mut (0..self.num_headers)
+    self.headers = headers_val_2
+
+
+## Determines if byte is a method token char.
+##
+## > ```notrust
+## > token          = 1*tchar
+## >
+## > tchar          = "!" / "#" / "$" / "%" / "&" / "'" / "*"
+## >                / "+" / "-" / "." / "^" / "_" / "`" / "|" / "~"
+## >                / DIGIT / ALPHA
+## >                ; any VCHAR, except delimiters
+## > ```
+pub def is_method_token b:u8 -> bool
+  match b
+    65..=90 -> true
+    _ -> TOKEN_MAP[trunc_i64 b]
+
+pub static mut URI_MAP: Array[bool] = byte_map ((33..=(0x7e | 0x80))..=0xFF)
+pub def is_uri_token b:u8 -> bool
+  URI_MAP[trunc_i64 b]
+
+pub static mut TOKEN_MAP: Array[bool] = byte_map (65..=(90 | 97))..=(122 | 48)..=(((((((((((((((57 | 33) | 35) | 36) | 37) | 38) | 39) | 42) | 43) | 45) | 46) | 94) | 95) | 96) | 124) | 126)
+pub def is_header_name_token b:u8 -> bool
+  TOKEN_MAP[trunc_i64 b]
+
+pub static mut HEADER_VALUE_MAP: Array[bool] = byte_map ((9 | 32)..=(0x7e | 0x80)..=0xFF)
+pub def is_header_value_token b:u8 -> bool
+  HEADER_VALUE_MAP[trunc_i64 b]
+
+## An error in parsing.
+@derive(Eq, Debug)
+pub enum Error
+  ## Invalid byte in header name.
+  HeaderName
+  ## Invalid byte in header value.
+  HeaderValue
+  ## Invalid byte in new line.
+  NewLine
+  ## Invalid byte in Response status.
+  Status
+  ## Invalid byte where token is required.
+  Token
+  ## Parsed more headers than provided buffer can contain.
+  TooManyHeaders
+  ## Invalid byte in HTTP version.
+  Version
+
+impl Error
+  pub def description_str self -> String
+    match self
+      Error.HeaderName ->
+        "invalid header name"
+      Error.HeaderValue ->
+        "invalid header value"
+      Error.NewLine ->
+        "invalid new line"
+      Error.Status ->
+        "invalid response status"
+      Error.Token ->
+        "invalid token"
+      Error.TooManyHeaders ->
+        "too many headers"
+      Error.Version ->
+        "invalid HTTP version"
+
+
+impl fmt.Display for Error
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f.write_str self.description_str
+
+## An error in parsing a chunk size.
+@derive(Debug, Eq)
+pub struct InvalidChunkSize
+
+impl fmt.Display for InvalidChunkSize
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f.write_str "invalid chunk size"
+
+## A Result of any parsing action.
+##
+## If the input is invalid, an `Error` will be returned. Note that incomplete
+## data is not considered invalid, and so will not return an error, but rather
+## a `Ok(Status::Partial)`.
+pub type Result[T] = Result[Status[T], Error]
+## The result of a successful parse pass.
+##
+## `Complete` is used when the buffer contained the complete value.
+## `Partial` is used when parsing did not reach the end of the expected value,
+## but no invalid data was found.
+@derive(Eq, Debug)
+pub enum Status[T]
+  ## The completed result.
+  Complete(T)
+  ## A partial result.
+  Partial
+
+impl[T] Status[T]
+  ## Convenience method to check if status is complete.
+  pub def is_complete self -> bool
+    match self
+      Status.Complete ->
+        true
+      Status.Partial ->
+        false
+
+  ## Convenience method to check if status is partial.
+  pub def is_partial self -> bool
+    match self
+      Status.Complete ->
+        false
+      Status.Partial ->
+        true
+
+  ## Convenience method to unwrap a Complete value. Panics if the status is
+  ## `Partial`.
+  pub def unwrap self -> T
+    match self
+      Status.Complete(t) ->
+        t
+      Status.Partial ->
+        panic "Tried to unwrap Status::Partial"
+
+
+## Parser configuration.
+@derive(Debug, Default)
+pub struct ParserConfig
+  pub allow_spaces_after_header_name_in_responses: bool
+  pub allow_obsolete_multiline_headers_in_responses: bool
+  pub allow_multiple_spaces_in_request_line_delimiters: bool
+  pub allow_multiple_spaces_in_response_status_delimiters: bool
+  pub allow_space_before_first_header_name: bool
+  pub ignore_invalid_headers_in_responses: bool
+  pub ignore_invalid_headers_in_requests: bool
+
+impl ParserConfig
+  pub def default -> ParserConfig
+    ParserConfig
+      allow_spaces_after_header_name_in_responses: false
+      allow_obsolete_multiline_headers_in_responses: false
+      allow_multiple_spaces_in_request_line_delimiters: false
+      allow_multiple_spaces_in_response_status_delimiters: false
+      allow_space_before_first_header_name: false
+      ignore_invalid_headers_in_responses: false
+      ignore_invalid_headers_in_requests: false
+  pub def default_val -> ParserConfig = ParserConfig.default
+
+impl ParserConfig
+  ## Sets whether spaces and tabs should be allowed after header names in responses.
+  pub def allow_spaces_after_header_name_in_responses inout self value:bool -> ParserConfig
+    self.allow_spaces_after_header_name_in_responses = value
+    self
+
+  ## Sets whether multiple spaces are allowed as delimiters in request lines.
+  ##
+  ## # Background
+  ##
+  ## The [latest version of the HTTP/1.1 spec][spec] allows implementations to parse multiple
+  ## whitespace characters in place of the `SP` delimiters in the request line, including:
+  ##
+  ## > SP, HTAB, VT (%x0B), FF (%x0C), or bare CR
+  ##
+  ## This option relaxes the parser to allow for multiple spaces, but does *not* allow the
+  ## request line to contain the other mentioned whitespace characters.
+  ##
+  ## [spec]: https://httpwg.org/http-core/draft-ietf-httpbis-messaging-latest.html#rfc.section.3.p.3
+  pub def allow_multiple_spaces_in_request_line_delimiters inout self value:bool -> ParserConfig
+    self.allow_multiple_spaces_in_request_line_delimiters = value
+    self
+
+  ## Whether multiple spaces are allowed as delimiters in request lines.
+  pub def multiple_spaces_in_request_line_delimiters_are_allowed self -> bool
+    self.allow_multiple_spaces_in_request_line_delimiters
+
+  ## Sets whether multiple spaces are allowed as delimiters in response status lines.
+  ##
+  ## # Background
+  ##
+  ## The [latest version of the HTTP/1.1 spec][spec] allows implementations to parse multiple
+  ## whitespace characters in place of the `SP` delimiters in the response status line,
+  ## including:
+  ##
+  ## > SP, HTAB, VT (%x0B), FF (%x0C), or bare CR
+  ##
+  ## This option relaxes the parser to allow for multiple spaces, but does *not* allow the status
+  ## line to contain the other mentioned whitespace characters.
+  ##
+  ## [spec]: https://httpwg.org/http-core/draft-ietf-httpbis-messaging-latest.html#rfc.section.4.p.3
+  pub def allow_multiple_spaces_in_response_status_delimiters inout self value:bool -> ParserConfig
+    self.allow_multiple_spaces_in_response_status_delimiters = value
+    self
+
+  ## Whether multiple spaces are allowed as delimiters in response status lines.
+  pub def multiple_spaces_in_response_status_delimiters_are_allowed self -> bool
+    self.allow_multiple_spaces_in_response_status_delimiters
+
+  ## Sets whether obsolete multiline headers should be allowed.
+  ##
+  ## This is an obsolete part of HTTP/1. Use at your own risk. If you are
+  ## building an HTTP library, the newlines (`\r` and `\n`) should be
+  ## replaced by spaces before handing the header value to the user.
+  ##
+  ## # Example
+  ##
+  ## ```rust
+  ## let buf = b"HTTP/1.1 200 OK\r\nFolded-Header: hello\r\n there \r\n\r\n";
+  ## let mut headers = [httparse::EMPTY_HEADER; 16];
+  ## let mut response = httparse::Response::new(&mut headers);
+  ##
+  ## let res = httparse::ParserConfig::default()
+  ## .allow_obsolete_multiline_headers_in_responses(true)
+  ## .parse_response(&mut response, buf);
+  ##
+  ## assert_eq!(res, Ok(httparse::Status::Complete(buf.len())));
+  ##
+  ## assert_eq!(response.headers.len(), 1);
+  ## assert_eq!(response.headers[0].name, "Folded-Header");
+  ## assert_eq!(response.headers[0].value, b"hello\r\n there");
+  ## ```
+  pub def allow_obsolete_multiline_headers_in_responses inout self value:bool -> ParserConfig
+    self.allow_obsolete_multiline_headers_in_responses = value
+    self
+
+  ## Whether obsolete multiline headers should be allowed.
+  pub def obsolete_multiline_headers_in_responses_are_allowed self -> bool
+    self.allow_obsolete_multiline_headers_in_responses
+
+  ## Sets whether white space before the first header is allowed
+  ##
+  ## This is not allowed by spec but some browsers ignore it. So this an option for
+  ## compatibility.
+  ## See https://github.com/curl/curl/issues/11605 for reference
+  ## # Example
+  ##
+  ## ```rust
+  ## let buf = b"HTTP/1.1 200 OK\r\n Space-Before-Header: hello there\r\n\r\n";
+  ## let mut headers = [httparse::EMPTY_HEADER; 1];
+  ## let mut response = httparse::Response::new(&mut headers[..]);
+  ## let result = httparse::ParserConfig::default()
+  ## .allow_space_before_first_header_name(true)
+  ## .parse_response(&mut response, buf);
+  ##
+  ## assert_eq!(result, Ok(httparse::Status::Complete(buf.len())));
+  ## assert_eq!(response.version.unwrap(), 1);
+  ## assert_eq!(response.code.unwrap(), 200);
+  ## assert_eq!(response.reason.unwrap(), "OK");
+  ## assert_eq!(response.headers.len(), 1);
+  ## assert_eq!(response.headers[0].name, "Space-Before-Header");
+  ## assert_eq!(response.headers[0].value, &b"hello there"[..]);
+  ## ```
+  pub def allow_space_before_first_header_name inout self value:bool -> ParserConfig
+    self.allow_space_before_first_header_name = value
+    self
+
+  ## Whether white space before first header is allowed or not
+  pub def space_before_first_header_name_are_allowed self -> bool
+    self.allow_space_before_first_header_name
+
+  ## Parses a request with the given config.
+  pub def parse_request self inout request:Request buf:Array[u8] -> Result[i64, String]
+    request.parse_with_config buf self
+
+  ## Parses a request with the given config and buffer for headers
+  pub def parse_request_with_uninit_headers self inout request:Request buf:Array[u8] inout headers:Array[Header] -> Result[i64, String]
+    request.parse_with_config_and_uninit_headers buf self headers
+
+  ## Sets whether invalid header lines should be silently ignored in responses.
+  ##
+  ## This mimicks the behaviour of major browsers. You probably don't want this.
+  ## You should only want this if you are implementing a proxy whose main
+  ## purpose is to sit in front of browsers whose users access arbitrary content
+  ## which may be malformed, and they expect everything that works without
+  ## the proxy to keep working with the proxy.
+  ##
+  ## This option will prevent `ParserConfig::parse_response` from returning
+  ## an error encountered when parsing a header, except if the error was caused
+  ## by the character NUL (ASCII code 0), as Chrome specifically always reject
+  ## those, or if the error was caused by a lone character `\r`, as Firefox and
+  ## Chrome behave differently in that case.
+  ##
+  ## The ignorable errors are:
+  ## * empty header names;
+  ## * characters that are not allowed in header names, except for `\0` and `\r`;
+  ## * when `allow_spaces_after_header_name_in_responses` is not enabled,
+  ## spaces and tabs between the header name and the colon;
+  ## * missing colon between header name and value;
+  ## * when `allow_obsolete_multiline_headers_in_responses` is not enabled,
+  ## headers using obsolete line folding.
+  ## * characters that are not allowed in header values except for `\0` and `\r`.
+  ##
+  ## If an ignorable error is encountered, the parser tries to find the next
+  ## line in the input to resume parsing the rest of the headers. As lines
+  ## contributing to a header using obsolete line folding always start
+  ## with whitespace, those will be ignored too. An error will be emitted
+  ## nonetheless if it finds `\0` or a lone `\r` while looking for the
+  ## next line.
+  pub def ignore_invalid_headers_in_responses inout self value:bool -> ParserConfig
+    self.ignore_invalid_headers_in_responses = value
+    self
+
+  ## Sets whether invalid header lines should be silently ignored in requests.
+  pub def ignore_invalid_headers_in_requests inout self value:bool -> ParserConfig
+    self.ignore_invalid_headers_in_requests = value
+    self
+
+  ## Parses a response with the given config.
+  pub def parse_response self inout response:Response buf:Array[u8] -> Result[i64, String]
+    response.parse_with_config buf self
+
+  ## Parses a response with the given config and buffer for headers
+  pub def parse_response_with_uninit_headers self inout response:Response buf:Array[u8] inout headers:Array[Header] -> Result[i64, String]
+    response.parse_with_config_and_uninit_headers buf self headers
+
+
+## A parsed Request.
+##
+## The optional values will be `None` if a parse was not complete, and did not
+## parse the associated property. This allows you to inspect the parts that
+## could be parsed, before reading more, in case you wish to exit early.
+##
+## # Example
+##
+## ```no_run
+## let buf = b"GET /404 HTTP/1.1\r\nHost:";
+## let mut headers = [httparse::EMPTY_HEADER; 16];
+## let mut req = httparse::Request::new(&mut headers);
+## let res = req.parse(buf).unwrap();
+## if res.is_partial() {
+## match req.path {
+## Some(ref path) => {
+## // check router for path.
+## // /404 doesn't exist? we could stop parsing
+## },
+## None => {
+## // must read more and parse again
+## }
+## }
+## }
+## ```
+@derive(Debug, Eq)
+pub struct Request
+  ## The request method, such as `GET`.
+  pub method: Option[String]
+  ## The request path, such as `/about-us`.
+  pub path: Option[String]
+  ## The request minor version, such as `1` for `HTTP/1.1`.
+  pub version: Option[u8]
+  ## The request headers.
+  pub headers: Array[Header]
+
+impl Request
+  ## Creates a new Request, using a slice of headers you allocate.
+  pub def new inout headers:Array[Header] -> Request
+    Request { method: None, path: None, version: None, headers: headers }
+
+  pub def parse_with_config_and_uninit_headers inout self buf:Array[u8] config:ParserConfig inout headers:Array[Header] -> Result[i64, String]
+    orig_len = buf.length
+    mut bytes = Bytes.new buf
+    complete (skip_empty_lines bytes)
+    mut method = complete (parse_method bytes)
+    self.method = Some method
+    if config.allow_multiple_spaces_in_request_line_delimiters
+      complete (skip_spaces bytes)
+    self.path = Some (complete (parse_uri bytes))
+    if config.allow_multiple_spaces_in_request_line_delimiters
+      complete (skip_spaces bytes)
+    self.version = Some (complete (parse_version bytes))
+    newline bytes
+    len = orig_len - bytes.length
+    headers_len = complete (parse_headers_iter_uninit headers bytes (HeaderParserConfig { allow_spaces_after_header_name: false, allow_obsolete_multiline_headers: false, allow_space_before_first_header_name: config.allow_space_before_first_header_name, ignore_invalid_headers: config.ignore_invalid_headers_in_requests }))
+    self.headers = assume_init_slice headers
+    Ok (Status.Complete (len + headers_len))
+
+  ## Try to parse a buffer of bytes into the Request,
+  ## except use an uninitialized slice of `Header`s.
+  ##
+  ## For more information, see `parse`
+  pub def parse_with_uninit_headers inout self buf:Array[u8] inout headers:Array[Header] -> Result[i64, String]
+    self.parse_with_config_and_uninit_headers buf () headers
+
+  pub def parse_with_config inout self buf:Array[u8] config:ParserConfig -> Result[i64, String]
+    mut headers = self.headers
+    mut headers: i64 = headers
+    mut headers = trunc_i64 headers
+    match self.parse_with_config_and_uninit_headers buf config headers
+      Ok(Status.Complete(mut idx)) -> Ok (Status.Complete idx)
+      mut other ->
+        self.headers = trunc_i64 headers
+        other
+
+  ## Try to parse a buffer of bytes into the Request.
+  ##
+  ## Returns byte offset in `buf` to start of HTTP body.
+  pub def parse inout self buf:Array[u8] -> Result[i64, String]
+    self.parse_with_config buf ()
+
+
+pub def skip_empty_lines inout bytes:Bytes -> Result[(), String]
+  while true
+    b = bytes.peek
+    mut matched = false
+    if not matched
+      if ((b.is_some) and ((b.unwrap) == 13))
+        matched = true
+        bytes.bump
+        expect (bytes.next == 10)
+        Err Error.NewLine
+    if not matched
+      if ((b.is_some) and ((b.unwrap) == 10))
+        matched = true
+        bytes.bump
+    if not matched
+      if (b.is_some)
+        matched = true
+        bytes.slice
+        return Ok (Status.Complete ())
+    if not matched
+      if (b.is_none)
+        matched = true
+        return Ok Status.Partial
+  ()
+
+pub def skip_spaces inout bytes:Bytes -> Result[(), String]
+  while true
+    b = bytes.peek
+    mut matched = false
+    if not matched
+      if ((b.is_some) and ((b.unwrap) == 32))
+        matched = true
+        bytes.bump
+    if not matched
+      if (b.is_some)
+        matched = true
+        bytes.slice
+        return Ok (Status.Complete ())
+    if not matched
+      if (b.is_none)
+        matched = true
+        return Ok Status.Partial
+  ()
+
+## A parsed Response.
+##
+## See `Request` docs for explanation of optional values.
+@derive(Debug, Eq)
+pub struct Response
+  ## The response minor version, such as `1` for `HTTP/1.1`.
+  pub version: Option[u8]
+  ## The response code, such as `200`.
+  pub code: Option[u16]
+  ## The response reason-phrase, such as `OK`.
+  ##
+  ## Contains an empty string if the reason-phrase was missing or contained invalid characters.
+  pub reason: Option[String]
+  ## The response headers.
+  pub headers: Array[Header]
+
+impl Response
+  ## Creates a new `Response` using a slice of `Header`s you have allocated.
+  pub def new inout headers:Array[Header] -> Response
+    Response { version: None, code: None, reason: None, headers: headers }
+
+  ## Try to parse a buffer of bytes into this `Response`.
+  pub def parse inout self buf:Array[u8] -> Result[i64, String]
+    self.parse_with_config buf ParserConfig.default_val
+
+  pub def parse_with_config inout self buf:Array[u8] config:ParserConfig -> Result[i64, String]
+    mut headers = self.headers
+    mut headers: i64 = headers
+    mut headers = trunc_i64 headers
+    match self.parse_with_config_and_uninit_headers buf config headers
+      Ok(Status.Complete(mut idx)) -> Ok (Status.Complete idx)
+      mut other ->
+        self.headers = trunc_i64 headers
+        other
+
+  pub def parse_with_config_and_uninit_headers inout self buf:Array[u8] config:ParserConfig inout headers:Array[Header] -> Result[i64, String]
+    orig_len = buf.length
+    mut bytes = Bytes.new buf
+    complete (skip_empty_lines bytes)
+    self.version = Some (complete (parse_version bytes))
+    space bytes
+    r_or
+    Error.Version
+    if config.allow_multiple_spaces_in_response_status_delimiters
+      complete (skip_spaces bytes)
+    self.code = Some (complete (parse_code bytes))
+    match next bytes
+      32 ->
+        if config.allow_multiple_spaces_in_response_status_delimiters
+          complete (skip_spaces bytes)
+        bytes.slice
+        self.reason = Some (complete (parse_reason bytes))
+      13 ->
+        expect (bytes.next == 10)
+        Err Error.Status
+        bytes.slice
+        self.reason = Some ""
+      10 ->
+        bytes.slice
+        self.reason = Some ""
+      _ ->
+        return Err Error.Status
+    len = orig_len - bytes.length
+    headers_len = complete (parse_headers_iter_uninit headers bytes (HeaderParserConfig { allow_spaces_after_header_name: config.allow_spaces_after_header_name_in_responses, allow_obsolete_multiline_headers: config.allow_obsolete_multiline_headers_in_responses, allow_space_before_first_header_name: config.allow_space_before_first_header_name, ignore_invalid_headers: config.ignore_invalid_headers_in_responses }))
+    self.headers = assume_init_slice headers
+    Ok (Status.Complete (len + headers_len))
+
+
+## Represents a parsed header.
+@derive(Eq)
+pub struct Header
+  ## The name portion of a header.
+  ##
+  ## A header name must be valid ASCII-US, so it's safe to store as a `&str`.
+  pub name: String
+  ## The value portion of a header.
+  ##
+  ## While headers **should** be ASCII-US, the specification allows for
+  ## values that may not be, and so the value is stored as bytes.
+  pub value: Array[u8]
+
+impl fmt.Debug for Header
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    mut f = f.debug_struct "Header"
+    f.field "name" self.name
+    if let Ok(mut value) = Ok self.value
+      f.field "value" value
+    else
+      f.field "value" self.value
+    f.finish
+
+## An empty header, useful for constructing a `Header` array to pass in for
+## parsing.
+##
+## # Example
+##
+## ```
+## let headers = [httparse::EMPTY_HEADER; 64];
+## ```
+pub const EMPTY_HEADER: Header = Header { name: "", value: [] }
+pub def parse_version inout bytes:Bytes -> Result[u8, String]
+  if let Some(mut eight) = bytes.peek_n 8
+    h10: u64 = u64.from_ne_bytes [72, 84, 84, 80, 47, 49, 46, 48]
+    h11: u64 = u64.from_ne_bytes [72, 84, 84, 80, 47, 49, 46, 49]
+    bytes.advance 8
+    block = u64.from_ne_bytes eight
+    return do
+      if block == h10
+        Ok (Status.Complete 0)
+      elif block == h11
+        Ok (Status.Complete 1)
+      else
+        Err Error.Version
+  expect (bytes.next == 72)
+  Err Error.Version
+  expect (bytes.next == 84)
+  Err Error.Version
+  expect (bytes.next == 84)
+  Err Error.Version
+  expect (bytes.next == 80)
+  Err Error.Version
+  expect (bytes.next == 47)
+  Err Error.Version
+  expect (bytes.next == 49)
+  Err Error.Version
+  expect (bytes.next == 46)
+  Err Error.Version
+  Ok Status.Partial
+
+pub def parse_method inout bytes:Bytes -> Result[String, String]
+  GET: Array[u8] = [71, 69, 84, 32]
+  POST: Array[u8] = [80, 79, 83, 84]
+  match bytes.peek_n 4
+    Some(GET) ->
+      mut method = do
+        bytes.advance 4
+        str.from_utf8_unchecked (bytes.slice_skip 1)
+      Ok (Status.Complete method)
+    Some(POST) if (bytes.peek_ahead 4) == (Some 32) ->
+      mut method = do
+        bytes.advance 5
+        str.from_utf8_unchecked (bytes.slice_skip 1)
+      Ok (Status.Complete method)
+    _ -> parse_token bytes
+
+## From [RFC 7230](https://tools.ietf.org/html/rfc7230):
+##
+## > ```notrust
+## > reason-phrase  = *( HTAB / SP / VCHAR / obs-text )
+## > HTAB           = %x09        ; horizontal tab
+## > VCHAR          = %x21-7E     ; visible (printing) characters
+## > obs-text       = %x80-FF
+## > ```
+##
+## > A.2.  Changes from RFC 2616
+## >
+## > Non-US-ASCII content in header fields and the reason phrase
+## > has been obsoleted and made opaque (the TEXT rule was removed).
+pub def parse_reason inout bytes:Bytes -> Result[String, String]
+  mut seen_obs_text = false
+  while true
+    mut b = next bytes
+    if b == 13
+      expect (bytes.next == 10)
+      Err Error.Status
+      block_val = do
+        mut bytes = bytes.slice_skip 2
+        if not seen_obs_text
+          str.from_utf8_unchecked bytes
+        else
+          ""
+      return Ok (Status.Complete block_val)
+    elif b == 10
+      block_val_2 = do
+        mut bytes = bytes.slice_skip 1
+        if not seen_obs_text
+          str.from_utf8_unchecked bytes
+        else
+          ""
+      return Ok (Status.Complete block_val_2)
+    elif not ((((b == 0x09) or (b == 32)) or ((b >= 0x21) and (b <= 0x7E))) or (b >= 0x80))
+      return Err Error.Status
+    elif b >= 0x80
+      seen_obs_text = true
+  ()
+
+pub def parse_token inout bytes:Bytes -> Result[String, String]
+  mut b = next bytes
+  if not (is_method_token b)
+    return Err Error.Token
+  while true
+    mut b = next bytes
+    if b == 32
+      return Ok (Status.Complete (str.from_utf8_unchecked (bytes.slice_skip 1)))
+    elif not (is_method_token b)
+      return Err Error.Token
+  ()
+
+pub def parse_uri inout bytes:Bytes -> Result[String, String]
+  start = bytes.pos
+  simd.match_uri_vectored bytes
+  r_end = bytes.pos
+  if (next bytes) == 32
+    if r_end == start
+      return Err Error.Token
+    match Ok (bytes.slice_skip 1)
+      Ok(mut uri) ->
+        Ok (Status.Complete uri)
+      Err(_) ->
+        Err Error.Token
+  else
+    Err Error.Token
+
+pub def parse_code inout bytes:Bytes -> Result[u16, String]
+  hundreds = expect ((bytes.next == 48)..=57)
+  Err Error.Status
+  tens = expect ((bytes.next == 48)..=57)
+  Err Error.Status
+  ones = expect ((bytes.next == 48)..=57)
+  Err Error.Status
+  Ok (Status.Complete ((((trunc_u16 (hundreds - 48)) * 100) + ((trunc_u16 (tens - 48)) * 10)) + (trunc_u16 (ones - 48))))
+
+## Parse a buffer of bytes as headers.
+##
+## The return value, if complete and successful, includes the index of the
+## buffer that parsing stopped at, and a sliced reference to the parsed
+## headers. The length of the slice will be equal to the number of properly
+## parsed headers.
+##
+## # Example
+##
+## ```
+## let buf = b"Host: foo.bar\nAccept: */*\n\nblah blah";
+## let mut headers = [httparse::EMPTY_HEADER; 4];
+## assert_eq!(httparse::parse_headers(buf, &mut headers),
+## Ok(httparse::Status::Complete((27, &[
+## httparse::Header { name: "Host", value: b"foo.bar" },
+## httparse::Header { name: "Accept", value: b"*/*" }
+## ][..]))));
+## ```
+pub def parse_headers src:Array[u8] inout dst:Array[Header] -> Result[(i64, Array[Header]), String]
+  mut iter = Bytes.new src
+  pos = complete (parse_headers_iter dst iter HeaderParserConfig.default_val)
+  Ok (Status.Complete (pos, dst))
+
+pub def parse_headers_iter inout headers:Array[Header] inout bytes:Bytes config:HeaderParserConfig -> Result[i64, String]
+  parse_headers_iter_uninit (deinit_slice_mut headers) bytes config
+
+pub def deinit_slice_mut[T] inout s:Array[T] -> Array[T]
+  s_val: i64 = s
+  s_val_2 = trunc_i64 s_val
+  s_val_2
+
+pub def assume_init_slice[T] inout s:Array[T] -> Array[T]
+  s_val: i64 = s
+  s_val_2 = trunc_i64 s_val
+  s_val_2
+
+@derive(Debug, Default)
+pub struct HeaderParserConfig
+  pub allow_spaces_after_header_name: bool
+  pub allow_obsolete_multiline_headers: bool
+  pub allow_space_before_first_header_name: bool
+  pub ignore_invalid_headers: bool
+
+impl HeaderParserConfig
+  pub def default -> HeaderParserConfig
+    HeaderParserConfig
+      allow_spaces_after_header_name: false
+      allow_obsolete_multiline_headers: false
+      allow_space_before_first_header_name: false
+      ignore_invalid_headers: false
+  pub def default_val -> HeaderParserConfig = HeaderParserConfig.default
+
+pub def parse_headers_iter_uninit inout headers:Array[Header] inout bytes:Bytes config:HeaderParserConfig -> Result[i64, String]
+  mut autoshrink = ShrinkOnDrop { headers: headers, num_headers: 0 }
+  start = trunc_i64 bytes
+  mut result = Err Error.TooManyHeaders
+  mut iter = autoshrink.headers
+  mut _brk_headers = false
+  mut _cnt_headers = false
+  while true
+    mut b = next bytes
+    if b == 13
+      expect (bytes.next == 10)
+      Err Error.NewLine
+      r_end = trunc_i64 bytes
+      result = Ok (Status.Complete (r_end - start))
+      break
+    if b == 10
+      r_end = trunc_i64 bytes
+      result = Ok (Status.Complete (r_end - start))
+      break
+    if not (is_header_name_token b)
+      if (config.allow_space_before_first_header_name and (autoshrink.num_headers == 0)) and ((b == 32) or (b == 9))
+        while let Some(peek) = bytes.peek
+          if (peek == 32) or (peek == 9)
+            next bytes
+          else
+            break
+        if _brk_headers
+          break
+        if _cnt_headers
+          _cnt_headers = false
+          continue
+        bytes.slice
+        continue
+      else
+        if not config.ignore_invalid_headers
+          return Err Error.HeaderName
+        mut b = b
+        while true
+          if b == 13
+            expect (bytes.next == 10)
+            Err Error.HeaderName
+            break
+          if b == 10
+            break
+          if b == 0
+            return Err Error.HeaderName
+          b = next bytes
+        if _brk_headers
+          break
+        if _cnt_headers
+          _cnt_headers = false
+          continue
+        bytes.slice
+        continue
+    mut match_result: Option[String] = None
+    mut _brk_name = false
+    mut _cnt_name = false
+    while true
+      simd.match_header_name_vectored bytes
+      mut b = next bytes
+      mut bslice = bytes.slice_skip 1
+      name = str.from_utf8_unchecked bslice
+      if b == 58
+        match_result = Some (name)
+        break
+      if config.allow_spaces_after_header_name
+        while (b == 32) or (b == 9)
+          b = next bytes
+          if b == 58
+            bytes.slice
+            match_result = Some (name)
+            _brk_name = true
+            break
+        if _brk_headers
+          break
+        if _cnt_headers
+          _cnt_headers = false
+          continue
+        if _brk_name
+          break
+        if _cnt_name
+          _cnt_name = false
+          continue
+      if not config.ignore_invalid_headers
+        return Err Error.HeaderName
+      mut b = b
+      while true
+        if b == 13
+          expect (bytes.next == 10)
+          Err Error.HeaderName
+          break
+        if b == 10
+          break
+        if b == 0
+          return Err Error.HeaderName
+        b = next bytes
+      if _brk_headers
+        break
+      if _cnt_headers
+        _cnt_headers = false
+        continue
+      if _brk_name
+        break
+      if _cnt_name
+        _cnt_name = false
+        continue
+      bytes.slice
+      _cnt_headers = true
+      break
+    header_name: String = match_result.unwrap
+    mut b = 0
+    mut match_result_2 = None
+    mut _brk_value = false
+    mut _cnt_value = false
+    while true
+      while true
+        b = next bytes
+        if (b == 32) or (b == 9)
+          bytes.slice
+          continue
+        if is_header_value_token b
+          break
+        if b == 13
+          expect (bytes.next == 10)
+          Err Error.HeaderValue
+        elif b != 10
+          if not config.ignore_invalid_headers
+            return Err Error.HeaderValue
+          mut b = b
+          while true
+            if b == 13
+              expect (bytes.next == 10)
+              Err Error.HeaderValue
+              break
+            if b == 10
+              break
+            if b == 0
+              return Err Error.HeaderValue
+            b = next bytes
+          if _brk_headers
+            break
+          if _cnt_headers
+            _cnt_headers = false
+            continue
+          if _brk_name
+            break
+          if _cnt_name
+            _cnt_name = false
+            continue
+          if _brk_value
+            break
+          if _cnt_value
+            _cnt_value = false
+            continue
+          bytes.slice
+          _cnt_headers = true
+          break
+        if config.allow_obsolete_multiline_headers
+          match bytes.peek
+            None -> return Ok Status.Partial
+            Some(32) | Some(9) -> continue
+            _ -> ()
+        whitespace_slice = bytes.slice
+        match_result_2 = Some (whitespace_slice[0:0])
+        _brk_value = true
+        break
+      if _brk_headers
+        break
+      if _cnt_headers
+        _cnt_headers = false
+        continue
+      if _brk_name
+        break
+      if _cnt_name
+        _cnt_name = false
+        continue
+      if _brk_value
+        break
+      if _cnt_value
+        _cnt_value = false
+        continue
+      while true
+        simd.match_header_value_vectored bytes
+        mut b = next bytes
+        mut skip = do
+          if b == 13
+            expect (bytes.next == 10)
+            Err Error.HeaderValue
+            2
+          elif b == 10
+            1
+          else
+            if not config.ignore_invalid_headers
+              return Err Error.HeaderValue
+            mut b = b
+            while true
+              if b == 13
+                expect (bytes.next == 10)
+                Err Error.HeaderValue
+                break
+              if b == 10
+                break
+              if b == 0
+                return Err Error.HeaderValue
+              b = next bytes
+            if _brk_headers
+              break
+            if _cnt_headers
+              _cnt_headers = false
+              continue
+            if _brk_name
+              break
+            if _cnt_name
+              _cnt_name = false
+              continue
+            if _brk_value
+              break
+            if _cnt_value
+              _cnt_value = false
+              continue
+            bytes.slice
+            _cnt_headers = true
+            break
+            ()
+        if config.allow_obsolete_multiline_headers
+          match bytes.peek
+            None -> return Ok Status.Partial
+            Some(32) | Some(9) -> continue
+            _ -> ()
+        match_result_2 = Some (bytes.slice_skip skip)
+        _brk_value = true
+        break
+      if _brk_headers
+        break
+      if _cnt_headers
+        _cnt_headers = false
+        continue
+      if _brk_name
+        break
+      if _cnt_name
+        _cnt_name = false
+        continue
+      if _brk_value
+        break
+      if _cnt_value
+        _cnt_value = false
+        continue
+    value_slice = match_result_2.unwrap
+    mut uninit_header = match iter.next
+      Some(r_header) -> r_header
+      None ->
+        _brk_headers = true
+        break
+    header_value = do
+      if let Some(last_visible) = value_slice.rposition (fn (b) = (((b != 32) and (b != 9)) and (b != 13)) and (b != 10))
+        value_slice[0:(last_visible + 1)]
+      else
+        value_slice
+    uninit_header = Header { name: header_name, value: header_value }
+    autoshrink.num_headers += 1
+  if _brk_headers
+    break
+  if _cnt_headers
+    _cnt_headers = false
+    continue
+  if _brk_name
+    break
+  if _cnt_name
+    _cnt_name = false
+    continue
+  result
+
+## Parse a buffer of bytes as a chunk size.
+##
+## The return value, if complete and successful, includes the index of the
+## buffer that parsing stopped at, and the size of the following chunk.
+##
+## # Example
+##
+## ```
+## let buf = b"4\r\nRust\r\n0\r\n\r\n";
+## assert_eq!(httparse::parse_chunk_size(buf),
+## Ok(httparse::Status::Complete((3, 4))));
+## ```
+pub def parse_chunk_size buf:Array[u8] -> Result[Status[(i64, u64)], InvalidChunkSize]
+  RADIX: u64 = 16
+  mut bytes = Bytes.new buf
+  mut size = 0
+  mut in_chunk_size = true
+  mut in_ext = false
+  mut count = 0
+  while true
+    b = next bytes
+    mut matched = false
+    if not matched
+      if ((b >= 48) and (b <= 57))
+        if (in_chunk_size)
+          matched = true
+          if count > 15
+            return Err InvalidChunkSize
+          count += 1
+          if false and (size > (0xffffffffffffffff / RADIX))
+            return Err InvalidChunkSize
+          size *= RADIX
+          size += trunc_u64 (b - 48)
+    if not matched
+      if ((b >= 97) and (b <= 102))
+        if (in_chunk_size)
+          matched = true
+          if count > 15
+            return Err InvalidChunkSize
+          count += 1
+          if false and (size > (0xffffffffffffffff / RADIX))
+            return Err InvalidChunkSize
+          size *= RADIX
+          size += trunc_u64 ((b + 10) - 97)
+    if not matched
+      if ((b >= 65) and (b <= 70))
+        if (in_chunk_size)
+          matched = true
+          if count > 15
+            return Err InvalidChunkSize
+          count += 1
+          if false and (size > (0xffffffffffffffff / RADIX))
+            return Err InvalidChunkSize
+          size *= RADIX
+          size += trunc_u64 ((b + 10) - 65)
+    if not matched
+      if (b == 13)
+        matched = true
+        match next bytes
+          10 ->
+            break
+          _ ->
+            return Err InvalidChunkSize
+    if not matched
+      if (b == 59)
+        if (not in_ext)
+          matched = true
+          in_ext = true
+          in_chunk_size = false
+    if not matched
+      if (b == 9)
+        if ((not in_ext) and (not in_chunk_size))
+          matched = true
+          ()
+    if not matched
+      if (b == 32)
+        if ((not in_ext) and (not in_chunk_size))
+          matched = true
+          ()
+    if not matched
+      if (b == 9)
+        if (in_chunk_size)
+          matched = true
+          in_chunk_size = false
+    if not matched
+      if (b == 32)
+        if (in_chunk_size)
+          matched = true
+          in_chunk_size = false
+    if not matched
+      if (in_ext)
+        matched = true
+        ()
+    if not matched
+      matched = true
+      return Err InvalidChunkSize
+  if _brk_headers
+    break
+  if _cnt_headers
+    _cnt_headers = false
+    continue
+  if _brk_name
+    break
+  if _cnt_name
+    _cnt_name = false
+    continue
+  Ok (Status.Complete (bytes.pos, size))

@@ -1,0 +1,1350 @@
+## Auto-ported from test.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import rayon_core.unwind as unwind
+import rayon_core.scope as scope
+import rand
+import lib
+pub from lib import ThreadPoolBuilder
+pub from lib import scope_fifo
+pub from lib import Scope
+pub from lib import ScopeFifo
+pub from rand_xorshift import XorShiftRng
+pub from sync import AtomicUsize
+pub from sync import Ordering
+
+pub def increment counters:Array[sync.AtomicUsize] -> ()
+  scope fn (s:Scope)
+    for c in counters
+      helper = fn (_)
+        c.fetch_add 1 0
+        ()
+      s.spawn fn (_)
+        c.fetch_add 1 0
+        ()
+    ()
+
+
+pub def increment counters:Array[sync.AtomicUsize] -> ()
+  scope_fifo fn (s:ScopeFifo)
+    for c in counters
+      helper = fn (_)
+        c.fetch_add 1 0
+        ()
+      s.spawn_fifo fn (_)
+        c.fetch_add 1 0
+        ()
+    ()
+
+
+@test
+pub def test_scope_empty -> ()
+  scope (fn (_) = ())
+
+test "scope_empty"
+  test_scope_empty
+
+@test
+pub def test_scope_result -> ()
+  x = scope (fn (_) = 22)
+  assert_eq x 22
+
+test "scope_result"
+  test_scope_result
+
+@test
+pub def test_scope_two -> ()
+  counter = sync.AtomicUsize.new 0
+  scope fn (s)
+    helper = fn (_)
+      counter.fetch_add 1 0
+      ()
+    s.spawn fn (_)
+      counter.fetch_add 1 0
+      ()
+    helper_2 = fn (_)
+      counter.fetch_add 10 0
+      ()
+    s.spawn fn (_)
+      counter.fetch_add 10 0
+      ()
+    ()
+  v = counter.load 0
+  assert_eq v 11
+
+test "scope_two"
+  test_scope_two
+
+@test
+pub def test_scope_divide_and_conquer -> ()
+  counter_p = sync.AtomicUsize.new 0
+  scope fn (s)
+    helper = fn (s_in)
+      mut s = s_in
+      divide_and_conquer s counter_p 1024
+    s.spawn fn (s_in)
+      mut s = s_in
+      divide_and_conquer s counter_p 1024
+  mut counter_s = sync.AtomicUsize.new 0
+  divide_and_conquer_seq counter_s 1024
+  p = counter_p.load 0
+  s = counter_s.load 0
+  assert_eq p s
+
+test "scope_divide_and_conquer"
+  test_scope_divide_and_conquer
+
+pub def divide_and_conquer scope:Scope counter:sync.AtomicUsize size:i64 -> ()
+  if size > 1
+    helper = fn (scope_in)
+      mut scope = scope_in
+      divide_and_conquer scope counter (size / 2)
+    scope.spawn fn (scope_in)
+      mut scope = scope_in
+      divide_and_conquer scope counter (size / 2)
+    helper_2 = fn (scope_in)
+      mut scope = scope_in
+      divide_and_conquer scope counter (size / 2)
+    scope.spawn fn (scope_in)
+      mut scope = scope_in
+      divide_and_conquer scope counter (size / 2)
+  else
+    counter.fetch_add 1 0
+
+pub def divide_and_conquer_seq counter:sync.AtomicUsize size:i64 -> ()
+  if size > 1
+    divide_and_conquer_seq counter (size / 2)
+    divide_and_conquer_seq counter (size / 2)
+  else
+    counter.fetch_add 1 0
+
+pub struct Tree[T]
+  pub value: T
+  pub children: Array[Tree[T]]
+
+impl[T] Tree[T]
+  pub def iter self -> IntoIter[T]
+    (once self.value).chain (self.children.flat_map Tree.iter)
+
+  pub def update[OP] inout self op:OP -> ()
+    scope fn (s_in)
+      mut s = s_in
+      self.update_in_scope op s
+
+  pub def update_in_scope[OP] inout self op:OP scope:Scope -> ()
+    unpacked = self
+    mut value = unpacked.value
+    mut children = unpacked.children
+    helper = fn (scope)
+      for child in children
+        helper_2 = fn (scope_in)
+          mut scope = scope_in
+          child.update_in_scope op scope
+        scope.spawn fn (scope_in)
+          mut scope = scope_in
+          child.update_in_scope op scope
+      ()
+    scope.spawn fn (scope)
+      for child in children
+        helper_2 = fn (scope_in)
+          mut scope = scope_in
+          child.update_in_scope op scope
+        scope.spawn fn (scope_in)
+          mut scope = scope_in
+          child.update_in_scope op scope
+      ()
+    op value
+
+
+pub def random_tree depth:i64 -> Tree[u32]
+  assert (depth > 0)
+  mut seed = Seed.default_val
+  ((((0..9223372036854775807).zip) seed).for_each) fn ((mut i, mut x))
+    x = i
+  mut rng = XorShiftRng.from_seed seed
+  random_tree1 depth rng
+
+pub def random_tree1 depth:i64 inout rng:XorShiftRng -> Tree[u32]
+  children = do
+    if depth == 0
+      []
+    else
+      ((0..(rng.random_range (0..4))).map) (fn (_) = random_tree1 (depth - 1) rng)
+  Tree { value: rng.random_range (0..1000000), children: children }
+
+@test
+pub def test_update_tree -> ()
+  mut tree: Tree[u32] = random_tree 10
+  values: Array[u32] = tree
+  mut v = tree
+  v += 1
+  tree = v
+  mut new_values: Array[u32] = tree
+  assert_eq values.length new_values.length
+  for (mut i, mut j) in values.zip new_values
+    assert_eq (i + 1) j
+
+test "update_tree"
+  test_update_tree
+
+## Check that if you have a chain of scoped tasks where T0 spawns T1
+## spawns T2 and so forth down to Tn, the stack space should not grow
+## linearly with N. We test this by some unsafe hackery and
+## permitting an approx 10% change with a 10x input change.
+@test
+pub def test_linear_stack_growth -> ()
+  builder = ThreadPoolBuilder.new.num_threads 1
+  pool = builder.build.unwrap
+  helper = fn ()
+    mut max_diff = Mutex.new 0
+    bottom_of_stack = 0
+    scope fn (s_in)
+      mut s = s_in
+      the_final_countdown s bottom_of_stack max_diff 5
+    diff_when_5 = (trunc_i64 max_diff.get_mut.unwrap) as f64
+    scope fn (s_in)
+      mut s = s_in
+      the_final_countdown s bottom_of_stack max_diff 500
+    diff_when_500 = (trunc_i64 max_diff.get_mut.unwrap) as f64
+    ratio = diff_when_5 / diff_when_500
+    assert ((ratio > 0.9) and (ratio < 1.1))
+    ()
+  pool.install fn ()
+    mut max_diff = Mutex.new 0
+    bottom_of_stack = 0
+    scope fn (s_in)
+      mut s = s_in
+      the_final_countdown s bottom_of_stack max_diff 5
+    diff_when_5 = (trunc_i64 max_diff.get_mut.unwrap) as f64
+    scope fn (s_in)
+      mut s = s_in
+      the_final_countdown s bottom_of_stack max_diff 500
+    diff_when_500 = (trunc_i64 max_diff.get_mut.unwrap) as f64
+    ratio = diff_when_5 / diff_when_500
+    assert ((ratio > 0.9) and (ratio < 1.1))
+    ()
+
+test "linear_stack_growth"
+  test_linear_stack_growth
+
+pub def the_final_countdown s:Scope bottom_of_stack:i32 max:Mutex[i64] n:i64 -> ()
+  top_of_stack = 0
+  p = trunc_i64 (trunc_i64 bottom_of_stack)
+  mut q = trunc_i64 (trunc_i64 top_of_stack)
+  mut diff = p.abs_diff q
+  lock = max
+  mut data = lock.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock.raw_store data
+      lock.unlock
+  data = Ord.max diff data
+  if n > 0
+    helper = fn (s_in)
+      mut s = s_in
+      the_final_countdown s bottom_of_stack max (n - 1)
+    s.spawn fn (s_in)
+      mut s = s_in
+      the_final_countdown s bottom_of_stack max (n - 1)
+
+@test
+pub def test_panic_propagate_scope -> ()
+  scope fn (_)
+    panic "Hello, world!"
+
+test "panic_propagate_scope"
+  test_panic_propagate_scope
+
+@test
+pub def test_panic_propagate_spawn -> ()
+  scope fn (s)
+    helper = fn (_)
+      panic "Hello, world!"
+    s.spawn fn (_)
+      panic "Hello, world!"
+
+test "panic_propagate_spawn"
+  test_panic_propagate_spawn
+
+@test
+pub def test_panic_propagate_nested_spawn -> ()
+  scope fn (s)
+    helper = fn (s)
+      helper_2 = fn (s)
+        helper_3 = fn (_)
+          panic "Hello, world!"
+        s.spawn fn (_)
+          panic "Hello, world!"
+      s.spawn fn (s)
+        helper_3 = fn (_)
+          panic "Hello, world!"
+        s.spawn fn (_)
+          panic "Hello, world!"
+    s.spawn fn (s)
+      helper_2 = fn (s)
+        helper_3 = fn (_)
+          panic "Hello, world!"
+        s.spawn fn (_)
+          panic "Hello, world!"
+      s.spawn fn (s)
+        helper_3 = fn (_)
+          panic "Hello, world!"
+        s.spawn fn (_)
+          panic "Hello, world!"
+
+test "panic_propagate_nested_spawn"
+  test_panic_propagate_nested_spawn
+
+@test
+pub def test_panic_propagate_nested_scope_spawn -> ()
+  scope fn (s)
+    helper = fn (_)
+      scope fn (s)
+        helper_2 = fn (_)
+          panic "Hello, world!"
+        s.spawn fn (_)
+          panic "Hello, world!"
+    s.spawn fn (_)
+      scope fn (s)
+        helper_2 = fn (_)
+          panic "Hello, world!"
+        s.spawn fn (_)
+          panic "Hello, world!"
+
+test "panic_propagate_nested_scope_spawn"
+  test_panic_propagate_nested_scope_spawn
+
+@test
+pub def test_panic_propagate_still_execute_1 -> ()
+  mut x = false
+  result = unwind.halt_unwinding fn ()
+    scope fn (s)
+      helper = fn (_)
+        panic "Hello, world!"
+      s.spawn fn (_)
+        panic "Hello, world!"
+      helper_2 = fn (_)
+        x = true
+      s.spawn fn (_)
+        x = true
+      ()
+    ()
+  match result
+    Ok(_) ->
+      panic "failed to propagate panic"
+    Err(_) ->
+      assert x
+
+test "panic_propagate_still_execute_1"
+  test_panic_propagate_still_execute_1
+
+@test
+pub def test_panic_propagate_still_execute_2 -> ()
+  mut x = false
+  result = unwind.halt_unwinding fn ()
+    scope fn (s)
+      helper = fn (_)
+        x = true
+      s.spawn fn (_)
+        x = true
+      helper_2 = fn (_)
+        panic "Hello, world!"
+      s.spawn fn (_)
+        panic "Hello, world!"
+      ()
+    ()
+  match result
+    Ok(_) ->
+      panic "failed to propagate panic"
+    Err(_) ->
+      assert x
+
+test "panic_propagate_still_execute_2"
+  test_panic_propagate_still_execute_2
+
+@test
+pub def test_panic_propagate_still_execute_3 -> ()
+  mut x = false
+  result = unwind.halt_unwinding fn ()
+    scope fn (s)
+      helper = fn (_)
+        x = true
+      s.spawn fn (_)
+        x = true
+      panic "Hello, world!"
+      ()
+    ()
+  match result
+    Ok(_) ->
+      panic "failed to propagate panic"
+    Err(_) ->
+      assert x
+
+test "panic_propagate_still_execute_3"
+  test_panic_propagate_still_execute_3
+
+@test
+pub def test_panic_propagate_still_execute_4 -> ()
+  mut x = false
+  result = unwind.halt_unwinding fn ()
+    scope fn (s)
+      helper = fn (_)
+        panic "Hello, world!"
+      s.spawn fn (_)
+        panic "Hello, world!"
+      x = true
+      ()
+    ()
+  match result
+    Ok(_) ->
+      panic "failed to propagate panic"
+    Err(_) ->
+      assert x
+
+test "panic_propagate_still_execute_4"
+  test_panic_propagate_still_execute_4
+
+@test
+pub def test_lifo_order -> ()
+  vec = do
+    builder = ThreadPoolBuilder.new.num_threads 1
+    pool = builder.build.unwrap
+    helper = fn ()
+      vec = Mutex.new []
+      scope fn (scope)
+        for i in 0..10
+          helper_2 = fn (scope)
+            for j in 0..10
+              helper_3 = fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+              scope.spawn fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+            ()
+          scope.spawn fn (scope)
+            for j in 0..10
+              helper_3 = fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+              scope.spawn fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+            ()
+        ()
+      vec.into_inner.unwrap
+    pool.install fn ()
+      vec = Mutex.new []
+      scope fn (scope)
+        for i in 0..10
+          helper_2 = fn (scope)
+            for j in 0..10
+              helper_3 = fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+              scope.spawn fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+            ()
+          scope.spawn fn (scope)
+            for j in 0..10
+              helper_3 = fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+              scope.spawn fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+            ()
+        ()
+      vec.into_inner.unwrap
+  expected: Array[i32] = (0..100).rev
+  assert_eq vec expected
+
+test "lifo_order"
+  test_lifo_order
+
+@test
+pub def test_fifo_order -> ()
+  vec = do
+    builder = ThreadPoolBuilder.new.num_threads 1
+    pool = builder.build.unwrap
+    helper = fn ()
+      vec = Mutex.new []
+      scope_fifo fn (scope)
+        for i in 0..10
+          helper_2 = fn (scope)
+            for j in 0..10
+              helper_3 = fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+              scope.spawn_fifo fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+            ()
+          scope.spawn_fifo fn (scope)
+            for j in 0..10
+              helper_3 = fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+              scope.spawn_fifo fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+            ()
+        ()
+      vec.into_inner.unwrap
+    pool.install fn ()
+      vec = Mutex.new []
+      scope_fifo fn (scope)
+        for i in 0..10
+          helper_2 = fn (scope)
+            for j in 0..10
+              helper_3 = fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+              scope.spawn_fifo fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+            ()
+          scope.spawn_fifo fn (scope)
+            for j in 0..10
+              helper_3 = fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+              scope.spawn_fifo fn (_)
+                vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                ()
+            ()
+        ()
+      vec.into_inner.unwrap
+  expected: Array[i32] = 0..100
+  assert_eq vec expected
+
+test "fifo_order"
+  test_fifo_order
+
+@test
+pub def test_nested_lifo_order -> ()
+  vec = do
+    builder = ThreadPoolBuilder.new.num_threads 1
+    pool = builder.build.unwrap
+    helper = fn ()
+      vec = Mutex.new []
+      scope fn (scope)
+        for i in 0..10
+          helper_2 = fn (_)
+            scope fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+          scope.spawn fn (_)
+            scope fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+        ()
+      vec.into_inner.unwrap
+    pool.install fn ()
+      vec = Mutex.new []
+      scope fn (scope)
+        for i in 0..10
+          helper_2 = fn (_)
+            scope fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+          scope.spawn fn (_)
+            scope fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+        ()
+      vec.into_inner.unwrap
+  expected: Array[i32] = (0..100).rev
+  assert_eq vec expected
+
+test "nested_lifo_order"
+  test_nested_lifo_order
+
+@test
+pub def test_nested_fifo_order -> ()
+  vec = do
+    builder = ThreadPoolBuilder.new.num_threads 1
+    pool = builder.build.unwrap
+    helper = fn ()
+      vec = Mutex.new []
+      scope_fifo fn (scope)
+        for i in 0..10
+          helper_2 = fn (_)
+            scope_fifo fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn_fifo fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+          scope.spawn_fifo fn (_)
+            scope_fifo fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn_fifo fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+        ()
+      vec.into_inner.unwrap
+    pool.install fn ()
+      vec = Mutex.new []
+      scope_fifo fn (scope)
+        for i in 0..10
+          helper_2 = fn (_)
+            scope_fifo fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn_fifo fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+          scope.spawn_fifo fn (_)
+            scope_fifo fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn_fifo fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+        ()
+      vec.into_inner.unwrap
+  expected: Array[i32] = 0..100
+  assert_eq vec expected
+
+test "nested_fifo_order"
+  test_nested_fifo_order
+
+@test
+pub def test_nested_lifo_fifo_order -> ()
+  vec = do
+    builder = ThreadPoolBuilder.new.num_threads 1
+    pool = builder.build.unwrap
+    helper = fn ()
+      vec = Mutex.new []
+      scope fn (scope)
+        for i in 0..10
+          helper_2 = fn (_)
+            scope_fifo fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn_fifo fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+          scope.spawn fn (_)
+            scope_fifo fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn_fifo fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+        ()
+      vec.into_inner.unwrap
+    pool.install fn ()
+      vec = Mutex.new []
+      scope fn (scope)
+        for i in 0..10
+          helper_2 = fn (_)
+            scope_fifo fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn_fifo fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+          scope.spawn fn (_)
+            scope_fifo fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn_fifo fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+        ()
+      vec.into_inner.unwrap
+  expected: Array[i32] = (((0..10).rev).flat_map) fn (i)
+    ((0..10).map) (fn (j) = (i * 10) + j)
+  assert_eq vec expected
+
+test "nested_lifo_fifo_order"
+  test_nested_lifo_fifo_order
+
+@test
+pub def test_nested_fifo_lifo_order -> ()
+  vec = do
+    builder = ThreadPoolBuilder.new.num_threads 1
+    pool = builder.build.unwrap
+    helper = fn ()
+      vec = Mutex.new []
+      scope_fifo fn (scope)
+        for i in 0..10
+          helper_2 = fn (_)
+            scope fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+          scope.spawn_fifo fn (_)
+            scope fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+        ()
+      vec.into_inner.unwrap
+    pool.install fn ()
+      vec = Mutex.new []
+      scope_fifo fn (scope)
+        for i in 0..10
+          helper_2 = fn (_)
+            scope fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+          scope.spawn_fifo fn (_)
+            scope fn (scope)
+              for j in 0..10
+                helper_3 = fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+                scope.spawn fn (_)
+                  vec.with_lock (fn (guard) = guard.push ((i * 10) + j))
+                  ()
+              ()
+            ()
+        ()
+      vec.into_inner.unwrap
+  expected: Array[i32] = ((0..10).flat_map) fn (i)
+    (((0..10).rev).map) (fn (j) = (i * 10) + j)
+  assert_eq vec expected
+
+test "nested_fifo_lifo_order"
+  test_nested_fifo_lifo_order
+
+@test
+pub def test_mixed_lifo_order -> ()
+  vec = do
+    builder = ThreadPoolBuilder.new.num_threads 1
+    pool = builder.build.unwrap
+    helper = fn ()
+      vec = Mutex.new []
+      scope fn (outer_scope)
+        helper_2 = fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        outer_scope.spawn fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        scope fn (inner_scope)
+          helper_3 = fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          helper_4 = fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          outer_scope.spawn fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          helper_5 = fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          helper_6 = fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          outer_scope.spawn fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          helper_7 = fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          ()
+        helper_8 = fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        outer_scope.spawn fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        ()
+      vec.into_inner.unwrap
+    pool.install fn ()
+      vec = Mutex.new []
+      scope fn (outer_scope)
+        helper_2 = fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        outer_scope.spawn fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        scope fn (inner_scope)
+          helper_3 = fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          helper_4 = fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          outer_scope.spawn fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          helper_5 = fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          helper_6 = fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          outer_scope.spawn fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          helper_7 = fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          ()
+        helper_8 = fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        outer_scope.spawn fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        ()
+      vec.into_inner.unwrap
+  expected = [-3, 2, -2, 1, -1, 3, 0]
+  assert_eq vec expected
+
+test "mixed_lifo_order"
+  test_mixed_lifo_order
+
+@test
+pub def test_mixed_fifo_order -> ()
+  vec = do
+    builder = ThreadPoolBuilder.new.num_threads 1
+    pool = builder.build.unwrap
+    helper = fn ()
+      vec = Mutex.new []
+      scope_fifo fn (outer_scope)
+        helper_2 = fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        outer_scope.spawn_fifo fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        scope_fifo fn (inner_scope)
+          helper_3 = fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          helper_4 = fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          outer_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          helper_5 = fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          helper_6 = fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          outer_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          helper_7 = fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          ()
+        helper_8 = fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        outer_scope.spawn_fifo fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        ()
+      vec.into_inner.unwrap
+    pool.install fn ()
+      vec = Mutex.new []
+      scope_fifo fn (outer_scope)
+        helper_2 = fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        outer_scope.spawn_fifo fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        scope_fifo fn (inner_scope)
+          helper_3 = fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          helper_4 = fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          outer_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          helper_5 = fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          helper_6 = fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          outer_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          helper_7 = fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          ()
+        helper_8 = fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        outer_scope.spawn_fifo fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        ()
+      vec.into_inner.unwrap
+  expected = [-1, 0, -2, 1, -3, 2, 3]
+  assert_eq vec expected
+
+test "mixed_fifo_order"
+  test_mixed_fifo_order
+
+@test
+pub def test_mixed_lifo_fifo_order -> ()
+  vec = do
+    builder = ThreadPoolBuilder.new.num_threads 1
+    pool = builder.build.unwrap
+    helper = fn ()
+      vec = Mutex.new []
+      scope fn (outer_scope)
+        helper_2 = fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        outer_scope.spawn fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        scope_fifo fn (inner_scope)
+          helper_3 = fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          helper_4 = fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          outer_scope.spawn fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          helper_5 = fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          helper_6 = fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          outer_scope.spawn fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          helper_7 = fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          ()
+        helper_8 = fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        outer_scope.spawn fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        ()
+      vec.into_inner.unwrap
+    pool.install fn ()
+      vec = Mutex.new []
+      scope fn (outer_scope)
+        helper_2 = fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        outer_scope.spawn fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        scope_fifo fn (inner_scope)
+          helper_3 = fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          helper_4 = fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          outer_scope.spawn fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          helper_5 = fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          helper_6 = fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          outer_scope.spawn fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          helper_7 = fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          inner_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          ()
+        helper_8 = fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        outer_scope.spawn fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        ()
+      vec.into_inner.unwrap
+  expected = [-1, 2, -2, 1, -3, 3, 0]
+  assert_eq vec expected
+
+test "mixed_lifo_fifo_order"
+  test_mixed_lifo_fifo_order
+
+@test
+pub def test_mixed_fifo_lifo_order -> ()
+  vec = do
+    builder = ThreadPoolBuilder.new.num_threads 1
+    pool = builder.build.unwrap
+    helper = fn ()
+      vec = Mutex.new []
+      scope_fifo fn (outer_scope)
+        helper_2 = fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        outer_scope.spawn_fifo fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        scope fn (inner_scope)
+          helper_3 = fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          helper_4 = fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          outer_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          helper_5 = fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          helper_6 = fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          outer_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          helper_7 = fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          ()
+        helper_8 = fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        outer_scope.spawn_fifo fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        ()
+      vec.into_inner.unwrap
+    pool.install fn ()
+      vec = Mutex.new []
+      scope_fifo fn (outer_scope)
+        helper_2 = fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        outer_scope.spawn_fifo fn (_)
+          vec.with_lock (fn (guard) = guard.push 0)
+        scope fn (inner_scope)
+          helper_3 = fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_2) = guard_2.push -1)
+          helper_4 = fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          outer_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_3) = guard_3.push 1)
+          helper_5 = fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_4) = guard_4.push -2)
+          helper_6 = fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          outer_scope.spawn_fifo fn (_)
+            vec.with_lock (fn (guard_5) = guard_5.push 2)
+          helper_7 = fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          inner_scope.spawn fn (_)
+            vec.with_lock (fn (guard_6) = guard_6.push -3)
+          ()
+        helper_8 = fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        outer_scope.spawn_fifo fn (_)
+          vec.with_lock (fn (guard_7) = guard_7.push 3)
+        ()
+      vec.into_inner.unwrap
+  expected = [-3, 0, -2, 1, -1, 2, 3]
+  assert_eq vec expected
+
+test "mixed_fifo_lifo_order"
+  test_mixed_fifo_lifo_order
+
+@test
+pub def test_static_scope -> ()
+  COUNTER: sync.AtomicUsize = sync.AtomicUsize.new 0
+  mut range = 0..100
+  sum = range.sum
+  iter = range
+  COUNTER.store 0 0
+  scope fn (s:Scope)
+    for i in iter
+      helper = fn (_)
+        COUNTER.fetch_add i 0
+        ()
+      s.spawn fn (_)
+        COUNTER.fetch_add i 0
+        ()
+    ()
+  assert_eq (COUNTER.load 0) sum
+
+test "static_scope"
+  test_static_scope
+
+@test
+pub def test_static_scope_fifo -> ()
+  COUNTER: sync.AtomicUsize = sync.AtomicUsize.new 0
+  mut range = 0..100
+  sum = range.sum
+  iter = range
+  COUNTER.store 0 0
+  scope_fifo fn (s:ScopeFifo)
+    for i in iter
+      helper = fn (_)
+        COUNTER.fetch_add i 0
+        ()
+      s.spawn_fifo fn (_)
+        COUNTER.fetch_add i 0
+        ()
+    ()
+  assert_eq (COUNTER.load 0) sum
+
+test "static_scope_fifo"
+  test_static_scope_fifo
+
+@test
+pub def test_mixed_lifetime_scope -> ()
+  counter = sync.AtomicUsize.new 0
+  increment [counter; 100]
+  assert_eq counter.into_inner 100
+
+test "mixed_lifetime_scope"
+  test_mixed_lifetime_scope
+
+@test
+pub def test_mixed_lifetime_scope_fifo -> ()
+  counter = sync.AtomicUsize.new 0
+  increment [counter; 100]
+  assert_eq counter.into_inner 100
+
+test "mixed_lifetime_scope_fifo"
+  test_mixed_lifetime_scope_fifo
+
+@test
+pub def test_scope_spawn_broadcast -> ()
+  sum = sync.AtomicUsize.new 0
+  n = scope fn (s)
+    helper = fn (_, ctx)
+      sum.fetch_add ctx.index 0
+      ()
+    s.spawn_broadcast fn (_, ctx)
+      sum.fetch_add ctx.index 0
+      ()
+    lib.current_num_threads
+  assert_eq sum.into_inner ((n * (n - 1)) / 2)
+
+test "scope_spawn_broadcast"
+  test_scope_spawn_broadcast
+
+@test
+pub def test_scope_fifo_spawn_broadcast -> ()
+  sum = sync.AtomicUsize.new 0
+  n = scope_fifo fn (s)
+    helper = fn (_, ctx)
+      sum.fetch_add ctx.index 0
+      ()
+    s.spawn_broadcast fn (_, ctx)
+      sum.fetch_add ctx.index 0
+      ()
+    lib.current_num_threads
+  assert_eq sum.into_inner ((n * (n - 1)) / 2)
+
+test "scope_fifo_spawn_broadcast"
+  test_scope_fifo_spawn_broadcast
+
+@test
+pub def test_scope_spawn_broadcast_nested -> ()
+  sum = sync.AtomicUsize.new 0
+  n = scope fn (s)
+    helper = fn (s, _)
+      helper_2 = fn (_, ctx)
+        sum.fetch_add ctx.index 0
+        ()
+      s.spawn_broadcast fn (_, ctx)
+        sum.fetch_add ctx.index 0
+        ()
+      ()
+    s.spawn_broadcast fn (s, _)
+      helper_2 = fn (_, ctx)
+        sum.fetch_add ctx.index 0
+        ()
+      s.spawn_broadcast fn (_, ctx)
+        sum.fetch_add ctx.index 0
+        ()
+      ()
+    lib.current_num_threads
+  assert_eq sum.into_inner (((n * n) * (n - 1)) / 2)
+
+test "scope_spawn_broadcast_nested"
+  test_scope_spawn_broadcast_nested
+
+@test
+pub def test_scope_spawn_broadcast_barrier -> ()
+  barrier = Barrier.new 8
+  pool = (ThreadPoolBuilder.new.num_threads 7).build.unwrap
+  helper = fn (s)
+    helper_2 = fn (_, _)
+      barrier.wait
+      ()
+    s.spawn_broadcast fn (_, _)
+      barrier.wait
+      ()
+    barrier.wait
+    ()
+  pool.in_place_scope fn (s)
+    helper_2 = fn (_, _)
+      barrier.wait
+      ()
+    s.spawn_broadcast fn (_, _)
+      barrier.wait
+      ()
+    barrier.wait
+    ()
+
+test "scope_spawn_broadcast_barrier"
+  test_scope_spawn_broadcast_barrier
+
+@test
+pub def test_scope_spawn_broadcast_panic_one -> ()
+  count = sync.AtomicUsize.new 0
+  pool = (ThreadPoolBuilder.new.num_threads 7).build.unwrap
+  result = unwind.halt_unwinding fn ()
+    helper = fn (s)
+      helper_2 = fn (_, ctx)
+        count.fetch_add 1 0
+        if ctx.index == 3
+          panic "Hello, world!"
+          ()
+        else
+          ()
+      s.spawn_broadcast fn (_, ctx)
+        count.fetch_add 1 0
+        if ctx.index == 3
+          panic "Hello, world!"
+          ()
+        else
+          ()
+      ()
+    pool.scope fn (s)
+      helper_2 = fn (_, ctx)
+        count.fetch_add 1 0
+        if ctx.index == 3
+          panic "Hello, world!"
+          ()
+        else
+          ()
+      s.spawn_broadcast fn (_, ctx)
+        count.fetch_add 1 0
+        if ctx.index == 3
+          panic "Hello, world!"
+          ()
+        else
+          ()
+      ()
+    ()
+  assert_eq count.into_inner 7
+  assert result.is_err
+
+test "scope_spawn_broadcast_panic_one"
+  test_scope_spawn_broadcast_panic_one
+
+@test
+pub def test_scope_spawn_broadcast_panic_many -> ()
+  count = sync.AtomicUsize.new 0
+  pool = (ThreadPoolBuilder.new.num_threads 7).build.unwrap
+  result = unwind.halt_unwinding fn ()
+    helper = fn (s)
+      helper_2 = fn (_, ctx)
+        count.fetch_add 1 0
+        if (ctx.index % 2) == 0
+          panic "Hello, world!"
+          ()
+        else
+          ()
+      s.spawn_broadcast fn (_, ctx)
+        count.fetch_add 1 0
+        if (ctx.index % 2) == 0
+          panic "Hello, world!"
+          ()
+        else
+          ()
+      ()
+    pool.scope fn (s)
+      helper_2 = fn (_, ctx)
+        count.fetch_add 1 0
+        if (ctx.index % 2) == 0
+          panic "Hello, world!"
+          ()
+        else
+          ()
+      s.spawn_broadcast fn (_, ctx)
+        count.fetch_add 1 0
+        if (ctx.index % 2) == 0
+          panic "Hello, world!"
+          ()
+        else
+          ()
+      ()
+    ()
+  assert_eq count.into_inner 7
+  assert result.is_err
+
+test "scope_spawn_broadcast_panic_many"
+  test_scope_spawn_broadcast_panic_many

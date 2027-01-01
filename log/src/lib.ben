@@ -1,0 +1,992 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import libc
+import sync
+import log
+import macros
+import serde
+import __private_api
+pub from sync import Ordering
+
+## Source location for log record creation (std::panic::Location compatibility).
+pub struct Location
+  pub file: String
+  pub line: u32
+
+impl Location
+  pub def caller -> Location
+    Location { file: "unknown", line: 0 }
+
+impl Sync for sync.AtomicUsize
+
+pub static mut LOGGER: dyn Log = NopLogger
+pub static mut STATE: sync.AtomicUsize = sync.AtomicUsize.new 0
+pub const UNINITIALIZED: i64 = 0
+pub const INITIALIZING: i64 = 1
+pub const INITIALIZED: i64 = 2
+pub static mut MAX_LOG_LEVEL_FILTER: sync.AtomicUsize = sync.AtomicUsize.new 0
+pub static mut LOG_LEVEL_NAMES: Array[String] = ["OFF", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
+pub static mut SET_LOGGER_ERROR: String = "attempted to set a logger after the logging system was already initialized"
+pub static mut LEVEL_PARSE_ERROR: String = "attempted to convert a string that doesn't match an existing log level"
+## An enum representing the available verbosity levels of the logger.
+##
+## Typical usage includes: checking if a certain `Level` is enabled with
+## [`log_enabled!`](macro.log_enabled.html), specifying the `Level` of
+## [`log!`](macro.log.html), and comparing a `Level` directly to a
+## [`LevelFilter`](enum.LevelFilter.html).
+@derive(Eq, Ord, Debug, Hash)
+pub enum Level
+  ## The "error" level.
+  ##
+  ## Designates very serious errors.
+  Error = 1
+  ## The "warn" level.
+  ##
+  ## Designates hazardous situations.
+  Warn
+  ## The "info" level.
+  ##
+  ## Designates useful information.
+  Info
+  ## The "debug" level.
+  ##
+  ## Designates lower priority information.
+  Debug
+  ## The "trace" level.
+  ##
+  ## Designates very low priority, often extremely verbose, information.
+  Trace
+
+impl Level
+  pub def to_i64 self -> i64
+    match self
+      Level.Error -> 1
+      Level.Warn -> 2
+      Level.Info -> 3
+      Level.Debug -> 4
+      Level.Trace -> 5
+
+impl PartialEq[LevelFilter] for Level
+  def eq self other:LevelFilter -> bool
+    self.to_i64 == (trunc_i64 other)
+
+impl PartialOrd[LevelFilter] for Level
+  def partial_cmp self other:LevelFilter -> Option[cmp.Ordering]
+    Some (if (self.to_i64 < (trunc_i64 other)) == true then -1 else (if (self.to_i64 > (trunc_i64 other)) == true then 1 else 0))
+
+impl FromStr for Level
+  type Err = ParseLevelError
+  def from_str level:String -> Result[Level, Self.Err]
+    for _idx in 1..LOG_LEVEL_NAMES.length
+      mut idx = _idx
+      if LOG_LEVEL_NAMES[idx].eq_ignore_ascii_case level
+        return Ok (Level.from_usize idx).unwrap
+    Err (ParseLevelError ())
+
+impl fmt.Display for Level
+  def fmt self inout fmt:fmt.Formatter -> fmt.Result
+    fmt.pad self
+
+impl Level
+  pub def from_usize u:i64 -> Option[Level]
+    match u
+      1 ->
+        Some Level.Error
+      2 ->
+        Some Level.Warn
+      3 ->
+        Some Level.Info
+      4 ->
+        Some Level.Debug
+      5 ->
+        Some Level.Trace
+      _ ->
+        None
+
+  ## Returns the most verbose logging level.
+  pub def max -> Level
+    Level.Trace
+
+  ## Converts the `Level` to the equivalent `LevelFilter`.
+  pub def to_level_filter self -> LevelFilter
+    (LevelFilter.from_usize self.to_i64).unwrap
+
+  ## Returns the string representation of the `Level`.
+  ##
+  ## This returns the same string as the `fmt::Display` implementation.
+  pub def as_str self -> String
+    LOG_LEVEL_NAMES[self.to_i64]
+
+  ## Iterate through all supported logging levels.
+  ##
+  ## The order of iteration is from more severe to less severe log messages.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use log::Level;
+  ##
+  ## let mut levels = Level::iter();
+  ##
+  ## assert_eq!(Some(Level::Error), levels.next());
+  ## assert_eq!(Some(Level::Trace), levels.last());
+  ## ```
+  pub def iter -> Iterator
+    ((1..6).map) fn (i_in)
+      mut i = i_in
+      (Level.from_usize i).unwrap
+
+  ## Get the next-highest `Level` from this one.
+  ##
+  ## If the current `Level` is at the highest level, the returned `Level` will be the same as the
+  ## current one.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use log::Level;
+  ##
+  ## let level = Level::Info;
+  ##
+  ## assert_eq!(Level::Debug, level.increment_severity());
+  ## assert_eq!(Level::Trace, level.increment_severity().increment_severity());
+  ## assert_eq!(Level::Trace, level.increment_severity().increment_severity().increment_severity()); // max level
+  ## ```
+  pub def increment_severity self -> Level
+    current = self.to_i64
+    (Level.from_usize (current + 1)) ?? self
+
+  ## Get the next-lowest `Level` from this one.
+  ##
+  ## If the current `Level` is at the lowest level, the returned `Level` will be the same as the
+  ## current one.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use log::Level;
+  ##
+  ## let level = Level::Info;
+  ##
+  ## assert_eq!(Level::Warn, level.decrement_severity());
+  ## assert_eq!(Level::Error, level.decrement_severity().decrement_severity());
+  ## assert_eq!(Level::Error, level.decrement_severity().decrement_severity().decrement_severity()); // min level
+  ## ```
+  pub def decrement_severity self -> Level
+    current = self.to_i64
+    lhs_val = 1
+    (Level.from_usize (if (current > lhs_val) == true then (current - lhs_val) else 0)) ?? self
+
+
+## An enum representing the available verbosity level filters of the logger.
+##
+## A `LevelFilter` may be compared directly to a [`Level`]. Use this type
+## to get and set the maximum log level with [`max_level()`] and [`set_max_level`].
+##
+## [`Level`]: enum.Level.html
+## [`max_level()`]: fn.max_level.html
+## [`set_max_level`]: fn.set_max_level.html
+@derive(Eq, Ord, Debug, Hash)
+pub enum LevelFilter
+  ## A level lower than all log levels.
+  Off
+  ## Corresponds to the `Error` log level.
+  Error
+  ## Corresponds to the `Warn` log level.
+  Warn
+  ## Corresponds to the `Info` log level.
+  Info
+  ## Corresponds to the `Debug` log level.
+  Debug
+  ## Corresponds to the `Trace` log level.
+  Trace
+
+impl PartialEq[Level] for LevelFilter
+  def eq self other:Level -> bool
+    (trunc_i64 self) == other.to_i64
+
+impl PartialOrd[Level] for LevelFilter
+  def partial_cmp self other:Level -> Option[cmp.Ordering]
+    Some (if ((trunc_i64 self) < other.to_i64) == true then -1 else (if ((trunc_i64 self) > other.to_i64) == true then 1 else 0))
+
+impl FromStr for LevelFilter
+  type Err = ParseLevelError
+  def from_str level:String -> Result[LevelFilter, Self.Err]
+    for _idx in 0..LOG_LEVEL_NAMES.length
+      mut idx = _idx
+      if LOG_LEVEL_NAMES[idx].eq_ignore_ascii_case level
+        return Ok (LevelFilter.from_usize idx).unwrap
+    Err (ParseLevelError ())
+
+impl fmt.Display for LevelFilter
+  def fmt self inout fmt:fmt.Formatter -> fmt.Result
+    fmt.pad self
+
+impl LevelFilter
+  pub def from_usize u:i64 -> Option[LevelFilter]
+    match u
+      0 ->
+        Some LevelFilter.Off
+      1 ->
+        Some LevelFilter.Error
+      2 ->
+        Some LevelFilter.Warn
+      3 ->
+        Some LevelFilter.Info
+      4 ->
+        Some LevelFilter.Debug
+      5 ->
+        Some LevelFilter.Trace
+      _ ->
+        None
+
+  ## Returns the most verbose logging level filter.
+  pub def max -> LevelFilter
+    LevelFilter.Trace
+
+  ## Converts `self` to the equivalent `Level`.
+  ##
+  ## Returns `None` if `self` is `LevelFilter::Off`.
+  pub def to_level self -> Option[Level]
+    Level.from_usize (trunc_i64 self)
+
+  ## Returns the string representation of the `LevelFilter`.
+  ##
+  ## This returns the same string as the `fmt::Display` implementation.
+  pub def as_str self -> String
+    LOG_LEVEL_NAMES[trunc_i64 self]
+
+  ## Iterate through all supported filtering levels.
+  ##
+  ## The order of iteration is from less to more verbose filtering.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use log::LevelFilter;
+  ##
+  ## let mut levels = LevelFilter::iter();
+  ##
+  ## assert_eq!(Some(LevelFilter::Off), levels.next());
+  ## assert_eq!(Some(LevelFilter::Trace), levels.last());
+  ## ```
+  pub def iter -> Iterator
+    ((0..6).map) fn (i_in)
+      mut i = i_in
+      (LevelFilter.from_usize i).unwrap
+
+  ## Get the next-highest `LevelFilter` from this one.
+  ##
+  ## If the current `LevelFilter` is at the highest level, the returned `LevelFilter` will be the
+  ## same as the current one.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use log::LevelFilter;
+  ##
+  ## let level_filter = LevelFilter::Info;
+  ##
+  ## assert_eq!(LevelFilter::Debug, level_filter.increment_severity());
+  ## assert_eq!(LevelFilter::Trace, level_filter.increment_severity().increment_severity());
+  ## assert_eq!(LevelFilter::Trace, level_filter.increment_severity().increment_severity().increment_severity()); // max level
+  ## ```
+  pub def increment_severity self -> LevelFilter
+    current = trunc_i64 self
+    (LevelFilter.from_usize (current + 1)) ?? self
+
+  ## Get the next-lowest `LevelFilter` from this one.
+  ##
+  ## If the current `LevelFilter` is at the lowest level, the returned `LevelFilter` will be the
+  ## same as the current one.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use log::LevelFilter;
+  ##
+  ## let level_filter = LevelFilter::Info;
+  ##
+  ## assert_eq!(LevelFilter::Warn, level_filter.decrement_severity());
+  ## assert_eq!(LevelFilter::Error, level_filter.decrement_severity().decrement_severity());
+  ## assert_eq!(LevelFilter::Off, level_filter.decrement_severity().decrement_severity().decrement_severity());
+  ## assert_eq!(LevelFilter::Off, level_filter.decrement_severity().decrement_severity().decrement_severity().decrement_severity()); // min level
+  ## ```
+  pub def decrement_severity self -> LevelFilter
+    current = trunc_i64 self
+    lhs_val = 1
+    (LevelFilter.from_usize (if (current > lhs_val) == true then (current - lhs_val) else 0)) ?? self
+
+
+@derive(Eq, Ord, Hash, Debug)
+pub enum MaybeStaticStr
+  Static(String)
+  Borrowed(String)
+
+impl MaybeStaticStr
+  pub def get self -> String
+    match self
+      MaybeStaticStr.Static(s) ->
+        s
+      MaybeStaticStr.Borrowed(s) ->
+        s
+
+
+## The "payload" of a log message.
+##
+## # Use
+##
+## `Record` structures are passed as parameters to the [`log`][method.log]
+## method of the [`Log`] trait. Logger implementors manipulate these
+## structures in order to display log messages. `Record`s are automatically
+## created by the [`log!`] macro and so are not seen by log users.
+##
+## Note that the [`level()`] and [`target()`] accessors are equivalent to
+## `self.metadata().level()` and `self.metadata().target()` respectively.
+## These methods are provided as a convenience for users of this structure.
+##
+## # Example
+##
+## The following example shows a simple logger that displays the level,
+## module path, and message of any `Record` that is passed to it.
+##
+## ```
+## struct SimpleLogger;
+##
+## impl log::Log for SimpleLogger {
+## fn enabled(&self, _metadata: &log::Metadata) -> bool {
+## true
+## }
+##
+## fn log(&self, record: &log::Record) {
+## if !self.enabled(record.metadata()) {
+## return;
+## }
+##
+## println!("{}:{} -- {}",
+## record.level(),
+## record.target(),
+## record.args());
+## }
+## fn flush(&self) {}
+## }
+## ```
+##
+## [method.log]: trait.Log.html#tymethod.log
+## [`Log`]: trait.Log.html
+## [`log!`]: macro.log.html
+## [`level()`]: struct.Record.html#method.level
+## [`target()`]: struct.Record.html#method.target
+@derive(Debug)
+pub struct Record
+  pub metadata: Metadata
+  pub args: fmt.Arguments
+  pub module_path: Option[MaybeStaticStr]
+  pub file: Option[MaybeStaticStr]
+  pub line: Option[u32]
+
+impl Record
+  ## Returns a new builder.
+  pub def builder -> RecordBuilder
+    RecordBuilder.new
+
+  ## The message body.
+  pub def args self -> fmt.Arguments
+    self.args
+
+  ## Metadata about the log directive.
+  pub def metadata self -> Metadata
+    self.metadata
+
+  ## The verbosity level of the message.
+  pub def level self -> Level
+    self.metadata.level
+
+  ## The name of the target of the directive.
+  pub def target self -> String
+    self.metadata.target
+
+  ## The module path of the message.
+  pub def module_path self -> Option[String]
+    self.module_path.map (fn (s:MaybeStaticStr) = s.get)
+
+  ## The module path of the message, if it is a `'static` string.
+  pub def module_path_static self -> Option[String]
+    match self.module_path
+      Some(MaybeStaticStr.Static(mut s)) -> Some s
+      _ -> None
+
+  ## The source file containing the message.
+  pub def file self -> Option[String]
+    self.file.map (fn (s:MaybeStaticStr) = s.get)
+
+  ## The source file containing the message, if it is a `'static` string.
+  pub def file_static self -> Option[String]
+    match self.file
+      Some(MaybeStaticStr.Static(mut s)) -> Some s
+      _ -> None
+
+  ## The line containing the message.
+  pub def line self -> Option[u32]
+    self.line
+
+
+## Builder for [`Record`](struct.Record.html).
+##
+## Typically should only be used by log library creators or for testing and "shim loggers".
+## The `RecordBuilder` can set the different parameters of `Record` object, and returns
+## the created object when `build` is called.
+##
+## # Examples
+##
+## ```
+## use log::{Level, Record};
+##
+## let record = Record::builder()
+## .args(format_args!("Error!"))
+## .level(Level::Error)
+## .target("myApp")
+## .file(Some("server.rs"))
+## .line(Some(144))
+## .module_path(Some("server"))
+## .build();
+## ```
+##
+## Alternatively, use [`MetadataBuilder`](struct.MetadataBuilder.html):
+##
+## ```
+## use log::{Record, Level, MetadataBuilder};
+##
+## let error_metadata = MetadataBuilder::new()
+## .target("myApp")
+## .level(Level::Error)
+## .build();
+##
+## let record = Record::builder()
+## .metadata(error_metadata)
+## .args(format_args!("Error!"))
+## .line(Some(433))
+## .file(Some("app.rs"))
+## .module_path(Some("server"))
+## .build();
+## ```
+@derive(Debug)
+pub struct RecordBuilder
+  pub record: Record
+
+impl RecordBuilder
+  ## Construct new `RecordBuilder`.
+  ##
+  ## The default options are:
+  ##
+  ## - `args`: [`format_args!("")`]
+  ## - `metadata`: [`Metadata::builder().build()`]
+  ## - `module_path`: `None`
+  ## - `file`: `None`
+  ## - `line`: `None`
+  ##
+  ## [`format_args!("")`]: https://doc.rust-lang.org/std/macro.format_args.html
+  ## [`Metadata::builder().build()`]: struct.MetadataBuilder.html#method.build
+  pub def new -> RecordBuilder
+    RecordBuilder { record: Record { args: "", metadata: Metadata.builder.build, module_path: None, file: None, line: None, kv: kv } }
+    Value
+    () > ()
+    ()
+
+
+## Set [`args`](struct.Record.html#method.args).
+pub def args inout self args:fmt.Arguments -> RecordBuilder
+  self.record.args = args
+  self
+
+## Set [`metadata`](struct.Record.html#method.metadata). Construct a `Metadata` object with [`MetadataBuilder`](struct.MetadataBuilder.html).
+pub def metadata inout self metadata:Metadata -> RecordBuilder
+  self.record.metadata = metadata
+  self
+
+## Set [`Metadata::level`](struct.Metadata.html#method.level).
+pub def level inout self level:Level -> RecordBuilder
+  self.record.metadata.level = level
+  self
+
+## Set [`Metadata::target`](struct.Metadata.html#method.target)
+pub def target inout self target:String -> RecordBuilder
+  self.record.metadata.target = target
+  self
+
+## Set [`module_path`](struct.Record.html#method.module_path)
+pub def module_path inout self path:Option[String] -> RecordBuilder
+  self.record.module_path = path.map MaybeStaticStr.Borrowed
+  self
+
+## Set [`module_path`](struct.Record.html#method.module_path) to a `'static` string
+pub def module_path_static inout self path:Option[String] -> RecordBuilder
+  self.record.module_path = path.map MaybeStaticStr.Static
+  self
+
+## Set [`file`](struct.Record.html#method.file)
+pub def file inout self file:Option[String] -> RecordBuilder
+  self.record.file = file.map MaybeStaticStr.Borrowed
+  self
+
+## Set [`file`](struct.Record.html#method.file) to a `'static` string.
+pub def file_static inout self file:Option[String] -> RecordBuilder
+  self.record.file = file.map MaybeStaticStr.Static
+  self
+
+## Set [`line`](struct.Record.html#method.line)
+pub def line inout self line:Option[u32] -> RecordBuilder
+  self.record.line = line
+  self
+
+## Invoke the builder and return a `Record`
+pub def build self -> Record
+  self.record
+
+impl RecordBuilder
+  pub def default -> RecordBuilder
+    RecordBuilder.new
+
+  pub def default_val -> RecordBuilder = RecordBuilder.default
+
+## Metadata about a log message.
+##
+## # Use
+##
+## `Metadata` structs are created when users of the library use
+## logging macros.
+##
+## They are consumed by implementations of the `Log` trait in the
+## `enabled` method.
+##
+## `Record`s use `Metadata` to determine the log message's severity
+## and target.
+##
+## Users should use the `log_enabled!` macro in their code to avoid
+## constructing expensive log messages.
+##
+## # Examples
+##
+## ```
+## use log::{Record, Level, Metadata};
+##
+## struct MyLogger;
+##
+## impl log::Log for MyLogger {
+## fn enabled(&self, metadata: &Metadata) -> bool {
+## metadata.level() <= Level::Info
+## }
+##
+## fn log(&self, record: &Record) {
+## if self.enabled(record.metadata()) {
+## println!("{} - {}", record.level(), record.args());
+## }
+## }
+## fn flush(&self) {}
+## }
+##
+## # fn main(){}
+## ```
+@derive(Eq, Ord, Hash, Debug)
+pub struct Metadata
+  pub level: Level
+  pub target: String
+
+impl Metadata
+  ## Returns a new builder.
+  pub def builder -> MetadataBuilder
+    MetadataBuilder.new
+
+  ## The verbosity level of the message.
+  pub def level self -> Level
+    self.level
+
+  ## The name of the target of the directive.
+  pub def target self -> String
+    self.target
+
+
+## Builder for [`Metadata`](struct.Metadata.html).
+##
+## Typically should only be used by log library creators or for testing and "shim loggers".
+## The `MetadataBuilder` can set the different parameters of a `Metadata` object, and returns
+## the created object when `build` is called.
+##
+## # Example
+##
+## ```
+## let target = "myApp";
+## use log::{Level, MetadataBuilder};
+## let metadata = MetadataBuilder::new()
+## .level(Level::Debug)
+## .target(target)
+## .build();
+## ```
+@derive(Eq, Ord, Hash, Debug)
+pub struct MetadataBuilder
+  pub metadata: Metadata
+
+impl MetadataBuilder
+  ## Construct a new `MetadataBuilder`.
+  ##
+  ## The default options are:
+  ##
+  ## - `level`: `Level::Info`
+  ## - `target`: `""`
+  pub def new -> MetadataBuilder
+    MetadataBuilder { metadata: Metadata { level: Level.Info, target: "" } }
+
+  ## Setter for [`level`](struct.Metadata.html#method.level).
+  pub def level inout self arg:Level -> MetadataBuilder
+    self.metadata.level = arg
+    self
+
+  ## Setter for [`target`](struct.Metadata.html#method.target).
+  pub def target inout self target:String -> MetadataBuilder
+    self.metadata.target = target
+    self
+
+  ## Returns a `Metadata` object.
+  pub def build self -> Metadata
+    self.metadata
+
+
+impl MetadataBuilder
+  pub def default -> MetadataBuilder
+    MetadataBuilder.new
+
+  pub def default_val -> MetadataBuilder = MetadataBuilder.default
+
+## A trait encapsulating the operations required of a logger.
+pub protocol Log
+  ## Determines if a log message with the specified metadata would be
+  ## logged.
+  ##
+  ## This is used by the `log_enabled!` macro to allow callers to avoid
+  ## expensive computation of log message arguments if the message would be
+  ## discarded anyway.
+  ##
+  ## # For implementors
+  ##
+  ## This method isn't called automatically by the `log!` macros.
+  ## It's up to an implementation of the `Log` trait to call `enabled` in its own
+  ## `log` method implementation to guarantee that filtering is applied.
+  def enabled self metadata:Metadata -> bool
+  ## Logs the `Record`.
+  ##
+  ## # For implementors
+  ##
+  ## Note that `enabled` is *not* necessarily called before this method.
+  ## Implementations of `log` should perform all necessary filtering
+  ## internally.
+  def log self record:Record -> ()
+  ## Flushes any buffered records.
+  ##
+  ## # For implementors
+  ##
+  ## This method isn't called automatically by the `log!` macros.
+  ## It can be called manually on shut-down to ensure any in-flight records are flushed.
+  def flush self -> ()
+
+## A dummy initial value for LOGGER.
+pub struct NopLogger
+
+impl Log for NopLogger
+  def enabled self unused:Metadata -> bool
+    false
+  def log self unused:Record -> ()
+    ()
+  def flush self -> ()
+    ()
+
+impl[T] Log for T where T: Log
+  def enabled self metadata:Metadata -> bool
+    self.enabled metadata
+  def log self record:Record -> ()
+    self.log record
+  def flush self -> ()
+    self.flush
+
+## A thread-unsafe version of [`set_max_level`].
+##
+## This function is available on all platforms, even those that do not have
+## support for atomics that is needed by [`set_max_level`].
+##
+## In almost all cases, [`set_max_level`] should be preferred.
+##
+## # Safety
+##
+## This function is only safe to call when it cannot race with any other
+## calls to `set_max_level` or `set_max_level_racy`.
+##
+## This can be upheld by (for example) making sure that **there are no other
+## threads**, and (on embedded) that **interrupts are disabled**.
+##
+## It is safe to use all other logging functions while this function runs
+## (including all logging macros).
+##
+## [`set_max_level`]: fn.set_max_level.html
+pub def set_max_level_racy level:LevelFilter -> ()
+  MAX_LOG_LEVEL_FILTER.store (trunc_i64 level) 0
+
+## Returns the current maximum log level.
+##
+## The [`log!`], [`error!`], [`warn!`], [`info!`], [`debug!`], and [`trace!`] macros check
+## this value and discard any message logged at a higher level. The maximum
+## log level is set by the [`set_max_level`] function.
+##
+## [`log!`]: macro.log.html
+## [`error!`]: macro.error.html
+## [`warn!`]: macro.warn.html
+## [`info!`]: macro.info.html
+## [`debug!`]: macro.debug.html
+## [`trace!`]: macro.trace.html
+## [`set_max_level`]: fn.set_max_level.html
+pub def max_level -> LevelFilter
+  MAX_LOG_LEVEL_FILTER.load 0
+
+## A thread-unsafe version of [`set_logger`].
+##
+## This function is available on all platforms, even those that do not have
+## support for atomics that is needed by [`set_logger`].
+##
+## In almost all cases, [`set_logger`] should be preferred.
+##
+## # Safety
+##
+## This function is only safe to call when it cannot race with any other
+## calls to `set_logger` or `set_logger_racy`.
+##
+## This can be upheld by (for example) making sure that **there are no other
+## threads**, and (on embedded) that **interrupts are disabled**.
+##
+## It is safe to use other logging functions while this function runs
+## (including all logging macros).
+##
+## [`set_logger`]: fn.set_logger.html
+pub def set_logger_racy logger:dyn Log -> Result[(), SetLoggerError]
+  match STATE.load 0
+    UNINITIALIZED ->
+      LOGGER = logger
+      STATE.store INITIALIZED 0
+      Ok ()
+    INITIALIZING ->
+      panic "set_logger_racy must not be used with other initialization functions"
+    _ ->
+      Err (SetLoggerError ())
+
+## The type returned by [`set_logger`] if [`set_logger`] has already been called.
+##
+## [`set_logger`]: fn.set_logger.html
+@derive(Debug)
+pub struct SetLoggerError
+  pub _0: ()
+
+pub def SetLoggerError _0:() -> SetLoggerError
+  SetLoggerError { _0 }
+
+impl fmt.Display for SetLoggerError
+  def fmt self inout fmt:fmt.Formatter -> fmt.Result
+    fmt.write_str SET_LOGGER_ERROR
+
+impl error.Error for SetLoggerError
+
+## The type returned by [`from_str`] when the string doesn't match any of the log levels.
+##
+## [`from_str`]: https://doc.rust-lang.org/std/str/trait.FromStr.html#tymethod.from_str
+@derive(Debug, Eq)
+pub struct ParseLevelError
+  pub _0: ()
+
+pub def ParseLevelError _0:() -> ParseLevelError
+  ParseLevelError { _0 }
+
+impl fmt.Display for ParseLevelError
+  def fmt self inout fmt:fmt.Formatter -> fmt.Result
+    fmt.write_str LEVEL_PARSE_ERROR
+
+impl error.Error for ParseLevelError
+
+## Returns a reference to the logger.
+##
+## If a logger has not been set, a no-op implementation is returned.
+pub def logger -> dyn Log
+  if (STATE.load 0) != INITIALIZED
+    NOP: NopLogger = NopLogger
+    NOP
+  else
+    LOGGER
+
+## The statically resolved maximum log level.
+##
+## See the crate level documentation for information on how to configure this.
+##
+## This value is checked by the log macros, but not by the `Log`ger returned by
+## the [`logger`] function. Code that manually calls functions on that value
+## should compare the level against this value.
+##
+## [`logger`]: fn.logger.html
+pub const STATIC_MAX_LEVEL_INIT = do
+  match false
+    false if false -> LevelFilter.Off
+    false if false -> LevelFilter.Error
+    false if false -> LevelFilter.Warn
+    false if false -> LevelFilter.Info
+    false if true -> LevelFilter.Debug
+    false if false -> LevelFilter.Trace
+    _ if false -> LevelFilter.Off
+    _ if false -> LevelFilter.Error
+    _ if false -> LevelFilter.Warn
+    _ if false -> LevelFilter.Info
+    _ if false -> LevelFilter.Debug
+    _ -> LevelFilter.Trace
+pub const STATIC_MAX_LEVEL: LevelFilter = STATIC_MAX_LEVEL_INIT
+
+
+## Full log-crate entry points omitted by the transpiler (std-feature wrappers).
+pub def set_max_level level:LevelFilter -> ()
+  MAX_LOG_LEVEL_FILTER.store (trunc_i64 level) 0
+
+pub def set_logger logger:dyn Log -> Result[(), SetLoggerError]
+  match STATE.load 0
+    UNINITIALIZED ->
+      LOGGER = logger
+      STATE.store INITIALIZED 0
+      Ok ()
+    _ ->
+      Err (SetLoggerError ())
+
+pub def set_boxed_logger logger:dyn Log -> Result[(), SetLoggerError]
+  set_logger logger
+
+## Convenience structured logging shims used by generated `tracing` bridges.
+pub def _emit_log lvl:i64 tag:String msg:String -> ()
+  _ = libc.write_str 2 "[$tag] $msg\n"
+  ()
+
+pub def error msg:String -> () = _emit_log 1 "ERROR" msg
+pub def warn msg:String -> () = _emit_log 2 "WARN" msg
+pub def info msg:String -> () = _emit_log 3 "INFO" msg
+pub def debug msg:String -> () = _emit_log 4 "DEBUG" msg
+pub def trace msg:String -> () = _emit_log 5 "TRACE" msg
+
+## Tracing compatibility shim re-exported through the `log` namespace by ben-port.
+pub protocol Debug
+  def fmt_debug self -> String
+
+pub struct TraceField
+  pub field_name: String
+
+impl TraceField
+  pub def name self -> String = self.field_name
+
+pub struct TraceMetadata
+  pub level_val: String = "INFO"
+  pub target_val: String = "app"
+
+impl TraceMetadata
+  pub def level self -> String = self.level_val
+  pub def target self -> String = self.target_val
+
+pub struct TraceEvent
+  pub meta: TraceMetadata
+  pub msg: String = ""
+
+impl TraceEvent
+  pub def metadata self -> TraceMetadata = self.meta
+  pub def record[V] self _v:V -> () = ()
+
+pub struct TraceContext[S]
+  pub _phantom: i64 = 0
+
+pub struct EnvFilter
+  pub spec: String = "info"
+
+impl EnvFilter
+  pub def new s:String -> EnvFilter
+    EnvFilter { spec: s }
+
+pub struct ReloadHandle[L, R]
+  pub spec: String = "info"
+
+impl ReloadHandle[L, R]
+  pub def reload self _new_f:L -> Result[(), String]
+    Ok ()
+
+pub struct ReloadLayer
+  pub filter_spec: String = "info"
+
+pub def reload_layer_new filter:EnvFilter -> (EnvFilter, ReloadHandle[EnvFilter, TraceRegistry])
+  (filter, ReloadHandle { spec: filter.spec })
+
+pub struct TraceLayerStub
+  pub _dummy: i64 = 0
+
+pub def fmt_layer -> TraceLayerStub = TraceLayerStub { _dummy: 0 }
+
+pub struct TraceRegistry
+  pub _dummy: i64 = 0
+
+impl TraceRegistry
+  pub def with_layer[L] self _layer:L -> TraceRegistry = self
+  pub def try_init self -> Result[(), String] = Ok ()
+
+pub def registry -> TraceRegistry = TraceRegistry { _dummy: 0 }
+
+pub struct TraceSubscriber
+  pub _dummy: i64 = 0
+
+pub protocol TraceVisit
+  def record_debug inout self field:TraceField value:dyn Debug -> ()
+  def record_str inout self field:TraceField value:String -> ()
+    self.record_debug field value
+
+pub protocol TraceLayer[S]
+  def on_event self event:TraceEvent ctx:TraceContext[S] -> ()
+
+pub struct TraceLevel
+  pub code: i64
+
+impl TraceLevel
+  pub def TRACE -> TraceLevel = TraceLevel { code: 5 }
+  pub def DEBUG -> TraceLevel = TraceLevel { code: 4 }
+  pub def INFO -> TraceLevel = TraceLevel { code: 3 }
+  pub def WARN -> TraceLevel = TraceLevel { code: 2 }
+  pub def ERROR -> TraceLevel = TraceLevel { code: 1 }
+  pub def Trace -> TraceLevel = TraceLevel { code: 5 }
+  pub def Debug -> TraceLevel = TraceLevel { code: 4 }
+  pub def Info -> TraceLevel = TraceLevel { code: 3 }
+  pub def Warn -> TraceLevel = TraceLevel { code: 2 }
+  pub def Error -> TraceLevel = TraceLevel { code: 1 }
+  pub def to_i64 self -> i64 = self.code
+  pub def as_str self -> String = self.to_string
+  pub def to_string self -> String
+    if self.code == 5
+      return "TRACE"
+    if self.code == 4
+      return "DEBUG"
+    if self.code == 2
+      return "WARN"
+    if self.code == 1
+      return "ERROR"
+    "INFO"
+
+impl PartialEq for TraceLevel
+  def eq self other:TraceLevel -> bool = self.code == other.code
+
+impl PartialOrd for TraceLevel
+  def partial_cmp self other:TraceLevel -> Option[i64]
+    Some (if (self.code < other.code) == true then -1 else (if (self.code > other.code) == true then 1 else 0))
+  def lt self other:TraceLevel -> bool = self.code < other.code
+  def le self other:TraceLevel -> bool = self.code <= other.code
+  def gt self other:TraceLevel -> bool = self.code > other.code
+  def ge self other:TraceLevel -> bool = self.code >= other.code
+
+impl Ord for TraceLevel
+  def cmp self other:TraceLevel -> i64
+    if self.code < other.code
+      return -1
+    if self.code > other.code
+      return 1
+    0

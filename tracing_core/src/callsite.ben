@@ -1,0 +1,311 @@
+## Auto-ported from callsite.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import callsite.private as private
+import callsite.dispatchers as dispatchers
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from callsite.dispatchers import Dispatchers
+pub from tracing_core.dispatcher import Dispatch
+pub from tracing_core.lazy import Lazy
+pub from tracing_core.metadata import LevelFilter
+pub from tracing_core.metadata import Metadata
+pub from tracing_core.subscriber import Interest
+pub from tracing_core.app_sync import Mutex
+
+## Trait implemented by callsites.
+##
+## These functions are only intended to be called by the callsite registry, which
+## correctly handles determining the common interest between all subscribers.
+##
+## See the [module-level documentation](crate::callsite) for details on
+## callsites.
+pub protocol Callsite
+  ## Sets the [`Interest`] for this callsite.
+  ##
+  ## See the [documentation on callsite interest caching][cache-docs] for
+  ## details.
+  ##
+  ## [`Interest`]: super::subscriber::Interest
+  ## [cache-docs]: crate::callsite#performing-static-filtering
+  def set_interest self interest:Interest -> ()
+  ## Returns the [metadata] associated with the callsite.
+  ##
+  ## <div class="example-wrap" style="display:inline-block">
+  ## <pre class="ignore" style="white-space:normal;font:inherit;">
+  ##
+  ## **Note:** Implementations of this method should not produce [`Metadata`]
+  ## that share the same callsite [`Identifier`] but otherwise differ in any
+  ## way (e.g., have different `name`s).
+  ##
+  ## </pre></div>
+  ##
+  ## [metadata]: super::metadata::Metadata
+  def metadata self -> Metadata
+  ## This method is an *internal implementation detail* of `tracing-core`. It
+  ## is *not* intended to be called or overridden from downstream code.
+  ##
+  ## The `Private` type can only be constructed from within `tracing-core`.
+  ## Because this method takes a `Private` as an argument, it cannot be
+  ## called from (safe) code external to `tracing-core`. Because it must
+  ## *return* a `Private`, the only valid implementation possible outside of
+  ## `tracing-core` would have to always unconditionally panic.
+  ##
+  ## THIS IS BY DESIGN. There is currently no valid reason for code outside
+  ## of `tracing-core` to override this method.
+  def private_type_id self unused:Private[()] -> Private[TypeId]
+    private.Private TypeId__of[Callsite]
+
+## Uniquely identifies a [`Callsite`]
+##
+## Two `Identifier`s are equal if they both refer to the same callsite.
+##
+## [`Callsite`]: super::callsite::Callsite
+pub struct Identifier
+  pub _0: dyn Callsite
+
+pub def Identifier _0:dyn Callsite -> Identifier
+  Identifier { _0 }
+
+pub def null_identifier -> Identifier
+  Identifier NullCallsiteId
+
+pub struct NullCallsiteId
+
+impl Callsite for NullCallsiteId
+  def set_interest self _interest:Interest -> ()
+    ()
+  def metadata self -> Metadata
+    panic "null callsite metadata"
+
+## A default [`Callsite`] implementation.
+@derive(Debug)
+pub struct DefaultCallsite
+  pub interest_raw: sync.AtomicUsize
+  pub registration: sync.AtomicUsize
+  pub meta: Metadata
+  pub next: AtomicPtr[Self]
+
+## Clear and reregister interest on every [`Callsite`]
+##
+## This function is intended for runtime reconfiguration of filters on traces
+## when the filter recalculation is much less frequent than trace events are.
+## The alternative is to have the [`Subscriber`] that supports runtime
+## reconfiguration of filters always return [`Interest::sometimes()`] so that
+## [`enabled`] is evaluated for every event.
+##
+## This function will also re-compute the global maximum level as determined by
+## the [`max_level_hint`] method. If a [`Subscriber`]
+## implementation changes the value returned by its `max_level_hint`
+## implementation at runtime, then it **must** call this function after that
+## value changes, in order for the change to be reflected.
+##
+## See the [documentation on callsite interest caching][cache-docs] for
+## additional information on this function's usage.
+##
+## [`max_level_hint`]: super::subscriber::Subscriber::max_level_hint
+## [`Callsite`]: super::callsite::Callsite
+## [`enabled`]: super::subscriber::Subscriber#tymethod.enabled
+## [`Interest::sometimes()`]: super::subscriber::Interest::sometimes
+## [`Subscriber`]: super::subscriber::Subscriber
+## [cache-docs]: crate::callsite#rebuilding-cached-interest
+pub def rebuild_interest_cache -> ()
+  CALLSITES.rebuild_interest DISPATCHERS.rebuilder
+
+## Register a new [`Callsite`] with the global registry.
+##
+## This should be called once per callsite after the callsite has been
+## constructed.
+##
+## See the [documentation on callsite registration][reg-docs] for details
+## on the global callsite registry.
+##
+## [`Callsite`]: crate::callsite::Callsite
+## [reg-docs]: crate::callsite#registering-callsites
+pub def register callsite:dyn Callsite -> ()
+  if (callsite.private_type_id (private.Private ())).0 == TypeId__of[DefaultCallsite]
+    mut callsite = (callsite as Ptr[Callsite]) as Ptr[DefaultCallsite]
+    CALLSITES.push_default callsite
+  else
+    CALLSITES.push_dyn callsite
+  rebuild_callsite_interest callsite DISPATCHERS.rebuilder
+
+pub static mut CALLSITES: Callsites = Callsites { list_head: AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) }, has_locked_callsites: sync.AtomicBool.new false }
+pub static mut DISPATCHERS: Dispatchers = Dispatchers.new
+pub static mut LOCKED_CALLSITES: Mutex[Array[dyn Callsite]] = Mutex.new ([])
+pub struct Callsites
+  pub list_head: AtomicPtr[DefaultCallsite]
+  pub has_locked_callsites: sync.AtomicBool
+
+impl DefaultCallsite
+  pub def UNREGISTERED -> u8
+    return 0
+  pub def REGISTERING -> u8
+    return 1
+  pub def REGISTERED -> u8
+    return 2
+  pub def INTEREST_NEVER -> u8
+    return 0
+  pub def INTEREST_SOMETIMES -> u8
+    return 1
+  pub def INTEREST_ALWAYS -> u8
+    return 2
+  ## Returns a new `DefaultCallsite` with the specified `Metadata`.
+  pub def new meta:Metadata -> DefaultCallsite
+    DefaultCallsite { interest_raw: sync.AtomicUsize.new 0xFF, meta: meta, next: AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) }, registration: sync.AtomicUsize.new DefaultCallsite.UNREGISTERED }
+
+  ## Registers this callsite with the global callsite registry.
+  ##
+  ## If the callsite is already registered, this does nothing. When using
+  ## [`DefaultCallsite`], this method should be preferred over
+  ## [`tracing_core::callsite::register`], as it ensures that the callsite is
+  ## only registered a single time.
+  ##
+  ## Other callsite implementations will generally ensure that
+  ## callsites are not re-registered through another mechanism.
+  ##
+  ## See the [documentation on callsite registration][reg-docs] for details
+  ## on the global callsite registry.
+  ##
+  ## [`tracing_core::callsite::register`]: crate::callsite::register
+  ## [reg-docs]: crate::callsite#registering-callsites
+  pub def register self -> Interest
+    match self.registration.compare_exchange DefaultCallsite.UNREGISTERED DefaultCallsite.REGISTERING 0 0
+      Ok(_) ->
+        CALLSITES.push_default self
+        rebuild_callsite_interest self DISPATCHERS.rebuilder
+        self.registration.store DefaultCallsite.REGISTERED 0
+      Err(DefaultCallsite.REGISTERED) -> ()
+      Err(_state) ->
+        assert_eq _state DefaultCallsite.REGISTERING
+        return Interest.sometimes
+      _ -> ()
+    match self.interest_raw.load 0
+      DefaultCallsite.INTEREST_NEVER ->
+        Interest.never
+      DefaultCallsite.INTEREST_ALWAYS ->
+        Interest.always
+      _ ->
+        Interest.sometimes
+
+  ## Returns the callsite's cached `Interest`, or registers it for the
+  ## first time if it has not yet been registered.
+  pub def interest self -> Interest
+    match self.interest_raw.load 0
+      DefaultCallsite.INTEREST_NEVER ->
+        Interest.never
+      DefaultCallsite.INTEREST_SOMETIMES ->
+        Interest.sometimes
+      DefaultCallsite.INTEREST_ALWAYS ->
+        Interest.always
+      _ ->
+        self.register
+
+
+impl Callsite for DefaultCallsite
+  def set_interest self interest:Interest -> ()
+    mut interest = match ()
+      _ if interest.is_never -> DefaultCallsite.INTEREST_NEVER
+      _ if interest.is_always -> DefaultCallsite.INTEREST_ALWAYS
+      _ -> DefaultCallsite.INTEREST_SOMETIMES
+    self.interest_raw.store interest 0
+  def metadata self -> Metadata
+    self.meta
+
+impl PartialEq for Identifier
+  def eq self other:Identifier -> bool
+    ptr.eq (trunc_i64 (trunc_i64 self._0)) (trunc_i64 (trunc_i64 other._0))
+
+impl Eq for Identifier
+
+impl fmt.Debug for Identifier
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "Identifier(${self._0})"
+
+impl Hash for Identifier
+  def hash[H] self inout state:H -> ()
+    (self._0 as Ptr[Callsite]).hash state
+
+impl Callsites
+  ## Rebuild `Interest`s for all callsites in the registry.
+  ##
+  ## This also re-computes the max level hint.
+  pub def rebuild_interest self dispatchers:dispatchers.Rebuilder -> ()
+    mut max_level = LevelFilter.OFF
+    dispatchers.for_each fn (dispatch)
+      level_hint = dispatch.max_level_hint ?? LevelFilter.TRACE
+      if level_hint > max_level
+        max_level = level_hint
+        ()
+      else
+        ()
+    self.for_each fn (callsite_in)
+      mut callsite = callsite_in
+      rebuild_callsite_interest callsite dispatchers
+      ()
+    LevelFilter.set_max max_level
+
+  ## Push a `dyn Callsite` trait object to the callsite registry.
+  ##
+  ## This will attempt to lock the callsites vector.
+  pub def push_dyn self callsite:dyn Callsite -> ()
+    lock_2 = LOCKED_CALLSITES
+    mut lock = lock_2.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_2.raw_store lock
+        lock_2.unlock
+    self.has_locked_callsites.store true 0
+    lock.push callsite
+
+  ## Push a `DefaultCallsite` to the callsite registry.
+  ##
+  ## If we know the callsite being pushed is a `DefaultCallsite`, we can push
+  ## it to the linked list without having to acquire a lock.
+  pub def push_default self callsite:DefaultCallsite -> ()
+    mut head = self.list_head.load 0
+    while true
+      callsite.next.store head 0
+      assert_ne (trunc_i64 callsite) head
+      match self.list_head.compare_exchange head (trunc_i64 (trunc_i64 callsite)) 0 0
+        Ok(_) ->
+          break
+        Err(current) ->
+          head = current
+
+  ## Invokes the provided closure `f` with each callsite in the registry.
+  pub def for_each self f_in:fn (dyn Callsite) -> () -> ()
+    mut f = f_in
+    mut head = self.list_head.load 0
+    while let Some(cs) = head
+      f cs
+      head = cs.next.load 0
+    if self.has_locked_callsites.load 0
+      lock = LOCKED_CALLSITES
+      mut locked = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store locked
+          lock.unlock
+      for _cs in locked
+        mut cs = _cs
+        f cs
+
+
+pub def register_dispatch dispatch:Dispatch -> ()
+  mut dispatchers = DISPATCHERS.register_dispatch dispatch
+  dispatch.subscriber.on_register_dispatch dispatch
+  CALLSITES.rebuild_interest dispatchers
+
+pub def rebuild_callsite_interest callsite:dyn Callsite dispatchers:dispatchers.Rebuilder -> ()
+  meta = callsite.metadata
+  mut interest = None
+  dispatchers.for_each fn (dispatch)
+    this_interest = dispatch.register_callsite meta
+    interest = match interest.take
+      None -> Some this_interest
+      Some(that_interest) -> Some (that_interest.r_and this_interest)
+  mut interest = if (interest.is_some) == true then interest.unwrap else Interest.never
+  callsite.set_interest interest

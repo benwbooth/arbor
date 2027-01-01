@@ -1,0 +1,929 @@
+## Auto-ported from bytes.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import sync
+import pty
+import lib
+pub from bytes.buf import IntoIter
+pub from bytes.loom.app_sync.atomic import AtomicMut
+pub from bytes.loom.app_sync.atomic import AtomicPtr
+pub from bytes.loom.app_sync.atomic import AtomicUsize
+pub from bytes.loom.app_sync.atomic import Ordering
+pub from lib import Buf
+pub from lib import BytesMut
+
+## A cheaply cloneable and sliceable chunk of contiguous memory.
+##
+## `Bytes` is an efficient container for storing and operating on contiguous
+## slices of memory. It is intended for use primarily in networking code, but
+## could have applications elsewhere as well.
+##
+## `Bytes` values facilitate zero-copy network programming by allowing multiple
+## `Bytes` objects to point to the same underlying memory.
+##
+## `Bytes` does not have a single implementation. It is an interface, whose
+## exact behavior is implemented through dynamic dispatch in several underlying
+## implementations of `Bytes`.
+##
+## All `Bytes` implementations must fulfill the following requirements:
+## - They are cheaply cloneable and thereby shareable between an unlimited amount
+## of components, for example by modifying a reference count.
+## - Instances can be sliced to refer to a subset of the original buffer.
+##
+## ```
+## use bytes::Bytes;
+##
+## let mut mem = Bytes::from("Hello world");
+## let a = mem.slice(0..5);
+##
+## assert_eq!(a, "Hello");
+##
+## let b = mem.split_to(6);
+##
+## assert_eq!(mem, "world");
+## assert_eq!(b, "Hello ");
+## ```
+##
+## # Memory layout
+##
+## The `Bytes` struct itself is fairly small, limited to 4 `usize` fields used
+## to track information about which segment of the underlying memory the
+## `Bytes` handle has access to.
+##
+## `Bytes` keeps both a pointer to the shared state containing the full memory
+## slice and a pointer to the start of the region visible by the handle.
+## `Bytes` also tracks the length of its view into the memory.
+##
+## # Sharing
+##
+## `Bytes` contains a vtable, which allows implementations of `Bytes` to define
+## how sharing/cloning is implemented in detail.
+## When `Bytes::clone()` is called, `Bytes` will call the vtable function for
+## cloning the backing storage in order to share it behind multiple `Bytes`
+## instances.
+##
+## For `Bytes` implementations which refer to constant memory (e.g. created
+## via `Bytes::from_static()`) the cloning implementation will be a no-op.
+##
+## For `Bytes` implementations which point to a reference counted shared storage
+## (e.g. an `Arc<[u8]>`), sharing will be implemented by increasing the
+## reference count.
+##
+## Due to this mechanism, multiple `Bytes` instances may point to the same
+## shared memory region.
+## Each `Bytes` instance can point to different sections within that
+## memory region, and `Bytes` instances may or may not have overlapping views
+## into the memory.
+##
+## The following diagram visualizes a scenario where 2 `Bytes` instances make
+## use of an `Arc`-based backing storage, and provide access to different views:
+##
+## ```text
+##
+## Arc ptrs                   ┌─────────┐
+## ________________________ / │ Bytes 2 │
+## /                           └─────────┘
+## /          ┌───────────┐     |         |
+## |_________/ │  Bytes 1  │     |         |
+## |           └───────────┘     |         |
+## |           |           | ___/ data     | tail
+## |      data |      tail |/              |
+## v           v           v               v
+## ┌─────┬─────┬───────────┬───────────────┬─────┐
+## │ Arc │     │           │               │     │
+## └─────┴─────┴───────────┴───────────────┴─────┘
+## ```
+pub struct Bytes
+  pub ptr: i64
+  pub len: i64
+  pub data: AtomicPtr[()]
+  pub vtable: Vtable
+
+pub struct Vtable
+  ## fn(data, ptr, len)
+  pub clone: fn (AtomicPtr[()], i64, i64) -> Bytes
+  ## fn(data, ptr, len)
+  ##
+  ## `into_*` consumes the `Bytes`, returning the respective value.
+  pub into_vec: fn (AtomicPtr[()], i64, i64) -> Array[u8]
+  pub into_mut: fn (AtomicPtr[()], i64, i64) -> BytesMut
+  ## fn(data)
+  pub is_unique: fn (AtomicPtr[()]) -> bool
+  ## fn(data, ptr, len)
+  pub drop: fn (inout AtomicPtr[()], i64, i64) -> ()
+
+impl Bytes
+  ## Creates a new empty `Bytes`.
+  ##
+  ## This will not allocate and the returned `Bytes` handle will be empty.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let b = Bytes::new();
+  ## assert_eq!(&b[..], b"");
+  ## ```
+  pub def new -> Bytes
+    EMPTY: Array[u8] = []
+    Bytes.from_static EMPTY
+
+  ## Creates a new `Bytes` from a static slice.
+  ##
+  ## The returned `Bytes` will point directly to the static slice. There is
+  ## no allocating or copying.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let b = Bytes::from_static(b"hello");
+  ## assert_eq!(&b[..], b"hello");
+  ## ```
+  pub def from_static bytes:Array[u8] -> Bytes
+    Bytes { ptr: bytes, len: bytes.length, data: AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) }, vtable: STATIC_VTABLE }
+
+  ## Creates a new `Bytes` with length zero and the given pointer as the address.
+  pub def new_empty_with_ptr ptr:i64 -> Bytes
+    assert (not (ptr == 0))
+    ptr_val = without_provenance (trunc_i64 ptr)
+    Bytes { ptr: ptr_val, len: 0, data: AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) }, vtable: STATIC_VTABLE }
+
+  ## Create [Bytes] with a buffer whose lifetime is controlled
+  ## via an explicit owner.
+  ##
+  ## A common use case is to zero-copy construct from mapped memory.
+  ##
+  ## ```
+  ## # struct File;
+  ## #
+  ## # impl File {
+  ## #     pub fn open(_: &str) -> Result<Self, ()> {
+  ## #         Ok(Self)
+  ## #     }
+  ## # }
+  ## #
+  ## # mod memmap2 {
+  ## #     pub struct Mmap;
+  ## #
+  ## #     impl Mmap {
+  ## #         pub unsafe fn map(_file: &super::File) -> Result<Self, ()> {
+  ## #             Ok(Self)
+  ## #         }
+  ## #     }
+  ## #
+  ## #     impl AsRef<[u8]> for Mmap {
+  ## #         fn as_ref(&self) -> &[u8] {
+  ## #             b"buf"
+  ## #         }
+  ## #     }
+  ## # }
+  ## use bytes::Bytes;
+  ## use memmap2::Mmap;
+  ##
+  ## # fn main() -> Result<(), ()> {
+  ## let file = File::open("upload_bundle.tar.gz")?;
+  ## let mmap = unsafe { Mmap::map(&file) }?;
+  ## let b = Bytes::from_owner(mmap);
+  ## # Ok(())
+  ## # }
+  ## ```
+  ##
+  ## The `owner` will be transferred to the constructed [Bytes] object, which
+  ## will ensure it is dropped once all remaining clones of the constructed
+  ## object are dropped. The owner will then be responsible for dropping the
+  ## specified region of memory as part of its [Drop] implementation.
+  ##
+  ## Note that converting [Bytes] constructed from an owner into a [BytesMut]
+  ## will always create a deep copy of the buffer into newly allocated memory.
+  pub def from_owner[T] owner:T -> Bytes
+    owned = 0
+    mut ret = Bytes { ptr: 0, len: 0, data: AtomicPtr { inner: atomic_new (__ben_syscall_arg owned) }, vtable: Owned.VTABLE }
+    buf = owned.owner
+    ret.ptr = buf
+    ret.len = buf.length
+    ret
+
+  ## Returns the number of bytes contained in this `Bytes`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let b = Bytes::from(&b"hello"[..]);
+  ## assert_eq!(b.len(), 5);
+  ## ```
+  pub def len self -> i64
+    self.len
+
+  ## Returns true if the `Bytes` has a length of 0.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let b = Bytes::new();
+  ## assert!(b.is_empty());
+  ## ```
+  pub def is_empty self -> bool
+    self.len == 0
+
+  ## Returns true if this is the only reference to the data and
+  ## `Into<BytesMut>` would avoid cloning the underlying buffer.
+  ##
+  ## Always returns false if the data is backed by a [static slice](Bytes::from_static),
+  ## or an [owner](Bytes::from_owner).
+  ##
+  ## The result of this method may be invalidated immediately if another
+  ## thread clones this value while this is being called. Ensure you have
+  ## unique access to this value (`&mut Bytes`) first if you need to be
+  ## certain the result is valid (i.e. for safety reasons).
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let a = Bytes::from(vec![1, 2, 3]);
+  ## assert!(a.is_unique());
+  ## let b = a.clone();
+  ## assert!(!a.is_unique());
+  ## ```
+  pub def is_unique self -> bool
+    self.vtable.is_unique self.data
+
+  ## Creates `Bytes` instance from slice, by copying it.
+  pub def copy_from_slice data:Array[u8] -> Bytes
+    data.to_vec
+
+  ## Returns a slice of self for the provided range.
+  ##
+  ## This will increment the reference count for the underlying memory and
+  ## return a new `Bytes` handle set to the slice.
+  ##
+  ## This operation is `O(1)`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let a = Bytes::from(&b"hello world"[..]);
+  ## let b = a.slice(2..5);
+  ##
+  ## assert_eq!(&b[..], b"llo");
+  ## ```
+  ##
+  ## # Panics
+  ##
+  ## Requires that `begin <= end` and `end <= self.len()`, otherwise slicing
+  ## will panic.
+  pub def slice self range:RangeBounds -> Bytes
+    len = self.length
+    mut begin = match range.start_bound
+      Bound.Included(n) -> n
+      Bound.Excluded(n) -> (n.checked_add 1).expect "out of range"
+      Bound.Unbounded -> 0
+    r_end = match range.end_bound
+      Bound.Included(n) -> (n.checked_add 1).expect "out of range"
+      Bound.Excluded(n) -> n
+      Bound.Unbounded -> len
+    assert (begin <= r_end)
+    assert (r_end <= len)
+    if r_end == begin
+      return Bytes.new_empty_with_ptr (self.ptr + begin)
+    mut ret = self
+    ret.len = r_end - begin
+    ret.ptr = ret.ptr.add begin
+    ret
+
+  ## Returns a slice of self that is equivalent to the given `subset`.
+  ##
+  ## When processing a `Bytes` buffer with other tools, one often gets a
+  ## `&[u8]` which is in fact a slice of the `Bytes`, i.e. a subset of it.
+  ## This function turns that `&[u8]` into another `Bytes`, as if one had
+  ## called `self.slice()` with the offsets that correspond to `subset`.
+  ##
+  ## This operation is `O(1)`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let bytes = Bytes::from(&b"012345678"[..]);
+  ## let as_slice = bytes.as_ref();
+  ## let subset = &as_slice[2..6];
+  ## let subslice = bytes.slice_ref(&subset);
+  ## assert_eq!(&subslice[..], b"2345");
+  ## ```
+  ##
+  ## # Panics
+  ##
+  ## Requires that the given `sub` slice is in fact contained within the
+  ## `Bytes` buffer; otherwise this function will panic.
+  pub def slice_ref self subset:Array[u8] -> Bytes
+    if subset.is_empty
+      return Bytes.new
+    bytes_p = trunc_i64 self
+    bytes_len = self.length
+    sub_p = trunc_i64 subset
+    sub_len = subset.length
+    assert (sub_p >= bytes_p)
+    assert ((sub_p + sub_len) <= (bytes_p + bytes_len))
+    sub_offset = sub_p - bytes_p
+    self.slice (sub_offset..(sub_offset + sub_len))
+
+  ## Splits the bytes into two at the given index.
+  ##
+  ## Afterwards `self` contains elements `[0, at)`, and the returned `Bytes`
+  ## contains elements `[at, len)`. It's guaranteed that the memory does not
+  ## move, that is, the address of `self` does not change, and the address of
+  ## the returned slice is `at` bytes after that.
+  ##
+  ## This is an `O(1)` operation that just increases the reference count and
+  ## sets a few indices.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let mut a = Bytes::from(&b"hello world"[..]);
+  ## let b = a.split_off(5);
+  ##
+  ## assert_eq!(&a[..], b"hello");
+  ## assert_eq!(&b[..], b" world");
+  ## ```
+  ##
+  ## # Panics
+  ##
+  ## Panics if `at > len`.
+  pub def split_off inout self at:i64 -> Bytes
+    if at == self.length
+      return Bytes.new_empty_with_ptr (self.ptr + at)
+    if at == 0
+      mrp_val = self
+      self = Bytes.new_empty_with_ptr self.ptr
+      return mrp_val
+    assert (at <= self.length)
+    mut ret = self
+    self.len = at
+    ret.inc_start at
+    ret
+
+  ## Splits the bytes into two at the given index.
+  ##
+  ## Afterwards `self` contains elements `[at, len)`, and the returned
+  ## `Bytes` contains elements `[0, at)`.
+  ##
+  ## This is an `O(1)` operation that just increases the reference count and
+  ## sets a few indices.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let mut a = Bytes::from(&b"hello world"[..]);
+  ## let b = a.split_to(5);
+  ##
+  ## assert_eq!(&a[..], b" world");
+  ## assert_eq!(&b[..], b"hello");
+  ## ```
+  ##
+  ## # Panics
+  ##
+  ## Panics if `at > len`.
+  pub def split_to inout self at:i64 -> Bytes
+    if at == self.length
+      mut end_ptr = self.ptr + at
+      mrp_val = self
+      self = Bytes.new_empty_with_ptr end_ptr
+      return mrp_val
+    if at == 0
+      return Bytes.new_empty_with_ptr self.ptr
+    assert (at <= self.length)
+    mut ret = self
+    self.inc_start at
+    ret.len = at
+    ret
+
+  ## Shortens the buffer, keeping the first `len` bytes and dropping the
+  ## rest.
+  ##
+  ## If `len` is greater than the buffer's current length, this has no
+  ## effect.
+  ##
+  ## The [split_off](`Self::split_off()`) method can emulate `truncate`, but this causes the
+  ## excess bytes to be returned instead of dropped.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let mut buf = Bytes::from(&b"hello world"[..]);
+  ## buf.truncate(5);
+  ## assert_eq!(buf, b"hello"[..]);
+  ## ```
+  pub def truncate inout self len:i64 -> ()
+    if len < self.len
+      if ((ffi.addr_of self.vtable) == PROMOTABLE_EVEN_VTABLE) or ((ffi.addr_of self.vtable) == PROMOTABLE_ODD_VTABLE)
+        ()
+      else
+        self.len = len
+
+  ## Clears the buffer, removing all data.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::Bytes;
+  ##
+  ## let mut buf = Bytes::from(&b"hello world"[..]);
+  ## buf.clear();
+  ## assert!(buf.is_empty());
+  ## ```
+  pub def clear inout self -> ()
+    self.truncate 0
+
+  ## Try to convert self into `BytesMut`.
+  ##
+  ## If `self` is unique for the entire original buffer, this will succeed
+  ## and return a `BytesMut` with the contents of `self` without copying.
+  ## If `self` is not unique for the entire original buffer, this will fail
+  ## and return self.
+  ##
+  ## This will also always fail if the buffer was constructed via either
+  ## [from_owner](Bytes::from_owner) or [from_static](Bytes::from_static).
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::{Bytes, BytesMut};
+  ##
+  ## let bytes = Bytes::from(b"hello".to_vec());
+  ## assert_eq!(bytes.try_into_mut(), Ok(BytesMut::from(&b"hello"[..])));
+  ## ```
+  pub def try_into_mut self -> Result[BytesMut, Bytes]
+    if self.is_unique
+      Ok self
+    else
+      Err self
+
+  pub def with_vtable ptr:i64 len:i64 data:AtomicPtr[()] vtable:Vtable -> Bytes
+    Bytes { ptr: ptr, len: len, data: data, vtable: vtable }
+
+  pub def as_slice self -> Array[u8]
+    slice.from_raw_parts self.ptr self.len
+
+  pub def inc_start inout self by:i64 -> ()
+    assert (self.len >= by)
+    self.len -= by
+    self.ptr = self.ptr.add by
+
+
+impl Send for Bytes
+
+impl Sync for Bytes
+
+impl Bytes
+  pub def drop inout self -> ()
+    self.vtable.drop self.data self.ptr self.len
+
+impl Bytes
+  pub def clone self -> Bytes
+    self.vtable.clone self.data self.ptr self.len
+
+impl Buf for Bytes
+  def remaining self -> i64
+    self.length
+  def chunk self -> Array[u8]
+    self.as_slice
+  def advance inout self cnt:i64 -> ()
+    assert (cnt <= self.length)
+    self.inc_start cnt
+  def copy_to_bytes inout self len:i64 -> Bytes
+    self.split_to len
+
+impl Deref for Bytes
+  type Target = Array[u8]
+  def deref self -> Array[u8]
+    self.as_slice
+
+impl AsRef[Array[u8]] for Bytes
+  def as_ref self -> Array[u8]
+    self.as_slice
+
+impl hash.Hash for Bytes
+  def hash[H] self inout state:H -> ()
+    self.as_slice.hash state
+
+impl Borrow[Array[u8]] for Bytes
+  def borrow self -> Array[u8]
+    self.as_slice
+
+impl IntoIterator for Bytes
+  type Item = u8
+  type IntoIter = IntoIter[Bytes]
+  def into_iter self -> Self.IntoIter
+    IntoIter.new self
+
+impl FromIterator[u8] for Bytes
+  def from_iter[T] into_iter:T -> Bytes
+    Vec.from_iter into_iter
+
+impl PartialEq for Bytes
+  def eq self other:Bytes -> bool
+    self.as_slice == other.as_slice
+
+impl PartialOrd for Bytes
+  def partial_cmp self other:Bytes -> Option[cmp.Ordering]
+    Some (if (self < other) == true then -1 else (if (self > other) == true then 1 else 0))
+
+impl Ord for Bytes
+  def cmp self other:Bytes -> cmp.Ordering
+    if (self.as_slice < other.as_slice) == true then -1 else (if (self.as_slice > other.as_slice) == true then 1 else 0)
+
+impl Eq for Bytes
+
+impl PartialEq[Array[u8]] for Bytes
+  def eq self other:Array[u8] -> bool
+    self.as_slice == other
+
+impl PartialOrd[Array[u8]] for Bytes
+  def partial_cmp self other:Array[u8] -> Option[cmp.Ordering]
+    Some (if (self.as_slice < other) == true then -1 else (if (self.as_slice > other) == true then 1 else 0))
+
+impl PartialEq[Bytes] for Array[u8]
+  def eq self other:Bytes -> bool
+    other == self
+
+impl PartialOrd[Bytes] for Array[u8]
+  def partial_cmp self other:Bytes -> Option[cmp.Ordering]
+    partial_cmp self other
+
+impl PartialEq[String] for Bytes
+  def eq self other:String -> bool
+    self.as_slice == other.bytes
+
+impl PartialOrd[String] for Bytes
+  def partial_cmp self other:String -> Option[cmp.Ordering]
+    Some (if (self.as_slice < other.bytes) == true then -1 else (if (self.as_slice > other.bytes) == true then 1 else 0))
+
+impl PartialEq[Bytes] for String
+  def eq self other:Bytes -> bool
+    other == self
+
+impl PartialOrd[Bytes] for String
+  def partial_cmp self other:Bytes -> Option[cmp.Ordering]
+    partial_cmp self.as_bytes other
+
+impl[T] PartialEq[T] for Bytes
+  def eq self other:T -> bool
+    self == other
+
+impl[T] PartialOrd[T] for Bytes
+  def partial_cmp self other:T -> Option[cmp.Ordering]
+    Some (if (self < other) == true then -1 else (if (self > other) == true then 1 else 0))
+
+impl Bytes
+  pub def default -> Bytes
+    Bytes.new
+
+  pub def default_val -> Bytes = Bytes.default
+
+impl From[Array[u8]] for Bytes
+  def r_from slice:Array[u8] -> Bytes
+    Bytes.from_static slice
+
+impl From[String] for Bytes
+  def r_from slice:String -> Bytes
+    Bytes.from_static slice.bytes
+
+impl From[Bytes] for BytesMut
+  ## Convert self into `BytesMut`.
+  ##
+  ## If `bytes` is unique for the entire original buffer, this will return a
+  ## `BytesMut` with the contents of `bytes` without copying.
+  ## If `bytes` is not unique for the entire original buffer, this will make
+  ## a copy of `bytes` subset of the original buffer in a new `BytesMut`.
+  ##
+  ## # Examples
+  ##
+  ## ```
+  ## use bytes::{Bytes, BytesMut};
+  ##
+  ## let bytes = Bytes::from(b"hello".to_vec());
+  ## assert_eq!(BytesMut::from(bytes), BytesMut::from(&b"hello"[..]));
+  ## ```
+  def r_from bytes:Bytes -> BytesMut
+    mut bytes = ManuallyDrop.new bytes
+    bytes.vtable.into_mut bytes.data bytes.ptr bytes.len
+
+impl From[Bytes] for Array[u8]
+  def r_from bytes:Bytes -> Array[u8]
+    mut bytes = ManuallyDrop.new bytes
+    bytes.vtable.into_vec bytes.data bytes.ptr bytes.len
+
+impl fmt.Debug for Vtable
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "Vtable").field "clone" (trunc_i64 self.clone)).field "drop" (trunc_i64 self.drop)).finish
+
+pub const STATIC_VTABLE: Vtable = Vtable { clone: static_clone, into_vec: static_to_vec, into_mut: static_to_mut, is_unique: static_is_unique, drop: static_drop }
+pub def static_clone unused:AtomicPtr[()] ptr:i64 len:i64 -> Bytes
+  mut slice = slice.from_raw_parts ptr len
+  Bytes.from_static slice
+
+pub def static_to_vec unused:AtomicPtr[()] ptr:i64 len:i64 -> Array[u8]
+  slice = slice.from_raw_parts ptr len
+  slice.to_vec
+
+pub def static_to_mut unused:AtomicPtr[()] ptr:i64 len:i64 -> BytesMut
+  mut slice = slice.from_raw_parts ptr len
+  BytesMut.r_from slice
+
+pub def static_is_unique unused:AtomicPtr[()] -> bool
+  false
+
+pub def static_drop inout unused:AtomicPtr[()] unused_2:i64 unused_3:i64 -> ()
+  ()
+
+@repr(C)
+pub struct Owned[T]
+  pub ref_cnt: sync.AtomicUsize
+  pub owner: T
+
+impl[T] Owned[T]
+  pub def VTABLE -> Vtable
+    return Vtable { clone: owned_clone, into_vec: owned_to_vec, into_mut: owned_to_mut, is_unique: owned_is_unique, drop: owned_drop }
+
+pub def owned_clone[T] data:AtomicPtr[()] ptr:i64 len:i64 -> Bytes
+  owned = data.load 0
+  old_cnt = owned.fetch_add 1 0
+  if old_cnt > (9223372036854775807 >> 1)
+    lib.abort
+  Bytes { ptr: ptr, len: len, data: AtomicPtr { inner: atomic_new (__ben_syscall_arg owned) }, vtable: Owned.VTABLE }
+
+pub def owned_to_vec[T] data:AtomicPtr[()] ptr:i64 len:i64 -> Array[u8]
+  slice = slice.from_raw_parts ptr len
+  vec = slice.to_vec
+  owned_drop_impl[T] (data.load 0)
+  vec
+
+pub def owned_to_mut[T] data:AtomicPtr[()] ptr:i64 len:i64 -> BytesMut
+  BytesMut.from_vec (owned_to_vec[T] data ptr len)
+
+pub def owned_is_unique _data:AtomicPtr[()] -> bool
+  false
+
+pub def owned_drop_impl[T] owned:i64 -> ()
+  ref_cnt = owned
+  old_cnt = ref_cnt.fetch_sub 1 0
+  assert ((old_cnt > 0) and (old_cnt <= (9223372036854775807 >> 1)))
+  if old_cnt != 1
+    return ()
+  ref_cnt.load 0
+
+pub def owned_drop[T] inout data:AtomicPtr[()] _ptr:i64 _len:i64 -> ()
+  mut owned = data.load 0
+  owned_drop_impl[T] owned
+
+pub static mut PROMOTABLE_EVEN_VTABLE: Vtable = Vtable { clone: promotable_even_clone, into_vec: promotable_even_to_vec, into_mut: promotable_even_to_mut, is_unique: promotable_is_unique, drop: promotable_even_drop }
+pub static mut PROMOTABLE_ODD_VTABLE: Vtable = Vtable { clone: promotable_odd_clone, into_vec: promotable_odd_to_vec, into_mut: promotable_odd_to_mut, is_unique: promotable_is_unique, drop: promotable_odd_drop }
+pub def promotable_even_clone data:AtomicPtr[()] ptr:i64 len:i64 -> Bytes
+  mut shared = data.load 0
+  kind = (trunc_i64 shared) & KIND_MASK
+  if kind == KIND_ARC
+    shallow_clone_arc shared ptr len
+  else
+    assert_eq kind KIND_VEC
+    mut buf = ptr_map shared (fn (addr) = addr & (not KIND_MASK))
+    shallow_clone_vec data shared buf ptr len
+
+pub def promotable_to_vec data:AtomicPtr[()] ptr:i64 len:i64 f:fn (i64) -> i64 -> Array[u8]
+  mut shared = data.load 0
+  kind = (trunc_i64 shared) & KIND_MASK
+  if kind == KIND_ARC
+    shared_to_vec_impl shared ptr len
+  else
+    assert_eq kind KIND_VEC
+    mut buf = f shared
+    mut cap = (trunc_i64 (ptr.offset_from buf)) + len
+    ptr.copy ptr buf len
+    Vec.from_raw_parts buf len cap
+
+pub def promotable_to_mut data:AtomicPtr[()] ptr:i64 len:i64 f:fn (i64) -> i64 -> BytesMut
+  mut shared = data.load 0
+  kind = (trunc_i64 shared) & KIND_MASK
+  if kind == KIND_ARC
+    shared_to_mut_impl shared ptr len
+  else
+    assert_eq kind KIND_VEC
+    mut buf = f shared
+    mut off = trunc_i64 (ptr.offset_from buf)
+    mut cap = off + len
+    mut v = Vec.from_raw_parts buf cap cap
+    mut b = BytesMut.from_vec v
+    b.advance_unchecked off
+    b
+
+pub def promotable_even_to_vec data:AtomicPtr[()] ptr:i64 len:i64 -> Array[u8]
+  promotable_to_vec data ptr len fn (shared)
+    ptr_map shared (fn (addr) = addr & (not KIND_MASK))
+
+pub def promotable_even_to_mut data:AtomicPtr[()] ptr:i64 len:i64 -> BytesMut
+  promotable_to_mut data ptr len fn (shared)
+    ptr_map shared (fn (addr) = addr & (not KIND_MASK))
+
+pub def promotable_even_drop inout data:AtomicPtr[()] ptr:i64 len:i64 -> ()
+  helper = fn (shared)
+    kind = (trunc_i64 shared) & KIND_MASK
+    if kind == KIND_ARC
+      release_shared shared
+      ()
+    else
+      assert_eq kind KIND_VEC
+      buf = ptr_map shared (fn (addr) = addr & (not KIND_MASK))
+      free_boxed_slice buf ptr len
+      ()
+  data.with_mut fn (shared)
+    kind = (trunc_i64 shared) & KIND_MASK
+    if kind == KIND_ARC
+      release_shared shared
+      ()
+    else
+      assert_eq kind KIND_VEC
+      buf = ptr_map shared (fn (addr) = addr & (not KIND_MASK))
+      free_boxed_slice buf ptr len
+      ()
+
+pub def promotable_odd_clone data:AtomicPtr[()] ptr:i64 len:i64 -> Bytes
+  mut shared = data.load 0
+  kind = (trunc_i64 shared) & KIND_MASK
+  if kind == KIND_ARC
+    shallow_clone_arc shared ptr len
+  else
+    assert_eq kind KIND_VEC
+    shallow_clone_vec data shared shared ptr len
+
+pub def promotable_odd_to_vec data:AtomicPtr[()] ptr:i64 len:i64 -> Array[u8]
+  promotable_to_vec data ptr len (fn (shared) = shared)
+
+pub def promotable_odd_to_mut data:AtomicPtr[()] ptr:i64 len:i64 -> BytesMut
+  promotable_to_mut data ptr len (fn (shared) = shared)
+
+pub def promotable_odd_drop inout data:AtomicPtr[()] ptr:i64 len:i64 -> ()
+  helper = fn (shared)
+    kind = (trunc_i64 shared) & KIND_MASK
+    if kind == KIND_ARC
+      release_shared shared
+      ()
+    else
+      assert_eq kind KIND_VEC
+      free_boxed_slice shared ptr len
+      ()
+  data.with_mut fn (shared)
+    kind = (trunc_i64 shared) & KIND_MASK
+    if kind == KIND_ARC
+      release_shared shared
+      ()
+    else
+      assert_eq kind KIND_VEC
+      free_boxed_slice shared ptr len
+      ()
+
+pub def promotable_is_unique data:AtomicPtr[()] -> bool
+  shared = data.load 0
+  kind = (trunc_i64 shared) & KIND_MASK
+  if kind == KIND_ARC
+    ref_cnt = shared.ref_cnt.load 0
+    ref_cnt == 1
+  else
+    true
+
+pub def free_boxed_slice buf:i64 offset:i64 len:i64 -> ()
+  mut cap = (trunc_i64 (offset.offset_from buf)) + len
+  dealloc buf (Layout.from_size_align cap 1).unwrap
+
+pub struct Shared
+  pub buf: i64
+  pub cap: i64
+  pub ref_cnt: sync.AtomicUsize
+
+impl Shared
+  pub def drop inout self -> ()
+    dealloc self.buf (Layout.from_size_align self.cap 1).unwrap
+
+pub static mut SHARED_VTABLE: Vtable = Vtable { clone: shared_clone, into_vec: shared_to_vec, into_mut: shared_to_mut, is_unique: shared_is_unique, drop: shared_drop }
+pub const KIND_ARC: i64 = 0b0
+pub const KIND_VEC: i64 = 0b1
+pub const KIND_MASK: i64 = 0b1
+pub def shared_clone data:AtomicPtr[()] ptr:i64 len:i64 -> Bytes
+  shared = data.load 0
+  shallow_clone_arc shared ptr len
+
+pub def shared_to_vec_impl shared:Ptr[Shared] ptr:i64 len:i64 -> Array[u8]
+  if (shared.ref_cnt.compare_exchange 1 0 0 0).is_ok
+    mut shared = Box.from_raw shared
+    mut shared = ManuallyDrop.new shared
+    mut buf = shared.buf
+    mut cap = shared.cap
+    ptr.copy ptr buf len
+    Vec.from_raw_parts buf len cap
+  else
+    v = (slice.from_raw_parts ptr len).to_vec
+    release_shared shared
+    v
+
+pub def shared_to_vec data:AtomicPtr[()] ptr:i64 len:i64 -> Array[u8]
+  shared_to_vec_impl (data.load 0) ptr len
+
+pub def shared_to_mut_impl shared:Ptr[Shared] ptr:i64 len:i64 -> BytesMut
+  if (shared.ref_cnt.load 0) == 1
+    mut shared = Box.from_raw shared
+    mut shared = ManuallyDrop.new shared
+    mut buf = shared.buf
+    mut cap = shared.cap
+    mut off = trunc_i64 (ptr.offset_from buf)
+    mut v = Vec.from_raw_parts buf (len + off) cap
+    mut b = BytesMut.from_vec v
+    b.advance_unchecked off
+    b
+  else
+    mut v = (slice.from_raw_parts ptr len).to_vec
+    release_shared shared
+    BytesMut.from_vec v
+
+pub def shared_to_mut data:AtomicPtr[()] ptr:i64 len:i64 -> BytesMut
+  shared_to_mut_impl (data.load 0) ptr len
+
+pub def shared_is_unique data:AtomicPtr[()] -> bool
+  shared = data.load 0
+  ref_cnt = shared.ref_cnt.load 0
+  ref_cnt == 1
+
+pub def shared_drop inout data:AtomicPtr[()] _ptr:i64 _len:i64 -> ()
+  helper = fn (shared)
+    release_shared shared
+    ()
+  data.with_mut fn (shared)
+    release_shared shared
+    ()
+
+pub def shallow_clone_arc shared:Ptr[Shared] ptr:i64 len:i64 -> Bytes
+  old_size = shared.ref_cnt.fetch_add 1 0
+  if old_size > (9223372036854775807 >> 1)
+    lib.abort
+  Bytes { ptr: ptr, len: len, data: AtomicPtr { inner: atomic_new (__ben_syscall_arg shared) }, vtable: SHARED_VTABLE }
+
+pub def shallow_clone_vec atom:AtomicPtr[()] ptr:i64 buf:i64 offset:i64 len:i64 -> Bytes
+  mut shared = Shared { buf: buf, cap: (trunc_i64 (offset.offset_from buf)) + len, ref_cnt: sync.AtomicUsize.new 2 }
+  mut shared = 0
+  assert (0 == ((trunc_i64 shared) & KIND_MASK))
+  match atom.compare_exchange ptr shared 0 0
+    Ok(mut actual) ->
+      assert (ptr.eq actual ptr)
+      Bytes { ptr: offset, len: len, data: AtomicPtr { inner: atomic_new (__ben_syscall_arg shared) }, vtable: SHARED_VTABLE }
+    Err(actual) ->
+      mut shared = Box.from_raw shared
+      shallow_clone_arc actual offset len
+
+pub def release_shared ptr:Ptr[Shared] -> ()
+  if (ptr.ref_cnt.fetch_sub 1 0) != 1
+    return ()
+  ptr.ref_cnt.load 0
+
+pub def ptr_map[F] ptr:i64 f:F -> i64
+  mut old_addr = trunc_i64 ptr
+  new_addr = f old_addr
+  trunc_i64 new_addr
+
+pub def without_provenance ptr:i64 -> i64
+  0[u8] + ptr
+
+## ```compile_fail
+## use bytes::Bytes;
+## #[deny(unused_must_use)]
+## {
+## let mut b1 = Bytes::from("hello world");
+## b1.split_to(6);
+## }
+## ```
+pub def _split_to_must_use -> ()
+  ()
+
+## ```compile_fail
+## use bytes::Bytes;
+## #[deny(unused_must_use)]
+## {
+## let mut b1 = Bytes::from("hello world");
+## b1.split_off(6);
+## }
+## ```
+pub def _split_off_must_use -> ()
+  ()

@@ -1,0 +1,772 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import ffi as ben_ffi
+import fs
+import path
+import sqlite
+import fallible_iterator
+import fallible_streaming_iterator
+import libsqlite3_sys as ffi
+import app_error as error
+import auto_extension
+import bind
+import busy
+import cache
+import column
+import config
+import inner_connection
+import params
+import pragma
+import raw_statement
+import row
+import statement
+import transaction
+import types
+import version
+import util
+pub import rusqlite.version
+pub from rusqlite.cache import StatementCache
+pub from rusqlite.inner_connection import InnerConnection
+pub from rusqlite.raw_statement import RawStatement
+pub from rusqlite.types import ValueRef
+pub from rusqlite.bind import BindIndex
+pub from rusqlite.cache import CachedStatement
+pub from rusqlite.app_error import Error
+pub from rusqlite.app_error import to_sqlite_error
+pub from rusqlite.app_ffi import ErrorCode
+pub from rusqlite.params import Params
+pub from rusqlite.params import ParamsFromIter
+pub from rusqlite.params import params_from_iter
+pub from rusqlite.row import AndThenRows
+pub from rusqlite.row import Map
+pub from rusqlite.row import MappedRows
+pub from rusqlite.row import Row
+pub from rusqlite.row import RowIndex
+pub from rusqlite.row import Rows
+pub from rusqlite.statement import Statement
+pub from rusqlite.statement import StatementStatus
+pub from rusqlite.transaction import TransactionState
+pub from rusqlite.transaction import DropBehavior
+pub from rusqlite.transaction import Savepoint
+pub from rusqlite.transaction import Transaction
+pub from rusqlite.transaction import TransactionBehavior
+pub from rusqlite.types import ToSql
+pub from rusqlite.util import Name
+
+pub def to_void[X] inout r:X -> i64
+  ptr.from_mut r
+
+
+pub const STATEMENT_CACHE_DEFAULT_CAPACITY: i64 = 16
+## A typedef of the result returned by many methods.
+pub type Result[T, E] = Result[T, E]
+## See the [method documentation](#tymethod.optional).
+pub protocol OptionalExtension[T]
+  ## Converts a `Result<T>` into a `Result<Option<T>>`.
+  ##
+  ## By default, Rusqlite treats 0 rows being returned from a query that is
+  ## expected to return 1 row as an error. This method will
+  ## handle that error, and give you back an `Option<T>` instead.
+  def optional self -> Result[Option[T], String]
+
+impl[T] OptionalExtension[T] for Result[T, String]
+  def optional self -> Result[Option[T], String]
+    match self
+      Ok(mut value) -> Ok (Some value)
+      Err(Error.QueryReturnedNoRows) -> Ok None
+      Err(mut e) -> Err e
+
+pub def errmsg_to_string errmsg:i64 -> String
+  c_str = do
+    unsafe
+      ben_ffi.read_cstr errmsg
+  c_str
+
+## Returns `(string ptr, len as c_int, SQLITE_STATIC | SQLITE_TRANSIENT)`
+## normally.
+## The `sqlite3_destructor_type` item is always `SQLITE_TRANSIENT` unless
+## the string was empty (in which case it's `SQLITE_STATIC`, and the ptr is
+## static).
+pub def str_for_sqlite s:Array[u8] -> (i64, sqlite3_uint64, sqlite3_destructor_type)
+  len = s.length
+  (ptr, dtor_info) = if (len != 0) == true then (ben_ffi.addr_of s, SQLITE_TRANSIENT) else (ben_ffi.addr_of "", SQLITE_STATIC)
+  (ptr, len as sqlite3_uint64, dtor_info)
+
+pub def path_to_cstring p:Path -> Result[String, String]
+  cfg_select unix
+  Ok ((Ok p.as_os_str.as_bytes)?)
+  _
+  let Some(mut s) = p.to_str else
+    return Err (Error.InvalidPath p)
+  Ok ((Ok s)?)
+
+## Shorthand for `Main` database.
+pub const MAIN_DB: String = "main"
+## Shorthand for default name.
+pub const DEFAULT_NAME: Option[String] = None
+## Shorthand for `Temp` database.
+pub const TEMP_DB: String = "temp"
+## A connection to a SQLite database.
+pub struct Connection
+  pub db: InnerConnection
+  pub cache: StatementCache
+  pub transaction_behavior: TransactionBehavior
+
+impl Send for sqlite.Connection
+
+impl sqlite.Connection
+  pub def drop inout self -> ()
+    self.flush_prepared_statement_cache
+
+impl sqlite.Connection
+  ## Open a new connection to a SQLite database. If a database does not exist
+  ## at the path, one is created.
+  ##
+  ## ```rust,no_run
+  ## # use rusqlite::{Connection, Result};
+  ## fn open_my_db() -> Result<()> {
+  ## let path = "./my_db.db3";
+  ## let db = Connection::open(path)?;
+  ## // Use the database somehow...
+  ## println!("{}", db.is_autocommit());
+  ## Ok(())
+  ## }
+  ## ```
+  ##
+  ## # Flags
+  ##
+  ## `Connection::open(path)` is equivalent to using
+  ## [`Connection::open_with_flags`] with the default [`OpenFlags`]. That is,
+  ## it's equivalent to:
+  ##
+  ## ```ignore
+  ## Connection::open_with_flags(
+  ## path,
+  ## OpenFlags::SQLITE_OPEN_READ_WRITE
+  ## | OpenFlags::SQLITE_OPEN_CREATE
+  ## | OpenFlags::SQLITE_OPEN_URI
+  ## | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+  ## )
+  ## ```
+  ##
+  ## These flags have the following effects:
+  ##
+  ## - Open the database for both reading or writing.
+  ## - Create the database if one does not exist at the path.
+  ## - Allow the filename to be interpreted as a URI (see <https://www.sqlite.org/uri.html#uri_filenames_in_sqlite>
+  ## for details).
+  ## - Disables the use of a per-connection mutex.
+  ##
+  ## Rusqlite enforces thread-safety at compile time, so additional
+  ## locking is not needed and provides no benefit. (See the
+  ## documentation on [`OpenFlags::SQLITE_OPEN_FULL_MUTEX`] for some
+  ## additional discussion about this).
+  ##
+  ## Most of these are also the default settings for the C API, although
+  ## technically the default locking behavior is controlled by the flags used
+  ## when compiling SQLite -- rather than let it vary, we choose `NO_MUTEX`
+  ## because it's a fairly clearly the best choice for users of this library.
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if `path` cannot be converted to a C-compatible string
+  ## or if the underlying SQLite open call fails.
+  ##
+  ## # WASM support
+  ##
+  ## If you plan to use this connection type on the `wasm32-unknown-unknown` target please
+  ## make sure to read the following notes:
+  ##
+  ## - The database is stored in memory by default.
+  ## * With `sqlite-wasm-rs` 0.6, enable its `wasm-bindgen` feature to use the
+  ## built-in host functions, or provide your own.
+  ## - Persistent VFS (Virtual File Systems) is optional,
+  ## see <https://github.com/Spxg/sqlite-wasm-rs> for details
+  pub def open[P] path:P -> Result[sqlite.Connection, String]
+    mut flags = OpenFlags.default_val
+    Connection.open_with_flags path flags
+
+  ## Open a new connection to an in-memory SQLite database.
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if the underlying SQLite open call fails.
+  pub def open_in_memory -> Result[sqlite.Connection, String]
+    mut flags = OpenFlags.default_val
+    Connection.open_in_memory_with_flags flags
+
+  ## Open a new connection to a SQLite database.
+  ##
+  ## [Database Connection](http://www.sqlite.org/c3ref/open.html) for a description of valid
+  ## flag combinations.
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if `path` cannot be converted to a C-compatible
+  ## string or if the underlying SQLite open call fails.
+  pub def open_with_flags[P] path:P flags:OpenFlags -> Result[sqlite.Connection, String]
+    mut c_path = (path_to_cstring path)?
+    (InnerConnection.open_with_flags c_path flags None).map fn (db_in:sqlite.Connection)
+      mut db = db_in
+      Connection { db: db, cache: StatementCache.with_capacity STATEMENT_CACHE_DEFAULT_CAPACITY, transaction_behavior: TransactionBehavior.Deferred }
+
+  ## Open a new connection to a SQLite database using the specific flags and
+  ## vfs name.
+  ##
+  ## [Database Connection](http://www.sqlite.org/c3ref/open.html) for a description of valid
+  ## flag combinations.
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if either `path` or `vfs` cannot be converted to a
+  ## C-compatible string or if the underlying SQLite open call fails.
+  pub def open_with_flags_and_vfs[P, V: Name] path:P flags:OpenFlags vfs:V -> Result[sqlite.Connection, String]
+    mut c_path = (path_to_cstring path)?
+    mut c_vfs = vfs.as_cstr?
+    (InnerConnection.open_with_flags c_path flags (Some c_vfs)).map fn (db_in:sqlite.Connection)
+      mut db = db_in
+      Connection { db: db, cache: StatementCache.with_capacity STATEMENT_CACHE_DEFAULT_CAPACITY, transaction_behavior: TransactionBehavior.Deferred }
+
+  ## Open a new connection to an in-memory SQLite database.
+  ##
+  ## [Database Connection](http://www.sqlite.org/c3ref/open.html) for a description of valid
+  ## flag combinations.
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if the underlying SQLite open call fails.
+  pub def open_in_memory_with_flags flags:OpenFlags -> Result[sqlite.Connection, String]
+    Connection.open_with_flags ":memory:" flags
+
+  ## Open a new connection to an in-memory SQLite database using the specific
+  ## flags and vfs name.
+  ##
+  ## [Database Connection](http://www.sqlite.org/c3ref/open.html) for a description of valid
+  ## flag combinations.
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if `vfs` cannot be converted to a C-compatible
+  ## string or if the underlying SQLite open call fails.
+  pub def open_in_memory_with_flags_and_vfs[V: Name] flags:OpenFlags vfs:V -> Result[sqlite.Connection, String]
+    Connection.open_with_flags_and_vfs ":memory:" flags vfs
+
+  ## Convenience method to run multiple SQL statements (that cannot take any
+  ## parameters).
+  ##
+  ## ## Example
+  ##
+  ## ```rust,no_run
+  ## # use rusqlite::{Connection, Result};
+  ## fn create_tables(conn: &Connection) -> Result<()> {
+  ## conn.execute_batch(
+  ## "BEGIN;
+  ## CREATE TABLE foo(x INTEGER);
+  ## CREATE TABLE bar(y TEXT);
+  ## COMMIT;",
+  ## )
+  ## }
+  ## ```
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if `sql` cannot be converted to a C-compatible string
+  ## or if the underlying SQLite call fails.
+  pub def execute_batch self sql:String -> Result[(), String]
+    mut sql = sql
+    while not sql.is_empty
+      (stmt, tail) = (self.db.prepare self sql PrepFlags.default_val)?
+      if let Some(mut stmt) = stmt and stmt.step?
+        if (false and true)
+          return Err Error.ExecuteReturnedResults
+      if (tail == 0) or (tail >= sql.length)
+        break
+      sql = sql[tail:]
+    Ok ()
+
+  ## Convenience method to prepare and execute a single SQL statement.
+  ##
+  ## On success, returns the number of rows that were changed or inserted or
+  ## deleted (via `sqlite3_changes`).
+  ##
+  ## ## Example
+  ##
+  ## ### With positional params
+  ##
+  ## ```rust,no_run
+  ## # use rusqlite::{Connection};
+  ## fn update_rows(conn: &Connection) {
+  ## match conn.execute("UPDATE foo SET bar = 'baz' WHERE qux = ?1", [1i32]) {
+  ## Ok(updated) => println!("{} rows were updated", updated),
+  ## Err(err) => println!("update failed: {}", err),
+  ## }
+  ## }
+  ## ```
+  ##
+  ## ### With positional params of varying types
+  ##
+  ## ```rust,no_run
+  ## # use rusqlite::{params, Connection};
+  ## fn update_rows(conn: &Connection) {
+  ## match conn.execute(
+  ## "UPDATE foo SET bar = 'baz' WHERE qux = ?1 AND quux = ?2",
+  ## params![1i32, 1.5f64],
+  ## ) {
+  ## Ok(updated) => println!("{} rows were updated", updated),
+  ## Err(err) => println!("update failed: {}", err),
+  ## }
+  ## }
+  ## ```
+  ##
+  ## ### With named params
+  ##
+  ## ```rust,no_run
+  ## # use rusqlite::{Connection, Result};
+  ## fn insert(conn: &Connection) -> Result<usize> {
+  ## conn.execute(
+  ## "INSERT INTO test (name) VALUES (:name)",
+  ## &[(":name", "one")],
+  ## )
+  ## }
+  ## ```
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if `sql` cannot be converted to a C-compatible string
+  ## or if the underlying SQLite call fails.
+  pub def execute[P] self sql:String params:P -> Result[i64, String]
+    (self.prepare sql).and_then fn (stmt_in)
+      mut stmt = stmt_in
+      stmt.execute params
+
+  ## Returns the path to the database file, if one exists and is known.
+  ##
+  ## Returns `Some("")` for a temporary or in-memory database.
+  ##
+  ## Note that in some cases [PRAGMA
+  ## database_list](https://sqlite.org/pragma.html#pragma_database_list) is
+  ## likely to be more robust.
+  pub def path self -> Option[String]
+    inner_connection.db_filename self.handle MAIN_DB
+
+  ## Attempts to free as much heap memory as possible from the database
+  ## connection.
+  ##
+  ## This calls [`sqlite3_db_release_memory`](https://www.sqlite.org/c3ref/db_release_memory.html).
+  pub def release_memory self -> Result[(), String]
+    self.db.release_memory
+
+  ## Get the SQLite rowid of the most recent successful INSERT.
+  ##
+  ## Uses [sqlite3_last_insert_rowid](https://www.sqlite.org/c3ref/last_insert_rowid.html) under
+  ## the hood.
+  pub def last_insert_rowid self -> i64
+    self.db.last_insert_rowid
+
+  ## Convenience method to execute a query that is expected to return a
+  ## single row.
+  ##
+  ## ## Example
+  ##
+  ## ```rust,no_run
+  ## # use rusqlite::{Result, Connection};
+  ## fn preferred_locale(conn: &Connection) -> Result<String> {
+  ## conn.query_row(
+  ## "SELECT value FROM preferences WHERE name='locale'",
+  ## [],
+  ## |row| row.get(0),
+  ## )
+  ## }
+  ## ```
+  ##
+  ## If the query returns more than one row, all rows except the first are
+  ## ignored.
+  ##
+  ## Returns `Err(QueryReturnedNoRows)` if no results are returned. If the
+  ## query truly is optional, you can call `.optional()` on the result of
+  ## this to get a `Result<Option<T>>`.
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if `sql` cannot be converted to a C-compatible string
+  ## or if the underlying SQLite call fails.
+  pub def query_row[T, P, F] self sql:String params:P f:F -> Result[T, String]
+    mut stmt = (self.prepare sql)?
+    stmt.query_row params f
+
+  ## Convenience method to execute a query that is expected to return exactly
+  ## one row.
+  ##
+  ## Returns `Err(QueryReturnedMoreThanOneRow)` if the query returns more than one row.
+  ##
+  ## Returns `Err(QueryReturnedNoRows)` if no results are returned. If the
+  ## query truly is optional, you can call
+  ## [`.optional()`](OptionalExtension::optional) on the result of
+  ## this to get a `Result<Option<T>>` (requires that the trait
+  ## `rusqlite::OptionalExtension` is imported).
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if the underlying SQLite call fails.
+  pub def query_one[T, P, F] self sql:String params:P f:F -> Result[T, String]
+    mut stmt = (self.prepare sql)?
+    stmt.query_one params f
+
+  pub def one_column[T, P] self sql:String params:P -> Result[T, String] where T: FromSql
+    self.query_one sql params (fn (r) = r.get 0)
+
+  ## Convenience method to execute a query that is expected to return a
+  ## single row, and execute a mapping via `f` on that returned row with
+  ## the possibility of failure. The `Result` type of `f` must implement
+  ## `std::convert::From<Error>`.
+  ##
+  ## ## Example
+  ##
+  ## ```rust,no_run
+  ## # use rusqlite::{Result, Connection};
+  ## fn preferred_locale(conn: &Connection) -> Result<String> {
+  ## conn.query_row_and_then(
+  ## "SELECT value FROM preferences WHERE name='locale'",
+  ## [],
+  ## |row| row.get(0),
+  ## )
+  ## }
+  ## ```
+  ##
+  ## If the query returns more than one row, all rows except the first are
+  ## ignored.
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if `sql` cannot be converted to a C-compatible string
+  ## or if the underlying SQLite call fails.
+  pub def query_row_and_then[T, E, P, F] self sql:String params:P f:F -> Result[T, E]
+    mut stmt = (self.prepare sql)?
+    mut rows = (stmt.query params)?
+    (rows.get_expected_row.map_err E.r_from).and_then f
+
+  ## Prepare a SQL statement for execution.
+  ##
+  ## ## Example
+  ##
+  ## ```rust,no_run
+  ## # use rusqlite::{Connection, Result};
+  ## fn insert_new_people(conn: &Connection) -> Result<()> {
+  ## let mut stmt = conn.prepare("INSERT INTO People (name) VALUES (?1)")?;
+  ## stmt.execute(["Joe Smith"])?;
+  ## stmt.execute(["Bob Jones"])?;
+  ## Ok(())
+  ## }
+  ## ```
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if `sql` cannot be converted to a C-compatible string
+  ## or if the underlying SQLite call fails.
+  pub def prepare self sql:String -> Result[Statement, String]
+    self.prepare_with_flags sql PrepFlags.default_val
+
+  ## Prepare a SQL statement for execution.
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if `sql` cannot be converted to a C-compatible string
+  ## or if the underlying SQLite call fails or if `sql` is empty or comment only.
+  pub def prepare_with_flags self sql:String flags:PrepFlags -> Result[Statement, String]
+    mut (stmt, tail) = (self.db.prepare self sql flags)?
+    let Some(mut stmt) = stmt else
+      return Err Error.Empty
+    if tail != 0
+      match self.prepare sql[tail:]
+        Err(Error.Empty) -> Ok stmt
+        Ok(_) -> Err Error.MultipleStatement
+        Err(mut e) -> Err e
+    else
+      Ok stmt
+
+  ## Close the SQLite connection.
+  ##
+  ## This is functionally equivalent to the `Drop` implementation for
+  ## `Connection` except that on failure, it returns an error and the
+  ## connection itself (presumably so closing can be attempted again).
+  ##
+  ## # Failure
+  ##
+  ## Will return `Err` if the underlying SQLite call fails.
+  pub def close self -> Result[(), (sqlite.Connection, Error)]
+    self.flush_prepared_statement_cache
+    r = self.db.close
+    r.map_err (fn (err) = (self, err))
+
+  ## Get access to the underlying SQLite database connection handle.
+  ##
+  ## # Warning
+  ##
+  ## You should not need to use this function. If you do need to, please
+  ## [open an issue on the rusqlite repository](https://github.com/rusqlite/rusqlite/issues) and describe
+  ## your use case.
+  ##
+  ## # Safety
+  ##
+  ## This function is unsafe because it gives you raw access
+  ## to the SQLite connection, and what you do with it could impact the
+  ## safety of this `Connection`.
+  pub def handle self -> i64
+    self.db.db
+
+  ## Create a `Connection` from a raw handle.
+  ##
+  ## The underlying SQLite database connection handle will not be closed when
+  ## the returned connection is dropped/closed.
+  ##
+  ## # Safety
+  ##
+  ## This function is unsafe because improper use may impact the Connection.
+  pub def from_handle db:i64 -> Result[sqlite.Connection, String]
+    mut db = InnerConnection.new db false
+    Ok (Connection { db: db, cache: StatementCache.with_capacity STATEMENT_CACHE_DEFAULT_CAPACITY, transaction_behavior: TransactionBehavior.Deferred })
+
+  ## Create a `Connection` from a raw owned handle.
+  ##
+  ## The returned connection will attempt to close the inner connection
+  ## when dropped/closed. This function should only be called on connections
+  ## owned by the caller.
+  ##
+  ## # Safety
+  ##
+  ## This function is unsafe because improper use may impact the Connection.
+  ## In particular, it should only be called on connections created
+  ## and owned by the caller, e.g. as a result of calling
+  ## `ffi::sqlite3_open`().
+  pub def from_handle_owned db:i64 -> Result[sqlite.Connection, String]
+    mut db = InnerConnection.new db true
+    Ok (Connection { db: db, cache: StatementCache.with_capacity STATEMENT_CACHE_DEFAULT_CAPACITY, transaction_behavior: TransactionBehavior.Deferred })
+
+  ## Get access to a handle that can be used to interrupt long-running
+  ## queries from another thread.
+  pub def get_interrupt_handle self -> InterruptHandle
+    self.db.get_interrupt_handle
+
+  pub def decode_result self code:i32 -> Result[(), String]
+    self.db.decode_result code
+
+  ## Return the number of rows modified, inserted or deleted by the most
+  ## recently completed INSERT, UPDATE or DELETE statement on the database
+  ## connection.
+  ##
+  ## See <https://www.sqlite.org/c3ref/changes.html>
+  pub def changes self -> u64
+    self.db.changes
+
+  ## Return the total number of rows modified, inserted or deleted by all
+  ## completed INSERT, UPDATE or DELETE statements since the database
+  ## connection was opened, including those executed as part of trigger programs.
+  ##
+  ## See <https://www.sqlite.org/c3ref/total_changes.html>
+  pub def total_changes self -> u64
+    self.db.total_changes
+
+  ## Test for auto-commit mode.
+  ## Autocommit mode is on by default.
+  pub def is_autocommit self -> bool
+    self.db.is_autocommit
+
+  ## Determine if all associated prepared statements have been reset.
+  pub def is_busy self -> bool
+    self.db.is_busy
+
+  ## Flush caches to disk mid-transaction
+  pub def cache_flush self -> Result[(), String]
+    self.db.cache_flush
+
+  ## Determine if a database is read-only
+  pub def is_readonly[N: Name] self db_name:N -> Result[bool, String]
+    self.db.db_readonly db_name
+
+  ## Return the schema name for a database connection
+  ##
+  ## ## Failure
+  ##
+  ## Return an `Error::InvalidDatabaseIndex` if `index` is out of range.
+  pub def db_name self index:i64 -> Result[String, String]
+    mut db = self.handle
+    mut name = sqlite3_db_name db (trunc_i32 index)
+    if name == 0
+      Err (Error.InvalidDatabaseIndex index)
+    else
+      c_str = do
+        unsafe
+          ben_ffi.read_cstr name
+      Ok (c_str.to_str?)
+
+  ## Determine whether an interrupt is currently in effect
+  pub def is_interrupted self -> bool
+    self.db.is_interrupted
+
+  ## Set client Data
+  ##
+  ## # Safety
+  ## This function is unsafe because it returns a raw pointer.
+  ## You should not alter the callbacks stored by `rusqlite`.
+  pub def set_clientdata[T, N: Name] self name:N data:Option[T] -> Result[Ptr[T], String]
+    self.db.set_clientdata name data (fn (_, _) = SQLITE_OK)
+
+  ## Retrieve client data
+  ##
+  ## # Safety
+  ## Caller must be certain that data associated to `name` is of type `T`.
+  pub def get_clientdata[T, N: Name] self name:N -> Result[Option[T], String]
+    (self.db.get_clientdata name).map (fn (p:Ptr[T]) = p)
+
+  ## Set error code and message
+  pub def set_errmsg self code:i32 msg:Option[String] -> Result[(), String]
+    error.set_errmsg self.handle code msg
+
+  ## Low-level control of database files
+  ##
+  ## See `https://sqlite.org/c3ref/file_control.html` for details.
+  pub def file_control[N: Name] self db_name:Option[N] op_and_arg:FileControl -> Result[(), String]
+    match_val = match op_and_arg
+      FileControl.SizeHint(mut p) ->
+        (SQLITE_FCNTL_SIZE_HINT, to_void p)
+      FileControl.SizeLimit(mut p) ->
+        (SQLITE_FCNTL_SIZE_LIMIT, to_void p)
+      FileControl.ChunkSize(mut p) ->
+        (SQLITE_FCNTL_CHUNK_SIZE, to_void p)
+      FileControl.PersistWal(mut p) ->
+        (SQLITE_FCNTL_PERSIST_WAL, to_void p)
+      FileControl.PowerSafeOverwrite(mut p) ->
+        (SQLITE_FCNTL_POWERSAFE_OVERWRITE, to_void p)
+      FileControl.MMapSize(mut p) ->
+        (SQLITE_FCNTL_MMAP_SIZE, to_void p)
+      FileControl.HasMoved(mut p) ->
+        (SQLITE_FCNTL_HAS_MOVED, to_void p)
+      FileControl.LockTimeout(mut p) ->
+        (SQLITE_FCNTL_LOCK_TIMEOUT, to_void p)
+      FileControl.BlockOnConnect(mut p) ->
+        (SQLITE_FCNTL_BLOCK_ON_CONNECT, to_void p)
+      FileControl.DataVersion(mut p) ->
+        (SQLITE_FCNTL_DATA_VERSION, to_void p)
+      FileControl.ReserveBytes(mut p) ->
+        (SQLITE_FCNTL_RESERVE_BYTES, to_void p)
+    mut (op, arg) = match_val
+    self.db.file_control db_name op arg
+
+
+impl fmt.Debug for sqlite.Connection
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_struct "Connection").field "path" self.path).finish
+
+## Batch fallible iterator
+##
+## # Warning
+##
+## There is no recovery on parsing error, when an invalid statement is found in `sql`, SQLite cannot jump to the next statement.
+## So you should break the loop when an error is raised by the `next` method.
+##
+## ```rust
+## use fallible_iterator::FallibleIterator;
+## use rusqlite::{Batch, Connection, Result};
+##
+## fn main() -> Result<()> {
+## let conn = Connection::open_in_memory()?;
+## let sql = r"
+## CREATE TABLE tbl1 (col);
+## CREATE TABLE tbl2 (col);
+## ";
+## let mut batch = Batch::new(&conn, sql);
+## while let Some(mut stmt) = batch.next()? {
+## stmt.execute([])?;
+## }
+## Ok(())
+## }
+## ```
+@derive(Debug)
+pub struct Batch
+  pub conn: sqlite.Connection
+  pub sql: String
+  pub tail: i64
+
+impl Batch
+  ## Constructor
+  pub def new conn:sqlite.Connection sql:String -> Batch
+    Batch { conn: conn, sql: sql, tail: 0 }
+
+
+impl fallible_iterator.FallibleIterator for Batch
+  type Error = Error
+  type Item = Statement
+  ## Iterates on each batch statements.
+  ##
+  ## Returns `Ok(None)` when batch is completed.
+  def next inout self -> Result[Option[Statement], String]
+    while self.tail < self.sql.length
+      mut sql = self.sql[self.tail:]
+      mut (next, tail) = (self.conn.db.prepare self.conn sql PrepFlags.default_val)?
+      if tail == 0
+        self.tail = self.sql.length
+      else
+        self.tail += tail
+      let Some(mut next) = next else
+        continue
+      return Ok (Some next)
+    Ok None
+
+pub newtype OpenFlags = i32
+impl OpenFlags
+  pub def default -> OpenFlags
+    ((OpenFlags.SQLITE_OPEN_READ_WRITE | OpenFlags.SQLITE_OPEN_CREATE) | OpenFlags.SQLITE_OPEN_NO_MUTEX) | OpenFlags.SQLITE_OPEN_URI
+
+  pub def default_val -> OpenFlags = OpenFlags.default
+
+pub newtype PrepFlags = u32
+## Allows interrupting a long-running computation.
+pub struct InterruptHandle
+  pub db_lock: Mutex[i64]
+
+impl Send for InterruptHandle
+
+impl Sync for InterruptHandle
+
+impl InterruptHandle
+  ## Interrupt the query currently executing on another thread. This will
+  ## cause that query to fail with a `SQLITE3_INTERRUPT` error.
+  pub def interrupt self -> ()
+    lock = self.db_lock
+    mut db_handle = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store db_handle
+        lock.unlock
+    if not (db_handle == 0)
+      sqlite3_interrupt db_handle
+
+
+## Standard File Control Opcodes
+##
+## See `https://sqlite.org/c3ref/c_fcntl_begin_atomic_write.html` for explanations of each.
+@derive(Debug)
+pub enum FileControl
+  ## Give the VFS layer a hint of how large the database file will grow to be during the current transaction.
+  SizeHint(sqlite3_int64)
+  ## Used by in-memory VFS that implements `sqlite3_deserialize()` to set an upper bound on the size of the in-memory database.
+  SizeLimit(sqlite3_int64)
+  ## Used to request that the VFS extends and truncates the database file in chunks of a size specified by the user.
+  ChunkSize(i32)
+  ## Used to set or query the persistent Write Ahead Log setting.
+  PersistWal(i32)
+  ## Used to set or query the persistent "powersafe-overwrite" or "PSOW" setting.
+  PowerSafeOverwrite(i32)
+  ## Used to query or set the maximum number of bytes that will be used for memory-mapped I/O.
+  MMapSize(sqlite3_int64)
+  ## Whether or not the file has been renamed, moved, or deleted since it was first opened.
+  HasMoved(i32)
+  ## Used to configure a VFS to block for up to M milliseconds before failing when attempting to obtain a file lock using the xLock or xShmLock methods of the VFS.
+  LockTimeout(i32)
+  ## Used to configure the VFS to block when taking a SHARED lock to connect to a wal mode database.
+  BlockOnConnect(i32)
+  ## Detect changes to a database file.
+  DataVersion(u32)
+  ## Used to query or set the reserve bytes
+  ReserveBytes(i32)

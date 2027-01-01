@@ -1,0 +1,499 @@
+## Auto-ported from searcher.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import lib
+import arch
+pub from memchr.arch.all.packedpair import HeuristicFrequencyRank
+pub from memchr.arch.all.packedpair import Pair
+import memchr.arch.all.rabinkarp as rabinkarp
+import memchr.arch.all.twoway as twoway
+
+## A "meta" substring searcher.
+##
+## To a first approximation, this chooses what it believes to be the "best"
+## substring search implemnetation based on the needle at construction time.
+## Then, every call to `find` will execute that particular implementation. To
+## a second approximation, multiple substring search algorithms may be used,
+## depending on the haystack. For example, for supremely short haystacks,
+## Rabin-Karp is typically used.
+##
+## See the documentation on `Prefilter` for an explanation of the dispatching
+## mechanism. The quick summary is that an enum has too much overhead and
+## we can't use dynamic dispatch via traits because we need to work in a
+## core-only environment. (Dynamic dispatch works in core-only, but you
+## need `&dyn Trait` and we really need a `Box<dyn Trait>` here. The latter
+## requires `alloc`.) So instead, we use a union and an appropriately paired
+## free function to read from the correct field on the union and execute the
+## chosen substring search implementation.
+pub struct Searcher
+  pub call: SearcherKindFn
+  pub kind: SearcherKind
+  pub rabinkarp: rabinkarp.Finder
+
+impl Searcher
+  ## Creates a new "meta" substring searcher that attempts to choose the
+  ## best algorithm based on the needle, heuristics and what the current
+  ## target supports.
+  pub def new[R: HeuristicFrequencyRank] prefilter:PrefilterConfig ranker:R needle:Array[u8] -> Searcher
+    mut rabinkarp = rabinkarp.Finder.new needle
+    if needle.length <= 1
+      return do
+        if needle.is_empty
+          log.trace "building empty substring searcher"
+          Searcher { call: searcher_kind_empty, kind: SearcherKind { empty: () }, rabinkarp: rabinkarp }
+        else
+          log.trace "building one-byte substring searcher"
+          assert_eq 1 needle.length
+          Searcher { call: searcher_kind_one_byte, kind: SearcherKind { one_byte: needle[0] }, rabinkarp: rabinkarp }
+    mut pair = match Pair.with_ranker needle ranker
+      Some(pair) -> pair
+      None -> return Searcher.twoway needle rabinkarp None
+    assert_ne pair.index1 pair.index2
+    if prefilter.is_none
+      Searcher.twoway needle rabinkarp None
+    else
+      mut prestrat = Prefilter.fallback ranker pair needle
+      Searcher.twoway needle rabinkarp prestrat
+
+  ## Creates a new searcher that always uses the Two-Way algorithm. This is
+  ## typically used when vector algorithms are unavailable or inappropriate.
+  ## (For example, when the needle is "too long.")
+  ##
+  ## If a prefilter is given, then the searcher returned will be accelerated
+  ## by the prefilter.
+  pub def twoway needle:Array[u8] rabinkarp:rabinkarp.Finder prestrat:Option[Prefilter] -> Searcher
+    finder = twoway.Finder.new needle
+    match prestrat
+      None ->
+        log.trace "building scalar two-way substring searcher"
+        kind = SearcherKind { two_way: finder }
+        Searcher { call: searcher_kind_two_way, kind: kind, rabinkarp: rabinkarp }
+      Some(prestrat) ->
+        log.trace "building scalar two-way substring searcher with a prefilter"
+        two_way_with_prefilter = TwoWayWithPrefilter { finder: finder, prestrat: prestrat }
+        kind = SearcherKind { two_way_with_prefilter: two_way_with_prefilter }
+        Searcher { call: searcher_kind_two_way_with_prefilter, kind: kind, rabinkarp: rabinkarp }
+
+  ## Searches the given haystack for the given needle. The needle given
+  ## should be the same as the needle that this finder was initialized
+  ## with.
+  ##
+  ## Inlining this can lead to big wins for latency, and #[inline] doesn't
+  ## seem to be enough in some cases.
+  pub def find self inout prestate:PrefilterState haystack:Array[u8] needle:Array[u8] -> Option[i64]
+    if haystack.length < needle.length
+      None
+    else
+      self.call self prestate haystack needle
+
+
+impl Debug for Searcher
+  def fmt self inout f:Formatter -> Result
+    ((((f.debug_struct "Searcher").field "call" "<searcher function>").field "kind" "<searcher kind union>").field "rabinkarp" self.rabinkarp).finish
+
+## A union indicating one of several possible substring search implementations
+## that are in active use.
+##
+## This union should only be read by one of the functions prefixed with
+## `searcher_kind_`. Namely, the correct function is meant to be paired with
+## the union by the caller, such that the function always reads from the
+## designated union field.
+pub struct SearcherKind
+  pub raw: i64
+
+impl SearcherKind
+  pub def empty self -> () = self.raw
+  pub def one_byte self -> u8 = self.raw
+  pub def two_way self -> twoway.Finder = self.raw
+  pub def two_way_with_prefilter self -> TwoWayWithPrefilter = self.raw
+
+## A two-way substring searcher with a prefilter.
+@derive(Debug)
+pub struct TwoWayWithPrefilter
+  pub finder: twoway.Finder
+  pub prestrat: Prefilter
+
+## The type of a substring search function.
+##
+## # Safety
+##
+## When using a function of this type, callers must ensure that the correct
+## function is paired with the value populated in `SearcherKind` union.
+pub type SearcherKindFn = fn (Searcher, PrefilterState, Array[u8], Array[u8]) -> Option[i64]
+## Reads from the `empty` field of `SearcherKind` to handle the case of
+## searching for the empty needle. Works on all platforms.
+##
+## # Safety
+##
+## Callers must ensure that the `searcher.kind.empty` union field is set.
+pub def searcher_kind_empty _searcher:Searcher inout _prestate:PrefilterState _haystack:Array[u8] _needle:Array[u8] -> Option[i64]
+  Some 0
+
+## Reads from the `one_byte` field of `SearcherKind` to handle the case of
+## searching for a single byte needle. Works on all platforms.
+##
+## # Safety
+##
+## Callers must ensure that the `searcher.kind.one_byte` union field is set.
+pub def searcher_kind_one_byte searcher:Searcher inout _prestate:PrefilterState haystack:Array[u8] _needle:Array[u8] -> Option[i64]
+  mut needle = searcher.kind.one_byte
+  lib.memchr needle haystack
+
+## Reads from the `two_way` field of `SearcherKind` to handle the case of
+## searching for an arbitrary needle without prefilter acceleration. Works on
+## all platforms.
+##
+## # Safety
+##
+## Callers must ensure that the `searcher.kind.two_way` union field is set.
+pub def searcher_kind_two_way searcher:Searcher inout _prestate:PrefilterState haystack:Array[u8] needle:Array[u8] -> Option[i64]
+  if rabinkarp.is_fast haystack needle
+    searcher.rabinkarp.find haystack needle
+  else
+    searcher.kind.two_way.find haystack needle
+
+## Reads from the `two_way_with_prefilter` field of `SearcherKind` to handle
+## the case of searching for an arbitrary needle with prefilter acceleration.
+## Works on all platforms.
+##
+## # Safety
+##
+## Callers must ensure that the `searcher.kind.two_way_with_prefilter` union
+## field is set.
+pub def searcher_kind_two_way_with_prefilter searcher:Searcher inout prestate:PrefilterState haystack:Array[u8] needle:Array[u8] -> Option[i64]
+  if rabinkarp.is_fast haystack needle
+    searcher.rabinkarp.find haystack needle
+  else
+    unpacked = searcher.kind.two_way_with_prefilter
+    mut finder = unpacked.finder
+    mut prestrat = unpacked.prestrat
+    mut pre = Pre { prestate: prestate, prestrat: prestrat }
+    finder.find_with_prefilter (Some pre) haystack needle
+
+## A reverse substring searcher.
+@derive(Debug)
+pub struct SearcherRev
+  pub kind: SearcherRevKind
+  pub rabinkarp: rabinkarp.FinderRev
+
+## The kind of the reverse searcher.
+##
+## For the reverse case, we don't do any SIMD acceleration or prefilters.
+## There is no specific technical reason why we don't, but rather don't do it
+## because it's not clear it's worth the extra code to do so. If you have a
+## use case for it, please file an issue.
+##
+## We also don't do the union trick as we do with the forward case and
+## prefilters. Basically for the same reason we don't have prefilters or
+## vector algorithms for reverse searching: it's not clear it's worth doing.
+## Please file an issue if you have a compelling use case for fast reverse
+## substring search.
+@derive(Debug)
+pub enum SearcherRevKind
+  Empty
+  OneByte(needle: u8)
+  TwoWay(finder: twoway.FinderRev)
+
+impl SearcherRev
+  ## Creates a new searcher for finding occurrences of the given needle in
+  ## reverse. That is, it reports the last (instead of the first) occurrence
+  ## of a needle in a haystack.
+  pub def new needle:Array[u8] -> SearcherRev
+    kind = do
+      if needle.length <= 1
+        if needle.is_empty
+          log.trace "building empty reverse substring searcher"
+          SearcherRevKind.Empty
+        else
+          log.trace "building one-byte reverse substring searcher"
+          assert_eq 1 needle.length
+          SearcherRevKind.OneByte needle[0]
+      else
+        log.trace "building scalar two-way reverse substring searcher"
+        finder = twoway.FinderRev.new needle
+        SearcherRevKind.TwoWay finder
+    rabinkarp = rabinkarp.FinderRev.new needle
+    SearcherRev { kind: kind, rabinkarp: rabinkarp }
+
+  ## Searches the given haystack for the last occurrence of the given
+  ## needle. The needle given should be the same as the needle that this
+  ## finder was initialized with.
+  pub def rfind self haystack:Array[u8] needle:Array[u8] -> Option[i64]
+    if haystack.length < needle.length
+      return None
+    match self.kind
+      SearcherRevKind.Empty ->
+        Some haystack.length
+      SearcherRevKind.OneByte(mut needle) ->
+        lib.memrchr needle haystack
+      SearcherRevKind.TwoWay(finder) ->
+        if rabinkarp.is_fast haystack needle
+          self.rabinkarp.rfind haystack needle
+        else
+          finder.rfind haystack needle
+
+
+## Prefilter controls whether heuristics are used to accelerate searching.
+##
+## A prefilter refers to the idea of detecting candidate matches very quickly,
+## and then confirming whether those candidates are full matches. This
+## idea can be quite effective since it's often the case that looking for
+## candidates can be a lot faster than running a complete substring search
+## over the entire input. Namely, looking for candidates can be done with
+## extremely fast vectorized code.
+##
+## The downside of a prefilter is that it assumes false positives (which are
+## candidates generated by a prefilter that aren't matches) are somewhat rare
+## relative to the frequency of full matches. That is, if a lot of false
+## positives are generated, then it's possible for search time to be worse
+## than if the prefilter wasn't enabled in the first place.
+##
+## Another downside of a prefilter is that it can result in highly variable
+## performance, where some cases are extraordinarily fast and others aren't.
+## Typically, variable performance isn't a problem, but it may be for your use
+## case.
+##
+## The use of prefilters in this implementation does use a heuristic to detect
+## when a prefilter might not be carrying its weight, and will dynamically
+## disable its use. Nevertheless, this configuration option gives callers
+## the ability to disable prefilters if you have knowledge that they won't be
+## useful.
+@derive(Debug)
+pub enum PrefilterConfig
+  ## Never used a prefilter in substring search.
+  None
+  ## Automatically detect whether a heuristic prefilter should be used. If
+  ## it is used, then heuristics will be used to dynamically disable the
+  ## prefilter if it is believed to not be carrying its weight.
+  Auto
+
+impl PrefilterConfig
+  pub def default -> PrefilterConfig
+    PrefilterConfig.Auto
+
+  pub def default_val -> PrefilterConfig = PrefilterConfig.default
+
+impl PrefilterConfig
+  ## Returns true when this prefilter is set to the `None` variant.
+  pub def is_none self -> bool
+    self == PrefilterConfig.None
+
+
+## The implementation of a prefilter.
+##
+## This type encapsulates dispatch to one of several possible choices for a
+## prefilter. Generally speaking, all prefilters have the same approximate
+## algorithm: they choose a couple of bytes from the needle that are believed
+## to be rare, use a fast vector algorithm to look for those bytes and return
+## positions as candidates for some substring search algorithm (currently only
+## Two-Way) to confirm as a match or not.
+##
+## The differences between the algorithms are actually at the vector
+## implementation level. Namely, we need different routines based on both
+## which target architecture we're on and what CPU features are supported.
+##
+## The straight-forwardly obvious approach here is to use an enum, and make
+## `Prefilter::find` do case analysis to determine which algorithm was
+## selected and invoke it. However, I've observed that this leads to poor
+## codegen in some cases, especially in latency sensitive benchmarks. That is,
+## this approach comes with overhead that I wasn't able to eliminate.
+##
+## The second obvious approach is to use dynamic dispatch with traits. Doing
+## that in this context where `Prefilter` owns the selection generally
+## requires heap allocation, and this code is designed to run in core-only
+## environments.
+##
+## So we settle on using a union (that's `PrefilterKind`) and a function
+## pointer (that's `PrefilterKindFn`). We select the right function pointer
+## based on which field in the union we set, and that function in turn
+## knows which field of the union to access. The downside of this approach
+## is that it forces us to think about safety, but the upside is that
+## there are some nice latency improvements to benchmarks. (Especially the
+## `memmem/sliceslice/short` benchmark.)
+##
+## In cases where we've selected a vector algorithm and the haystack given
+## is too short, we fallback to the scalar version of `memchr` on the
+## `rarest_byte`. (The scalar version of `memchr` is still better than a naive
+## byte-at-a-time loop because it will read in `usize`-sized chunks at a
+## time.)
+pub struct Prefilter
+  pub call: PrefilterKindFn
+  pub kind: PrefilterKind
+  pub rarest_byte: u8
+  pub rarest_offset: u8
+
+impl Prefilter
+  ## Return a "fallback" prefilter, but only if it is believed to be
+  ## effective.
+  pub def fallback[R: HeuristicFrequencyRank] ranker:R pair:Pair needle:Array[u8] -> Option[Prefilter]
+    MAX_FALLBACK_RANK: u8 = 250
+    log.trace "building fallback prefilter"
+    mut rarest_offset = pair.index1
+    mut rarest_byte = needle[usize.r_from rarest_offset]
+    rarest_rank = ranker.rank rarest_byte
+    if rarest_rank > MAX_FALLBACK_RANK
+      None
+    else
+      finder = (arch.all.packedpair.Finder.with_pair needle pair)?
+      call = prefilter_kind_fallback
+      kind = PrefilterKind { fallback: finder }
+      Some (Prefilter { call: call, kind: kind, rarest_byte: rarest_byte, rarest_offset: rarest_offset })
+
+  ## Return a *candidate* position for a match.
+  ##
+  ## When this returns an offset, it implies that a match could begin at
+  ## that offset, but it may not. That is, it is possible for a false
+  ## positive to be returned.
+  ##
+  ## When `None` is returned, then it is guaranteed that there are no
+  ## matches for the needle in the given haystack. That is, it is impossible
+  ## for a false negative to be returned.
+  ##
+  ## The purpose of this routine is to look for candidate matching positions
+  ## as quickly as possible before running a (likely) slower confirmation
+  ## step.
+  pub def find self haystack:Array[u8] -> Option[i64]
+    self.call self haystack
+
+  ## A "simple" prefilter that just looks for the occurrence of the rarest
+  ## byte from the needle. This is generally only used for very small
+  ## haystacks.
+  pub def find_simple self haystack:Array[u8] -> Option[i64]
+    ((arch.all.memchr.One.new self.rarest_byte).find haystack).map fn (i)
+      lhs_val = usize.r_from self.rarest_offset
+      if (i > lhs_val) == true then (i - lhs_val) else 0
+
+
+impl Debug for Prefilter
+  def fmt self inout f:Formatter -> Result
+    (((((f.debug_struct "Prefilter").field "call" "<prefilter function>").field "kind" "<prefilter kind union>").field "rarest_byte" self.rarest_byte).field "rarest_offset" self.rarest_offset).finish
+
+## A union indicating one of several possible prefilters that are in active
+## use.
+##
+## This union should only be read by one of the functions prefixed with
+## `prefilter_kind_`. Namely, the correct function is meant to be paired with
+## the union by the caller, such that the function always reads from the
+## designated union field.
+pub struct PrefilterKind
+  pub raw: i64
+
+impl PrefilterKind
+  pub def fallback self -> Finder = self.raw
+
+## The type of a prefilter function.
+##
+## # Safety
+##
+## When using a function of this type, callers must ensure that the correct
+## function is paired with the value populated in `PrefilterKind` union.
+pub type PrefilterKindFn = fn (Prefilter, Array[u8]) -> Option[i64]
+## Reads from the `fallback` field of `PrefilterKind` to execute the fallback
+## prefilter. Works on all platforms.
+##
+## # Safety
+##
+## Callers must ensure that the `strat.kind.fallback` union field is set.
+pub def prefilter_kind_fallback strat:Prefilter haystack:Array[u8] -> Option[i64]
+  strat.kind.fallback.find_prefilter haystack
+
+## PrefilterState tracks state associated with the effectiveness of a
+## prefilter. It is used to track how many bytes, on average, are skipped by
+## the prefilter. If this average dips below a certain threshold over time,
+## then the state renders the prefilter inert and stops using it.
+##
+## A prefilter state should be created for each search. (Where creating an
+## iterator is treated as a single search.) A prefilter state should only be
+## created from a `Freqy`. e.g., An inert `Freqy` will produce an inert
+## `PrefilterState`.
+@derive(Debug)
+pub struct PrefilterState
+  ## The number of skips that has been executed. This is always 1 greater
+  ## than the actual number of skips. The special sentinel value of 0
+  ## indicates that the prefilter is inert. This is useful to avoid
+  ## additional checks to determine whether the prefilter is still
+  ## "effective." Once a prefilter becomes inert, it should no longer be
+  ## used (according to our heuristics).
+  pub skips: u32
+  ## The total number of bytes that have been skipped.
+  pub skipped: u32
+
+impl PrefilterState
+  pub def MIN_SKIPS -> u32
+    return 50
+  pub def MIN_SKIP_BYTES -> u32
+    return 8
+  ## Create a fresh prefilter state.
+  pub def new -> PrefilterState
+    PrefilterState { skips: 1, skipped: 0 }
+
+  ## Update this state with the number of bytes skipped on the last
+  ## invocation of the prefilter.
+  pub def update inout self skipped:i64 -> ()
+    self.skips = self.skips + 1
+    match_val = match u32.try_from skipped
+      Err(_) -> 4294967295
+      Ok(mut skipped) ->
+        self.skipped + skipped
+    self.skipped = match_val
+
+  ## Return true if and only if this state indicates that a prefilter is
+  ## still effective.
+  pub def is_effective inout self -> bool
+    if self.is_inert
+      return false
+    if self.skips < PrefilterState.MIN_SKIPS
+      return true
+    if self.skipped >= (PrefilterState.MIN_SKIP_BYTES * self.skips)
+      return true
+    self.skips = 0
+    false
+
+  ## Returns true if the prefilter this state represents should no longer
+  ## be used.
+  pub def is_inert self -> bool
+    self.skips == 0
+
+  ## Returns the total number of times the prefilter has been used.
+  pub def skips self -> u32
+    lhs_val = self.skips
+    lhs_val_2 = 1
+    if (lhs_val > lhs_val_2) == true then (lhs_val - lhs_val_2) else 0
+
+
+## A combination of prefilter effectiveness state and the prefilter itself.
+@derive(Debug)
+pub struct Pre
+  ## State that tracks the effectiveness of a prefilter.
+  pub prestate: PrefilterState
+  ## The actual prefilter.
+  pub prestrat: Prefilter
+
+impl Pre
+  ## Call this prefilter on the given haystack with the given needle.
+  pub def find inout self haystack:Array[u8] -> Option[i64]
+    result = self.prestrat.find haystack
+    self.prestate.update (result ?? haystack.length)
+    result
+
+  ## Return true if and only if this prefilter should be used.
+  pub def is_effective inout self -> bool
+    self.prestate.is_effective
+
+
+## Returns true if the needle has the right characteristics for a vector
+## algorithm to handle the entirety of substring search.
+##
+## Vector algorithms can be used for prefilters for other substring search
+## algorithms (like Two-Way), but they can also be used for substring search
+## on their own. When used for substring search, vector algorithms will
+## quickly identify candidate match positions (just like in the prefilter
+## case), but instead of returning the candidate position they will try to
+## confirm the match themselves. Confirmation happens via `memcmp`. This
+## works well for short needles, but can break down when many false candidate
+## positions are generated for large needles. Thus, we only permit vector
+## algorithms to own substring search when the needle is of a certain length.
+pub def do_packed_search needle:Array[u8] -> bool
+  MIN_LEN: i64 = 2
+  MAX_LEN: i64 = 32
+  (MIN_LEN <= needle.length) and (needle.length <= MAX_LEN)

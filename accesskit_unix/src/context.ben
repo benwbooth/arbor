@@ -1,0 +1,198 @@
+## Auto-ported from context.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import env
+import leptos
+import dbus
+pub from accesskit import ActivationHandler
+pub from accesskit import DeactivationHandler
+pub from accesskit_atspi_common import Adapter as AdapterImpl
+pub from accesskit_atspi_common import AppContext
+pub from accesskit_atspi_common import Event
+pub from async_channel import Receiver
+pub from async_channel import Sender
+pub from atspi.proxy.bus import StatusProxy
+pub from dbus import ZbusConn as Connection
+pub from accesskit_unix.adapter import AdapterState
+pub from accesskit_unix.adapter import Callback
+pub from accesskit_unix.adapter import Message
+pub from accesskit_unix.atspi import map_or_ignoring_broken_pipe
+pub from accesskit_unix.atspi import Bus
+pub from accesskit_unix.executor import Executor
+pub from accesskit_unix.util import block_on
+
+pub static mut APP_CONTEXT: Option[Mutex[AppContext]] = None
+pub static mut MESSAGES: Option[Channel[Message]] = None
+pub def app_name -> Option[String]
+  env.current_exe.ok.and_then fn (path)
+    path.file_name.map (fn (name) = "$name")
+
+pub def get_or_init_app_context -> Mutex[AppContext]
+  APP_CONTEXT ?? (AppContext.new app_name)
+
+pub def get_or_init_messages -> Channel[Message]
+  helper = fn ()
+    (tx, rx) = async_channel.unbounded
+    task = fn ()
+      executor = Executor.new
+      branch_val = do
+        if let Ok(mut session_bus) = dbus.zbus_session
+          if let Ok(mut session_bus) = (session_bus.internal_executor false).build
+            (run_event_loop executor session_bus rx).unwrap
+            ()
+          else
+            ()
+        else
+          ()
+      block_on (executor.run branch_val)
+    spawn task
+    tx
+  block_val = do
+    (tx, rx) = async_channel.unbounded
+    task_2 = fn ()
+      executor = Executor.new
+      branch_val_2 = do
+        if let Ok(mut session_bus) = dbus.zbus_session
+          if let Ok(mut session_bus) = (session_bus.internal_executor false).build
+            (run_event_loop executor session_bus rx).unwrap
+            ()
+          else
+            ()
+        else
+          ()
+      block_on (executor.run branch_val_2)
+    spawn task_2
+    tx
+  MESSAGES ?? block_val
+
+pub struct AdapterEntry
+  pub id: i64
+  pub activation_handler: dyn ActivationHandler
+  pub deactivation_handler: dyn DeactivationHandler
+  pub state: Mutex[AdapterState]
+
+pub def activate_adapter inout entry:AdapterEntry -> ()
+  lock = entry.state
+  mut state = lock.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock.raw_store state
+      lock.unlock
+  if let AdapterState.Inactive(mut is_window_focused, mut root_window_bounds, mut action_handler) = state
+    state = match entry.activation_handler.request_initial_tree
+      Some(mut initial_state) ->
+        mut r_impl = AdapterImpl.with_wrapped_action_handler entry.id get_or_init_app_context leptos.Callback.new initial_state is_window_focused root_window_bounds (Arc.clone action_handler)
+        AdapterState.Active r_impl
+      None -> AdapterState.Pending { is_window_focused: is_window_focused, root_window_bounds: root_window_bounds, action_handler: Arc.clone action_handler }
+pub def deactivate_adapter inout entry:AdapterEntry -> ()
+  lock = entry.state
+  mut state = lock.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock.raw_store state
+      lock.unlock
+  match state
+    AdapterState.Inactive(_, _, _) -> ()
+    AdapterState.Pending(is_window_focused, root_window_bounds, mut action_handler) ->
+      state = AdapterState.Inactive { is_window_focused: is_window_focused, root_window_bounds: root_window_bounds, action_handler: Arc.clone action_handler }
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+        lock_held = false
+      entry.deactivation_handler.deactivate_accessibility
+    AdapterState.Active(r_impl) ->
+      state = AdapterState.Inactive { is_window_focused: r_impl.is_window_focused, root_window_bounds: r_impl.root_window_bounds, action_handler: r_impl.wrapped_action_handler }
+      if lock_held
+        lock.raw_store state
+        lock.unlock
+        lock_held = false
+      entry.deactivation_handler.deactivate_accessibility
+    _ -> ()
+pub def run_event_loop executor:Executor session_bus:dbus.ZbusConn rx:Channel[Message] -> Result[(), String]
+  session_bus_copy = session_bus
+  block_val = do
+    while true
+      session_bus_copy.executor.tick
+    ()
+  _session_bus_task = executor.spawn block_val "accesskit_session_bus_task"
+  status = (StatusProxy.new session_bus)?
+  changes = status.receive_is_enabled_changed.fuse
+  pin changes
+  messages = rx.fuse
+  pin messages
+  mut atspi_bus = None
+  mut adapters: Array[AdapterEntry] = []
+  while true
+    change = changes.next
+    atspi_bus = None
+    if let Some(mut change) = change
+      if change.get?
+        atspi_bus = (map_or_ignoring_broken_pipe (Bus.new session_bus executor) None Some)?
+    for _entry in adapters
+      mut entry = _entry
+      if atspi_bus.is_some
+        activate_adapter entry
+      else
+        deactivate_adapter entry
+  ()
+
+pub def process_adapter_message atspi_bus:Option[Bus] inout adapters:Array[AdapterEntry] message:Message -> Result[(), String]
+  mut matched = false
+  if not matched
+    match message
+      Message.AddAdapter(id, activation_handler, deactivation_handler, state) ->
+        matched = true
+        adapters.push (AdapterEntry { id: id, activation_handler: activation_handler, deactivation_handler: deactivation_handler, state: state })
+        if atspi_bus.is_some
+          mut entry = adapters.last_mut.unwrap
+          activate_adapter entry
+      _ -> ()
+  if not matched
+    match message
+      Message.RemoveAdapter(id) ->
+        matched = true
+        if let Ok(mut index) = adapters.binary_search_by (fn (entry) = if (entry.id < id) == true then -1 else (if (entry.id > id) == true then 1 else 0))
+          adapters.remove index
+      _ -> ()
+  if not matched
+    match message
+      Message.RegisterInterfaces(inner, inner_2) ->
+        mut node = inner
+        mut interfaces = inner_2
+        matched = true
+        if let Some(bus) = atspi_bus
+          (bus.register_interfaces node interfaces)?
+      _ -> ()
+  if not matched
+    match message
+      Message.UnregisterInterfaces(inner_3, inner_4, inner_5) ->
+        mut adapter_id = inner_3
+        mut node_id = inner_4
+        mut interfaces = inner_5
+        matched = true
+        if let Some(bus) = atspi_bus
+          (bus.unregister_interfaces adapter_id node_id interfaces)?
+      _ -> ()
+  if not matched
+    match message
+      Message.EmitEvent(inner_6, inner_7) ->
+        mut adapter_id = inner_6
+        mut target = inner_7.target
+        mut event = inner_7.event
+        matched = true
+        if let Some(bus) = atspi_bus
+          (bus.emit_object_event adapter_id target event)?
+      _ -> ()
+  if not matched
+    match message
+      Message.EmitEvent(inner_8, inner_9) ->
+        mut adapter_id = inner_8
+        mut target = inner_9.target
+        mut name = inner_9.name
+        mut event = inner_9.event
+        matched = true
+        if let Some(bus) = atspi_bus
+          (bus.emit_window_event adapter_id target name event)?
+      _ -> ()
+  Ok ()

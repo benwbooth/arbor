@@ -1,0 +1,218 @@
+## Auto-ported from portal_wallpaper.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import fs
+import env
+import path
+import sync
+import datetime
+import process
+import log
+import ureq
+import dbus
+import calloop.channel
+pub from arbor.arbor import State
+
+pub def _ben_from_str_radix_i64 s:String radix:i64 -> Result[i64, String]
+  if s.is_empty
+    return Err "empty"
+  mut acc: i64 = 0
+  mut i: i64 = 0
+  while i < s.length
+    b = str_byte_at s i
+    mut d: i64 = -1
+    if b >= 48 and b <= 57
+      d = b - 48
+    elif b >= 97 and b <= 122
+      d = (b - 97) + 10
+    elif b >= 65 and b <= 90
+      d = (b - 65) + 10
+    if d < 0 or d >= radix
+      return Err "invalid digit"
+    acc = (acc * radix) + d
+    i += 1
+  Ok acc
+
+pub def _ben_from_str_radix_u8 s:String radix:i64 -> Result[u8, String]
+  r = _ben_from_str_radix_i64 s radix
+  if r.is_err
+    return Err "invalid"
+  Ok (trunc_u8 r.unwrap)
+
+pub def _ben_from_str_radix_u32 s:String radix:i64 -> Result[u32, String]
+  r = _ben_from_str_radix_i64 s radix
+  if r.is_err
+    return Err "invalid"
+  Ok (trunc_u32 r.unwrap)
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub type OwnedObjectPath = String
+pub type Job = fn (inout State) -> ()
+pub const RESPONSE_SUCCESS: u32 = 0
+pub const RESPONSE_OTHER: u32 = 2
+pub struct Wallpaper
+  pub to_arbor: Channel[Job]
+
+@derive(Debug, Eq)
+pub enum SetOn
+  Background
+  Lockscreen
+  Both
+
+pub def percent_decode s:String -> Array[u8]
+  mut bytes = s.bytes
+  mut out: Array[u8] = []
+  mut i = 0
+  while i < bytes.length
+    if (bytes[i] == 37) and ((i + 2) < bytes.length)
+      if let Ok(mut b) = _ben_from_str_radix_u8 s[(i + 1):(i + 3)] (16 as i64)
+        out.push b
+        i += 3
+        continue
+    out.push bytes[i]
+    i += 1
+  out
+
+## `file:///a%20b.png` → `/a b.png`.
+pub def file_uri_path uri:String -> Option[Path]
+  _sp0 = uri
+  _pfx1 = "file://"
+  mut rest = (if (_sp0.starts_with _pfx1) == true then Some _sp0[_pfx1.length:] else None)?
+  mut path = rest[((rest.find "/")?):]
+  Some (Path (OsString.from_vec (percent_decode path)))
+
+pub def cache_dir -> Option[Path]
+  result = ((env.get "XDG_CACHE_HOME").map (fn (_p) = Path _p)).or_else fn ()
+    (env.get "HOME").map (fn (mut h) = (Path h).join ".cache")
+  mut base = result?
+  Some ((base.join "arbor").join "wallpaper")
+
+pub def extension name:String -> String
+  mut name_2 = (name.split ["?", "#"]).next ?? name
+  _pext2 = (Path name_2).extension
+  result_2 = ((if (_pext2.is_empty) == true then None else Some _pext2).and_then (fn (mut e: String) = Some e)).filter fn (e: String)
+    mut _sc5 = (e.length <= 5)
+    if _sc5
+      result = (_ben_utf8_chars e).all fn (mut c: String)
+        _asc3 = c
+        _ascb4 = if (_asc3.is_empty) == true then -1 else (str_byte_at _asc3 0)
+        ((_ascb4 >= 48) and (_ascb4 <= 57)) or ((_ascb4 >= 65) and (_ascb4 <= 90)) or ((_ascb4 >= 97) and (_ascb4 <= 122))
+      _sc5 = result
+    _sc5
+  (result_2.map (fn (e: String) = ".${e.to_lower}")) ?? ""
+
+## Copies or downloads the image into the cache (a new name each time, so that watchers of the
+## path notice; older copies are removed). Blocking.
+pub def fetch uri:String -> Result[Path, String]
+  result = match cache_dir
+    Some(val) -> Ok(val)
+    None -> Err("no cache directory")
+  mut dir = result?
+  (fs.mkdir_p dir)?
+  stamp = ((Ok (datetime.now_utc.timestamp_millis - 0)).map (fn (mut d) = d)) ?? ""
+  mut dest = dir.join "wallpaper-$stamp${extension uri}"
+  if let Some(mut path) = (file_uri_path uri).or_else (fn () = if ((uri.starts_with "/")) == true then Some uri else None)
+    (fs.copy path dest)?
+  elif (uri.starts_with "http://") or (uri.starts_with "https://")
+    mut agent: ureq.Agent = (ureq.Agent.config_builder.timeout_global (Some (60 * 1000))).build
+    mut resp = (agent.get uri).call?
+    mut bytes = (resp.body_mut.with_config.limit (256 << 20)).read_to_vec?
+    (fs.write_text dest bytes)?
+  else
+    return (Err "unsupported URI")
+  if let Ok(mut entries) = fs.read_dir dir
+    for entry_item in entries.flatten
+      mut entry = entry_item
+      if entry.path != dest
+        fs.remove_file entry.path
+  Ok dest
+
+pub def run command:Array[String] image:Path -> Result[(), String]
+  result = match command.split_first
+    Some(val) -> Ok(val)
+    None -> Err("empty command")
+  let (mut program, mut args) = result?
+  mut status = ((((process.Command.new program).args args).arg image).stdin 2).status?
+  if not (status.success)
+    return (Err "$program failed: $status")
+  Ok ()
+
+## The whole request, blocking (runs on its own thread).
+pub def set_wallpaper uri:String set_on:SetOn background:Option[Array[String]] lockscreen:Option[Array[String]] -> Result[(), String]
+  commands: Array[Array[String]] = match set_on
+    SetOn.Background -> background
+    SetOn.Lockscreen -> lockscreen
+    SetOn.Both -> background.chain lockscreen
+  if not (not commands.is_empty)
+    return (Err "no portal { wallpaper-command } configured for $set_on")
+  mut image = (fetch uri)?
+  for command_item in commands
+    mut command = command_item
+    (run command image)?
+  Ok ()
+
+impl Wallpaper
+  pub def set_wallpaper_uri self _handle:String app_id:String _parent_window:String uri:String options:Dict[String, json.Json] -> u32
+    mut set_on = match (options.get "set-on").and_then (fn (mut v: json.Json) = (try_from v).ok)
+      Some("lockscreen") -> SetOn.Lockscreen
+      Some("both") -> SetOn.Both
+      _ -> SetOn.Background
+    log.debug ("app_id=$app_id uri=$uri set_on=$set_on " + "Wallpaper SetWallpaperURI")
+    let (mut tx, mut rx) = async_channel.bounded 1
+    value = fn (mut state)
+      portal = state.arbor.config.portal
+      tx.try_send (portal.wallpaper_command, portal.lockscreen_wallpaper_command)
+      ()
+    sent = if (self.to_arbor.send value) == true then Ok () else Err "closed"
+    if sent.is_err
+      return RESPONSE_OTHER
+    _rcv6 = rx.recv
+    let Ok((mut background, mut lockscreen)) = if (_rcv6.is_some) == true then Ok (_rcv6.unwrap) else Err "closed" else
+      return RESPONSE_OTHER
+    let (mut tx, mut rx) = async_channel.bounded 1
+    value_2 = fn ()
+      tx.send_blocking (set_wallpaper uri set_on background lockscreen)
+      ()
+    result = (sync.ThreadBuilder.new.name "portal wallpaper").spawn fn ()
+      tx.send_blocking (set_wallpaper uri set_on background lockscreen)
+      ()
+    spawned = result
+    if spawned.is_err
+      return RESPONSE_OTHER
+    _rcv7 = rx.recv
+    match if (_rcv7.is_some) == true then Ok (_rcv7.unwrap) else Err "closed"
+      Ok(Ok(())) -> RESPONSE_SUCCESS
+      Ok(Err(err)) ->
+        log.warn "error setting the wallpaper from $app_id: $err"
+        RESPONSE_OTHER
+      Err(_) -> RESPONSE_OTHER
+
+
+## Adds the Wallpaper interface to arbor's portal backend connection (the one that owns
+## `org.freedesktop.impl.portal.desktop.arbor`).
+pub def register conn:dbus.ZbusConn event_loop:LoopHandle[State] -> Result[(), String]
+  let (to_arbor, mut from_dbus) = calloop.channel.channel[Job]
+  result = event_loop.insert_source from_dbus fn (event, _, mut state)
+    match event
+      calloop.channel.Event.Msg(job) -> job state
+      calloop.channel.Event.Closed -> ()
+  (result.map_err (fn (err) = "$err"))?
+  (conn.object_server.at "/org/freedesktop/portal/desktop" (Wallpaper { to_arbor: to_arbor }))?
+  Ok ()

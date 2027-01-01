@@ -1,0 +1,736 @@
+## Auto-ported from contiguous.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import iter
+import rs_compat
+import sync
+import log
+pub from aho_corasick.automaton import Automaton
+import aho_corasick.nfa.noncontiguous as noncontiguous
+pub from aho_corasick.util.alphabet import ByteClasses
+pub from aho_corasick.util.app_error import BuildError
+pub from aho_corasick.util.app_error import MatchError
+pub from aho_corasick.util.int import Usize
+pub from aho_corasick.util.int import U16
+pub from aho_corasick.util.int import U32
+pub from aho_corasick.util.prefilter import Prefilter
+pub from aho_corasick.util.primitives import IteratorIndexExt
+pub from aho_corasick.util.primitives import PatternID
+pub from aho_corasick.util.primitives import SmallIndex
+pub from aho_corasick.util.primitives import StateID
+pub from aho_corasick.util.search import Anchored
+pub from aho_corasick.util.search import MatchKind
+pub from aho_corasick.util.special import Special
+pub from aho_corasick.automaton import fmt_state_indicator
+pub from aho_corasick.automaton import sparse_transitions
+pub from aho_corasick.util.debug import DebugByte
+
+pub def _ben_fmt_dec val:i64 width:i64 -> String
+  mut neg = false
+  mut v = val
+  if v < 0
+    neg = true
+    v = -v
+  mut s = "$v"
+  target_w = if neg == true then (width - 1) else width
+  while s.length < target_w
+    s = "0$s"
+  if neg
+    return "-$s"
+  s
+## A contiguous NFA implementation of Aho-Corasick.
+##
+## When possible, prefer using [`AhoCorasick`](crate::AhoCorasick) instead of
+## this type directly. Using an `NFA` directly is typically only necessary
+## when one needs access to the [`Automaton`] trait implementation.
+##
+## This NFA can only be built by first constructing a [`noncontiguous::NFA`].
+## Both [`NFA::new`] and [`Builder::build`] do this for you automatically, but
+## [`Builder::build_from_noncontiguous`] permits doing it explicitly.
+##
+## The main difference between a noncontiguous NFA and a contiguous NFA is
+## that the latter represents all of its states and transitions in a single
+## allocation, where as the former uses a separate allocation for each state.
+## Doing this at construction time while keeping a low memory footprint isn't
+## feasible, which is primarily why there are two different NFA types: one
+## that does the least amount of work possible to build itself, and another
+## that does a little extra work to compact itself and make state transitions
+## faster by making some states use a dense representation.
+##
+## Because a contiguous NFA uses a single allocation, there is a lot more
+## opportunity for compression tricks to reduce the heap memory used. Indeed,
+## it is not uncommon for a contiguous NFA to use an order of magnitude less
+## heap memory than a noncontiguous NFA. Since building a contiguous NFA
+## usually only takes a fraction of the time it takes to build a noncontiguous
+## NFA, the overall build time is not much slower. Thus, in most cases, a
+## contiguous NFA is the best choice.
+##
+## Since a contiguous NFA uses various tricks for compression and to achieve
+## faster state transitions, currently, its limit on the number of states
+## is somewhat smaller than what a noncontiguous NFA can achieve. Generally
+## speaking, you shouldn't expect to run into this limit if the number of
+## patterns is under 1 million. It is plausible that this limit will be
+## increased in the future. If the limit is reached, building a contiguous NFA
+## will return an error. Often, since building a contiguous NFA is relatively
+## cheap, it can make sense to always try it even if you aren't sure if it
+## will fail or not. If it does, you can always fall back to a noncontiguous
+## NFA. (Indeed, the main [`AhoCorasick`](crate::AhoCorasick) type employs a
+## strategy similar to this at construction time.)
+##
+## # Example
+##
+## This example shows how to build an `NFA` directly and use it to execute
+## [`Automaton::try_find`]:
+##
+## ```
+## use aho_corasick::{
+## automaton::Automaton,
+## nfa::contiguous::NFA,
+## Input, Match,
+## };
+##
+## let patterns = &["b", "abc", "abcd"];
+## let haystack = "abcd";
+##
+## let nfa = NFA::new(patterns).unwrap();
+## assert_eq!(
+## Some(Match::must(0, 1..2)),
+## nfa.try_find(&Input::new(haystack))?,
+## );
+## # Ok::<(), Box<dyn std::error::Error>>(())
+## ```
+##
+## It is also possible to implement your own version of `try_find`. See the
+## [`Automaton`] documentation for an example.
+pub struct NFA
+  ## The raw NFA representation. Each state is packed with a header
+  ## (containing the format of the state, the failure transition and, for
+  ## a sparse state, the number of transitions), its transitions and any
+  ## matching pattern IDs for match states.
+  pub repr: Array[u32]
+  ## The length of each pattern. This is used to compute the start offset
+  ## of a match.
+  pub pattern_lens: Array[SmallIndex]
+  ## The total number of states in this NFA.
+  pub state_len: i64
+  ## A prefilter for accelerating searches, if one exists.
+  pub prefilter: Option[Prefilter]
+  ## The match semantics built into this NFA.
+  pub match_kind: MatchKind
+  ## The alphabet size, or total number of equivalence classes, for this
+  ## NFA. Dense states always have this many transitions.
+  pub alphabet_len: i64
+  ## The equivalence classes for this NFA. All transitions, dense and
+  ## sparse, are defined on equivalence classes and not on the 256 distinct
+  ## byte values.
+  pub byte_classes: ByteClasses
+  ## The length of the shortest pattern in this automaton.
+  pub min_pattern_len: i64
+  ## The length of the longest pattern in this automaton.
+  pub max_pattern_len: i64
+  ## The information required to deduce which states are "special" in this
+  ## NFA.
+  pub special: Special
+
+impl NFA
+  ## Create a new Aho-Corasick contiguous NFA using the default
+  ## configuration.
+  ##
+  ## Use a [`Builder`] if you want to change the configuration.
+  pub def new[I, P] patterns:I -> Result[NFA, BuildError]
+    NFA.builder.build patterns
+
+  ## A convenience method for returning a new Aho-Corasick contiguous NFA
+  ## builder.
+  ##
+  ## This usually permits one to just import the `NFA` type.
+  pub def builder -> Builder
+    Builder.new
+
+
+impl NFA
+  pub def DEAD -> StateID
+    return StateID.new_unchecked 0
+  pub def FAIL -> StateID
+    return StateID.new_unchecked 1
+
+impl Automaton for NFA
+  def start_state self anchored:Anchored -> Result[StateID, MatchError]
+    match anchored
+      Anchored.No ->
+        Ok self.special.start_unanchored_id
+      Anchored.Yes ->
+        Ok self.special.start_anchored_id
+  def next_state self anchored:Anchored sid:StateID byte:u8 -> StateID
+    mut repr = self.repr
+    mut r_class = self.byte_classes.get byte
+    u32tosid = StateID.from_u32_unchecked
+    while true
+      o = sid.as_usize
+      kind = repr[o] & 0xFF
+      if kind == State.KIND_DENSE
+        next = u32tosid repr[(o + 2) + (usize.r_from r_class)]
+        if next != NFA.FAIL
+          return next
+      elif kind == State.KIND_ONE
+        if r_class == repr[o].low_u16.high_u8
+          return u32tosid repr[o + 2]
+      else
+        mut trans_len = kind.as_usize
+        classes_len = u32_len trans_len
+        trans_offset = (o + 2) + classes_len
+        for (mut i, mut chunk) in repr[(o + 2):][:classes_len].enumerate
+          classes = chunk.to_ne_bytes
+          if classes[0] == r_class
+            return u32tosid repr[trans_offset + (i * 4)]
+          if classes[1] == r_class
+            return u32tosid repr[(trans_offset + (i * 4)) + 1]
+          if classes[2] == r_class
+            return u32tosid repr[(trans_offset + (i * 4)) + 2]
+          if classes[3] == r_class
+            return u32tosid repr[(trans_offset + (i * 4)) + 3]
+      if anchored.is_anchored
+        return NFA.DEAD
+      sid = u32tosid repr[o + 1]
+    ()
+  def is_special self sid:StateID -> bool
+    sid <= self.special.max_special_id
+  def is_dead self sid:StateID -> bool
+    sid == NFA.DEAD
+  def is_match self sid:StateID -> bool
+    (not (self.is_dead sid)) and (sid <= self.special.max_match_id)
+  def is_start self sid:StateID -> bool
+    (sid == self.special.start_unanchored_id) or (sid == self.special.start_anchored_id)
+  def match_kind self -> MatchKind
+    self.match_kind
+  def patterns_len self -> i64
+    self.pattern_lens.length
+  def pattern_len self pid:PatternID -> i64
+    self.pattern_lens[pid].as_usize
+  def min_pattern_len self -> i64
+    self.min_pattern_len
+  def max_pattern_len self -> i64
+    self.max_pattern_len
+  def match_len self sid:StateID -> i64
+    State.match_len self.alphabet_len self.repr[sid.as_usize:]
+  def match_pattern self sid:StateID index:i64 -> PatternID
+    State.match_pattern self.alphabet_len self.repr[sid.as_usize:] index
+  def memory_usage self -> i64
+    ((self.repr.length * (sizeof u32)) + (self.pattern_lens.length * (sizeof SmallIndex))) + (self.prefilter.map_or 0 (fn (p) = p.memory_usage))
+  def prefilter self -> Option[Prefilter]
+    self.prefilter
+
+impl Debug for NFA
+  def fmt self inout f:Formatter -> Result
+    f += "contiguous::NFA(" + "\n"
+    mut sid = NFA.DEAD
+    while true
+      mut raw = self.repr[sid.as_usize:]
+      if raw.is_empty
+        break
+      mut is_match = self.is_match sid
+      state = State.read self.alphabet_len is_match raw
+      (fmt_state_indicator f self sid)?
+      f += "${_ben_fmt_dec (sid.as_usize as i64) 6}(${_ben_fmt_dec (state.r_fail.as_usize as i64) 6}): "
+      (state.fmt f)?
+      f += "\n"
+      if self.is_match sid
+        f += "         matches: "
+        for _i in 0..state.match_len
+          mut i = _i
+          pid = State.match_pattern self.alphabet_len raw i
+          if i > 0
+            f += ", "
+          f += "${pid.as_usize}"
+        f += "\n"
+      if sid == NFA.DEAD
+        f += "F ${_ben_fmt_dec (NFA.FAIL.as_usize as i64) 6}:" + "\n"
+      mut len = State.len self.alphabet_len is_match raw
+      sid = (StateID.new (sid.as_usize.checked_add len).unwrap).unwrap
+    f += "match kind: ${self.match_kind}" + "\n"
+    f += "prefilter: ${self.prefilter.is_some}" + "\n"
+    f += "state length: ${self.state_len}" + "\n"
+    f += "pattern length: ${self.patterns_len}" + "\n"
+    f += "shortest pattern length: ${self.min_pattern_len}" + "\n"
+    f += "longest pattern length: ${self.max_pattern_len}" + "\n"
+    f += "alphabet length: ${self.alphabet_len}" + "\n"
+    f += "byte classes: ${self.byte_classes}" + "\n"
+    f += "memory usage: ${self.memory_usage}" + "\n"
+    f += ")" + "\n"
+    Ok ()
+
+## The "in memory" representation a single dense or sparse state.
+##
+## A `State`'s in memory representation is not ever actually materialized
+## during a search with a contiguous NFA. Doing so would be too slow. (Indeed,
+## the only time a `State` is actually constructed is in `Debug` impls.)
+## Instead, a `State` exposes a number of static methods for reading certain
+## things from the raw binary encoding of the state.
+pub struct State
+  ## The state to transition to when 'class_to_next' yields a transition
+  ## to the FAIL state.
+  pub r_fail: StateID
+  ## The number of pattern IDs in this state. For a non-match state, this is
+  ## always zero. Otherwise it is always bigger than zero.
+  pub match_len: i64
+  ## The sparse or dense representation of the transitions for this state.
+  pub trans: StateTrans
+
+## The underlying representation of sparse or dense transitions for a state.
+##
+## Note that like `State`, we don't typically construct values of this type
+## during a search since we don't always need all values and thus would
+## represent a lot of wasteful work.
+pub enum StateTrans
+  ## A sparse representation of transitions for a state, where only non-FAIL
+  ## transitions are explicitly represented.
+  Sparse(classes: Array[u32], nexts: Array[u32])
+  ## A "one transition" state that is never a match state.
+  ##
+  ## These are by far the most common state, so we use a specialized and
+  ## very compact representation for them.
+  One(r_class: u8, next: u32)
+  ## A dense representation of transitions for a state, where all
+  ## transitions are explicitly represented, including transitions to the
+  ## FAIL state.
+  Dense(class_to_next: Array[u32])
+
+impl State
+  pub def KIND -> i64
+    return 0
+  pub def KIND_DENSE -> u32
+    return 0xFF
+  pub def KIND_ONE -> u32
+    return 0xFE
+  pub def MAX_SPARSE_TRANSITIONS -> i64
+    return 127
+  ## Remap state IDs in-place.
+  ##
+  ## `state` should be the the raw binary encoding of a state. (The start
+  ## of the slice must correspond to the start of the state, but the slice
+  ## may extend past the end of the encoding of the state.)
+  pub def remap alphabet_len:i64 old_to_new:Array[StateID] inout state:Array[u32] -> Result[(), BuildError]
+    kind = State.kind state
+    if kind == State.KIND_DENSE
+      state[1] = old_to_new[state[1].as_usize].as_u32
+      for _next in state[2:][:alphabet_len]
+        mut next = _next
+        next = old_to_new[next.as_usize].as_u32
+    elif kind == State.KIND_ONE
+      state[1] = old_to_new[state[1].as_usize].as_u32
+      state[2] = old_to_new[state[2].as_usize].as_u32
+    else
+      mut trans_len = State.sparse_trans_len state
+      classes_len = u32_len trans_len
+      state[1] = old_to_new[state[1].as_usize].as_u32
+      for _next in state[(2 + classes_len):][:trans_len]
+        mut next = _next
+        next = old_to_new[next.as_usize].as_u32
+    Ok ()
+
+  ## Returns the length, in number of u32s, of this state.
+  ##
+  ## This is useful for reading states consecutively, e.g., in the Debug
+  ## impl without needing to store a separate map from state index to state
+  ## identifier.
+  ##
+  ## `state` should be the the raw binary encoding of a state. (The start
+  ## of the slice must correspond to the start of the state, but the slice
+  ## may extend past the end of the encoding of the state.)
+  pub def len alphabet_len:i64 is_match:bool state:Array[u32] -> i64
+    kind_len = 1
+    fail_len = 1
+    kind = State.kind state
+    branch_val = do
+      if kind == State.KIND_DENSE
+        (0, alphabet_len)
+      elif kind == State.KIND_ONE
+        (0, 1)
+      else
+        mut trans_len = State.sparse_trans_len state
+        classes_len = u32_len trans_len
+        (classes_len, trans_len)
+    mut (classes_len, trans_len) = branch_val
+    match_len = do
+      if not is_match
+        0
+      elif (State.match_len alphabet_len state) == 1
+        1
+      else
+        1 + (State.match_len alphabet_len state)
+    (((kind_len + fail_len) + classes_len) + trans_len) + match_len
+
+  ## Returns the kind of this state.
+  ##
+  ## This only includes the low byte.
+  pub def kind state:Array[u32] -> u32
+    state[State.KIND] & 0xFF
+
+  ## Get the number of sparse transitions in this state. This can never
+  ## be more than State::MAX_SPARSE_TRANSITIONS, as all states with more
+  ## transitions are encoded as dense states.
+  ##
+  ## `state` should be the the raw binary encoding of a sparse state. (The
+  ## start of the slice must correspond to the start of the state, but the
+  ## slice may extend past the end of the encoding of the state.) If this
+  ## isn't a sparse state, then the return value is unspecified.
+  ##
+  ## Do note that this is only legal to call on a sparse state. So for
+  ## example, "one transition" state is not a sparse state, so it would not
+  ## be legal to call this method on such a state.
+  pub def sparse_trans_len state:Array[u32] -> i64
+    (state[State.KIND] & 0xFF).as_usize
+
+  ## Returns the total number of matching pattern IDs in this state. Calling
+  ## this on a state that isn't a match results in unspecified behavior.
+  ## Thus, the returned number is never 0 for all correct calls.
+  ##
+  ## `state` should be the the raw binary encoding of a state. (The start
+  ## of the slice must correspond to the start of the state, but the slice
+  ## may extend past the end of the encoding of the state.)
+  pub def match_len alphabet_len:i64 state:Array[u32] -> i64
+    packed = do
+      if (State.kind state) == State.KIND_DENSE
+        start = 2 + alphabet_len
+        state[start].as_usize
+      else
+        mut trans_len = State.sparse_trans_len state
+        classes_len = u32_len trans_len
+        start = (2 + classes_len) + trans_len
+        state[start].as_usize
+    if (packed & (1 << 31)) == 0
+      packed
+    else
+      1
+
+  ## Returns the pattern ID corresponding to the given index for the state
+  ## given. The `index` provided must be less than the number of pattern IDs
+  ## in this state.
+  ##
+  ## `state` should be the the raw binary encoding of a state. (The start of
+  ## the slice must correspond to the start of the state, but the slice may
+  ## extend past the end of the encoding of the state.)
+  ##
+  ## If the given state is not a match state or if the index is out of
+  ## bounds, then this has unspecified behavior.
+  pub def match_pattern alphabet_len:i64 state:Array[u32] index:i64 -> PatternID
+    start = do
+      if (State.kind state) == State.KIND_DENSE
+        2 + alphabet_len
+      else
+        mut trans_len = State.sparse_trans_len state
+        classes_len = u32_len trans_len
+        (2 + classes_len) + trans_len
+    packed = state[start]
+    mut pid = do
+      if (packed & (1 << 31)) == 0
+        state[(start + 1) + index]
+      else
+        assert_eq 0 index
+        packed & (~(1 << 31))
+    PatternID.from_u32_unchecked pid
+
+  ## Read a state's binary encoding to its in-memory representation.
+  ##
+  ## `alphabet_len` should be the total number of transitions defined for
+  ## dense states.
+  ##
+  ## `is_match` should be true if this state is a match state and false
+  ## otherwise.
+  ##
+  ## `state` should be the the raw binary encoding of a state. (The start
+  ## of the slice must correspond to the start of the state, but the slice
+  ## may extend past the end of the encoding of the state.)
+  pub def read alphabet_len:i64 is_match:bool state:Array[u32] -> State
+    kind = State.kind state
+    match_len = if (not is_match) == true then 0 else (State.match_len alphabet_len state)
+    branch_val = do
+      if kind == State.KIND_DENSE
+        r_fail = StateID.from_u32_unchecked state[1]
+        class_to_next = state[2:][:alphabet_len]
+        (StateTrans.Dense class_to_next, r_fail)
+      elif kind == State.KIND_ONE
+        r_fail = StateID.from_u32_unchecked state[1]
+        r_class = state[State.KIND].low_u16.high_u8
+        next = state[2]
+        (StateTrans.One r_class next, r_fail)
+      else
+        r_fail = StateID.from_u32_unchecked state[1]
+        mut trans_len = State.sparse_trans_len state
+        classes_len = u32_len trans_len
+        classes = state[2:][:classes_len]
+        nexts = state[(2 + classes_len):][:trans_len]
+        (StateTrans.Sparse classes nexts, r_fail)
+    (trans, r_fail) = branch_val
+    State { r_fail: r_fail, match_len: match_len, trans: trans }
+
+  ## Encode the "old" state from a noncontiguous NFA to its binary
+  ## representation to the given `dst` slice. `classes` should be the byte
+  ## classes computed for the noncontiguous NFA that the given state came
+  ## from.
+  ##
+  ## This returns an error if `dst` became so big that `StateID`s can no
+  ## longer be created for new states. Otherwise, it returns the state ID of
+  ## the new state created.
+  ##
+  ## When `force_dense` is true, then the encoded state will always use a
+  ## dense format. Otherwise, the choice between dense and sparse will be
+  ## automatically chosen based on the old state.
+  pub def write nnfa:noncontiguous.NFA oldsid:StateID old:noncontiguous.State classes:ByteClasses inout dst:Array[u32] force_dense:bool -> Result[StateID, BuildError]
+    call_res = (StateID.new dst.length).map_err fn (e)
+      BuildError.state_id_overflow StateID.MAX.as_u64 e.attempted
+    mut sid = call_res?
+    mut old_len = (nnfa.iter_trans oldsid).length
+    mut kind = do
+      if force_dense or (old_len > State.MAX_SPARSE_TRANSITIONS)
+        State.KIND_DENSE
+      elif (old_len == 1) and (not old.is_match)
+        State.KIND_ONE
+      else
+        (u32.try_from old_len).unwrap
+    if kind == State.KIND_DENSE
+      dst.push kind
+      dst.push old.r_fail.as_u32
+      (State.write_dense_trans nnfa oldsid classes dst)?
+    elif kind == State.KIND_ONE
+      t = (nnfa.iter_trans oldsid).next.unwrap
+      r_class = u32.r_from (classes.get t.byte)
+      dst.push (kind | (r_class << 8))
+      dst.push old.r_fail.as_u32
+      dst.push t.next.as_u32
+    else
+      dst.push kind
+      dst.push old.r_fail.as_u32
+      (State.write_sparse_trans nnfa oldsid classes dst)?
+    if old.is_match
+      matches_len = (nnfa.iter_matches oldsid).length
+      if matches_len == 1
+        pid = (nnfa.iter_matches oldsid).next.unwrap.as_u32
+        assert_eq 0 (pid & (1 << 31))
+        dst.push ((1 << 31) | pid)
+      else
+        assert_eq 0 (matches_len & (1 << 31))
+        dst.push matches_len.as_u32
+        dst.extend ((nnfa.iter_matches oldsid).map (fn (pid) = pid.as_u32))
+    Ok sid
+
+  ## Encode the "old" state transitions from a noncontiguous NFA to its
+  ## binary sparse representation to the given `dst` slice. `classes` should
+  ## be the byte classes computed for the noncontiguous NFA that the given
+  ## state came from.
+  ##
+  ## This returns an error if `dst` became so big that `StateID`s can no
+  ## longer be created for new states.
+  pub def write_sparse_trans nnfa:noncontiguous.NFA oldsid:StateID classes:ByteClasses inout dst:Array[u32] -> Result[(), BuildError]
+    mut (chunk, len) = ([0; 4], 0)
+    for t in nnfa.iter_trans oldsid
+      chunk[len] = classes.get t.byte
+      len += 1
+      if len == 4
+        dst.push (u32.from_ne_bytes chunk)
+        chunk = [0; 4]
+        len = 0
+    if len > 0
+      repeat = chunk[len - 1]
+      while len < 4
+        chunk[len] = repeat
+        len += 1
+      dst.push (u32.from_ne_bytes chunk)
+    for t in nnfa.iter_trans oldsid
+      dst.push t.next.as_u32
+    Ok ()
+
+  ## Encode the "old" state transitions from a noncontiguous NFA to its
+  ## binary dense representation to the given `dst` slice. `classes` should
+  ## be the byte classes computed for the noncontiguous NFA that the given
+  ## state came from.
+  ##
+  ## This returns an error if `dst` became so big that `StateID`s can no
+  ## longer be created for new states.
+  pub def write_dense_trans nnfa:noncontiguous.NFA oldsid:StateID classes:ByteClasses inout dst:Array[u32] -> Result[(), BuildError]
+    start = dst.length
+    dst.extend ((iter.repeat noncontiguous.NFA.FAIL.as_u32).take classes.alphabet_len)
+    assert (start < dst.length)
+    for t in nnfa.iter_trans oldsid
+      dst[start + (usize.r_from (classes.get t.byte))] = t.next.as_u32
+    Ok ()
+
+  ## Return an iterator over every explicitly defined transition in this
+  ## state.
+  pub def transitions self -> Iterator
+    mut i = 0
+    iter.from_fn fn ()
+      match self.trans
+        StateTrans.Sparse(classes, mut nexts) ->
+          if i >= nexts.length
+            return None
+          chunk = classes[i / 4]
+          r_class = chunk.to_ne_bytes[i % 4]
+          next = StateID.from_u32_unchecked nexts[i]
+          i += 1
+          Some (r_class, next)
+        StateTrans.One(r_class, mut next) ->
+          if i == 0
+            i += 1
+            Some (r_class, StateID.from_u32_unchecked next)
+          else
+            None
+        StateTrans.Dense(mut class_to_next) ->
+          if i >= class_to_next.length
+            return None
+          r_class = i.as_u8
+          next = StateID.from_u32_unchecked class_to_next[i]
+          i += 1
+          Some (r_class, next)
+
+
+impl Debug for State
+  def fmt self inout f:Formatter -> Result
+    it = ((sparse_transitions self.transitions).filter (fn (pair) = pair.2 != NFA.FAIL)).enumerate
+    for entry in it
+      mut i = entry.0
+      mut start = (entry.1).0
+      mut r_end = (entry.1).1
+      mut sid = (entry.1).2
+      if i > 0
+        f += ", "
+      if start == r_end
+        f += "${DebugByte start} => ${sid.as_usize}"
+      else
+        f += "${DebugByte start}-${DebugByte r_end} => ${sid.as_usize}"
+    Ok ()
+
+## A builder for configuring an Aho-Corasick contiguous NFA.
+##
+## This builder has a subset of the options available to a
+## [`AhoCorasickBuilder`](crate::AhoCorasickBuilder). Of the shared options,
+## their behavior is identical.
+@derive(Debug)
+pub struct Builder
+  pub noncontiguous: noncontiguous.Builder
+  pub dense_depth: i64
+  pub byte_classes: bool
+
+impl Builder
+  pub def default -> Builder
+    Builder { noncontiguous: Builder.new, dense_depth: 2, byte_classes: true }
+
+  pub def default_val -> Builder = Builder.default
+
+impl Builder
+  ## Create a new builder for configuring an Aho-Corasick contiguous NFA.
+  pub def new -> Builder
+    Builder.default_val
+
+  ## Build an Aho-Corasick contiguous NFA from the given iterator of
+  ## patterns.
+  ##
+  ## A builder may be reused to create more NFAs.
+  pub def build[I, P] self patterns:I -> Result[NFA, BuildError]
+    mut nnfa = (self.noncontiguous.build patterns)?
+    self.build_from_noncontiguous nnfa
+
+  ## Build an Aho-Corasick contiguous NFA from the given noncontiguous NFA.
+  ##
+  ## Note that when this method is used, only the `dense_depth` and
+  ## `byte_classes` settings on this builder are respected. The other
+  ## settings only apply to the initial construction of the Aho-Corasick
+  ## automaton. Since using this method requires that initial construction
+  ## has already completed, all settings impacting only initial construction
+  ## are no longer relevant.
+  pub def build_from_noncontiguous self nnfa:noncontiguous.NFA -> Result[NFA, BuildError]
+    log.debug "building contiguous NFA"
+    byte_classes = if (self.byte_classes) == true then nnfa.byte_classes else ByteClasses.singletons
+    mut index_to_state_id = [NFA.DEAD; nnfa.states.length]
+    mut nfa = NFA { repr: [], pattern_lens: nnfa.pattern_lens_raw.to_vec, state_len: nnfa.states.length, prefilter: nnfa.prefilter.map (fn (p) = p), match_kind: nnfa.match_kind, alphabet_len: byte_classes.alphabet_len, byte_classes: byte_classes, min_pattern_len: nnfa.min_pattern_len, max_pattern_len: nnfa.max_pattern_len, special: Special.zero }
+    for (mut oldsid, mut state) in nnfa.states.with_state_ids
+      if oldsid == noncontiguous.NFA.FAIL
+        index_to_state_id[oldsid] = NFA.FAIL
+        continue
+      mut force_dense = state.depth.as_usize < self.dense_depth
+      newsid = (State.write nnfa oldsid state nfa.byte_classes nfa.repr force_dense)?
+      index_to_state_id[oldsid] = newsid
+    for newsid in index_to_state_id
+      if newsid == NFA.FAIL
+        continue
+      mut state = nfa.repr[newsid.as_usize:]
+      (State.remap nfa.alphabet_len index_to_state_id state)?
+    remap = index_to_state_id
+    old = nnfa.special
+    mut new = nfa.special
+    new.max_special_id = remap[old.max_special_id]
+    new.max_match_id = remap[old.max_match_id]
+    new.start_unanchored_id = remap[old.start_unanchored_id]
+    new.start_anchored_id = remap[old.start_anchored_id]
+    log.debug "contiguous NFA built, <states: ${nfa.state_len}, size: ${nfa.memory_usage}, alphabet len: ${nfa.byte_classes.alphabet_len}>"
+    nfa.repr.shrink_to_fit
+    nfa.pattern_lens.shrink_to_fit
+    Ok nfa
+
+  ## Set the desired match semantics.
+  ##
+  ## This only applies when using [`Builder::build`] and not
+  ## [`Builder::build_from_noncontiguous`].
+  ##
+  ## See
+  ## [`AhoCorasickBuilder::match_kind`](crate::AhoCorasickBuilder::match_kind)
+  ## for more documentation and examples.
+  pub def match_kind inout self kind:MatchKind -> Builder
+    self.noncontiguous.match_kind kind
+    self
+
+  ## Enable ASCII-aware case insensitive matching.
+  ##
+  ## This only applies when using [`Builder::build`] and not
+  ## [`Builder::build_from_noncontiguous`].
+  ##
+  ## See
+  ## [`AhoCorasickBuilder::ascii_case_insensitive`](crate::AhoCorasickBuilder::ascii_case_insensitive)
+  ## for more documentation and examples.
+  pub def ascii_case_insensitive inout self yes:bool -> Builder
+    self.noncontiguous.ascii_case_insensitive yes
+    self
+
+  ## Enable heuristic prefilter optimizations.
+  ##
+  ## This only applies when using [`Builder::build`] and not
+  ## [`Builder::build_from_noncontiguous`].
+  ##
+  ## See
+  ## [`AhoCorasickBuilder::prefilter`](crate::AhoCorasickBuilder::prefilter)
+  ## for more documentation and examples.
+  pub def prefilter inout self yes:bool -> Builder
+    self.noncontiguous.prefilter yes
+    self
+
+  ## Set the limit on how many states use a dense representation for their
+  ## transitions. Other states will generally use a sparse representation.
+  ##
+  ## See
+  ## [`AhoCorasickBuilder::dense_depth`](crate::AhoCorasickBuilder::dense_depth)
+  ## for more documentation and examples.
+  pub def dense_depth inout self depth:i64 -> Builder
+    self.dense_depth = depth
+    self
+
+  ## A debug setting for whether to attempt to shrink the size of the
+  ## automaton's alphabet or not.
+  ##
+  ## This should never be enabled unless you're debugging an automaton.
+  ## Namely, disabling byte classes makes transitions easier to reason
+  ## about, since they use the actual bytes instead of equivalence classes.
+  ## Disabling this confers no performance benefit at search time.
+  ##
+  ## See
+  ## [`AhoCorasickBuilder::byte_classes`](crate::AhoCorasickBuilder::byte_classes)
+  ## for more documentation and examples.
+  pub def byte_classes inout self yes:bool -> Builder
+    self.byte_classes = yes
+    self
+
+
+## Computes the number of u32 values needed to represent one byte per the
+## number of transitions given.
+pub def u32_len ntrans:i64 -> i64
+  if (ntrans % 4) == 0
+    ntrans >> 2
+  else
+    (ntrans >> 2) + 1

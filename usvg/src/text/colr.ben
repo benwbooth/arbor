@@ -1,0 +1,384 @@
+## Auto-ported from colr.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import log
+import tiny_skia_path
+pub from usvg.parser import OptionLog
+pub from skrifa import DrawMemory
+pub from skrifa.font.glyph.color import Brush
+pub from skrifa.font.glyph.color import ColorStop
+pub from skrifa.font.glyph.color import CompositeMode
+pub from skrifa.font.glyph.color import Extend
+pub from skrifa.font.glyph.color import PaintSink
+pub from skrifa.font.glyph.outline import DrawOptions
+pub from skrifa.font.glyph.outline import PathSink
+pub from skrifa.raw.types import BoundingBox
+pub from skrifa.raw.types import GlyphId
+pub from skrifa.raw.types import Matrix
+pub from skrifa.raw.types import Point
+pub from svgtypes import Color
+pub from tiny_skia_path import Transform
+pub from tiny_skia_path import Point
+pub from tiny_skia_path import Rect
+
+pub struct Builder
+  pub path: String
+  pub min_x: f32
+  pub min_y: f32
+  pub max_x: f32
+  pub max_y: f32
+
+impl Builder
+  pub def new inout path:String -> Builder
+    Builder { path: path, min_x: 3.40282347e38, min_y: 3.40282347e38, max_x: -3.40282347e38, max_y: -3.40282347e38 }
+
+  pub def add_point inout self x:f32 y:f32 -> ()
+    min_val = self.min_x
+    self.min_x = if (min_val < x) == true then min_val else x
+    min_val_2 = self.min_y
+    self.min_y = if (min_val_2 < y) == true then min_val_2 else y
+    max_val = self.max_x
+    self.max_x = if (max_val > x) == true then max_val else x
+    max_val_2 = self.max_y
+    self.max_y = if (max_val_2 > y) == true then max_val_2 else y
+
+  ## Returns a conservative bounding box of the written path.
+  ## It includes curve control points, so it can be larger than the exact
+  ## bounding box, but never smaller.
+  pub def bounds self -> Option[tiny_skia_path.Rect]
+    if (self.min_x <= self.max_x) and (self.min_y <= self.max_y)
+      tiny_skia_path.Rect.from_ltrb self.min_x self.min_y self.max_x self.max_y
+    else
+      None
+
+  pub def finish inout self -> ()
+    if not self.path.is_empty
+      self.path.pop
+
+
+impl PathSink for Builder
+  def move_to inout self x:f32 y:f32 -> ()
+    self.add_point x y
+    self.path += "M $x $y "
+  def line_to inout self x:f32 y:f32 -> ()
+    self.add_point x y
+    self.path += "L $x $y "
+  def quad_to inout self cx0:f32 cy0:f32 x:f32 y:f32 -> ()
+    self.add_point cx0 cy0
+    self.add_point x y
+    self.path += "Q $cx0 $cy0 $x $y "
+  def curve_to inout self cx0:f32 cy0:f32 cx1:f32 cy1:f32 x:f32 y:f32 -> ()
+    self.add_point cx0 cy0
+    self.add_point cx1 cy1
+    self.add_point x y
+    self.path += "C $cx0 $cy0 $cx1 $cy1 $x $y "
+  def close inout self -> ()
+    self.path += "Z "
+
+pub protocol XmlWriterExt
+  def write_color_attribute inout self name:String ts:Color -> ()
+  def write_transform_attribute inout self name:String ts:Matrix[f32] -> ()
+  def write_spread_method_attribute inout self method:Extend -> ()
+
+impl XmlWriterExt for xmlwriter.XmlWriter
+  def write_color_attribute inout self name:String color:Color -> ()
+    self.write_attribute_fmt name "rgb(${color.red}, ${color.green}, ${color.blue})"
+  def write_transform_attribute inout self name:String ts:Matrix[f32] -> ()
+    if ts == Matrix.default_val
+      return ()
+    self.write_attribute_fmt name "matrix(${ts.xx} ${ts.yx} ${ts.xy} ${ts.yy} ${ts.dx} ${ts.dy})"
+  def write_spread_method_attribute inout self extend:Extend -> ()
+    match_val = match extend
+      Extend.Pad -> "pad"
+      Extend.Repeat -> "repeat"
+      Extend.Reflect -> "reflect"
+      Extend.Unknown -> return ()
+    self.write_attribute "spreadMethod" match_val
+
+pub struct GlyphPainter
+  pub font: skrifa.Font
+  pub svg: xmlwriter.XmlWriter
+  pub path_buf: String
+  pub gradient_index: i64
+  pub clip_path_index: i64
+  pub foreground_color: Color
+  pub transform: Matrix[f32]
+  pub outline_transform: Matrix[f32]
+  pub transforms_stack: Array[Matrix[f32]]
+  ## The bounding box of every active clip, in the root coordinate space.
+  ## `None` means the clip is empty (or its bounds are unknown).
+  pub clip_stack: Array[Option[tiny_skia_path.Rect]]
+
+impl GlyphPainter
+  pub def write_gradient_stops inout self stops:Array[ColorStop] -> ()
+    for _stop in stops
+      mut stop = _stop
+      mut color = self.palette_index_to_color stop.palette_index stop.alpha
+      self.svg.start_element "stop"
+      self.svg.write_attribute "offset" stop.offset
+      self.svg.write_color_attribute "stop-color" color
+      mut opacity = (f32.r_from color.alpha) / 255.0
+      self.svg.write_attribute "stop-opacity" opacity
+      self.svg.end_element
+
+  pub def paint_solid inout self color:Color -> ()
+    self.svg.start_element "path"
+    self.svg.write_color_attribute "fill" color
+    mut opacity = (f32.r_from color.alpha) / 255.0
+    self.svg.write_attribute "fill-opacity" opacity
+    self.svg.write_transform_attribute "transform" self.outline_transform
+    self.svg.write_attribute "d" self.path_buf
+    self.svg.end_element
+
+  pub def paint_linear_gradient inout self p0:Point[f32] p1:Point[f32] color_stops:Array[ColorStop] extend:Extend -> ()
+    mut gradient_id = "lg${self.gradient_index}"
+    self.gradient_index += 1
+    mut gradient_transform = paint_transform self.outline_transform self.transform
+    self.svg.start_element "linearGradient"
+    self.svg.write_attribute "id" gradient_id
+    self.svg.write_attribute "x1" p0.x
+    self.svg.write_attribute "y1" p0.y
+    self.svg.write_attribute "x2" p1.x
+    self.svg.write_attribute "y2" p1.y
+    self.svg.write_attribute "gradientUnits" "userSpaceOnUse"
+    self.svg.write_spread_method_attribute extend
+    self.svg.write_transform_attribute "gradientTransform" gradient_transform
+    self.write_gradient_stops color_stops
+    self.svg.end_element
+    self.svg.start_element "path"
+    self.svg.write_attribute_fmt "fill" "url(#$gradient_id)"
+    self.svg.write_transform_attribute "transform" self.outline_transform
+    self.svg.write_attribute "d" self.path_buf
+    self.svg.end_element
+
+  pub def paint_radial_gradient inout self c0:Point[f32] r0:f32 c1:Point[f32] r1:f32 color_stops:Array[ColorStop] extend:Extend -> ()
+    mut gradient_id = "rg${self.gradient_index}"
+    self.gradient_index += 1
+    mut gradient_transform = paint_transform self.outline_transform self.transform
+    self.svg.start_element "radialGradient"
+    self.svg.write_attribute "id" gradient_id
+    self.svg.write_attribute "cx" c1.x
+    self.svg.write_attribute "cy" c1.y
+    self.svg.write_attribute "r" r1
+    self.svg.write_attribute "fr" r0
+    self.svg.write_attribute "fx" c0.x
+    self.svg.write_attribute "fy" c0.y
+    self.svg.write_attribute "gradientUnits" "userSpaceOnUse"
+    self.svg.write_spread_method_attribute extend
+    self.svg.write_transform_attribute "gradientTransform" gradient_transform
+    self.write_gradient_stops color_stops
+    self.svg.end_element
+    self.svg.start_element "path"
+    self.svg.write_attribute_fmt "fill" "url(#$gradient_id)"
+    self.svg.write_transform_attribute "transform" self.outline_transform
+    self.svg.write_attribute "d" self.path_buf
+    self.svg.end_element
+
+  pub def paint_sweep_gradient inout self c_val:Point[f32] _start_angle:f32 _end_angle:f32 _color_stops:Array[ColorStop] _extend:Extend -> ()
+    ()
+
+
+pub def to_tsp_transform ts:Matrix[f32] -> tiny_skia_path.Transform
+  unpacked = ts.elements
+  mut sx = unpacked[0]
+  mut ky = unpacked[1]
+  mut kx = unpacked[2]
+  mut sy = unpacked[3]
+  mut tx = unpacked[4]
+  mut ty = unpacked[5]
+  Transform.from_row sx ky kx sy tx ty
+
+pub def paint_transform outline_transform:Matrix[f32] transform:Matrix[f32] -> Matrix[f32]
+  mut outline_transform = to_tsp_transform outline_transform
+  mut gradient_transform = to_tsp_transform transform
+  ts = ((outline_transform.invert.log_none (fn () = log.warn "Failed to calculate transform for gradient in glyph.")) ?? "").pre_concat gradient_transform
+  Matrix.from_elements [ts.sx, ts.ky, ts.kx, ts.sy, ts.tx, ts.ty]
+
+## Returns the bounding box of `rect` transformed by `ts`.
+pub def map_rect rect:tiny_skia_path.Rect ts:tiny_skia_path.Transform -> Option[tiny_skia_path.Rect]
+  mut points = [Point.from_xy rect.left rect.top, Point.from_xy rect.right rect.top, Point.from_xy rect.left rect.bottom, Point.from_xy rect.right rect.bottom]
+  ts.map_points points
+  mut min_x = (points.map (fn (p) = p.x)).fold 3.40282347e38 f32.min
+  mut min_y = (points.map (fn (p) = p.y)).fold 3.40282347e38 f32.min
+  mut max_x = (points.map (fn (p) = p.x)).fold -3.40282347e38 f32.max
+  mut max_y = (points.map (fn (p) = p.y)).fold -3.40282347e38 f32.max
+  Rect.from_ltrb min_x min_y max_x max_y
+
+## Returns the intersection of two rects, or `None` when they do not overlap.
+pub def intersect_rects a:tiny_skia_path.Rect b:tiny_skia_path.Rect -> Option[tiny_skia_path.Rect]
+  max_val = a.left
+  max_val_2 = b.left
+  max_val_3 = a.top
+  max_val_4 = b.top
+  min_val = a.right
+  min_val_2 = b.right
+  min_val_3 = a.bottom
+  min_val_4 = b.bottom
+  Rect.from_ltrb (if (max_val > max_val_2) == true then max_val else max_val_2) (if (max_val_3 > max_val_4) == true then max_val_3 else max_val_4) (if (min_val < min_val_2) == true then min_val else min_val_2) (if (min_val_3 < min_val_4) == true then min_val_3 else min_val_4)
+
+impl GlyphPainter
+  pub def clip_with_path inout self path:String -> ()
+    mut clip_id = "cp${self.clip_path_index}"
+    self.clip_path_index += 1
+    self.svg.start_element "clipPath"
+    self.svg.write_attribute "id" clip_id
+    self.svg.start_element "path"
+    self.svg.write_transform_attribute "transform" self.outline_transform
+    self.svg.write_attribute "d" path
+    self.svg.end_element
+    self.svg.end_element
+    self.svg.start_element "g"
+    self.svg.write_attribute_fmt "clip-path" "url(#$clip_id)"
+
+  ## Outlines a glyph into `path_buf` at the current variation location
+  ## (an empty path on failure), records the current transform as the
+  ## outline transform and returns the outline's conservative bounding box
+  ## in the glyph's local coordinate space.
+  pub def outline_glyph inout self glyph_id:GlyphId -> Option[tiny_skia_path.Rect]
+    self.path_buf = ""
+    mut bounds = None
+    outlined = do
+      if let Some(outliner) = self.font.outline_glyphs.get glyph_id
+        mut builder = Builder.new self.path_buf
+        ok = (outliner.draw DrawOptions.default_val DrawMemory.Scratch builder).is_ok
+        if (ok and true)
+          builder.finish
+          bounds = builder.bounds
+        ok
+      else
+        false
+    if not outlined
+      self.path_buf = ""
+    self.outline_transform = self.transform
+    bounds
+
+  ## Paints `path_buf` (positioned by the outline transform) with the given brush.
+  pub def paint_brush inout self brush:Brush -> ()
+    mut matched = false
+    if not matched
+      mut palette_index = brush.palette_index
+      mut alpha = brush.alpha
+      matched = true
+      mut color = self.palette_index_to_color palette_index alpha
+      self.paint_solid color
+    if not matched
+      mut p0 = brush.p0
+      mut p1 = brush.p1
+      mut color_stops = brush.color_stops
+      mut extend = brush.extend
+      matched = true
+      self.paint_linear_gradient p0 p1 color_stops extend
+    if not matched
+      mut c0 = brush.c0
+      mut r0 = brush.r0
+      mut c1 = brush.c1
+      mut r1 = brush.r1
+      mut color_stops = brush.color_stops
+      mut extend = brush.extend
+      matched = true
+      self.paint_radial_gradient c0 r0 c1 r1 color_stops extend
+    if not matched
+      mut c0 = brush.c0
+      mut start_angle = brush.start_angle
+      mut end_angle = brush.end_angle
+      mut color_stops = brush.color_stops
+      mut extend = brush.extend
+      matched = true
+      self.paint_sweep_gradient c0 start_angle end_angle color_stops extend
+
+  pub def palette_index_to_color self palette_index:u16 alpha:f32 -> Color
+    helper = fn () -> Option[Color]
+      palettes = self.font.palettes
+      palette = (palettes.get 0)?
+      mut color = (palette.colors.get (trunc_i64 palette_index))?
+      Some (Color { red: color.red, blue: color.blue, green: color.green, alpha: color.alpha })
+    lookup = helper
+    mut color = if (palette_index == 65535) == true then self.foreground_color else ((lookup ()) ?? self.foreground_color)
+    color.alpha = trunc_u8 (((trunc_i64 color.alpha) as f32) * alpha)
+    color
+
+
+impl PaintSink for GlyphPainter
+  def push_transform inout self transform:Matrix[f32] -> ()
+    self.transforms_stack.push self.transform
+    self.transform = self.transform * transform
+  def pop_transform inout self -> ()
+    if let Some(ts) = self.transforms_stack.pop_opt
+      self.transform = ts
+  def fill_glyph inout self glyph_id:GlyphId brush_transform:Option[Matrix[f32]] brush:Brush -> ()
+    self.outline_glyph glyph_id
+    if let Some(mut brush_transform) = brush_transform
+      self.push_transform brush_transform
+      self.paint_brush brush
+      self.pop_transform
+    else
+      self.paint_brush brush
+  def push_clip_glyph inout self glyph_id:GlyphId -> ()
+    bounds = self.outline_glyph glyph_id
+    mut path = self.path_buf
+    self.clip_with_path path
+    mut root_bounds = bounds.and_then fn (b_in)
+      mut b = b_in
+      map_rect b (to_tsp_transform self.outline_transform)
+    self.clip_stack.push root_bounds
+  def push_clip_box inout self clip_box:BoundingBox[f32] -> ()
+    mut x_min = clip_box.x_min
+    mut x_max = clip_box.x_max
+    mut y_min = clip_box.y_min
+    mut y_max = clip_box.y_max
+    mut clip_path = "M $x_min $y_min L $x_max $y_min L $x_max $y_max L $x_min $y_max Z"
+    self.outline_transform = self.transform
+    self.clip_with_path clip_path
+    mut bounds = (Rect.from_ltrb x_min y_min x_max y_max).and_then fn (b_in)
+      mut b = b_in
+      map_rect b (to_tsp_transform self.outline_transform)
+    self.clip_stack.push bounds
+  def pop_clip inout self -> ()
+    self.svg.end_element
+    self.clip_stack.pop_opt
+  def fill inout self brush:Brush -> ()
+    if self.clip_stack.is_empty
+      log.warn "Unclipped COLR fills are not supported."
+      return ()
+    mut region: Option[tiny_skia_path.Rect] = None
+    for _bounds in self.clip_stack
+      mut bounds = _bounds
+      let Some(mut bounds) = bounds else
+        return ()
+      match_val = match region
+        Some(mut region) ->
+          match intersect_rects region bounds
+            Some(r) -> r
+            None -> return ()
+        None -> bounds
+      region = Some match_val
+    let Some(mut region) = region else
+      return ()
+    self.path_buf = ""
+    self.path_buf += "M ${region.left} ${region.top} L ${region.right} ${region.top} L ${region.right} ${region.bottom} L ${region.left} ${region.bottom} Z"
+    self.outline_transform = Matrix.default_val
+    self.paint_brush brush
+  def push_layer inout self composite_mode:CompositeMode -> ()
+    _composite_mode28 = match composite_mode
+      CompositeMode.SrcOver -> "normal"
+      CompositeMode.Screen -> "screen"
+      CompositeMode.Overlay -> "overlay"
+      CompositeMode.Darken -> "darken"
+      CompositeMode.Lighten -> "lighten"
+      CompositeMode.ColorDodge -> "color-dodge"
+      CompositeMode.ColorBurn -> "color-burn"
+      CompositeMode.HardLight -> "hard-light"
+      CompositeMode.SoftLight -> "soft-light"
+      CompositeMode.Difference -> "difference"
+      CompositeMode.Exclusion -> "exclusion"
+      CompositeMode.Multiply -> "multiply"
+      CompositeMode.HslHue -> "hue"
+      CompositeMode.HslSaturation -> "saturation"
+      CompositeMode.HslColor -> "color"
+      CompositeMode.HslLuminosity -> "luminosity"
+      _ ->
+        "normal"
+    self.svg.start_element "g"
+    self.svg.write_attribute_fmt "style" "mix-blend-mode: $_composite_mode28; isolation: isolate"
+  def pop_layer inout self -> ()
+    self.svg.end_element

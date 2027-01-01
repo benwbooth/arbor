@@ -1,0 +1,566 @@
+## Auto-ported from msg.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import net
+import rustix.backend.linux_raw as backend
+import rustix.io as io
+import app_net
+import msg.messages as messages
+pub from rustix.backend.linux_raw.app_net.msghdr import noaddr_msghdr
+import rustix.backend.linux_raw.c as c
+pub from rustix.fd import AsFd
+pub from rustix.fd import BorrowedFd
+pub from rustix.fd import OwnedFd
+pub from rustix.io import IoSlice
+pub from rustix.io import IoSliceMut
+pub from rustix.app_net.addr import SocketAddrArg
+pub from rustix.app_net import UCred
+pub from app_net.send_recv import RecvFlags
+pub from app_net.send_recv import ReturnFlags
+pub from app_net.send_recv import SendFlags
+pub from app_net.send_recv import SocketAddrAny
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+## Helper function for [`cmsg_space`].
+pub const def __cmsg_space len:i64 -> i64
+  mut len = len + (alignof c.cmsghdr)
+  __cmsg_aligned_space len
+
+## Helper function for [`cmsg_aligned_space`].
+pub const def __cmsg_aligned_space len:i64 -> i64
+  mut converted_len = trunc_u32 len
+  if (trunc_i64 converted_len) != len
+    panic "unreachable"
+  trunc_i64 (c.CMSG_SPACE converted_len)
+
+## Ancillary message for [`sendmsg`] and [`sendmsg_addr`].
+pub enum SendAncillaryMessage
+  ## Send file descriptors.
+  ScmRights(Array[BorrowedFd])
+  ## Send process credentials.
+  ScmCredentials(UCred)
+  ## Transmission time, in nanoseconds. The value will be interpreted by
+  ## whichever clock was configured on the socket with [`set_txtime`].
+  ##
+  ## [`set_txtime`]: crate::net::sockopt::set_txtime
+  TxTime(u64)
+
+impl SendAncillaryMessage
+  ## Get the maximum size of an ancillary message.
+  ##
+  ## This can be used to determine the size of the buffer to allocate for a
+  ## [`SendAncillaryBuffer::new`] with one message.
+  pub def size self -> i64
+    match self
+      SendAncillaryMessage.ScmRights(slice) ->
+        app_net.__cmsg_space (slice.length * (sizeof BorrowedFd))
+      SendAncillaryMessage.ScmCredentials(_) ->
+        app_net.__cmsg_space (1 * (sizeof UCred))
+      SendAncillaryMessage.TxTime(_) ->
+        app_net.__cmsg_space (1 * (sizeof u64))
+
+
+## Ancillary message for [`recvmsg`].
+pub enum RecvAncillaryMessage
+  ## Received file descriptors.
+  ScmRights(AncillaryIter[OwnedFd])
+  ## Received process credentials.
+  ScmCredentials(UCred)
+
+## Buffer for sending ancillary messages with [`sendmsg`] and
+## [`sendmsg_addr`].
+##
+## Use the [`push`] function to add messages to send.
+##
+## [`push`]: SendAncillaryBuffer::push
+pub struct SendAncillaryBuffer
+  ## Raw byte buffer for messages.
+  pub buffer: Array[u8]
+  ## The amount of the buffer that is used.
+  pub length: i64
+  ## Phantom data for lifetime of `&'slice [BorrowedFd<'fd>]`.
+  pub _phantom: ()
+
+impl From[Array[u8]] for SendAncillaryBuffer
+  def r_from inout buffer:Array[u8] -> SendAncillaryBuffer
+    SendAncillaryBuffer.new buffer
+
+impl SendAncillaryBuffer
+  pub def default -> SendAncillaryBuffer
+    SendAncillaryBuffer { buffer: [], length: 0, _phantom: () }
+
+  pub def default_val -> SendAncillaryBuffer = SendAncillaryBuffer.default
+
+impl SendAncillaryBuffer
+  ## Create a new, empty `SendAncillaryBuffer` from a raw byte buffer.
+  ##
+  ## The buffer size may be computed with [`cmsg_space`], or it may be
+  ## zero for an empty buffer, however in that case, consider `default()`
+  ## instead, or even using [`send`] instead of `sendmsg`.
+  ##
+  ## # Examples
+  ##
+  ## Allocate a buffer for a single file descriptor:
+  ## ```
+  ## # use std::mem::MaybeUninit;
+  ## # use rustix::cmsg_space;
+  ## # use rustix::net::SendAncillaryBuffer;
+  ## let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+  ## let mut cmsg_buffer = SendAncillaryBuffer::new(&mut space);
+  ## ```
+  ##
+  ## Allocate a buffer for credentials:
+  ## ```
+  ## # #[cfg(linux_kernel)]
+  ## # {
+  ## # use std::mem::MaybeUninit;
+  ## # use rustix::cmsg_space;
+  ## # use rustix::net::SendAncillaryBuffer;
+  ## let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+  ## let mut cmsg_buffer = SendAncillaryBuffer::new(&mut space);
+  ## # }
+  ## ```
+  ##
+  ## Allocate a buffer for two file descriptors and credentials:
+  ## ```
+  ## # #[cfg(linux_kernel)]
+  ## # {
+  ## # use std::mem::MaybeUninit;
+  ## # use rustix::cmsg_space;
+  ## # use rustix::net::SendAncillaryBuffer;
+  ## let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2), ScmCredentials(1))];
+  ## let mut cmsg_buffer = SendAncillaryBuffer::new(&mut space);
+  ## # }
+  ## ```
+  ##
+  ## [`send`]: crate::net::send
+  pub def new inout buffer:Array[u8] -> SendAncillaryBuffer
+    SendAncillaryBuffer { buffer: align_for_cmsghdr buffer, length: 0, _phantom: () }
+
+  ## Returns a pointer to the message data.
+  pub def as_control_ptr inout self -> i64
+    ffi.addr_of self.buffer
+
+  ## Returns the length of the message data.
+  pub def control_len self -> i64
+    self.length
+
+  ## Delete all messages from the buffer.
+  pub def clear inout self -> ()
+    self.length = 0
+
+  ## Add an ancillary message to the buffer.
+  ##
+  ## Returns `true` if the message was added successfully.
+  pub def push inout self msg:SendAncillaryMessage -> bool
+    match msg
+      SendAncillaryMessage.ScmRights(mut fds) ->
+        mut fds_bytes = slice.from_raw_parts (ffi.addr_of fds) 64
+        self.push_ancillary fds_bytes c.SOL_SOCKET c.SCM_RIGHTS
+      SendAncillaryMessage.ScmCredentials(mut ucred) ->
+        mut ucred_bytes = slice.from_raw_parts (ffi.addr_of ucred) 64
+        self.push_ancillary ucred_bytes c.SOL_SOCKET c.SCM_CREDENTIALS
+      SendAncillaryMessage.TxTime(mut tx_time) ->
+        mut tx_time_bytes = slice.from_raw_parts (ffi.addr_of tx_time) 64
+        self.push_ancillary tx_time_bytes c.SOL_SOCKET c.SO_TXTIME
+
+  ## Pushes an ancillary message to the buffer.
+  pub def push_ancillary inout self source:Array[u8] cmsg_level:i32 cmsg_type:i32 -> bool
+    mut source_len = match (u32.try_from source.length).ok
+      Some(x) -> x
+      None -> return false
+    additional_space = c.CMSG_SPACE source_len
+    new_length = match self.length.checked_add (trunc_i64 additional_space)
+      Some(x) -> x
+      None -> return false
+    mut buffer = match self.buffer.get_mut (0..new_length)
+      Some(x) -> x
+      None -> return false
+    buffer[self.length:new_length].fill 0
+    self.length = new_length
+    mut last_header = match (messages.Messages.new buffer).last
+      Some(x) -> x
+      None -> return false
+    last_header.cmsg_len = c.CMSG_LEN source_len
+    last_header.cmsg_level = cmsg_level
+    last_header.cmsg_type = cmsg_type
+    mut payload = c.CMSG_DATA last_header
+    ptr.copy_nonoverlapping source payload (trunc_i64 source_len)
+    true
+
+
+impl Extend[SendAncillaryMessage] for SendAncillaryBuffer
+  def extend[T] inout self iter:T -> ()
+    iter.all fn (msg_in)
+      mut msg = msg_in
+      self.push msg
+
+## Buffer for receiving ancillary messages with [`recvmsg`].
+##
+## Use the [`drain`] function to iterate over the received messages.
+##
+## [`drain`]: RecvAncillaryBuffer::drain
+@derive(Default)
+pub struct RecvAncillaryBuffer
+  ## Raw byte buffer for messages.
+  pub buffer: Array[u8]
+  ## The portion of the buffer we've read from already.
+  pub read: i64
+  ## The amount of the buffer that is used.
+  pub length: i64
+
+impl RecvAncillaryBuffer
+  pub def default -> RecvAncillaryBuffer
+    RecvAncillaryBuffer
+      buffer: []
+      read: 0
+      length: 0
+  pub def default_val -> RecvAncillaryBuffer = RecvAncillaryBuffer.default
+
+impl From[Array[u8]] for RecvAncillaryBuffer
+  def r_from inout buffer:Array[u8] -> RecvAncillaryBuffer
+    RecvAncillaryBuffer.new buffer
+
+impl RecvAncillaryBuffer
+  ## Create a new, empty `RecvAncillaryBuffer` from a raw byte buffer.
+  ##
+  ## The buffer size may be computed with [`cmsg_space`], or it may be
+  ## zero for an empty buffer, however in that case, consider `default()`
+  ## instead, or even using [`recv`] instead of `recvmsg`.
+  ##
+  ## # Examples
+  ##
+  ## Allocate a buffer for a single file descriptor:
+  ## ```
+  ## # use std::mem::MaybeUninit;
+  ## # use rustix::cmsg_space;
+  ## # use rustix::net::RecvAncillaryBuffer;
+  ## let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+  ## let mut cmsg_buffer = RecvAncillaryBuffer::new(&mut space);
+  ## ```
+  ##
+  ## Allocate a buffer for credentials:
+  ## ```
+  ## # #[cfg(linux_kernel)]
+  ## # {
+  ## # use std::mem::MaybeUninit;
+  ## # use rustix::cmsg_space;
+  ## # use rustix::net::RecvAncillaryBuffer;
+  ## let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+  ## let mut cmsg_buffer = RecvAncillaryBuffer::new(&mut space);
+  ## # }
+  ## ```
+  ##
+  ## Allocate a buffer for two file descriptors and credentials:
+  ## ```
+  ## # #[cfg(linux_kernel)]
+  ## # {
+  ## # use std::mem::MaybeUninit;
+  ## # use rustix::cmsg_space;
+  ## # use rustix::net::RecvAncillaryBuffer;
+  ## let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2), ScmCredentials(1))];
+  ## let mut cmsg_buffer = RecvAncillaryBuffer::new(&mut space);
+  ## # }
+  ## ```
+  ##
+  ## [`recv`]: crate::net::recv
+  pub def new inout buffer:Array[u8] -> RecvAncillaryBuffer
+    RecvAncillaryBuffer { buffer: align_for_cmsghdr buffer, read: 0, length: 0 }
+
+  ## Returns a pointer to the message data.
+  pub def as_control_ptr inout self -> i64
+    ffi.addr_of self.buffer
+
+  ## Returns the length of the message data.
+  pub def control_len self -> i64
+    self.buffer.length
+
+  ## Set the length of the message data.
+  ##
+  ## # Safety
+  ##
+  ## The buffer must be filled with valid message data.
+  pub def set_control_len inout self len:i64 -> ()
+    self.length = len
+    self.read = 0
+
+  ## Delete all messages from the buffer.
+  pub def clear inout self -> ()
+    self.drain.for_each (fn (_x) = ())
+
+  ## Drain all messages from the buffer.
+  pub def drain inout self -> AncillaryDrain
+    AncillaryDrain { messages: messages.Messages.new self.buffer[self.read:][:self.length], read_and_length: Some (self.read, self.length) }
+
+
+impl RecvAncillaryBuffer
+  pub def drop inout self -> ()
+    self.clear
+
+## Return a slice of `buffer` starting at the first `cmsghdr` alignment
+## boundary.
+pub def align_for_cmsghdr inout buffer:Array[u8] -> Array[u8]
+  if buffer.is_empty
+    return buffer
+  align = alignof c.cmsghdr
+  addr = trunc_i64 buffer
+  adjusted = (addr + (align - 1)) & align.wrapping_neg
+  buffer[(adjusted - addr):]
+
+## An iterator that drains messages from a [`RecvAncillaryBuffer`].
+pub struct AncillaryDrain
+  ## Inner iterator over messages.
+  pub messages: messages.Messages
+  ## Increment the number of messages we've read.
+  ## Decrement the total length.
+  pub read_and_length: Option[(i64, i64)]
+
+impl AncillaryDrain
+  ## Create an iterator for control messages that were received without
+  ## [`RecvAncillaryBuffer`].
+  ##
+  ## # Safety
+  ##
+  ## The buffer must contain valid message data (or be empty).
+  pub def parse inout buffer:Array[u8] -> AncillaryDrain
+    AncillaryDrain { messages: messages.Messages.new buffer, read_and_length: None }
+
+  pub def advance inout read_and_length:Option[(i64, i64)] msg:c.cmsghdr -> Option[RecvAncillaryMessage]
+    if let Some((mut read, mut length)) = read_and_length
+      msg_len = trunc_i64 msg.cmsg_len
+      read += msg_len
+      length -= msg_len
+    AncillaryDrain.cvt_msg msg
+
+  ## A closure that converts a message into a [`RecvAncillaryMessage`].
+  pub def cvt_msg msg:c.cmsghdr -> Option[RecvAncillaryMessage]
+    mut payload = c.CMSG_DATA msg
+    mut payload_len = (trunc_i64 msg.cmsg_len) - (trunc_i64 (c.CMSG_LEN 0))
+    mut payload: Array[u8] = slice.from_raw_parts_mut payload payload_len
+    (level, msg_type) = (msg.cmsg_level, msg.cmsg_type)
+    match (level, msg_type)
+      (c.SOL_SOCKET, c.SCM_RIGHTS) ->
+        mut fds = AncillaryIter.new payload
+        Some (RecvAncillaryMessage.ScmRights fds)
+      (c.SOL_SOCKET, c.SCM_CREDENTIALS) ->
+        if payload_len >= (sizeof UCred)
+          mut ucred = (ffi.addr_of payload).read_unaligned
+          Some (RecvAncillaryMessage.ScmCredentials ucred)
+        else
+          None
+      _ -> None
+
+
+impl Iterator for AncillaryDrain
+  type Item = RecvAncillaryMessage
+  def next inout self -> Option[Self.Item]
+    self.messages.find_map fn (ev_in)
+      mut ev = ev_in
+      AncillaryDrain.advance self.read_and_length ev
+  def size_hint self -> (i64, Option[i64])
+    (_, max) = self.messages.size_hint
+    (0, max)
+  def fold[B, F] self init:B f:F -> B
+    call_res = self.messages.filter_map fn (ev_in)
+      mut ev = ev_in
+      AncillaryDrain.advance self.read_and_length ev
+    call_res.fold init f
+  def count self -> i64
+    call_res = self.messages.filter_map fn (ev_in)
+      mut ev = ev_in
+      AncillaryDrain.advance self.read_and_length ev
+    call_res.length
+  def last self -> Option[Self.Item]
+    call_res = self.messages.filter_map fn (ev_in)
+      mut ev = ev_in
+      AncillaryDrain.advance self.read_and_length ev
+    call_res.last
+  def collect[B] self -> B
+    self.messages.filter_map fn (ev_in)
+      mut ev = ev_in
+      AncillaryDrain.advance self.read_and_length ev
+
+impl FusedIterator for AncillaryDrain
+
+## An ABI-compatible wrapper for `mmsghdr`, for sending multiple messages with
+## [sendmmsg].
+@repr(C)
+pub struct MMsgHdr
+  pub raw: c.mmsghdr
+  pub _phantom: ()
+
+impl MMsgHdr
+  ## Constructs a new message with no destination address.
+  pub def new iov:Array[IoSlice] inout control:SendAncillaryBuffer -> MMsgHdr
+    MMsgHdr.wrap (noaddr_msghdr iov control)
+
+  ## Constructs a new message to a specific address.
+  ##
+  ## This requires a `SocketAddrAny` instead of using `impl SocketAddrArg`;
+  ## to obtain a `SocketAddrAny`, use [`SocketAddrArg::as_any`].
+  pub def new_with_addr addr:SocketAddrAny iov:Array[IoSlice] inout control:SendAncillaryBuffer -> MMsgHdr
+    mut msghdr = noaddr_msghdr iov control
+    msghdr.msg_name = addr
+    msghdr.msg_namelen = bitcast addr.addr_len
+    MMsgHdr.wrap msghdr
+
+  pub def wrap msg_hdr:c.msghdr -> MMsgHdr
+    MMsgHdr { raw: c.mmsghdr { msg_hdr: msg_hdr, msg_len: 0 }, _phantom: () }
+
+  ## Returns the number of bytes sent. This will return 0 until after a
+  ## successful call to [sendmmsg].
+  pub def bytes_sent self -> i64
+    trunc_i64 self.raw.msg_len
+
+
+## `sendmsg(msghdr)`—Sends a message on a socket.
+##
+## This function is for use on connected sockets, as it doesn't have a way to
+## specify an address. See [`sendmsg_addr`] to send messages on unconnected
+## sockets.
+##
+## # References
+## - [POSIX]
+## - [Linux]
+## - [Apple]
+## - [FreeBSD]
+## - [NetBSD]
+## - [OpenBSD]
+## - [DragonFly BSD]
+## - [illumos]
+##
+## [POSIX]: https://pubs.opengroup.org/onlinepubs/9799919799/functions/sendmsg.html
+## [Linux]: https://man7.org/linux/man-pages/man2/sendmsg.2.html
+## [Apple]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/sendmsg.2.html
+## [FreeBSD]: https://man.freebsd.org/cgi/man.cgi?query=sendmsg&sektion=2
+## [NetBSD]: https://man.netbsd.org/sendmsg.2
+## [OpenBSD]: https://man.openbsd.org/sendmsg.2
+## [DragonFly BSD]: https://man.dragonflybsd.org/?command=sendmsg&section=2
+## [illumos]: https://illumos.org/man/3SOCKET/sendmsg
+pub def sendmsg[Fd: AsFd] socket:Fd iov:Array[IoSlice] inout control:SendAncillaryBuffer flags:SendFlags -> Result[i64, String]
+  backend.linux_raw.app_net.syscalls.sendmsg socket.as_fd iov control flags
+
+## `sendmsg(msghdr)`—Sends a message on a socket to a specific address.
+##
+## # References
+## - [POSIX]
+## - [Linux]
+## - [Apple]
+## - [FreeBSD]
+## - [NetBSD]
+## - [OpenBSD]
+## - [DragonFly BSD]
+## - [illumos]
+##
+## [POSIX]: https://pubs.opengroup.org/onlinepubs/9799919799/functions/sendmsg.html
+## [Linux]: https://man7.org/linux/man-pages/man2/sendmsg.2.html
+## [Apple]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/sendmsg.2.html
+## [FreeBSD]: https://man.freebsd.org/cgi/man.cgi?query=sendmsg&sektion=2
+## [NetBSD]: https://man.netbsd.org/sendmsg.2
+## [OpenBSD]: https://man.openbsd.org/sendmsg.2
+## [DragonFly BSD]: https://man.dragonflybsd.org/?command=sendmsg&section=2
+## [illumos]: https://illumos.org/man/3SOCKET/sendmsg
+pub def sendmsg_addr[Fd: AsFd] socket:Fd addr:SocketAddrArg iov:Array[IoSlice] inout control:SendAncillaryBuffer flags:SendFlags -> Result[i64, String]
+  backend.linux_raw.app_net.syscalls.sendmsg_addr socket.as_fd addr iov control flags
+
+## `sendmmsg(msghdr)`—Sends multiple messages on a socket.
+##
+## # References
+## - [Linux]
+##
+## [Linux]: https://man7.org/linux/man-pages/man2/sendmmsg.2.html
+pub def sendmmsg[Fd: AsFd] socket:Fd inout msgs:Array[MMsgHdr] flags:SendFlags -> Result[i64, String]
+  backend.linux_raw.app_net.syscalls.sendmmsg socket.as_fd msgs flags
+
+## `recvmsg(msghdr)`—Receives a message from a socket.
+##
+## # References
+## - [POSIX]
+## - [Linux]
+## - [Apple]
+## - [FreeBSD]
+## - [NetBSD]
+## - [OpenBSD]
+## - [DragonFly BSD]
+## - [illumos]
+##
+## [POSIX]: https://pubs.opengroup.org/onlinepubs/9799919799/functions/recvmsg.html
+## [Linux]: https://man7.org/linux/man-pages/man2/recvmsg.2.html
+## [Apple]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/recvmsg.2.html
+## [FreeBSD]: https://man.freebsd.org/cgi/man.cgi?query=recvmsg&sektion=2
+## [NetBSD]: https://man.netbsd.org/recvmsg.2
+## [OpenBSD]: https://man.openbsd.org/recvmsg.2
+## [DragonFly BSD]: https://man.dragonflybsd.org/?command=recvmsg&section=2
+## [illumos]: https://illumos.org/man/3SOCKET/recvmsg
+pub def recvmsg[Fd: AsFd] socket:Fd inout iov:Array[IoSliceMut] inout control:RecvAncillaryBuffer flags:RecvFlags -> Result[RecvMsg, String]
+  backend.linux_raw.app_net.syscalls.recvmsg socket.as_fd iov control flags
+
+## The result of a successful [`recvmsg`] call.
+@derive(Debug)
+pub struct RecvMsg
+  ## The number of bytes received.
+  ##
+  ## When `RecvFlags::TRUNC` is in use, this may be greater than the length
+  ## of the buffer, as it reflects the number of bytes received before
+  ## truncation into the buffer.
+  pub bytes: i64
+  ## The flags received.
+  pub flags: ReturnFlags
+  ## The address of the socket we received from, if any.
+  pub address: Option[SocketAddrAny]
+
+## An iterator over data in an ancillary buffer.
+pub struct AncillaryIter[T]
+  ## The data we're iterating over.
+  pub data: Array[u8]
+  ## The raw data we're removing.
+  pub _marker: ()
+
+impl[T] AncillaryIter[T]
+  ## Create a new iterator over data in an ancillary buffer.
+  ##
+  ## # Safety
+  ##
+  ## The buffer must contain valid ancillary data.
+  pub def new inout data:Array[u8] -> AncillaryIter[T]
+    assert_eq (data.length % (sizeof T)) 0
+    AncillaryIter { data: data, _marker: () }
+
+
+impl[T] AncillaryIter[T]
+  pub def drop inout self -> ()
+    self.for_each (fn (_x) = ())
+
+impl[T] Iterator for AncillaryIter[T]
+  type Item = T
+  def next inout self -> Option[Self.Item]
+    if self.data.length < (sizeof T)
+      return None
+    mut item = (ffi.addr_of self.data).read_unaligned
+    data = take self.data
+    self.data = data[(sizeof T):]
+    Some item
+  def size_hint self -> (i64, Option[i64])
+    mut len = self.length
+    (len, Some len)
+  def count self -> i64
+    self.length
+  def last self -> Option[Self.Item]
+    self.next_back
+
+impl[T] FusedIterator for AncillaryIter[T]
+
+impl[T] ExactSizeIterator for AncillaryIter[T]
+  def len self -> i64
+    self.data.length / (sizeof T)
+
+impl[T] DoubleEndedIterator for AncillaryIter[T]
+  def next_back inout self -> Option[Self.Item]
+    if self.data.length < (sizeof T)
+      return None
+    mut item = do
+      ptr = self.data.add (self.data.length - (sizeof T))
+      ptr.read_unaligned
+    len = self.data.length
+    data = take self.data
+    self.data = data[:(len - (sizeof T))]
+    Some item

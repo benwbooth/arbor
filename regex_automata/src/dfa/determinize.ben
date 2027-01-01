@@ -1,0 +1,364 @@
+## Auto-ported from determinize.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import pty
+import regex_automata.util as util
+import regex_automata.dfa.dense as dense
+pub from regex_automata.dfa.dense import BuildError
+pub from regex_automata.dfa import DEAD
+import regex_automata.nfa.thompson as thompson
+import regex_automata.util.alphabet as alphabet
+pub from regex_automata.util.alphabet import ByteSet
+pub from regex_automata.util.determinize import State
+pub from regex_automata.util.determinize import StateBuilderEmpty
+pub from regex_automata.util.determinize import StateBuilderNFA
+pub from regex_automata.util.primitives import PatternID
+pub from regex_automata.util.primitives import StateID
+pub from regex_automata.util.search import Anchored
+pub from regex_automata.util.search import MatchKind
+pub from regex_automata.util.sparse_set import SparseSets
+pub from regex_automata.util.start import Start
+
+## A builder for configuring and running a DFA determinizer.
+@derive(Debug)
+pub struct Config
+  pub match_kind: MatchKind
+  pub quit: ByteSet
+  pub dfa_size_limit: Option[i64]
+  pub determinize_size_limit: Option[i64]
+
+impl Config
+  ## Create a new default config for a determinizer. The determinizer may be
+  ## configured before calling `run`.
+  pub def new -> Config
+    Config { match_kind: MatchKind.LeftmostFirst, quit: ByteSet.empty, dfa_size_limit: None, determinize_size_limit: None }
+
+  ## Run determinization on the given NFA and write the resulting DFA into
+  ## the one given. The DFA given should be initialized but otherwise empty.
+  ## "Initialized" means that it is setup to handle the NFA's byte classes,
+  ## number of patterns and whether to build start states for each pattern.
+  pub def run self nfa:thompson.NFA inout dfa:dense.OwnedDFA -> Result[(), BuildError]
+    dead = State.dead
+    quit = State.dead
+    mut cache = Dict {}
+    cache.insert dead DEAD
+    runner = Runner { config: self, nfa: nfa, dfa: dfa, builder_states: [dead, quit], cache: cache, memory_usage_state: 0, sparses: SparseSets.new nfa.states.length, stack: [], scratch_state_builder: StateBuilderEmpty.new }
+    runner.run
+
+  ## The match semantics to use for determinization.
+  ##
+  ## MatchKind::All corresponds to the standard textbook construction.
+  ## All possible match states are represented in the DFA.
+  ## MatchKind::LeftmostFirst permits greediness and otherwise tries to
+  ## simulate the match semantics of backtracking regex engines. Namely,
+  ## only a subset of match states are built, and dead states are used to
+  ## stop searches with an unanchored prefix.
+  ##
+  ## The default is MatchKind::LeftmostFirst.
+  pub def match_kind inout self kind:MatchKind -> Config
+    self.match_kind = kind
+    self
+
+  ## The set of bytes to use that will cause the DFA to enter a quit state,
+  ## stop searching and return an error. By default, this is empty.
+  pub def quit inout self set:ByteSet -> Config
+    self.quit = set
+    self
+
+  ## The limit, in bytes of the heap, that the DFA is permitted to use. This
+  ## does not include the auxiliary heap storage used by determinization.
+  pub def dfa_size_limit inout self bytes:Option[i64] -> Config
+    self.dfa_size_limit = bytes
+    self
+
+  ## The limit, in bytes of the heap, that determinization itself is allowed
+  ## to use. This does not include the size of the DFA being built.
+  pub def determinize_size_limit inout self bytes:Option[i64] -> Config
+    self.determinize_size_limit = bytes
+    self
+
+
+## The actual implementation of determinization that converts an NFA to a DFA
+## through powerset construction.
+##
+## This determinizer roughly follows the typical powerset construction, where
+## each DFA state is comprised of one or more NFA states. In the worst case,
+## there is one DFA state for every possible combination of NFA states. In
+## practice, this only happens in certain conditions, typically when there are
+## bounded repetitions.
+##
+## The main differences between this implementation and typical deteminization
+## are that this implementation delays matches by one state and hackily makes
+## look-around work. Comments below attempt to explain this.
+##
+## The lifetime variable `'a` refers to the lifetime of the NFA or DFA,
+## whichever is shorter.
+@derive(Debug)
+pub struct Runner
+  ## The configuration used to initialize determinization.
+  pub config: Config
+  ## The NFA we're converting into a DFA.
+  pub nfa: thompson.NFA
+  ## The DFA we're building.
+  pub dfa: dense.OwnedDFA
+  ## Each DFA state being built is defined as an *ordered* set of NFA
+  ## states, along with some meta facts about the ordered set of NFA states.
+  ##
+  ## This is never empty. The first state is always a dummy state such that
+  ## a state id == 0 corresponds to a dead state. The second state is always
+  ## the quit state.
+  ##
+  ## Why do we have states in both a `Vec` and in a cache map below?
+  ## Well, they serve two different roles based on access patterns.
+  ## `builder_states` is the canonical home of each state, and provides
+  ## constant random access by a DFA state's ID. The cache map below, on
+  ## the other hand, provides a quick way of searching for identical DFA
+  ## states by using the DFA state as a key in the map. Of course, we use
+  ## reference counting to avoid actually duplicating the state's data
+  ## itself. (Although this has never been benchmarked.) Note that the cache
+  ## map does not give us full minimization; it just lets us avoid some very
+  ## obvious redundant states.
+  ##
+  ## Note that the index into this Vec isn't quite the DFA's state ID.
+  ## Rather, it's just an index. To get the state ID, you have to multiply
+  ## it by the DFA's stride. That's done by self.dfa.from_index. And the
+  ## inverse is self.dfa.to_index.
+  ##
+  ## Moreover, DFA states don't usually retain the IDs assigned to them
+  ## by their position in this Vec. After determinization completes,
+  ## states are shuffled around to support other optimizations. See the
+  ## sibling 'special' module for more details on that. (The reason for
+  ## mentioning this is that if you print out the DFA for debugging during
+  ## determinization, and then print out the final DFA after it is fully
+  ## built, then the state IDs likely won't match up.)
+  pub builder_states: Array[State]
+  ## A cache of DFA states that already exist and can be easily looked up
+  ## via ordered sets of NFA states.
+  ##
+  ## See `builder_states` docs for why we store states in two different
+  ## ways.
+  pub cache: StateMap
+  ## The memory usage, in bytes, used by builder_states and cache. We track
+  ## this as new states are added since states use a variable amount of
+  ## heap. Tracking this as we add states makes it possible to compute the
+  ## total amount of memory used by the determinizer in constant time.
+  pub memory_usage_state: i64
+  ## A pair of sparse sets for tracking ordered sets of NFA state IDs.
+  ## These are reused throughout determinization. A bounded sparse set
+  ## gives us constant time insertion, membership testing and clearing.
+  pub sparses: SparseSets
+  ## Scratch space for a stack of NFA states to visit, for depth first
+  ## visiting without recursion.
+  pub stack: Array[StateID]
+  ## Scratch space for storing an ordered sequence of NFA states, for
+  ## amortizing allocation. This is principally useful for when we avoid
+  ## adding a new DFA state since it already exists. In order to detect this
+  ## case though, we still need an ordered set of NFA state IDs. So we use
+  ## this space to stage that ordered set before we know whether we need to
+  ## create a new DFA state or not.
+  pub scratch_state_builder: StateBuilderEmpty
+
+## A map from states to state identifiers. When using std, we use a standard
+## hashmap, since it's a bit faster for this use case. (Other maps, like
+## one's based on FNV, have not yet been benchmarked.)
+##
+## The main purpose of this map is to reuse states where possible. This won't
+## fully minimize the DFA, but it works well in a lot of cases.
+pub type StateMap = Dict[State, StateID]
+impl Runner
+  ## Build the DFA. If there was a problem constructing the DFA (e.g., if
+  ## the chosen state identifier representation is too small), then an error
+  ## is returned.
+  pub def run self_in:Runner -> Result[(), BuildError]
+    mut self = self_in
+    if self.nfa.look_set_any.contains_word_unicode and (not (self.config.quit.contains_range 0x80 0xFF))
+      return Err BuildError.unsupported_dfa_word_boundary_unicode
+    representatives: Array[alphabet.Unit] = self.dfa.byte_classes.representatives (0..9223372036854775807)
+    mut uncompiled = []
+    (self.add_all_starts uncompiled)?
+    while let Some(dfa_id) = uncompiled.pop
+      for _unit in representatives
+        mut unit = _unit
+        call_res = unit.as_u8.map_or false fn (b_in)
+          mut b = b_in
+          self.config.quit.contains b
+        if (call_res and true)
+          continue
+        mut (next_dfa_id, is_new) = (self.cached_state dfa_id unit)?
+        self.dfa.set_transition dfa_id unit next_dfa_id
+        if (is_new and true)
+          uncompiled.push next_dfa_id
+    log.debug "determinization complete, memory usage: ${self.memory_usage}, dense DFA size: ${self.dfa.memory_usage}, is reverse? ${self.nfa.is_reverse}"
+    mut matches: Dict[StateID, Array[PatternID]] = Dict {}
+    self.cache.clear
+    for (mut i, mut state) in self.builder_states.enumerate
+      if let Some(pat_ids) = state.match_pattern_ids
+        mut id = self.dfa.to_state_id i
+        log (total_pat_len += pat_ids.length)
+      matches.insert id pat_ids
+    ()
+
+
+## Return the identifier for the next DFA state given an existing DFA
+## state and an input byte. If the next DFA state already exists, then
+## return its identifier from the cache. Otherwise, build the state, cache
+## it and return its identifier.
+##
+## This routine returns a boolean indicating whether a new state was
+## built. If a new state is built, then the caller needs to add it to its
+## frontier of uncompiled DFA states to compute transitions for.
+pub def cached_state inout self dfa_id:StateID unit:alphabet.Unit -> Result[(StateID, bool), BuildError]
+  mut empty_builder = self.get_state_builder
+  mut builder = util.determinize.next self.nfa self.config.match_kind self.sparses self.stack self.builder_states[self.dfa.to_index dfa_id] unit empty_builder
+  self.maybe_add_state builder
+
+## Compute the set of DFA start states and add their identifiers in
+## 'dfa_state_ids' (no duplicates are added).
+pub def add_all_starts inout self inout dfa_state_ids:Array[StateID] -> Result[(), BuildError]
+  assert dfa_state_ids.is_empty
+  if self.dfa.start_kind.has_unanchored
+    (self.add_start_group Anchored.No dfa_state_ids)?
+  if self.dfa.start_kind.has_anchored
+    (self.add_start_group Anchored.Yes dfa_state_ids)?
+  if self.dfa.starts_for_each_pattern
+    for _pid in self.nfa.patterns
+      mut pid = _pid
+      (self.add_start_group (Anchored.Pattern pid) dfa_state_ids)?
+  Ok ()
+
+## Add a group of start states for the given match pattern ID. Any new
+## DFA states added are pushed on to 'dfa_state_ids'. (No duplicates are
+## pushed.)
+##
+## When pattern_id is None, then this will compile a group of unanchored
+## start states (if the DFA is unanchored). When the pattern_id is
+## present, then this will compile a group of anchored start states that
+## only match the given pattern.
+##
+## This panics if `anchored` corresponds to an invalid pattern ID.
+pub def add_start_group inout self anchored:Anchored inout dfa_state_ids:Array[StateID] -> Result[(), BuildError]
+  mut nfa_start = match anchored
+    Anchored.No -> self.nfa.start_unanchored
+    Anchored.Yes -> self.nfa.start_anchored
+    Anchored.Pattern(mut pid) ->
+      (self.nfa.start_pattern pid).expect "valid pattern ID"
+  mut (id, is_new) = (self.add_one_start nfa_start Start.NonWordByte)?
+  self.dfa.set_start_state anchored Start.NonWordByte id
+  if (is_new and true)
+    dfa_state_ids.push id
+  if not self.nfa.look_set_prefix_any.contains_word
+    self.dfa.set_start_state anchored Start.WordByte id
+  else
+    mut (id, is_new) = (self.add_one_start nfa_start Start.WordByte)?
+    self.dfa.set_start_state anchored Start.WordByte id
+    if (is_new and true)
+      dfa_state_ids.push id
+  if not self.nfa.look_set_prefix_any.contains_anchor
+    self.dfa.set_start_state anchored Start.Text id
+    self.dfa.set_start_state anchored Start.LineLF id
+    self.dfa.set_start_state anchored Start.LineCR id
+    self.dfa.set_start_state anchored Start.CustomLineTerminator id
+  else
+    mut (id, is_new) = (self.add_one_start nfa_start Start.Text)?
+    self.dfa.set_start_state anchored Start.Text id
+    if (is_new and true)
+      dfa_state_ids.push id
+    mut (id, is_new) = (self.add_one_start nfa_start Start.LineLF)?
+    self.dfa.set_start_state anchored Start.LineLF id
+    if (is_new and true)
+      dfa_state_ids.push id
+    mut (id, is_new) = (self.add_one_start nfa_start Start.LineCR)?
+    self.dfa.set_start_state anchored Start.LineCR id
+    if (is_new and true)
+      dfa_state_ids.push id
+    mut (id, is_new) = (self.add_one_start nfa_start Start.CustomLineTerminator)?
+    self.dfa.set_start_state anchored Start.CustomLineTerminator id
+    if (is_new and true)
+      dfa_state_ids.push id
+  Ok ()
+
+## Add a new DFA start state corresponding to the given starting NFA
+## state, and the starting search configuration. (The starting search
+## configuration essentially tells us which look-behind assertions are
+## true for this particular state.)
+##
+## The boolean returned indicates whether the state ID returned is a newly
+## created state, or a previously cached state.
+pub def add_one_start inout self nfa_start:StateID start:Start -> Result[(StateID, bool), BuildError]
+  mut builder_matches = self.get_state_builder.into_matches
+  util.determinize.set_lookbehind_from_start self.nfa start builder_matches
+  self.sparses.set1.clear
+  util.determinize.epsilon_closure self.nfa nfa_start builder_matches.look_have self.stack self.sparses.set1
+  mut builder = builder_matches.into_nfa
+  util.determinize.add_nfa_states self.nfa self.sparses.set1 builder
+  self.maybe_add_state builder
+
+## Adds the given state to the DFA being built depending on whether it
+## already exists in this determinizer's cache.
+##
+## If it does exist, then the memory used by 'state' is put back into the
+## determinizer and the previously created state's ID is returned. (Along
+## with 'false', indicating that no new state was added.)
+##
+## If it does not exist, then the state is added to the DFA being built
+## and a fresh ID is allocated (if ID allocation fails, then an error is
+## returned) and returned. (Along with 'true', indicating that a new state
+## was added.)
+pub def maybe_add_state inout self builder:StateBuilderNFA -> Result[(StateID, bool), BuildError]
+  if let Some(cached_id) = self.cache.get builder.as_bytes
+    self.put_state_builder builder
+    return Ok (cached_id, false)
+  (self.add_state builder).map (fn (sid) = (sid, true))
+
+## Add the given state to the DFA and make it available in the cache.
+##
+## The state initially has no transitions. That is, it transitions to the
+## dead state for all possible inputs, and transitions to the quit state
+## for all quit bytes.
+##
+## If adding the state would exceed the maximum value for StateID, then an
+## error is returned.
+pub def add_state inout self builder:StateBuilderNFA -> Result[StateID, BuildError]
+  mut id = self.dfa.add_empty_state?
+  if not self.config.quit.is_empty
+    for _b in self.config.quit
+      mut b = _b
+      self.dfa.set_transition id (alphabet.Unit.u8 b) self.dfa.quit_id
+  mut state = builder.to_state
+  self.memory_usage_state += state.memory_usage
+  self.builder_states.push state
+  self.cache.insert state id
+  self.put_state_builder builder
+  if let Some(mut limit) = self.config.dfa_size_limit
+    if self.dfa.memory_usage > limit
+      return Err (BuildError.dfa_exceeded_size_limit limit)
+  if let Some(mut limit) = self.config.determinize_size_limit
+    if self.memory_usage > limit
+      return Err (BuildError.determinize_exceeded_size_limit limit)
+  Ok id
+
+## Returns a state builder from this determinizer that might have existing
+## capacity. This helps avoid allocs in cases where a state is built that
+## turns out to already be cached.
+##
+## Callers must put the state builder back with 'put_state_builder',
+## otherwise the allocation reuse won't work.
+pub def get_state_builder inout self -> StateBuilderEmpty
+  mrp_val = self.scratch_state_builder
+  self.scratch_state_builder = StateBuilderEmpty.new
+  mrp_val
+
+## Puts the given state builder back into this determinizer for reuse.
+##
+## Note that building a 'State' from a builder always creates a new
+## alloc, so callers should always put the builder back.
+pub def put_state_builder inout self builder:StateBuilderNFA -> ()
+  mrp_val = self.scratch_state_builder
+  self.scratch_state_builder = builder.clear
+  mrp_val
+
+## Return the memory usage, in bytes, of this determinizer at the current
+## point in time. This does not include memory used by the NFA or the
+## dense DFA itself.
+pub def memory_usage self -> i64
+  ((((self.builder_states.length * (sizeof State)) + (self.cache.length * ((sizeof State) + (sizeof StateID)))) + self.memory_usage_state) + (self.stack.capacity * (sizeof StateID))) + self.scratch_state_builder.capacity

@@ -1,0 +1,207 @@
+## Auto-ported from vdso.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import linux_raw_sys.elf
+import backend
+import backend.linux_raw.c as c
+pub from rustix.app_ffi import CStr
+pub from rustix.utils import check_raw_pointer
+
+pub type ElfHashEntry = u32
+pub struct Vdso
+  pub load_addr: Ptr[Elf_Ehdr]
+  pub load_end: i64
+  pub pv_offset: i64
+  pub symtab: Ptr[Elf_Sym]
+  pub symstrings: i64
+  pub gnu_hash: i64
+  pub bucket: Ptr[ElfHashEntry]
+  pub chain: Ptr[ElfHashEntry]
+  pub nbucket: ElfHashEntry
+  pub versym: i64
+  pub verdef: Ptr[Elf_Verdef]
+
+## Straight from the ELF specification…and then tweaked slightly, in order to
+## avoid a few clang warnings.
+## (And then translated to Rust).
+pub def elf_hash name:String -> u32
+  mut h: u32 = (trunc_u32 0)
+  for _b in name.to_bytes
+    mut b = _b
+    h = (h << 4) + (u32.r_from b)
+    g = h & 0xf0000000
+    if g != 0
+      h = (h ^ (g >> 24))
+    h = (h & (~g))
+  h
+
+pub def gnu_hash name:String -> u32
+  mut h: u32 = (trunc_u32 5381)
+  for _s in name.to_bytes
+    mut s = _s
+    h = (h + (h * 32)) + (u32.r_from s)
+  h
+
+## Create a `Vdso` value by parsing the vDSO at the `sysinfo_ehdr` address.
+pub def init_from_sysinfo_ehdr -> Option[Vdso]
+  mut hdr = backend.linux_raw.param.auxv.sysinfo_ehdr
+  if hdr == 0
+    return None
+  mut vdso = Vdso { load_addr: hdr, load_end: hdr, pv_offset: 0, symtab: 0, symstrings: 0, gnu_hash: 0, bucket: 0, chain: 0, nbucket: 0, versym: 0, verdef: 0 }
+  pt = (check_raw_pointer[Elf_Phdr] (trunc_i64 ((vdso.base_plus hdr.e_phoff)?)))?
+  mut dyn_: Ptr[Elf_Dyn] = 0
+  mut num_dyn = 0
+  mut found_vaddr = false
+  for i in 0..hdr.e_phnum
+    mut phdr = pt.add (trunc_i64 i)
+    if (phdr.p_type == PT_LOAD) and (not found_vaddr)
+      if (phdr.p_flags & (PF_R | PF_X)) != (PF_R | PF_X)
+        return None
+      found_vaddr = true
+      vdso.load_end = (vdso.base_plus ((phdr.p_offset.checked_add phdr.p_memsz)?))?
+      vdso.pv_offset = phdr.p_offset - phdr.p_vaddr
+    elif phdr.p_type == PT_DYNAMIC
+      if phdr.p_offset < (sizeof Elf_Ehdr)
+        return None
+      dyn_ = (check_raw_pointer[Elf_Dyn] (trunc_i64 ((vdso.base_plus phdr.p_offset)?)))?
+      num_dyn = phdr.p_memsz / (sizeof Elf_Dyn)
+    elif (phdr.p_type == PT_INTERP) or (phdr.p_type == PT_GNU_RELRO)
+      return None
+  if (not found_vaddr) or (dyn_ == 0)
+    return None
+  mut hash: Ptr[ElfHashEntry] = 0
+  vdso.symstrings = 0
+  vdso.symtab = 0
+  vdso.versym = 0
+  vdso.verdef = 0
+  mut i = 0
+  while true
+    if i == num_dyn
+      return None
+    mut d = dyn_.add i
+    match d.d_tag
+      DT_STRTAB ->
+        vdso.symstrings = (check_raw_pointer[u8] (trunc_i64 ((vdso.addr_from_elf d.d_un.d_ptr)?)))?
+      DT_SYMTAB ->
+        vdso.symtab = (check_raw_pointer[Elf_Sym] (trunc_i64 ((vdso.addr_from_elf d.d_un.d_ptr)?)))?
+      DT_HASH ->
+        hash = (check_raw_pointer[ElfHashEntry] (trunc_i64 ((vdso.addr_from_elf d.d_un.d_ptr)?)))?
+      DT_GNU_HASH ->
+        vdso.gnu_hash = (check_raw_pointer[u32] (trunc_i64 ((vdso.addr_from_elf d.d_un.d_ptr)?)))?
+      DT_VERSYM ->
+        vdso.versym = (check_raw_pointer[u16] (trunc_i64 ((vdso.addr_from_elf d.d_un.d_ptr)?)))?
+      DT_VERDEF ->
+        vdso.verdef = (check_raw_pointer[Elf_Verdef] (trunc_i64 ((vdso.addr_from_elf d.d_un.d_ptr)?)))?
+      DT_SYMENT ->
+        if d.d_un.d_ptr != (sizeof Elf_Sym)
+          return None
+      DT_NULL ->
+        break
+      _ ->
+        ()
+    i = (i.checked_add 1)?
+  if ((vdso.symstrings == 0) or (vdso.symtab == 0)) or ((hash == 0) and (vdso.gnu_hash == 0))
+    return None
+  if vdso.verdef == 0
+    vdso.versym = 0
+  if not (vdso.gnu_hash == 0)
+    vdso.nbucket = ElfHashEntry.r_from vdso.gnu_hash
+    vdso.bucket = (vdso.gnu_hash.add 4).add (((sizeof c.size_t) / 4) * (trunc_i64 (vdso.gnu_hash.add 2)))
+  else
+    vdso.nbucket = hash.add 0
+    vdso.bucket = hash.add 2
+    vdso.chain = hash.add ((trunc_i64 vdso.nbucket) + 2)
+  Some vdso
+
+impl Vdso
+  ## Parse the vDSO.
+  ##
+  ## Returns `None` if the vDSO can't be located or if it doesn't conform to
+  ## our expectations.
+  pub def new -> Option[Vdso]
+    init_from_sysinfo_ehdr
+
+  ## Check the version for a symbol.
+  ##
+  ## # Safety
+  ##
+  ## The raw pointers inside `self` must be valid.
+  pub def match_version self ver_in:u16 name:String hash:u32 -> bool
+    mut ver = ver_in
+    ver = (ver & 0x7fff)
+    mut r_def = self.verdef
+    while true
+      if r_def.vd_version != VER_DEF_CURRENT
+        return false
+      if ((r_def.vd_flags & VER_FLG_BASE) == 0) and ((r_def.vd_ndx & 0x7fff) == ver)
+        break
+      if r_def.vd_next == 0
+        return false
+      r_def = r_def.add (trunc_i64 r_def.vd_next)
+    aux = r_def.add (trunc_i64 r_def.vd_aux)
+    mut cond = (r_def.vd_hash == hash)
+    if cond
+      c_str = do
+        unsafe
+          ffi.read_cstr (self.symstrings.add (trunc_i64 aux.vda_name))
+      cond = (name == c_str)
+    cond
+
+  ## Check to see if the symbol is the one we're looking for.
+  ##
+  ## # Safety
+  ##
+  ## The raw pointers inside `self` must be valid.
+  pub def check_sym self sym:Elf_Sym i:ElfHashEntry name:String version:String ver_hash:u32 -> bool
+    if ((ELF_ST_TYPE sym.st_info) != STT_FUNC) and ((ELF_ST_TYPE sym.st_info) != STT_NOTYPE)
+      return false
+    if ((ELF_ST_BIND sym.st_info) != STB_GLOBAL) and ((ELF_ST_BIND sym.st_info) != STB_WEAK)
+      return false
+    c_str = do
+      unsafe
+        ffi.read_cstr (self.symstrings.add (trunc_i64 sym.st_name))
+    if name != c_str
+      return false
+    if (not (self.versym == 0)) and (not (self.match_version (self.versym.add (trunc_i64 i)) version ver_hash))
+      return false
+    true
+
+  ## Look up a symbol in the vDSO.
+  pub def sym self version:String name:String -> i64
+    mut ver_hash = elf_hash version
+    if not (self.gnu_hash == 0)
+      mut h1: u32 = gnu_hash name
+      mut i = self.bucket.add (trunc_i64 ((ElfHashEntry.r_from h1) % self.nbucket))
+      if i == 0
+        return 0
+      h1 = (h1 | 1)
+      mut hashval = (self.bucket.add (trunc_i64 self.nbucket)).add (trunc_i64 (i - (self.gnu_hash.add 1)))
+      while true
+        mut sym: Elf_Sym = self.symtab.add (trunc_i64 i)
+        h2 = hashval
+        hashval = hashval.add 1
+        if (h1 == (h2 | 1)) and (self.check_sym sym (ElfHashEntry.r_from i) name version ver_hash)
+          sum = (self.addr_from_elf sym.st_value).unwrap
+          assert (((trunc_i64 sum) >= (trunc_i64 self.load_addr)) and ((trunc_i64 sum) <= (trunc_i64 self.load_end)))
+          return trunc_i64 sum
+        if (h2 & 1) != 0
+          break
+        i += 1
+    else
+      mut i = self.bucket.add (trunc_i64 ((ElfHashEntry.r_from (elf_hash name)) % self.nbucket))
+      while i != 0
+        mut sym: Elf_Sym = self.symtab.add (trunc_i64 i)
+        if (sym.st_shndx != SHN_UNDEF) and (self.check_sym sym i name version ver_hash)
+          sum = (self.addr_from_elf sym.st_value).unwrap
+          assert (((trunc_i64 sum) >= (trunc_i64 self.load_addr)) and ((trunc_i64 sum) <= (trunc_i64 self.load_end)))
+          return trunc_i64 sum
+        i = self.chain.add (trunc_i64 i)
+    0
+
+  ## Add the given address to the vDSO base address.
+  pub def base_plus self offset:i64 -> Option[i64]
+    ((trunc_i64 self.load_addr).checked_add offset)?
+    Some (self.load_addr.add offset)
+
+  ## Translate an ELF-address-space address into a usable virtual address.
+  pub def addr_from_elf self elf_addr:i64 -> Option[i64]
+    self.base_plus (elf_addr + self.pv_offset)

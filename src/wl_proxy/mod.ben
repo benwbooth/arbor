@@ -1,0 +1,1178 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import libc
+import sync
+import log
+import net
+import wl_proxy.ids as ids
+import wl_proxy.interfaces as interfaces
+import wl_proxy.ipc as ipc
+import wl_proxy.model as model
+import wl_proxy.replay as replay
+import wl_proxy.wire as wire
+pub from net import UnixListener
+pub from net import UnixStream
+pub from wl_proxy.ids import Fate
+pub from wl_proxy.ids import Ids
+pub from wl_proxy.model import CONFIGURED_ROLES
+pub from wl_proxy.model import Model
+pub from wl_proxy.wire import Dir
+pub from wl_proxy.wire import Header
+pub from wl_proxy.wire import Msg
+pub from wl_proxy.wire import Splitter
+pub from wl_proxy.wire import WireError
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub struct Live
+  pub _0: Hub
+
+pub def Live _0:Hub -> Live
+  Live { _0 }
+
+
+impl Live
+  pub def drop inout self -> ()
+    self._0.live.fetch_sub 1 0
+    self._0.barrier_changed.notify_all
+
+
+## The supervisor's Wayland proxy: apps connect to the supervisor, which forwards each connection
+## to the compositor over a socket pair of its own.
+##
+## The point (see "Restarting in place" in ARBOR.md) is that the app's connection belongs to the
+## supervisor, which outlives compositors. This is stage 0: everything is forwarded as it comes
+## and decoded on the side ([`wire`]), the compositor learns each app's real pid/uid/gid, and a
+## compositor that goes away still ends its apps' connections. Later stages replay each app's
+## objects into the next compositor instead.
+##
+## Each app gets a thread. A new connection is handed to the compositor through the "clients"
+## channel, a `SOCK_SEQPACKET` socket pair made for each compositor process: one message per
+## connection, carrying the app's credentials (12 bytes: pid, uid, gid) and the compositor's end
+## of the connection as an fd. A connection made while no compositor is running waits for the
+## next one.
+## The most fds one `recvmsg` can carry (`SCM_MAX_FD`).
+pub const MAX_FDS: i64 = 253
+## An app or compositor that stops reading while this much is queued for it is disconnected.
+pub const MAX_QUEUED: i64 = 32 << 20
+## Credentials of the process at the other end of a unix socket.
+@derive(Debug, Eq)
+pub struct Creds
+  pub pid: i32
+  pub uid: u32
+  pub gid: u32
+  ## The proxy is rebuilding this app's objects after a compositor change (not a new app).
+  pub restore: bool
+  ## A sandboxed app (connected through a `wp_security_context_v1` listener).
+  pub restricted: bool
+
+impl Creds
+  ## pid, uid, gid, flags (bit 0: restore, bit 1: restricted).
+  pub def to_bytes self -> Array[u8]
+    mut out = [0; 16]
+    out[0:4].copy_from_slice self.pid.to_ne_bytes
+    out[4:8].copy_from_slice self.uid.to_ne_bytes
+    out[8:12].copy_from_slice self.gid.to_ne_bytes
+    flags = (trunc_u32 self.restore) | ((trunc_u32 self.restricted) << 1)
+    out[12:16].copy_from_slice flags.to_ne_bytes
+    out
+
+  pub def from_bytes b:Array[u8] -> Option[Creds]
+    if (b.length != 12) and (b.length != 16)
+      return None
+    call_res = do
+      i: i64 = 0
+      u32.from_ne_bytes b[i:(i + 4)].try_into.unwrap
+    call_res_2 = do
+      i: i64 = 4
+      u32.from_ne_bytes b[i:(i + 4)].try_into.unwrap
+    call_res_3 = do
+      i: i64 = 8
+      u32.from_ne_bytes b[i:(i + 4)].try_into.unwrap
+    mut _sc0 = (b.length == 16)
+    if _sc0
+      call_res_4 = do
+        i: i64 = 12
+        u32.from_ne_bytes b[i:(i + 4)].try_into.unwrap
+      _sc0 = ((call_res_4 & 1) != 0)
+    mut _sc1 = (b.length == 16)
+    if _sc1
+      call_res_5 = do
+        i: i64 = 12
+        u32.from_ne_bytes b[i:(i + 4)].try_into.unwrap
+      _sc1 = ((call_res_5 & 2) != 0)
+    Some (Creds { pid: trunc_i32 call_res, uid: call_res_2, gid: call_res_3, restore: _sc0, restricted: _sc1 })
+
+
+pub def peer_creds fd:BorrowedFd -> Result[Creds, String]
+  mut cred = libc.ucred { pid: 0, uid: 0, gid: 0 }
+  mut len = trunc_u32 (sizeof libc.ucred)
+  ret = unsafe
+    libc.getsockopt fd.as_raw_fd libc.SOL_SOCKET libc.SO_PEERCRED (ffi.addr_of cred) len
+  if ret < 0
+    return Err (libc.strerror libc.errno)
+  Ok (Creds { pid: cred.pid, uid: cred.uid, gid: cred.gid, restore: false, restricted: false })
+
+## A `SOCK_SEQPACKET` socket pair (close-on-exec) for the clients channel.
+pub def seqpacket_pair -> Result[(OwnedFd, OwnedFd), String]
+  mut fds = [0; 2]
+  ret = unsafe
+    libc.socketpair libc.AF_UNIX (libc.SOCK_SEQPACKET | libc.SOCK_CLOEXEC) 0 (ffi.array_data_ptr fds)
+  if ret < 0
+    return Err (libc.strerror libc.errno)
+  unsafe_val = unsafe
+    (OwnedFd.from_raw_fd fds[0], OwnedFd.from_raw_fd fds[1])
+  Ok unsafe_val
+
+@repr(C, align=8)
+pub struct CmsgBuf
+  pub _0: [u8; 1056]
+
+pub def CmsgBuf _0:[u8; 1056] -> CmsgBuf
+  CmsgBuf { _0 }
+
+## `recvmsg` without blocking; received fds are appended to `fds`. `Ok(0)` is end of stream.
+pub def recv_with_fds fd:BorrowedFd inout buf:Array[u8] inout fds:Array[OwnedFd] -> Result[i64, String]
+  _ptr2 = unsafe
+    ffi.array_data_ptr buf
+  mut iov = libc.iovec { iov_base: _ptr2, iov_len: buf.length }
+  mut cmsg = CmsgBuf.default_val
+  mut msg: libc.msghdr = unsafe
+    Err ("")
+  msg.msg_iov = iov
+  msg.msg_iovlen = 1
+  _ptr3 = unsafe
+    ffi.addr_of cmsg
+  msg.msg_control = _ptr3
+  msg.msg_controllen = sizeof CmsgBuf
+  mut loop_res: Option[i64] = None
+  while true
+    n = unsafe
+      libc.recvmsg fd.as_raw_fd msg (libc.MSG_DONTWAIT | libc.MSG_CMSG_CLOEXEC)
+    if n >= 0
+      loop_res = Some (trunc_i64 n)
+      break
+    mut err = libc.strerror libc.errno
+    if err.kind != "Interrupted"
+      return Err err
+  n = loop_res.unwrap
+  mut c = libc.CMSG_FIRSTHDR msg
+  while not (c == 0)
+    if (c.cmsg_level == libc.SOL_SOCKET) and (c.cmsg_type == libc.SCM_RIGHTS)
+      mut data = libc.CMSG_DATA c
+      len = (trunc_i64 c.cmsg_len) - (trunc_i64 (libc.CMSG_LEN 0))
+      for i_item in 0..(len / (sizeof i32))
+        mut i = i_item
+        fds.push (OwnedFd.from_raw_fd (data.add i).read_unaligned)
+    c = libc.CMSG_NXTHDR msg c
+  if (msg.msg_flags & libc.MSG_CTRUNC) != 0
+    return Err "control message truncated (too many fds)"
+  Ok n
+
+## `sendmsg` without blocking, with `fds` attached to the first byte.
+pub def send_with_fds fd:BorrowedFd bytes:Array[u8] fds:Array[OwnedFd] -> Result[i64, String]
+  _ptr4 = unsafe
+    ffi.array_data_ptr bytes
+  mut iov = libc.iovec { iov_base: _ptr4, iov_len: bytes.length }
+  mut cmsg = CmsgBuf.default_val
+  mut msg: libc.msghdr = unsafe
+    Err ("")
+  msg.msg_iov = iov
+  msg.msg_iovlen = 1
+  if not fds.is_empty
+    assert (fds.length <= MAX_FDS)
+    data_len = trunc_u32 64
+    _ptr5 = unsafe
+      ffi.addr_of cmsg
+    msg.msg_control = _ptr5
+    msg.msg_controllen = libc.CMSG_SPACE data_len
+    mut c = libc.CMSG_FIRSTHDR msg
+    c.cmsg_level = libc.SOL_SOCKET
+    c.cmsg_type = libc.SCM_RIGHTS
+    c.cmsg_len = libc.CMSG_LEN data_len
+    mut data = libc.CMSG_DATA c
+    for (mut i, fd) in fds.enumerate
+      (data.add i).write_unaligned fd.as_raw_fd
+  while true
+    n = unsafe
+      libc.sendmsg fd.as_raw_fd msg (libc.MSG_DONTWAIT | libc.MSG_NOSIGNAL)
+    if n >= 0
+      return Ok (trunc_i64 n)
+    mut err = libc.strerror libc.errno
+    if err.kind != "Interrupted"
+      return Err err
+  ()
+
+## Reads one new connection from the clients channel (compositor side). `Ok(None)`: nothing
+## waiting.
+pub def recv_client chan:BorrowedFd -> Result[Option[(UnixStream, Creds)], String]
+  mut buf = [0; 16]
+  mut fds = []
+  while true
+    match recv_with_fds chan buf fds
+      Ok(0) -> return Err "UnexpectedEof"
+      Ok(n) ->
+        creds = Creds.from_bytes buf[:n]
+        fd = fds.pop
+        fds.clear
+        match (creds, fd)
+          (Some(creds), Some(fd)) -> return Ok (Some (UnixStream.r_from fd, creds))
+          _ -> continue
+      Err(mut err) if err.kind == "WouldBlock" -> return Ok None
+      Err(err) -> return Err err
+  ()
+
+## Where new connections go: the current compositor's clients channel, if one is running.
+@derive(Default)
+pub struct Hub
+  pub state: Mutex[HubState]
+  pub changed: Condvar
+  ## xdg-foreign handles: the one an app got first → the current compositor's. Apps keep
+  ## the first (and pass it on to portals and other apps); imports are translated.
+  pub aliases: Mutex[Dict[Array[u8], Array[u8]]]
+  ## Connections being served.
+  pub live: sync.AtomicUsize
+  ## Rebuilds after a compositor change: apps that refer to other apps' windows wait for
+  ## the apps that own windows.
+  pub barrier: Mutex[Barrier]
+  pub barrier_changed: Condvar
+
+impl Hub
+  pub def default -> Hub
+    Hub
+      state: Mutex.new (HubState.default_val)
+      changed: Condvar.new
+      aliases: Mutex.new (Dict {})
+      live: sync.AtomicUsize.new 0
+      barrier: Mutex.new (Barrier.default_val)
+      barrier_changed: Condvar.new
+  pub def default_val -> Hub = Hub.default
+
+@derive(Default)
+pub struct Barrier
+  ## The compositor that went away.
+  pub generation: u64
+  pub detached: i64
+  pub owners_left: i64
+
+impl Barrier
+  pub def default -> Barrier
+    Barrier
+      generation: 0
+      detached: 0
+      owners_left: 0
+  pub def default_val -> Barrier = Barrier.default
+
+@derive(Default)
+pub struct HubState
+  pub chan: Option[OwnedFd]
+  ## The compositor's channel for IPC connections (ipc.rs).
+  pub ipc_chan: Option[OwnedFd]
+  ## Counts compositors: each `set(Some(..))` starts a new one.
+  pub generation: u64
+
+impl HubState
+  pub def default -> HubState
+    HubState
+      chan: None
+      ipc_chan: None
+      generation: 0
+  pub def default_val -> HubState = HubState.default
+
+impl Hub
+  ## Sets (a compositor started) or clears (it ended) the clients channels (Wayland, IPC).
+  pub def set self chans:Option[(OwnedFd, OwnedFd)] -> ()
+    lock_mtx = self.state
+    mut state = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store state
+        lock_mtx.unlock
+    if chans.is_some
+      state.generation += 1
+    let (chan, ipc) = chans.map_or (None, None) (fn ((w, i)) = (Some w, Some i))
+    state.chan = chan.map (fn (_x) = _x)
+    state.ipc_chan = ipc.map (fn (_x) = _x)
+    self.changed.notify_all
+
+  ## Like [`Hub::connect`], for an IPC connection.
+  pub def connect_ipc self newer_than:u64 -> Result[(UnixStream, u64), String]
+    while true
+      mut block_val = do
+        lock_mtx = self.state
+        mut state = lock_mtx.raw_lock
+        mut lock_held = true
+        defer
+          if lock_held
+            lock_mtx.raw_store state
+            lock_mtx.unlock
+        while state.ipc_chan.is_none or (state.generation <= newer_than)
+          state = (self.changed.wait state).unwrap
+        (state.ipc_chan.unwrap, state.generation)
+      let (mut chan, generation) = block_val
+      let (ours, theirs) = UnixStream.pair?
+      mut creds = Creds { pid: 0, uid: 0, gid: 0, restore: false, restricted: false }
+      match send_with_fds chan.as_fd creds.to_bytes [OwnedFd.r_from theirs]
+        Ok(_) -> return Ok (ours, generation)
+        Err(_) ->
+          lock_mtx_2 = self.state
+          mut state = lock_mtx_2.raw_lock
+          mut lock_held_2 = true
+          defer
+            if lock_held_2
+              lock_mtx_2.raw_store state
+              lock_mtx_2.unlock
+          if state.ipc_chan.is_some_and (fn (mut c: OwnedFd) = Arc.ptr_eq c chan)
+            lock_mtx_2|lock_held_2.raw_store state
+            _ = self.changed.wait_timeout lock_mtx_2|lock_held_2 200
+            (Ok (lock_mtx_2|lock_held_2.raw_lock, false)).unwrap
+    ()
+
+  ## Hands a new connection for an app with `creds` to a compositor newer than
+  ## `newer_than`, waiting for one if none is running. Returns the proxy's end and the
+  ## compositor's generation.
+  pub def connect self creds:Creds newer_than:u64 -> Result[(UnixStream, u64), String]
+    while true
+      mut block_val = do
+        lock_mtx = self.state
+        mut state = lock_mtx.raw_lock
+        mut lock_held = true
+        defer
+          if lock_held
+            lock_mtx.raw_store state
+            lock_mtx.unlock
+        while state.chan.is_none or (state.generation <= newer_than)
+          state = (self.changed.wait state).unwrap
+        (state.chan.unwrap, state.generation)
+      let (mut chan, generation) = block_val
+      let (ours, theirs) = UnixStream.pair?
+      match send_with_fds chan.as_fd creds.to_bytes [OwnedFd.r_from theirs]
+        Ok(_) -> return Ok (ours, generation)
+        Err(err) ->
+          log.debug "wl-proxy: error handing a client to the compositor: $err"
+          lock_mtx_2 = self.state
+          mut state = lock_mtx_2.raw_lock
+          mut lock_held_2 = true
+          defer
+            if lock_held_2
+              lock_mtx_2.raw_store state
+              lock_mtx_2.unlock
+          if state.chan.is_some_and (fn (mut c: OwnedFd) = Arc.ptr_eq c chan)
+            lock_mtx_2|lock_held_2.raw_store state
+            _ = self.changed.wait_timeout lock_mtx_2|lock_held_2 200
+            (Ok (lock_mtx_2|lock_held_2.raw_lock, false)).unwrap
+    ()
+
+  ## A connection lost compositor `generation`; `owner`: it doesn't refer to other apps'
+  ## windows (others wait for it).
+  pub def detached self generation:u64 owner:bool -> ()
+    lock_mtx = self.barrier
+    mut b = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store b
+        lock_mtx.unlock
+    if b.generation != generation
+      b = Barrier { generation: generation, detached: 0, owners_left: 0 }
+    b.detached += 1
+    if (owner and true)
+      b.owners_left += 1
+    self.barrier_changed.notify_all
+
+  ## An owner's rebuild ended (well or not).
+  pub def owner_done self generation:u64 -> ()
+    lock_mtx = self.barrier
+    mut b = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store b
+        lock_mtx.unlock
+    if b.generation == generation
+      _ss6 = b.owners_left
+      _ss7 = 1
+      b.owners_left = if (_ss6 > _ss7) == true then (_ss6 - _ss7) else 0
+    self.barrier_changed.notify_all
+
+  ## Waits (a few seconds at most) for every connection to notice the change and the
+  ## owners among them to be rebuilt.
+  pub def wait_owners self generation:u64 -> ()
+    deadline = os_monotonic_ms + (3 * 1000)
+    noticed_by = os_monotonic_ms + 300
+    lock_mtx = self.barrier
+    mut b = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store b
+        lock_mtx.unlock
+    while true
+      live = self.live.load 0
+      all_noticed = ((b.generation == generation) and (b.detached >= live)) or (os_monotonic_ms >= noticed_by)
+      if all_noticed and ((b.generation != generation) or (b.owners_left == 0))
+        return ()
+      now = os_monotonic_ms
+      if now >= deadline
+        return ()
+      _mn8 = deadline - now
+      _mn9 = 50
+      mut wait = if (_mn8 < _mn9) == true then _mn8 else _mn9
+      lock_mtx|lock_held.raw_store b
+      _ = self.barrier_changed.wait_timeout lock_mtx|lock_held wait
+      b = (Ok (lock_mtx|lock_held.raw_lock, false)).unwrap.0
+
+  pub def set_alias self first:Array[u8] current:Array[u8] -> ()
+    lock_mtx = self.aliases
+    mut aliases = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store aliases
+        lock_mtx.unlock
+    if first == current
+      _ = aliases.remove first
+    else
+      aliases.insert first current
+
+  pub def resolve_alias self handle:Array[u8] -> Option[Array[u8]]
+    self.aliases.with_lock (fn (_mg10) = _mg10.get handle)
+
+  pub def remove_alias self first:Array[u8] -> ()
+    self.aliases.with_lock (fn (_mg11) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (_mg11.remove _rk)) (_mg11.get _rk)) first)
+
+  ## Waits up to `timeout` for compositor `generation` to end. False if it's still running
+  ## (then it closed a connection on purpose).
+  pub def wait_gone self generation:u64 timeout:i64 -> bool
+    deadline = os_monotonic_ms + timeout
+    lock_mtx = self.state
+    mut state = lock_mtx.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock_mtx.raw_store state
+        lock_mtx.unlock
+    while true
+      if (state.generation != generation) or state.chan.is_none
+        return true
+      now = os_monotonic_ms
+      if now >= deadline
+        return false
+      lock_mtx|lock_held.raw_store state
+      _ = self.changed.wait_timeout lock_mtx|lock_held (deadline - now)
+      state = (Ok (lock_mtx|lock_held.raw_lock, false)).unwrap.0
+    ()
+
+
+## Accepts apps on `listener` (the session's Wayland socket) and proxies each one, forever.
+pub def start listener:UnixListener hub:Hub -> Result[(), String]
+  (listener.set_nonblocking true)?
+  value = fn ()
+    mut loop_res = None
+    while true
+      match listener.accept
+        Ok((mut stream, _)) ->
+          mut hub_2 = hub
+          if let Err(err) = (sync.ThreadBuilder.new.name "wl-proxy").spawn (fn () = serve_client stream hub_2 false)
+            log.warn "wl-proxy: error starting a thread: $err"
+        Err(mut err) if err.kind == "WouldBlock" ->
+          poll [(listener.as_fd, libc.POLLIN)] -1
+        Err(mut err) if err.kind == "Interrupted" -> ()
+        Err(err) ->
+          log.warn "wl-proxy: error accepting: $err"
+          sync.sleep_ms 100
+    loop_res.unwrap
+  result = (sync.ThreadBuilder.new.name "wl-proxy-accept").spawn fn ()
+    mut loop_res = None
+    while true
+      match listener.accept
+        Ok((mut stream, _)) ->
+          mut hub_2 = hub
+          if let Err(err) = (sync.ThreadBuilder.new.name "wl-proxy").spawn (fn () = serve_client stream hub_2 false)
+            log.warn "wl-proxy: error starting a thread: $err"
+        Err(mut err) if err.kind == "WouldBlock" ->
+          poll [(listener.as_fd, libc.POLLIN)] -1
+        Err(mut err) if err.kind == "Interrupted" -> ()
+        Err(err) ->
+          log.warn "wl-proxy: error accepting: $err"
+          sync.sleep_ms 100
+    loop_res.unwrap
+  result?
+  Ok ()
+
+pub def process_name pid:i32 -> String
+  ((fs.read_text "/proc/$pid/comm").map (fn (s) = s.trim_end)) ?? "?"
+
+## Accepts sandboxed apps on a `wp_security_context_v1` listener (flatpak's), until its close
+## fd hangs up. The proxy keeps these listeners itself, so sandboxed apps are proxied (and
+## survive compositor changes) like any other.
+pub def listen_sandboxed listen:OwnedFd close:OwnedFd hub:Hub label:String -> ()
+  value = fn ()
+    mut listener = UnixListener.r_from listen
+    if (listener.set_nonblocking true).is_err
+      return ()
+    log.debug "wl-proxy: listening for sandboxed apps ($label)"
+    while true
+      revents = match poll [(listener.as_fd, libc.POLLIN), (close.as_fd, libc.POLLIN)] -1
+        Ok(r) -> r
+        Err(_) -> break
+      if (revents[1] & ((libc.POLLIN | libc.POLLHUP) | libc.POLLERR)) != 0
+        break
+      while true
+        match listener.accept
+          Ok((mut stream, _)) ->
+            mut hub_2 = hub
+            (sync.ThreadBuilder.new.name "wl-proxy").spawn (fn () = serve_client stream hub_2 true)
+          Err(mut err) if err.kind == "Interrupted" -> ()
+          Err(_) -> break
+    log.debug "wl-proxy: sandbox listener closed ($label)"
+    ()
+  result = (sync.ThreadBuilder.new.name "wl-proxy-sandbox").spawn fn ()
+    mut listener = UnixListener.r_from listen
+    if (listener.set_nonblocking true).is_err
+      return ()
+    log.debug "wl-proxy: listening for sandboxed apps ($label)"
+    while true
+      revents = match poll [(listener.as_fd, libc.POLLIN), (close.as_fd, libc.POLLIN)] -1
+        Ok(r) -> r
+        Err(_) -> break
+      if (revents[1] & ((libc.POLLIN | libc.POLLHUP) | libc.POLLERR)) != 0
+        break
+      while true
+        match listener.accept
+          Ok((mut stream, _)) ->
+            mut hub_2 = hub
+            (sync.ThreadBuilder.new.name "wl-proxy").spawn (fn () = serve_client stream hub_2 true)
+          Err(mut err) if err.kind == "Interrupted" -> ()
+          Err(_) -> break
+    log.debug "wl-proxy: sandbox listener closed ($label)"
+    ()
+  res = result
+  if let Err(err) = res
+    log.warn "wl-proxy: error starting a sandbox listener: $err"
+
+pub def serve_client client:UnixStream hub:Hub restricted:bool -> ()
+  mut creds = match peer_creds client.as_fd
+    Ok(c) -> Creds { pid: c.pid, uid: c.uid, gid: c.gid, restore: c.restore, restricted: restricted }
+    Err(err) ->
+      log.warn "wl-proxy: error reading the client's credentials: $err"
+      return ()
+  label = "${process_name creds.pid} (${creds.pid})"
+  matched = match hub.connect creds 0
+    Ok(s) -> s
+    Err(err) ->
+      log.warn "wl-proxy: $label: error connecting to the compositor: $err"
+      return ()
+  let (mut server, mut generation) = matched
+  log.debug "wl-proxy: $label connected"
+  hub.live.fetch_add 1 0
+  _live = Live hub
+  result_2 = panic.AssertUnwindSafe fn ()
+    (Connection.new hub creds generation client server label).run
+  result = panic.catch_unwind result_2
+  match result
+    Ok(r_end) -> log.debug "wl-proxy: $label: $r_end"
+    Err(_) -> log.warn "wl-proxy: $label: the proxy panicked; connection dropped"
+
+pub def poll inout fds:Array[(BorrowedFd, i16)] timeout_ms:i32 -> Result[Array[i16], String]
+  mut pfds: Array[libc.pollfd] = fds.map (fn ((fd, events)) = libc.pollfd { fd: fd.as_raw_fd, events: events, revents: 0 })
+  ret = unsafe
+    libc.poll (ffi.array_data_ptr pfds) pfds.length timeout_ms
+  if ret < 0
+    mut err = libc.strerror libc.errno
+    if err.kind == "Interrupted"
+      return Ok [0; pfds.length]
+    return Err err
+  Ok (pfds.map (fn (p: libc.pollfd) = p.revents))
+
+## Data waiting to be written to one side.
+@derive(Default)
+pub struct Outgoing
+  pub chunks: Array[Chunk]
+  pub bytes: i64
+
+impl Outgoing
+  pub def default -> Outgoing
+    Outgoing
+      chunks: []
+      bytes: 0
+  pub def default_val -> Outgoing = Outgoing.default
+
+pub struct Chunk
+  pub data: Array[u8]
+  pub sent: i64
+  pub fds: Array[OwnedFd]
+
+impl Outgoing
+  pub def push inout self data:Array[u8] fds:Array[OwnedFd] -> ()
+    self.bytes += data.length
+    if fds.is_empty
+      if let Some(mut last) = self.chunks.back_mut
+        if (last.sent == 0) or last.fds.is_empty
+          last.data.extend_from_slice data
+          return ()
+    self.chunks.push_back (Chunk { data: data.to_vec, sent: 0, fds: fds })
+
+  pub def push_msg inout self msg:Msg -> ()
+    let (mut bytes, mut fds) = msg.encode
+    self.push bytes fds
+
+  pub def is_empty self -> bool
+    self.chunks.is_empty
+
+  ## Writes as much as the socket takes.
+  pub def flush inout self fd:BorrowedFd -> Result[(), String]
+    while let Some(mut chunk) = self.chunks.front_mut
+      match send_with_fds fd chunk.data[chunk.sent:] chunk.fds
+        Ok(n) ->
+          chunk.fds.clear
+          chunk.sent += n
+          self.bytes -= n
+          if chunk.sent == chunk.data.length
+            self.chunks.pop_front
+        Err(mut err) if err.kind == "WouldBlock" -> return Ok ()
+        Err(err) -> return Err err
+    Ok ()
+
+
+## Why a connection ended.
+@derive(Debug)
+pub enum End
+  ClientClosed
+  CompositorClosed(Option[String])
+  Error(String, String)
+  TooMuchQueued(String)
+  Lost(WireError)
+  ReplayFailed(String)
+
+impl Display for End
+  def fmt self inout f:Formatter -> Result
+    match self
+      End.ClientClosed -> f += "disconnected"
+      End.CompositorClosed(None) -> f += "the compositor closed the connection"
+      End.CompositorClosed(Some(err)) ->
+        f += "the compositor closed the connection after a protocol error: $err"
+      End.Error(side, err) -> f += "error on the $side side: $err"
+      End.TooMuchQueued(side) -> f += "the $side stopped reading"
+      End.Lost(err) -> f += "lost track of the protocol: $err"
+      End.ReplayFailed(err) ->
+        f += "couldn't be carried over to the new compositor: $err"
+
+## A global as announced: name, interface, version.
+pub type Global = (u32, String, u32)
+## While rebuilding an app's objects in a new compositor.
+@derive(Default)
+pub struct ReplayState
+  ## The sync callback being waited for, and whether it came.
+  pub done_cb: Option[u32]
+  pub done: bool
+  ## The proxy's own registry and the globals it announced.
+  pub collect: Option[(u32, Array[Global])]
+  ## Global names the app knew before: not announced again to its registries.
+  pub pre_globals: Set[u32]
+  ## The app's registries being rebuilt.
+  pub replayed_registries: Set[u32]
+  ## Ack configures right away (the old buffers go back up before the app answers).
+  pub auto_ack: bool
+  ## New foreign-toplevel handles (by compositor id), held until their details are in.
+  pub pending_handles: Dict[u32, PendingHandle]
+  ## The app's handles that the new compositor's handle of the same window took over.
+  pub matched: Set[model.Key]
+
+impl ReplayState
+  pub def default -> ReplayState
+    ReplayState
+      done_cb: None
+      done: false
+      collect: None
+      pre_globals: Set {}
+      replayed_registries: Set {}
+      auto_ack: false
+      pending_handles: Dict {}
+      matched: Set {}
+  pub def default_val -> ReplayState = ReplayState.default
+
+## A foreign-toplevel handle the new compositor announced while the app was being rebuilt.
+pub struct PendingHandle
+  pub iface: r_protocol.Interface
+  ## The announcement (on the app's manager), not yet translated.
+  pub creation: (u32, Msg, r_protocol.Interface, r_protocol.MessageDesc)
+  ## Its events so far (object: the compositor's id).
+  pub msgs: Array[Msg]
+
+pub struct Connection
+  pub hub: Hub
+  pub creds: Creds
+  pub generation: u64
+  pub client: UnixStream
+  pub server: UnixStream
+  pub label: String
+  pub model: Model
+  pub ids: Ids
+  pub from_client: Splitter
+  pub from_server: Splitter
+  pub to_client: Outgoing
+  pub to_server: Outgoing
+  ## Lost track of the protocol: bytes go through undecoded and the app can't be carried
+  ## over to a new compositor.
+  pub raw: bool
+
+pub enum Read
+  Open
+  Closed
+
+impl Connection
+  pub def new hub:Hub creds:Creds generation:u64 client:UnixStream server:UnixStream label:String -> Connection
+    Connection { hub: hub, creds: creds, generation: generation, client: client, server: server, label: label, model: Model.default_val, ids: Ids.default_val, from_client: Splitter.default_val, from_server: Splitter.default_val, to_client: Outgoing.default_val, to_server: Outgoing.default_val, raw: false }
+
+  ## Reads everything available from one side.
+  pub def read inout self dir:Dir inout buf:Array[u8] -> Result[Read, String]
+    while true
+      r_from = match dir
+        Dir.Request -> self.client
+        Dir.Event -> self.server
+      mut fds = []
+      match recv_with_fds r_from.as_fd buf fds
+        Ok(0) -> return Ok Read.Closed
+        Ok(n) ->
+          match (self.raw, dir)
+            (true, Dir.Request) -> self.to_server.push buf[:n] fds
+            (true, Dir.Event) -> self.to_client.push buf[:n] fds
+            (false, Dir.Request) -> self.from_client.push buf[:n] fds
+            (false, Dir.Event) -> self.from_server.push buf[:n] fds
+        Err(mut err) if err.kind == "WouldBlock" -> return Ok Read.Open
+        Err(mut err) if err.kind == "ConnectionReset" ->
+          return Ok Read.Closed
+        Err(err) -> return Err err
+    ()
+
+  ## Decoding failed. Before any compositor change the bytes can still go through as they
+  ## are; after one (ids are translated) the connection can't continue.
+  pub def lose_track inout self err:WireError dir:Dir r_header:Header body:Array[u8] -> Result[(), End]
+    if self.ids.active
+      return Err (End.Lost err)
+    log.warn "wl-proxy: ${self.label}: lost track of the protocol ($err); this app won't survive a restart"
+    self.raw = true
+    mut bytes = []
+    bytes.extend_from_slice r_header.object.to_ne_bytes
+    bytes.extend_from_slice (((trunc_u32 r_header.size) << 16) | (trunc_u32 r_header.opcode)).to_ne_bytes
+    bytes.extend_from_slice body
+    matched = match dir
+      Dir.Request -> (self.to_server, self.from_client)
+      Dir.Event -> (self.to_client, self.from_server)
+    let (mut to, mut r_from) = matched
+    let (mut rest, mut fds) = r_from.take_rest
+    mut all_fds: Array[OwnedFd] = []
+    all_fds.extend fds
+    bytes.extend_from_slice rest
+    to.push bytes all_fds
+    matched_2 = match dir
+      Dir.Request -> self.from_server.take_rest
+      Dir.Event -> self.from_client.take_rest
+    let (mut rest, mut fds) = matched_2
+    match dir
+      Dir.Request -> self.to_client.push rest fds
+      Dir.Event -> self.to_server.push rest fds
+    Ok ()
+
+  ## Handles the complete requests read so far.
+  pub def pump_client inout self -> Result[(), End]
+    while not self.raw
+      matched = match self.from_client.next_msg
+        Ok(Some(m)) -> m
+        Ok(None) -> break
+        Err(err) -> return Err (End.Lost err)
+      let (mut r_header, mut body) = matched
+      decoded = self.model.decode Dir.Request r_header r_header.object body self.from_client.fds
+      matched_2 = match decoded
+        Ok(d) -> d
+        Err(mut err) ->
+          (self.lose_track err Dir.Request r_header body)?
+          break
+      let (mut msg, mut iface, mut desc) = matched_2
+      if (iface.name == "zxdg_exported_v2") and desc.is_destructor
+        if let Some(mut first) = (self.model.live msg.object).and_then (fn (o) = o.handle)
+          self.hub.remove_alias first
+      let (mut forward, synth) = self.model.on_request msg iface desc
+      for m_item in synth
+        mut m = m_item
+        self.to_client.push_msg m
+      match (iface.name, desc.name)
+        ("wp_security_context_manager_v1", "create_listener") ->
+          forward = false
+          for arg in msg.args
+            if let wire.A.New(mut id) = arg
+              if let Some(mut k) = self.model.key_of id
+                (self.model.objs.get_mut k).unwrap.on_server = false
+        ("wp_security_context_v1", "commit") -> self.start_sandbox_listener msg.object
+        ("zxdg_importer_v2", "import_toplevel") -> self.translate_import msg
+        _ -> ()
+      if (forward and true)
+        if self.ids.request msg iface desc
+          self.to_server.push_msg msg
+        else
+          log.debug "wl-proxy: ${self.label}: dropped ${iface.name}.${desc.name} (no counterpart in the compositor)"
+    self.model.gc
+    Ok ()
+
+  ## A screen copy rebuilt in a new compositor, whose `buffer` event is `msg`: asks for the
+  ## copy again into the app's buffer if it still fits, else tells the app it failed.
+  pub def redo_screen_copy inout self frame:u32 iface:r_protocol.Interface msg:Msg -> ()
+    result = msg.args.filter_map fn (a)
+      match a
+        wire.A.Uint(v) -> Some v
+        wire.A.Int(v) -> Some (trunc_u32 v)
+        _ -> None
+    now: Array[u32] = result
+    let Some(mut o) = self.model.live frame else
+      return ()
+    copy = o.sets.get "copy"
+    fits = o.frame_buffer == (Some now)
+    result_2 = copy.and_then fn (rec)
+      mut args = []
+      for v in rec.args
+        matched = match v
+          model.V.Obj(Some(mut k)) ->
+            mut o_2 = ((self.model.objs.get k).filter (fn (o) = o.alive))?
+            wire.A.Obj ((self.ids.c2s o_2.id)?)
+          model.V.Int(x) -> wire.A.Int x
+          model.V.Uint(x) -> wire.A.Uint x
+          _ -> return None
+        args.push matched
+      Some (rec.opcode, args)
+    target = (self.ids.c2s frame, result_2)
+    copied = o.handle.is_some
+    match (fits, copied, target)
+      (true, true, (Some(mut fs), Some((mut op, mut args)))) ->
+        self.to_server.push_msg (Msg.new fs op args)
+      (true, false, _) -> ()
+      _ ->
+        if let Some(mut op) = model.event_by_name iface "failed"
+          self.to_client.push_msg (Msg.new frame op [])
+        if let Some(mut k) = self.model.key_of frame
+          mut o_3 = (self.model.objs.get_mut k).unwrap
+          o_3.awaiting = false
+          o_3.on_server = false
+
+  ## An import by a handle an app got from an earlier compositor: the current one's.
+  pub def translate_import self inout msg:Msg -> ()
+    if let Some(wire.A.Str(Some(mut handle))) = msg.args.get_mut 1
+      if let Some(current) = self.hub.resolve_alias handle
+        handle = current
+
+  pub def start_sandbox_listener inout self context:u32 -> ()
+    let Some(mut o) = self.model.live context else
+      return ()
+    let model.Creation.Request(rec) = o.creation else
+      return ()
+    result = rec.args.filter_map fn (a)
+      match a
+        model.V.Fd(mut fd) -> fd.try_clone.ok
+        _ -> None
+    fds = result
+    result_2 = (o.sets.get "set_app_id").and_then fn (r)
+      match r.args.first
+        Some(model.V.Str(Some(mut s))) -> Some s
+        _ -> None
+    app_id = result_2
+    matched = match fds.try_into
+      Ok(f) -> f
+      Err(_) -> return ()
+    let [mut listen, mut close] = matched
+    _fmt12 = app_id ?? "an app"
+    mut label = "$_fmt12 for ${self.label}"
+    listen_sandboxed listen close self.hub label
+
+  ## Handles the complete events read so far.
+  pub def pump_server inout self rp_in:Option[ReplayState] -> Result[(), End]
+    mut rp = rp_in
+    while not self.raw
+      matched = match self.from_server.next_msg
+        Ok(Some(m)) -> m
+        Ok(None) -> break
+        Err(err) -> return Err (End.Lost err)
+      let (mut r_header, mut body) = matched
+      if let Err(mut err) = self.on_server_msg r_header body rp
+        (self.lose_track err Dir.Event r_header body)?
+        break
+    Ok ()
+
+  pub def on_server_msg inout self r_header:Header body:Array[u8] rp:Option[ReplayState] -> Result[(), WireError]
+    if let Some(mut iface) = self.ids.temps.get r_header.object
+      result = match iface.events.get (trunc_i64 r_header.opcode)
+        Some(val) -> Ok(val)
+        None -> Err(WireError.BadOpcode { interface: iface.name, opcode: r_header.opcode, dir: Dir.Event })
+      mut desc = result?
+      mut args = ((wire.decode_args desc.signature body self.from_server.fds).map_err (fn (_) = WireError.Truncated { interface: iface.name, message: desc.name }))?
+      if let Some(mut rp) = rp
+        if (iface.name == "wl_callback") and (rp.done_cb == (Some r_header.object))
+          rp.done = true
+        if let (Some((reg, mut list)), "global") = (rp.collect, desc.name)
+          if reg == r_header.object
+            if let [wire.A.Uint(name), wire.A.Str(Some(mut i)), wire.A.Uint(v)] = args[:]
+              list.push (name, i, v)
+      return Ok ()
+    mut rp_2 = rp
+    if let Some(mut rp) = rp_2
+      if let Some(mut p) = rp.pending_handles.get_mut r_header.object
+        mut iface = p.iface
+        result_2 = match iface.events.get (trunc_i64 r_header.opcode)
+          Some(val) -> Ok(val)
+          None -> Err(WireError.BadOpcode { interface: iface.name, opcode: r_header.opcode, dir: Dir.Event })
+        mut desc = result_2?
+        mut args = ((wire.decode_args desc.signature body self.from_server.fds).map_err (fn (_) = WireError.Truncated { interface: iface.name, message: desc.name }))?
+        p.msgs.push (Msg.new r_header.object r_header.opcode args)
+        if desc.name == "done"
+          _rmk13 = r_header.object
+          _rmv14 = rp.pending_handles.get _rmk13
+          _ = rp.pending_handles.remove _rmk13
+          mut p_2 = _rmv14.unwrap
+          (self.settle_handle r_header.object p_2 rp)?
+        return Ok ()
+    result_3 = match self.ids.s2c r_header.object
+      Some(val) -> Ok(val)
+      None -> Err(WireError.UnknownObject { id: r_header.object, dir: Dir.Event })
+    mut c = result_3?
+    let (mut msg, mut iface, mut desc) = (self.model.decode Dir.Event r_header c body self.from_server.fds)?
+    if let Some(mut rp) = rp_2
+      if (desc.name == "toplevel") and (iface.name is "zwlr_foreign_toplevel_manager_v1" | "ext_foreign_toplevel_list_v1")
+        if let (Some(wire.A.New(mut s)), Some(child)) = (msg.args.first, desc.child_interface)
+          mut s_2 = s
+          rp.pending_handles.insert s_2 (PendingHandle { iface: child, creation: (c, msg, iface, desc), msgs: [] })
+          return Ok ()
+    self.deliver c msg iface desc rp_2
+
+  ## A held handle's details are in: it takes over the app's handle of the same window, or
+  ## goes to the app as a new one.
+  pub def settle_handle inout self s:u32 p:PendingHandle inout rp:ReplayState -> Result[(), WireError]
+    mut iface = p.iface
+    call_res = do
+      name: String = "identifier"
+      p.msgs.rev.find_map fn (m)
+        value = fn ()
+          match m.args.first
+            Some(wire.A.Str(Some(v))) -> Some v
+            _ -> None
+        matched = match m.args.first
+          Some(wire.A.Str(Some(v))) -> Some v
+          _ -> None
+        (if ((iface.events[trunc_i64 m.opcode].name == name)) == true then Some matched else None).flatten
+    call_res_2 = do
+      name: String = "app_id"
+      p.msgs.rev.find_map fn (m)
+        value_2 = fn ()
+          match m.args.first
+            Some(wire.A.Str(Some(v))) -> Some v
+            _ -> None
+        matched_2 = match m.args.first
+          Some(wire.A.Str(Some(v))) -> Some v
+          _ -> None
+        (if ((iface.events[trunc_i64 m.opcode].name == name)) == true then Some matched_2 else None).flatten
+    call_res_3 = do
+      name: String = "title"
+      p.msgs.rev.find_map fn (m)
+        value_3 = fn ()
+          match m.args.first
+            Some(wire.A.Str(Some(v))) -> Some v
+            _ -> None
+        matched_3 = match m.args.first
+          Some(wire.A.Str(Some(v))) -> Some v
+          _ -> None
+        (if ((iface.events[trunc_i64 m.opcode].name == name)) == true then Some matched_3 else None).flatten
+    let (identifier, app_id, title) = (call_res, call_res_2, call_res_3)
+    manager = self.model.key_of p.creation.0
+    result = self.model.objs.filter fn ((k, o))
+      (((o.alive and (not o.on_server)) and (o.iface.name == iface.name)) and (o.parent == manager)) and (not (rp.matched.contains k))
+    candidates: Array[(model.Key, u32)] = result.map (fn ((k, o)) = (k, o.id))
+    branch_val = if identifier.is_some
+      candidates.find fn ((mut k, _))
+        call_res_4 = do
+          mut k_2: model.Key = k
+          mut n: String = "identifier"
+          (self.model.meta_of k_2 n).map (fn (v) = v.to_vec)
+        call_res_4 == identifier
+    else
+      result_2 = candidates.find fn ((mut k, _))
+        call_res_5 = do
+          mut k_3: model.Key = k
+          mut n: String = "app_id"
+          (self.model.meta_of k_3 n).map (fn (v) = v.to_vec)
+        mut _sc15 = (call_res_5 == app_id)
+        if _sc15
+          call_res_6 = do
+            mut k_4: model.Key = k
+            mut n: String = "title"
+            (self.model.meta_of k_4 n).map (fn (v) = v.to_vec)
+          _sc15 = (call_res_6 == title)
+        _sc15
+      result_2.or_else fn ()
+        result_3 = candidates.filter fn ((mut k, _))
+          call_res_7 = do
+            mut k_5: model.Key = k
+            mut n: String = "app_id"
+            (self.model.meta_of k_5 n).map (fn (v) = v.to_vec)
+          call_res_7 == app_id
+        same_app = result_3
+        if ((same_app.length == 1)) == true then Some same_app[0] else None
+    found = branch_val
+    match found
+      Some((mut key, mut cid)) ->
+        self.ids.pair cid s
+        (self.model.objs.get_mut key).unwrap.on_server = true
+        rp.matched.insert key
+        for m_item in p.msgs
+          mut m = m_item
+          mut desc = iface.events[trunc_i64 m.opcode]
+          m.object = cid
+          (self.deliver cid m iface desc (Some rp))?
+      None ->
+        let (mut c, mut m, mut miface, mut mdesc) = p.creation
+        (self.deliver c m miface mdesc (Some rp))?
+        for m_item_2 in p.msgs
+          mut m = m_item_2
+          let Some(mut cid) = self.ids.s2c s else
+            break
+          mut desc = iface.events[trunc_i64 m.opcode]
+          m.object = cid
+          (self.deliver cid m iface desc (Some rp))?
+    Ok ()
+
+  ## Hands a decoded event (object already the client's, arguments still the compositor's)
+  ## to the app.
+  pub def deliver inout self c:u32 msg_in:Msg iface:r_protocol.Interface desc:r_protocol.MessageDesc rp:Option[ReplayState] -> Result[(), WireError]
+    mut msg = msg_in
+    model = self.model
+    mut server_end = model.server_end
+    if let Fate.Swallow = self.ids.event msg iface desc (fn (id) = model.by_id.contains_key id) server_end
+      return Ok ()
+    if let Some(rp) = rp
+      if ((iface.name == "wl_registry") and (desc.name == "global")) and (rp.replayed_registries.contains c)
+        if let Some(wire.A.Uint(name)) = msg.args.first
+          if rp.pre_globals.contains name
+            return Ok ()
+    match (iface.name, desc.name)
+      ("ext_session_lock_v1", "locked") ->
+        if (self.model.live c).is_some_and (fn (o) = o.rebuilt)
+          return Ok ()
+      ("zxdg_exported_v2", "handle") ->
+        mut first = (self.model.live c).and_then (fn (o) = o.handle)
+        if let (Some(mut first), Some(wire.A.Str(Some(new)))) = (first, msg.args.first)
+          self.hub.set_alias first new
+          return Ok ()
+      ("zwlr_screencopy_frame_v1" | "hyprland_toplevel_export_frame_v1", "buffer" | "linux_dmabuf" | "buffer_done") ->
+        if (self.model.live c).is_some_and (fn (o) = o.rebuilt and o.frame_buffer.is_some)
+          if desc.name == "buffer"
+            self.redo_screen_copy c iface msg
+          return Ok ()
+      _ -> ()
+    forward = self.model.on_event msg iface desc
+    if let Some(rp) = rp
+      if (rp.auto_ack and (CONFIGURED_ROLES.contains iface.name)) and (desc.name == "configure")
+        if let Some(wire.A.Uint(serial)) = msg.args.first
+          if let (Some(mut key), Some(mut s), Some(mut op)) = (self.model.key_of c, self.ids.c2s c, model.request_by_name iface "ack_configure")
+            self.to_server.push_msg (Msg.new s op [wire.A.Uint serial])
+            self.model.proxy_acked.insert (key, serial)
+            if let Some(mut o) = self.model.objs.get_mut key
+              o.serials.retain (fn (x) = x != serial)
+    if (forward and true)
+      self.to_client.push_msg msg
+    Ok ()
+
+  pub def run self_in:Connection -> End
+    mut self = self_in
+    mut buf = [0; 64 * 1024]
+    while true
+      mut client_events = libc.POLLIN
+      if not self.to_client.is_empty
+        client_events = (client_events | libc.POLLOUT)
+      mut server_events = libc.POLLIN
+      if not self.to_server.is_empty
+        server_events = (server_events | libc.POLLOUT)
+      mut revents = match poll [(self.client.as_fd, client_events), (self.server.as_fd, server_events)] -1
+        Ok(r) -> r
+        Err(err) -> return End.Error "poll" err
+      call_res = do
+        r: i16 = revents[0]
+        (r & ((libc.POLLIN | libc.POLLHUP) | libc.POLLERR)) != 0
+      if (call_res and true)
+        match self.read Dir.Request buf
+          Ok(Read.Open) -> ()
+          Ok(Read.Closed) -> return End.ClientClosed
+          Err(err) -> return End.Error "app" err
+        if let Err(r_end) = self.pump_client
+          return r_end
+      mut server_gone = false
+      call_res_2 = do
+        r: i16 = revents[1]
+        (r & ((libc.POLLIN | libc.POLLHUP) | libc.POLLERR)) != 0
+      if (call_res_2 and true)
+        match self.read Dir.Event buf
+          Ok(Read.Open) -> ()
+          Ok(Read.Closed) -> server_gone = true
+          Err(mut err) if err.kind == "ConnectionReset" -> server_gone = true
+          Err(err) -> return End.Error "compositor" err
+        if let Err(r_end) = self.pump_server None
+          return r_end
+      if not server_gone
+        match self.to_server.flush self.server.as_fd
+          Ok(()) -> ()
+          Err(mut err) if err.kind == "BrokenPipe" -> server_gone = true
+          Err(err) -> return End.Error "compositor" err
+      if (server_gone and true)
+        if let Err(r_end) = self.reattach
+          self.drain_to_client
+          return r_end
+      if let Err(mut err) = self.to_client.flush self.client.as_fd
+        if err.kind == "BrokenPipe"
+          return End.ClientClosed
+        return End.Error "app" err
+      if self.to_client.bytes > MAX_QUEUED
+        return End.TooMuchQueued "app"
+      if self.to_server.bytes > MAX_QUEUED
+        return End.TooMuchQueued "compositor"
+    ()
+
+  ## The compositor connection ended. If the compositor itself went away (a restart or a
+  ## crash), rebuilds this app's objects in the next one; otherwise passes the end on.
+  pub def reattach inout self -> Result[(), End]
+    if let Some(err) = self.model.error.take
+      return Err (End.CompositorClosed (Some err))
+    if self.raw
+      return Err (End.CompositorClosed None)
+    if not (self.hub.wait_gone self.generation (3 * 1000))
+      return Err (End.CompositorClosed None)
+    mut owner = not self.model.is_observer
+    mut old_generation = self.generation
+    self.hub.detached old_generation owner
+    for m_item in self.model.detach
+      mut m = m_item
+      self.to_client.push_msg m
+    self.to_server = Outgoing.default_val
+    self.from_server = Splitter.default_val
+    self.to_client.flush self.client.as_fd
+    _base16 = self.creds
+    let (server, generation) = ((self.hub.connect (Creds { pid: _base16.pid, uid: _base16.uid, gid: _base16.gid, restore: true, restricted: _base16.restricted }) self.generation).map_err (fn (e) = End.Error "compositor" e))?
+    self.server = server
+    self.generation = generation
+    self.ids.reset
+    if not owner
+      self.hub.wait_owners old_generation
+    mut started = os_monotonic_ms
+    result = self.replay
+    if (owner and true)
+      self.hub.owner_done old_generation
+    match result
+      Ok(count) ->
+        log.info "wl-proxy: ${self.label}: carried over to the new compositor ($count objects, ${os_monotonic_ms - started} ms)"
+        Ok ()
+      Err(err) -> Err (End.ReplayFailed err)
+
+  ## Passes on what's queued for the app before closing (a protocol error, say).
+  pub def drain_to_client inout self -> ()
+    deadline = os_monotonic_ms + (1 * 1000)
+    while (not self.to_client.is_empty) and (os_monotonic_ms < deadline)
+      if (self.to_client.flush self.client.as_fd).is_err
+        return ()
+      if not self.to_client.is_empty
+        poll [(self.client.as_fd, libc.POLLOUT)] 100

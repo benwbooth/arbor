@@ -1,0 +1,196 @@
+## Auto-ported from context.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import log
+import platform_impl.linux.x11.ime
+pub from x11_dl.xlib import XIMCallback
+pub from x11_dl.xlib import XIMPreeditCaretCallbackStruct
+pub from x11_dl.xlib import XIMPreeditDrawCallbackStruct
+pub from platform_impl.linux.x11.ime import util
+pub from platform_impl.linux.x11.ime import XConnection
+pub from platform_impl.linux.x11.ime import XError
+pub from winit.platform_impl.platform.x11.ime.input_method import InputMethod
+pub from winit.platform_impl.platform.x11.ime.input_method import Style
+pub from winit.platform_impl.platform.x11.ime.input_method import XIMStyle
+pub from winit.platform_impl.platform.x11.ime import ImeEvent
+pub from winit.platform_impl.platform.x11.ime import ImeEventSender
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub def _ben_arr_take_str xs:Array[String] k:i64 -> Array[String]
+  mut out: Array[String] = []
+  mut i: i64 = 0
+  while i < xs.length and i < k
+    out.push xs[i]
+    i += 1
+  out
+## IME creation error.
+@derive(Debug)
+pub enum ImeContextCreationError
+  ## Got the error from Xlib.
+  XError(XError)
+  ## Got null pointer from Xlib but without exact reason.
+  Null
+
+## The callback used by XIM preedit functions.
+pub type XIMProcNonnull = fn (XIM, XPointer, XPointer) -> ()
+## Wrapper for creating XIM callbacks.
+pub def create_xim_callback client_data:XPointer callback:XIMProcNonnull -> XIMCallback
+  XIMCallback { client_data: client_data, callback: Some callback }
+
+## The server started preedit.
+pub def preedit_start_callback _xim:XIM client_data:XPointer _call_data:XPointer -> i32
+  mut client_data = client_data as Ptr[ImeContextClientData]
+  client_data.text.clear
+  client_data.cursor_pos = 0
+  (client_data.event_sender.send (client_data.window, ImeEvent.Start)).expect "failed to send preedit start event"
+  -1
+
+## Done callback is used when the preedit should be hidden.
+pub def preedit_done_callback _xim:XIM client_data:XPointer _call_data:XPointer -> ()
+  mut client_data = client_data as Ptr[ImeContextClientData]
+  client_data.text = []
+  client_data.cursor_pos = 0
+  (client_data.event_sender.send (client_data.window, ImeEvent.End)).expect "failed to send preedit end event"
+
+pub def calc_byte_position text:Array[String] pos:i64 -> i64
+  mut acc = 0
+  for text in _ben_arr_take_str text (pos as i64)
+    mut byte_pos = acc
+    acc = byte_pos + text.len_utf8
+  acc
+
+## Preedit text information to be drawn inline by the client.
+pub def preedit_draw_callback _xim:XIM client_data:XPointer call_data:XPointer -> ()
+  mut client_data = client_data as Ptr[ImeContextClientData]
+  _call_data1 = call_data as Ptr[XIMPreeditDrawCallbackStruct]
+  client_data.cursor_pos = trunc_i64 _call_data1.caret
+  mut chg_range = (trunc_i64 _call_data1.chg_first)..(trunc_i64 (_call_data1.chg_first + _call_data1.chg_length))
+  if (chg_range.start > client_data.text.length) or (chg_range.r_end > client_data.text.length)
+    log.warn "invalid chg range: buffer length=${client_data.text.length}, but chg_first=${_call_data1.chg_first} chg_length=${_call_data1.chg_length}"
+    return ()
+  mut new_chars = do
+    if _call_data1.text == 0
+      []
+    else
+      xim_text = _call_data1.text
+      if xim_text.encoding_is_wchar > 0
+        return ()
+      mut new_text = xim_text.string.multi_byte
+      if new_text == 0
+        return ()
+      c_str = do
+        unsafe
+          ffi.read_cstr new_text
+      mut new_text = c_str
+      (_ben_utf8_chars (new_text.to_str.expect "Invalid UTF-8 String from IME")).string.join ""
+  mut old_text_tail = client_data.text.split_off chg_range.r_end
+  client_data.text.truncate chg_range.start
+  client_data.text.append new_chars
+  client_data.text.append old_text_tail
+  mut cursor_byte_pos = calc_byte_position client_data.text client_data.cursor_pos
+  (client_data.event_sender.send (client_data.window, ImeEvent.Update client_data.text cursor_byte_pos)).expect "failed to send preedit update event"
+
+## Handling of cursor movements in preedit text.
+pub def preedit_caret_callback _xim:XIM client_data:XPointer call_data:XPointer -> ()
+  mut client_data = client_data as Ptr[ImeContextClientData]
+  _call_data4 = call_data as Ptr[XIMPreeditCaretCallbackStruct]
+  if _call_data4.direction == app_ffi.XIMCaretDirection.XIMAbsolutePosition
+    client_data.cursor_pos = trunc_i64 _call_data4.position
+    mut cursor_byte_pos = calc_byte_position client_data.text client_data.cursor_pos
+    (client_data.event_sender.send (client_data.window, ImeEvent.Update client_data.text cursor_byte_pos)).expect "failed to send preedit update event"
+
+## Struct to simplify callback creation and latter passing into Xlib XIM.
+pub struct PreeditCallbacks
+  pub start_callback: XIMCallback
+  pub done_callback: XIMCallback
+  pub draw_callback: XIMCallback
+  pub caret_callback: XIMCallback
+
+impl PreeditCallbacks
+  pub def new client_data:XPointer -> PreeditCallbacks
+    start_callback = create_xim_callback client_data ((trunc_i64 0) as fn (XIM, XPointer, XPointer) -> ())
+    done_callback = create_xim_callback client_data preedit_done_callback
+    caret_callback = create_xim_callback client_data preedit_caret_callback
+    draw_callback = create_xim_callback client_data preedit_draw_callback
+    PreeditCallbacks { start_callback: start_callback, done_callback: done_callback, caret_callback: caret_callback, draw_callback: draw_callback }
+
+
+pub struct ImeContextClientData
+  pub window: Window
+  pub event_sender: ImeEventSender
+  pub text: Array[String]
+  pub cursor_pos: i64
+
+pub struct ImeContext
+  pub ic: XIC
+  pub ic_spot: XPoint
+  pub allowed: bool
+  pub _client_data: ImeContextClientData
+
+impl ImeContext
+  pub def new xconn:XConnection im:InputMethod window:Window ic_spot:Option[XPoint] event_sender:ImeEventSender allowed:bool -> Result[ImeContext, ImeContextCreationError]
+    mut client_data = 0
+    mut style = if (allowed) == true then im.preedit_style else im.none_style
+    match_val = match style
+      Style.Preedit(mut style) ->
+        ImeContext.create_preedit_ic xconn im.im style window (client_data as XPointer)
+      Style.Nothing(mut style) ->
+        ImeContext.create_nothing_ic xconn im.im style window
+      Style.None(mut style) ->
+        ImeContext.create_none_ic xconn im.im style window
+    ic = (if (match_val.is_some) == true then Ok (match_val.unwrap) else Err ImeContextCreationError.Null)?
+    (xconn.check_errors.map_err ImeContextCreationError.XError)?
+    mut context = ImeContext { ic: ic, ic_spot: XPoint { x: 0, y: 0 }, allowed: allowed, _client_data: Box.from_raw client_data }
+    if let Some(mut ic_spot) = ic_spot
+      context.set_spot xconn ic_spot.x ic_spot.y
+    Ok context
+
+  pub def create_none_ic xconn:XConnection im:XIM style:XIMStyle window:Window -> Option[XIC]
+    mut ic = xconn.xlib.XCreateIC im (trunc_i64 XNInputStyle_0) style (trunc_i64 XNClientWindow_0) window 0[()]
+    if ((not (ic == 0))) == true then Some ic else None
+
+  pub def create_preedit_ic xconn:XConnection im:XIM style:XIMStyle window:Window client_data:XPointer -> Option[XIC]
+    preedit_callbacks = PreeditCallbacks.new client_data
+    mut preedit_attr = (util.memory.XSmartPointer.new xconn (xconn.xlib.XVaCreateNestedList 0 (trunc_i64 XNPreeditStartCallback_0) (trunc_i64 preedit_callbacks.start_callback) (trunc_i64 XNPreeditDoneCallback_0) (trunc_i64 preedit_callbacks.done_callback) (trunc_i64 XNPreeditCaretCallback_0) (trunc_i64 preedit_callbacks.caret_callback) (trunc_i64 XNPreeditDrawCallback_0) (trunc_i64 preedit_callbacks.draw_callback) 0[()])).expect "XVaCreateNestedList returned NULL"
+    mut ic = xconn.xlib.XCreateIC im (trunc_i64 XNInputStyle_0) style (trunc_i64 XNClientWindow_0) window (trunc_i64 XNPreeditAttributes_0) preedit_attr.ptr 0[()]
+    if ((not (ic == 0))) == true then Some ic else None
+
+  pub def create_nothing_ic xconn:XConnection im:XIM style:XIMStyle window:Window -> Option[XIC]
+    mut ic = xconn.xlib.XCreateIC im (trunc_i64 XNInputStyle_0) style (trunc_i64 XNClientWindow_0) window 0[()]
+    if ((not (ic == 0))) == true then Some ic else None
+
+  pub def focus self xconn:XConnection -> Result[(), XError]
+    xconn.xlib.XSetICFocus self.ic
+    xconn.check_errors
+
+  pub def unfocus self xconn:XConnection -> Result[(), XError]
+    xconn.xlib.XUnsetICFocus self.ic
+    xconn.check_errors
+
+  pub def is_allowed self -> bool
+    self.allowed
+
+  pub def set_spot inout self xconn:XConnection x:i16 y:i16 -> ()
+    if (not self.is_allowed) or ((self.ic_spot.x == x) and (self.ic_spot.y == y))
+      return ()
+    self.ic_spot = XPoint { x: x, y: y }
+    mut preedit_attr = (util.memory.XSmartPointer.new xconn (xconn.xlib.XVaCreateNestedList 0 XNSpotLocation_0 self.ic_spot 0[()])).expect "XVaCreateNestedList returned NULL"
+    xconn.xlib.XSetICValues self.ic (trunc_i64 XNPreeditAttributes_0) preedit_attr.ptr 0[()]

@@ -1,0 +1,222 @@
+## Auto-ported from io.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import rustix.app_fs
+pub from futures_io import AsyncRead
+pub from futures_io import AsyncWrite
+pub from futures_io import IoSlice
+pub from futures_io import IoSliceMut
+pub from calloop.loop_logic import EventIterator
+pub from calloop.loop_logic import LoopInner
+pub from calloop.sources import EventDispatcher
+pub from lib import Interest
+pub from lib import Mode
+pub from lib import Poll
+pub from lib import PostAction
+pub from lib import Readiness
+pub from lib import Token
+pub from lib import TokenFactory
+pub from lib import AdditionalLifecycleEventsSet
+pub from lib import RegistrationToken
+
+## Adapter for async IO manipulations
+##
+## This type wraps an IO object, providing methods to create futures waiting for its
+## readiness.
+##
+## If the `futures-io` cargo feature is enabled, it also implements `AsyncRead` and/or
+## `AsyncWrite` if the underlying type implements `Read` and/or `Write`.
+##
+## Note that this adapter and the futures procuded from it and *not* threadsafe.
+##
+## ## Platform-Specific
+##
+## - **Windows:** Usually, on drop, the file descriptor is set back to its previous status.
+## For example, if the file was previously nonblocking it will be set to nonblocking, and
+## if the file was blocking it will be set to blocking. However, on Windows, it is impossible
+## to tell what its status was before. Therefore it will always be set to blocking.
+pub struct Async[F: AsFd]
+  pub fd: Option[F]
+  pub dispatcher: IoDispatcher
+  pub inner: dyn IoLoopInner
+  pub was_nonblocking: bool
+
+impl[F: AsFd] Debug for Async[F]
+  def fmt self inout f:Formatter -> Result
+    ((f.debug_struct "Async").field "fd" self.fd).finish
+
+impl[F: AsFd] Async[F]
+  pub def new[Data] inner:LoopInner[Data] fd:F -> Result[Async[F], String]
+    was_nonblocking = (set_nonblocking fd.as_fd true)?
+    mut dispatcher = IoDispatcher { fd: 0, token: None, waker: None, is_registered: false, interest: Interest.EMPTY, last_readiness: Readiness.EMPTY }
+    mut sources = inner.sources
+    mut slot = sources.vacant_entry
+    slot.source = Some dispatcher
+    dispatcher.token = Some (Token { inner: slot.token })
+    (inner.register dispatcher)?
+    inner_val: dyn IoLoopInner = inner
+    Ok (Async { fd: Some fd, dispatcher: dispatcher, inner: inner_val, was_nonblocking: was_nonblocking })
+
+  ## Mutably access the underlying IO object
+  pub def get_mut inout self -> F
+    self.fd.unwrap
+
+  ## A future that resolves once the object becomes ready for reading
+  pub def readable inout self -> Readable[F]
+    Readable { io: self }
+
+  ## A future that resolves once the object becomes ready for writing
+  pub def writable inout self -> Writable[F]
+    Writable { io: self }
+
+  ## Remove the async adapter and retrieve the underlying object
+  pub def into_inner self_in:Async -> F
+    mut self = self_in
+    self.fd.take.unwrap
+
+  pub def readiness self -> Readiness
+    self.dispatcher.readiness
+
+  pub def register_waker self interest:Interest waker:Waker -> Result[(), String]
+    mut disp = self.dispatcher
+    disp.interest = interest
+    disp.waker = Some waker
+    self.inner.reregister self.dispatcher
+
+
+## A future that resolves once the associated object becomes ready for reading
+@derive(Debug)
+pub struct Readable[F: AsFd]
+  pub io: Async[F]
+
+impl[F: AsFd] Future for Readable[F]
+  type Output = ()
+  def poll inout self inout cx:Context -> TaskPoll[()]
+    io = self.io
+    readiness = io.readiness
+    if readiness.readable or readiness.error
+      TaskPoll.Ready ()
+    else
+      io.register_waker Interest.READ cx.waker
+      TaskPoll.Pending
+
+## A future that resolves once the associated object becomes ready for writing
+@derive(Debug)
+pub struct Writable[F: AsFd]
+  pub io: Async[F]
+
+impl[F: AsFd] Future for Writable[F]
+  type Output = ()
+  def poll inout self inout cx:Context -> TaskPoll[()]
+    io = self.io
+    readiness = io.readiness
+    if readiness.writable or readiness.error
+      TaskPoll.Ready ()
+    else
+      io.register_waker Interest.WRITE cx.waker
+      TaskPoll.Pending
+
+impl[F: AsFd] Async[F]
+  pub def drop inout self -> ()
+    self.inner.kill self.dispatcher
+    set_nonblocking (BorrowedFd.borrow_raw self.dispatcher.fd) self.was_nonblocking
+
+impl[F: AsFd] Unpin for Async[F]
+
+pub protocol IoLoopInner
+  def register self dispatcher:IoDispatcher -> Result[(), String]
+  def reregister self dispatcher:IoDispatcher -> Result[(), String]
+  def kill self dispatcher:IoDispatcher -> ()
+
+impl[Data] IoLoopInner for LoopInner[Data]
+  def register self dispatcher:IoDispatcher -> Result[(), String]
+    mut disp = dispatcher
+    self.poll.register (BorrowedFd.borrow_raw disp.fd) Interest.EMPTY Mode.OneShot (disp.token.expect "No token for IO dispatcher")
+  def reregister self dispatcher:IoDispatcher -> Result[(), String]
+    mut disp = dispatcher
+    self.poll.reregister (BorrowedFd.borrow_raw disp.fd) disp.interest Mode.OneShot (disp.token.expect "No token for IO dispatcher")
+  def kill self dispatcher:IoDispatcher -> ()
+    mut token = dispatcher.token.expect "No token for IO dispatcher"
+    if let Ok(mut slot) = self.sources.get_mut token.inner
+      slot.source = None
+
+pub struct IoDispatcher
+  pub fd: RawFd
+  pub token: Option[Token]
+  pub waker: Option[Waker]
+  pub is_registered: bool
+  pub interest: Interest
+  pub last_readiness: Readiness
+
+impl IoDispatcher
+  pub def readiness inout self -> Readiness
+    mrp_val = self.last_readiness
+    self.last_readiness = Readiness.EMPTY
+    mrp_val
+
+
+impl[Data] EventDispatcher[Data] for IoDispatcher
+  def process_events self readiness:Readiness _token:Token inout _data:Data -> Result[PostAction, String]
+    mut disp = self
+    disp.last_readiness = readiness
+    if let Some(waker) = disp.waker.take
+      waker.wake
+    Ok PostAction.Continue
+  def register self inout unused:Poll inout unused_2:AdditionalLifecycleEventsSet inout unused_3:TokenFactory -> Result[(), String]
+    panic "unreachable"
+  def reregister self inout unused:Poll inout unused_2:AdditionalLifecycleEventsSet inout unused_3:TokenFactory -> Result[bool, String]
+    panic "unreachable"
+  def unregister self inout poll:Poll inout unused:AdditionalLifecycleEventsSet unused_2:RegistrationToken -> Result[bool, String]
+    mut disp = self
+    if disp.is_registered
+      (poll.unregister (BorrowedFd.borrow_raw disp.fd))?
+    Ok true
+  def before_sleep self -> Result[Option[(Readiness, Token)], String]
+    Ok None
+  def before_handle_events self unused:EventIterator -> ()
+    ()
+
+impl[F: AsFd] AsyncRead for Async[F]
+  def poll_read inout self inout cx:Context inout buf:Array[u8] -> TaskPoll[Result[i64, String]]
+    match self.get_mut.read buf
+      Err(err) if err.kind == "WouldBlock" -> ()
+      mut res -> return TaskPoll.Ready res
+    (self.register_waker Interest.READ cx.waker)?
+    TaskPoll.Pending
+  def poll_read_vectored inout self inout cx:Context inout bufs:Array[IoSliceMut] -> TaskPoll[Result[i64, String]]
+    match self.get_mut.read_vectored bufs
+      Err(err) if err.kind == "WouldBlock" -> ()
+      mut res -> return TaskPoll.Ready res
+    (self.register_waker Interest.READ cx.waker)?
+    TaskPoll.Pending
+
+impl[F: AsFd] AsyncWrite for Async[F]
+  def poll_write inout self inout cx:Context buf:Array[u8] -> TaskPoll[Result[i64, String]]
+    match self.get_mut.write buf
+      Err(err) if err.kind == "WouldBlock" -> ()
+      mut res -> return TaskPoll.Ready res
+    (self.register_waker Interest.WRITE cx.waker)?
+    TaskPoll.Pending
+  def poll_write_vectored inout self inout cx:Context bufs:Array[IoSlice] -> TaskPoll[Result[i64, String]]
+    match self.get_mut.write_vectored bufs
+      Err(err) if err.kind == "WouldBlock" -> ()
+      mut res -> return TaskPoll.Ready res
+    (self.register_waker Interest.WRITE cx.waker)?
+    TaskPoll.Pending
+  def poll_flush inout self inout cx:Context -> TaskPoll[Result[(), String]]
+    match self.get_mut.flush
+      Err(err) if err.kind == "WouldBlock" -> ()
+      mut res -> return TaskPoll.Ready res
+    (self.register_waker Interest.WRITE cx.waker)?
+    TaskPoll.Pending
+  def poll_close inout self inout cx:Context -> TaskPoll[Result[(), String]]
+    self.poll_flush cx
+
+## Set the nonblocking status of an FD and return whether it was nonblocking before.
+pub def set_nonblocking fd:BorrowedFd is_nonblocking:bool -> Result[bool, String]
+  previous = (rustix.fs.fcntl_getfl fd)?
+  mut new = if (is_nonblocking) == true then (previous | rustix.fs.OFlags.NONBLOCK) else (previous & (not rustix.fs.OFlags.NONBLOCK))
+  if new != previous
+    (rustix.fs.fcntl_setfl fd new)?
+  return Ok (previous.contains rustix.fs.OFlags.NONBLOCK)
+  ()

@@ -1,0 +1,242 @@
+## Auto-ported from futures.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+pub from async_task import Builder
+pub from async_task import Runnable
+pub from slab import Slab
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from calloop.sources.channel import ChannelError
+pub from calloop.sources.ping import make_ping
+pub from calloop.sources.ping import Ping
+pub from calloop.sources.ping import PingError
+pub from calloop.sources.ping import PingSource
+pub from calloop.sources import EventSource
+pub from lib import Poll
+pub from lib import PostAction
+pub from lib import Readiness
+pub from lib import Token
+pub from lib import TokenFactory
+
+pub struct StoreOnDrop[T]
+  pub index: i64
+  pub value: Option[T]
+  pub state: State[T]
+
+
+impl[T] StoreOnDrop[T]
+  pub def drop inout self -> ()
+    mut active_tasks = self.state.active_tasks
+    if let Some(mut active_tasks) = active_tasks
+      if let Some(mut value) = self.value.take
+        active_tasks[self.index] = Active.Finished value
+      else
+        active_tasks.remove self.index
+
+
+pub def assert_send_and_sync[T] unused:T -> ()
+  ()
+
+
+## A future executor as an event source
+@derive(Debug)
+pub struct Executor[T]
+  ## Shared state between the executor and the scheduler.
+  pub state: State[T]
+  ## Notifies us when the executor is woken up.
+  pub source: PingSource
+  ## Used for when we need to wake ourselves up.
+  pub ping: Ping
+
+## A scheduler to send futures to an executor
+@derive(Debug)
+pub struct Scheduler[T]
+  ## Shared state between the executor and the scheduler.
+  pub state: State[T]
+
+## The inner state of the executor.
+@derive(Debug)
+pub struct State[T]
+  ## The incoming queue of runnables to be executed.
+  pub incoming: Channel[Runnable[i64]]
+  ## The sender corresponding to `incoming`.
+  pub sender: Sender
+  ## The list of currently active tasks.
+  ##
+  ## This is set to `None` when the executor is destroyed.
+  pub active_tasks: Option[Slab[Active[T]]]
+
+## Send a future to an executor.
+##
+## This needs to be thread-safe, as it is called from a `Waker` that may be on a different thread.
+@derive(Debug)
+pub struct Sender
+  ## The sender used to send runnables to the executor.
+  ##
+  ## `mpsc::Sender` is `!Sync`, wrapping it in a `Mutex` makes it `Sync`.
+  pub sender: Mutex[Channel[Runnable[i64]]]
+  ## The ping source used to wake up the executor.
+  pub wake_up: Ping
+  ## Whether the executor has already been woken.
+  pub notified: sync.AtomicBool
+
+## An active future or its result.
+@derive(Debug)
+pub enum Active[T]
+  ## The future is currently being polled.
+  ##
+  ## Waking this waker will insert the runnable into `incoming`.
+  Future(Waker)
+  ## The future has finished polling, and its result is stored here.
+  Finished(T)
+
+impl[T] Active[T]
+  pub def is_finished self -> bool
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match self
+        Active.Finished(_) ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    match_result ?? false
+
+
+impl[T] Scheduler[T]
+  ## Sends the given future to the executor associated to this scheduler
+  ##
+  ## Returns an error if the the executor not longer exists.
+  pub def schedule[Fut] self future:Fut -> Result[(), ExecutorDestroyed]
+    mut active_guard = self.state.active_tasks
+    mut active_tasks = (if (active_guard.is_some) == true then Ok (active_guard.unwrap) else Err ExecutorDestroyed)?
+    mut index = active_tasks.vacant_key
+    future_val = do
+      state = self.state
+      mut guard = StoreOnDrop { index: index, value: None, state: state }
+      mut value = future
+      guard.value = Some value
+      ()
+    mut schedule = do
+      sender = self.state.sender
+      fn (runnable_in)
+        mut runnable = runnable_in
+        sender.send runnable
+    assert_send_and_sync schedule
+    (runnable, task) = (sync.ThreadBuilder.new.metadata index).spawn_local (fn (_) = future_val) schedule
+    active_tasks.insert (Active.Future runnable.waker)
+    runnable.schedule
+    task.detach
+    Ok ()
+
+
+impl Sender
+  ## Send a runnable to the executor.
+  pub def send self runnable:Runnable[i64] -> ()
+    if let Err(mut e) = (self.sender.with_lock (fn (guard) = guard)).send runnable
+      panic "Attempted to send runnable to a stopped executor"
+    if self.notified.swap true 0
+      return ()
+    self.wake_up.ping
+
+
+impl[T] Executor[T]
+  pub def drop inout self -> ()
+    active_tasks = self.state.active_tasks.take.unwrap
+    for entry in active_tasks
+      mut task = entry.1
+      if let Active.Future(waker) = task
+        (panic.catch_unwind (fn () = waker.wake)).ok
+    while true
+      received = self.state.incoming.try_recv
+      if not ((if (received.is_some) == true then Ok (received.unwrap) else Err "empty").is_ok)
+        break
+
+## Error generated when trying to schedule a future after the
+## executor was destroyed.
+@derive(Debug)
+pub struct ExecutorDestroyed
+
+impl fmt.Display for ExecutorDestroyed
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f.write_str "the executor was destroyed"
+
+impl ExecutorDestroyed
+
+## Create a new executor, and its associated scheduler
+##
+## May fail due to OS errors preventing calloop to setup its internal pipes (if your
+## process has reatched its file descriptor limit for example).
+pub def executor[T] -> Result[(Executor[T], Scheduler[T]), String]
+  chan = make_chan[i64] 0
+  mut (sender, incoming) = (chan, chan)
+  (wake_up, ping) = make_ping?
+  state = State { incoming: incoming, active_tasks: Some Slab.new, sender: Sender { sender: Mutex.new sender, wake_up: wake_up, notified: sync.AtomicBool.new false } }
+  Ok (Executor { state: state, source: ping, ping: wake_up }, Scheduler { state: state })
+
+impl[T] EventSource for Executor[T]
+  type Event = T
+  type Metadata = ()
+  type Ret = ()
+  type Error = ExecutorError
+  def process_events[F] inout self readiness:Readiness token:Token callback:F -> Result[PostAction, Self.Error]
+    state = self.state
+    block_val = do
+      mut clear_readiness = false
+      call_res = self.source.process_events readiness token fn (pair, pair_2)
+        state.sender.notified.store false 0
+        for _ in 0..1024
+          runnable = do
+            received = state.incoming.try_recv
+            match if (received.is_some) == true then Ok (received.unwrap) else Err "empty"
+              Ok(runnable) -> runnable
+              Err(_) ->
+                clear_readiness = true
+                break
+                ()
+          index = runnable.metadata
+          runnable.run
+          mut active_guard = state.active_tasks
+          mut active_tasks = active_guard.unwrap
+          if let Some(mut state) = active_tasks.get index
+            if state.is_finished
+              result = match active_tasks.remove index
+                Active.Finished(result) -> result
+                _ -> panic "unreachable"
+              callback result ()
+        ()
+      mut action = (call_res.map_err ExecutorError.WakeError)?
+      (clear_readiness, action)
+    mut (clear_readiness, action) = block_val
+    if not clear_readiness
+      self.ping.ping
+      Ok PostAction.Continue
+    else
+      Ok action
+  def register inout self inout poll:Poll inout token_factory:TokenFactory -> Result[(), String]
+    (self.source.register poll token_factory)?
+    Ok ()
+  def reregister inout self inout poll:Poll inout token_factory:TokenFactory -> Result[(), String]
+    (self.source.reregister poll token_factory)?
+    Ok ()
+  def unregister inout self inout poll:Poll -> Result[(), String]
+    (self.source.unregister poll)?
+    Ok ()
+
+## An error arising from processing events in an async executor event source.
+@derive(Debug)
+pub enum ExecutorError
+  ## Error while reading new futures added via [`Scheduler::schedule()`].
+  NewFutureError(ChannelError)
+  ## Error while processing wake events from existing futures.
+  WakeError(PingError)
+
+impl fmt.Display for ExecutorError
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      ExecutorError.NewFutureError(err) ->
+        f += "error adding new futures: $err"
+      ExecutorError.WakeError(err) ->
+        f += "error processing wake events: $err"
+
+impl ExecutorError

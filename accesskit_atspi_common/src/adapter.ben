@@ -1,0 +1,415 @@
+## Auto-ported from adapter.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+pub from accesskit_atspi_common.context import ActionHandlerNoMut
+pub from accesskit_atspi_common.context import ActionHandlerWrapper
+pub from accesskit_atspi_common.context import AppContext
+pub from accesskit_atspi_common.context import Context
+pub from accesskit_atspi_common.filters import filter
+pub from accesskit_atspi_common.node import NodeIdOrRoot
+pub from accesskit_atspi_common.node import NodeWrapper
+pub from accesskit_atspi_common.node import PlatformNode
+pub from accesskit_atspi_common.node import PlatformRoot
+pub from accesskit_atspi_common.util import WindowBounds
+pub from lib import AdapterCallback
+pub from lib import Event
+pub from lib import ObjectEvent
+pub from lib import WindowEvent
+pub from accesskit import ActionHandler
+pub from accesskit import NodeId
+pub from accesskit import Role
+pub from accesskit import TreeUpdate
+pub from accesskit_consumer import FilterResult
+pub from accesskit_consumer import Node
+pub from accesskit_consumer import Tree
+pub from accesskit_consumer import TreeChangeHandler
+pub from accesskit_consumer import TreeState
+pub from atspi_common import InterfaceSet
+pub from atspi_common import Politeness
+pub from atspi_common import State
+pub from sync import AtomicUsize
+pub from sync import Ordering
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub def add_children node:Node inout to_add:Array[(NodeId, InterfaceSet)] -> ()
+  for _child in node.filtered_children filter
+    mut child = _child
+    child_id = child.id
+    wrapper = NodeWrapper child
+    interfaces = wrapper.interfaces
+    to_add.push (child_id, interfaces)
+    add_children child to_add
+
+
+pub struct AdapterChangeHandler
+  pub adapter: Adapter
+  pub added_nodes: Set[NodeId]
+  pub removed_nodes: Set[NodeId]
+  pub checked_text_change: Set[NodeId]
+  pub selection_changed: Set[NodeId]
+
+impl AdapterChangeHandler
+  pub def new adapter:Adapter -> AdapterChangeHandler
+    AdapterChangeHandler { adapter: adapter, added_nodes: Set {}, removed_nodes: Set {}, checked_text_change: Set {}, selection_changed: Set {} }
+
+  pub def add_node inout self node:Node -> ()
+    mut id = node.id
+    if self.added_nodes.contains id
+      return ()
+    self.added_nodes.insert id
+    role = node.role
+    is_root = node.is_root
+    wrapper = NodeWrapper node
+    mut interfaces = wrapper.interfaces
+    self.adapter.register_interfaces node.id interfaces
+    if is_root and (role == Role.Window)
+      mut adapter_index = (self.adapter.context.read_app_context.adapter_index self.adapter.id).unwrap
+      self.adapter.window_created adapter_index node.id
+    mut live = wrapper.live
+    if live != Politeness.None
+      if let Some(mut name) = wrapper.name
+        self.adapter.emit_object_event node.id (ObjectEvent.Announcement name live)
+    if let Some(true) = node.is_selected
+      self.enqueue_selection_changed_if_needed node
+
+  pub def add_subtree inout self node:Node -> ()
+    self.add_node node
+    for _child in node.filtered_children filter
+      mut child = _child
+      self.add_subtree child
+
+  pub def remove_node inout self node:Node -> ()
+    mut id = node.id
+    if self.removed_nodes.contains id
+      return ()
+    self.removed_nodes.insert id
+    role = node.role
+    is_root = node.is_root
+    wrapper = NodeWrapper node
+    if is_root and (role == Role.Window)
+      self.adapter.window_destroyed node.id
+    self.adapter.emit_object_event node.id (ObjectEvent.StateChanged State.Defunct true)
+    self.adapter.unregister_interfaces node.id wrapper.interfaces
+    if let Some(true) = node.is_selected
+      self.enqueue_selection_changed_if_needed node
+
+  pub def remove_subtree inout self node:Node -> ()
+    for _child in node.filtered_children filter
+      mut child = _child
+      self.remove_subtree child
+    self.remove_node node
+
+  pub def emit_text_change_if_needed_parent inout self old_node:Node new_node:Node -> ()
+    if (not new_node.supports_text_ranges) or (not old_node.supports_text_ranges)
+      return ()
+    mut id = new_node.id
+    if self.checked_text_change.contains id
+      return ()
+    self.checked_text_change.insert id
+    old_text = old_node.document_range.text
+    new_text = new_node.document_range.text
+    mut old_chars = _ben_utf8_chars old_text
+    mut new_chars = _ben_utf8_chars new_text
+    mut prefix_usv_count = 0
+    mut prefix_byte_count = 0
+    while true
+      match (old_chars.next, new_chars.next)
+        (Some(mut old_char), Some(mut new_char)) if old_char == new_char ->
+          prefix_usv_count += 1
+          prefix_byte_count += new_char.len_utf8
+        (None, None) -> return ()
+        _ -> break
+    mut acc = 0
+    for pair in ((_ben_utf8_chars old_text[prefix_byte_count:]).rev.zip (_ben_utf8_chars new_text[prefix_byte_count:]).rev).take_while (fn ((a, b)) = a == b)
+      mut count = acc
+      mut c = pair.0
+      acc = count + c.len_utf8
+    suffix_byte_count = acc
+    old_content = old_text[prefix_byte_count:(old_text.length - suffix_byte_count)]
+    if let Ok(length) = (_ben_utf8_chars old_content).length.try_into
+      if length > 0
+        self.adapter.emit_object_event id (ObjectEvent.TextRemoved { start_index: prefix_usv_count, length: length, content: "$old_content" })
+    new_content = new_text[prefix_byte_count:(new_text.length - suffix_byte_count)]
+    if let Ok(mut length) = (_ben_utf8_chars new_content).length.try_into
+      if length > 0
+        self.adapter.emit_object_event id (ObjectEvent.TextInserted { start_index: prefix_usv_count, length: length, content: "$new_content" })
+
+  pub def emit_text_change_if_needed inout self old_node:Node new_node:Node -> ()
+    if let Role.TextRun | Role.GenericContainer = new_node.role
+      if let (Some(mut old_parent), Some(mut new_parent)) = (old_node.filtered_parent filter, new_node.filtered_parent filter)
+        self.emit_text_change_if_needed_parent old_parent new_parent
+    else
+      self.emit_text_change_if_needed_parent old_node new_node
+
+  pub def emit_text_selection_change self old_node:Option[Node] new_node:Node -> ()
+    if not new_node.supports_text_ranges
+      return ()
+    let Some(mut old_node) = old_node else
+      if let Some(selection) = new_node.text_selection
+        if not selection.is_degenerate
+          self.adapter.emit_object_event new_node.id ObjectEvent.TextSelectionChanged
+      if let Some(selection_focus) = new_node.text_selection_focus
+        if let Ok(mut offset) = selection_focus.to_global_usv_index.try_into
+          self.adapter.emit_object_event new_node.id (ObjectEvent.CaretMoved offset)
+      return ()
+    if (not old_node.is_focused) or (new_node.raw_text_selection == old_node.raw_text_selection)
+      return ()
+    if let Some(selection) = new_node.text_selection
+      if (not selection.is_degenerate) or ((old_node.text_selection.map (fn (selection) = not selection.is_degenerate)) ?? false)
+        self.adapter.emit_object_event new_node.id ObjectEvent.TextSelectionChanged
+    old_caret_position = old_node.raw_text_selection.map (fn (selection) = selection.focus)
+    new_caret_position = new_node.raw_text_selection.map (fn (selection) = selection.focus)
+    if old_caret_position != new_caret_position
+      if let Some(selection_focus) = new_node.text_selection_focus
+        if let Ok(mut offset) = selection_focus.to_global_usv_index.try_into
+          self.adapter.emit_object_event new_node.id (ObjectEvent.CaretMoved offset)
+
+  pub def enqueue_selection_changed_if_needed_parent inout self node:Node -> ()
+    if not node.is_container_with_selectable_children
+      return ()
+    mut id = node.id
+    if self.selection_changed.contains id
+      return ()
+    self.selection_changed.insert id
+
+  pub def enqueue_selection_changed_if_needed inout self node:Node -> ()
+    if not node.is_item_like
+      return ()
+    if let Some(mut node) = node.selection_container filter
+      self.enqueue_selection_changed_if_needed_parent node
+
+  pub def emit_selection_changed inout self -> ()
+    for _id in self.selection_changed
+      mut id = _id
+      if self.removed_nodes.contains id
+        continue
+      self.adapter.emit_object_event id ObjectEvent.SelectionChanged
+
+
+impl TreeChangeHandler for AdapterChangeHandler
+  def node_added inout self node:Node -> ()
+    if (filter node) == FilterResult.Include
+      self.add_node node
+  def node_updated inout self old_node:Node new_node:Node -> ()
+    self.emit_text_change_if_needed old_node new_node
+    filter_old = filter old_node
+    filter_new = filter new_node
+    if filter_new != filter_old
+      if filter_new == FilterResult.Include
+        if filter_old == FilterResult.ExcludeSubtree
+          self.add_subtree new_node
+        else
+          self.add_node new_node
+      elif filter_old == FilterResult.Include
+        if filter_new == FilterResult.ExcludeSubtree
+          self.remove_subtree old_node
+        else
+          self.remove_node old_node
+    elif filter_new == FilterResult.Include
+      mut old_wrapper = NodeWrapper old_node
+      new_wrapper = NodeWrapper new_node
+      old_interfaces = old_wrapper.interfaces
+      new_interfaces = new_wrapper.interfaces
+      kept_interfaces = old_interfaces & new_interfaces
+      self.adapter.unregister_interfaces new_wrapper.id (old_interfaces ^ kept_interfaces)
+      self.adapter.register_interfaces new_node.id (new_interfaces ^ kept_interfaces)
+      mut bounds = self.adapter.context.read_root_window_bounds
+      new_wrapper.notify_changes bounds self.adapter old_wrapper
+      self.emit_text_selection_change (Some old_node) new_node
+      if new_node.is_selected != old_node.is_selected
+        self.enqueue_selection_changed_if_needed new_node
+  def focus_moved inout self old_node:Option[Node] new_node:Option[Node] -> ()
+    if let (None, Some(mut new_node)) = (old_node, new_node)
+      if let Some(mut root_window) = root_window new_node.tree_state
+        self.adapter.window_activated (NodeWrapper root_window)
+    else
+      if let (Some(mut old_node), None) = (old_node, new_node)
+        if let Some(mut root_window) = root_window old_node.tree_state
+          self.adapter.window_deactivated (NodeWrapper root_window)
+    if let Some(mut node) = new_node
+      self.adapter.emit_object_event node.id (ObjectEvent.StateChanged State.Focused true)
+      self.emit_text_selection_change None node
+    if let Some(mut node) = old_node
+      self.adapter.emit_object_event node.id (ObjectEvent.StateChanged State.Focused false)
+  def node_removed inout self node:Node -> ()
+    if (filter node) == FilterResult.Include
+      self.remove_node node
+
+static mut NEXT_ADAPTER_ID: sync.AtomicUsize = sync.AtomicUsize.new 0
+## If you use this function, you must ensure that only one adapter at a time
+## has a given ID.
+pub def next_adapter_id -> i64
+  NEXT_ADAPTER_ID.fetch_add 1 0
+
+pub struct Adapter
+  pub id: i64
+  pub callback: dyn AdapterCallback
+  pub context: Context
+
+impl Debug for Adapter
+  def fmt self inout f:Formatter -> Result
+    ((((f.debug_struct "Adapter").field "id" self.id).field "callback" "AdapterCallback").field "context" self.context).finish
+
+impl Adapter
+  pub def new app_context:Mutex[AppContext] callback: initial_state:TreeUpdate is_window_focused:bool root_window_bounds:WindowBounds action_handler: -> Adapter
+    mut id = next_adapter_id
+    Adapter.with_id id app_context callback initial_state is_window_focused root_window_bounds action_handler
+
+  pub def with_id id:i64 app_context:Mutex[AppContext] callback: initial_state:TreeUpdate is_window_focused:bool root_window_bounds:WindowBounds action_handler: -> Adapter
+    Adapter.with_wrapped_action_handler id app_context callback initial_state is_window_focused root_window_bounds (ActionHandlerWrapper.new action_handler)
+
+  ## This is an implementation detail of `accesskit_unix`, required for
+  ## robust state transitions with minimal overhead.
+  pub def with_wrapped_action_handler id:i64 app_context:Mutex[AppContext] callback: initial_state:TreeUpdate is_window_focused:bool root_window_bounds:WindowBounds action_handler:dyn ActionHandlerNoMut -> Adapter
+    mut tree = Tree.new initial_state is_window_focused
+    focus_id = tree.state.focus_id
+    mut context = Context.new app_context tree action_handler root_window_bounds
+    context.write_app_context.push_adapter id context
+    adapter = Adapter { id: id, callback: callback, context: context }
+    adapter.register_tree
+    if let Some(mut id) = focus_id
+      adapter.emit_object_event id (ObjectEvent.StateChanged State.Focused true)
+    adapter
+
+  def register_tree self -> ()
+    mut objects_to_add = []
+    block_val = do
+      tree = self.context.read_tree
+      tree_state = tree.state
+      mut app_context = self.context.write_app_context
+      app_context.toolkit_name = tree_state.toolkit_name.map (fn (s) = "$s")
+      app_context.toolkit_version = tree_state.toolkit_version.map (fn (s) = "$s")
+      mut adapter_index = (app_context.adapter_index self.id).unwrap
+      mut root = tree_state.root
+      root_id = root.id
+      wrapper = NodeWrapper root
+      objects_to_add.push (root_id, wrapper.interfaces)
+      add_children root objects_to_add
+      (adapter_index, root_id)
+    mut (adapter_index, root_id) = block_val
+    for (mut id, mut interfaces) in objects_to_add
+      self.register_interfaces id interfaces
+      if id == root_id
+        self.window_created adapter_index id
+
+  pub def platform_node self id:NodeId -> PlatformNode
+    PlatformNode.new self.context self.id id
+
+  pub def root_id self -> NodeId
+    self.context.read_tree.state.root_id
+
+  pub def platform_root self -> PlatformRoot
+    PlatformRoot.new self.context.app_context
+
+  def register_interfaces self id:NodeId new_interfaces:InterfaceSet -> ()
+    self.callback.register_interfaces self id new_interfaces
+
+  def unregister_interfaces self id:NodeId old_interfaces:InterfaceSet -> ()
+    self.callback.unregister_interfaces self id old_interfaces
+
+  pub def emit_object_event self target:NodeId event:ObjectEvent -> ()
+    mut target = NodeIdOrRoot.Node target
+    self.callback.emit_event self (Event.Object { target: target, event: event })
+
+  def emit_root_object_event self event:ObjectEvent -> ()
+    target = NodeIdOrRoot.Root
+    self.callback.emit_event self (Event.Object { target: target, event: event })
+
+  pub def set_root_window_bounds inout self new_bounds:WindowBounds -> ()
+    lock = self.context.root_window_bounds
+    mut bounds = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store bounds
+        lock.unlock
+    bounds = new_bounds
+
+  pub def update inout self update:TreeUpdate -> ()
+    mut handler = AdapterChangeHandler.new self
+    lock = self.context.tree
+    mut tree = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store tree
+        lock.unlock
+    tree.update_and_process_changes update handler
+    if lock_held
+      lock.raw_store tree
+      lock.unlock
+      lock_held = false
+    handler.emit_selection_changed
+
+  pub def update_window_focus_state inout self is_focused:bool -> ()
+    mut handler = AdapterChangeHandler.new self
+    lock = self.context.tree
+    mut tree = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store tree
+        lock.unlock
+    tree.update_host_focus_state_and_process_changes is_focused handler
+
+  def window_created self adapter_index:i64 window:NodeId -> ()
+    self.emit_root_object_event (ObjectEvent.ChildAdded adapter_index window)
+
+  def window_activated self window:NodeWrapper -> ()
+    self.callback.emit_event self (Event.Window { target: window.id, name: window.name ?? "", event: WindowEvent.Activated })
+    self.emit_object_event window.id (ObjectEvent.StateChanged State.Active true)
+    self.emit_root_object_event (ObjectEvent.ActiveDescendantChanged window.id)
+
+  def window_deactivated self window:NodeWrapper -> ()
+    self.callback.emit_event self (Event.Window { target: window.id, name: window.name ?? "", event: WindowEvent.Deactivated })
+    self.emit_object_event window.id (ObjectEvent.StateChanged State.Active false)
+
+  def window_destroyed self window:NodeId -> ()
+    self.emit_root_object_event (ObjectEvent.ChildRemoved window)
+
+  pub def id self -> i64
+    self.id
+
+  pub def is_window_focused self -> bool
+    self.context.read_tree.state.is_host_focused
+
+  pub def root_window_bounds self -> WindowBounds
+    self.context.read_root_window_bounds
+
+  ## This is an implementation detail of `accesskit_unix`, required for
+  ## robust state transitions with minimal overhead.
+  pub def wrapped_action_handler self -> dyn ActionHandlerNoMut
+    Arc.clone self.context.action_handler
+
+
+def root_window current_state:TreeState -> Option[Node]
+  WINDOW_ROLES: Array[Role] = [Role.AlertDialog, Role.Dialog, Role.Window]
+  mut root = current_state.root
+  if WINDOW_ROLES.contains root.role
+    Some root
+  else
+    None
+
+impl Adapter
+  def drop inout self -> ()
+    mut root_id = self.context.read_tree.state.root_id
+    self.window_destroyed root_id
+    self.context.write_app_context.remove_adapter self.id

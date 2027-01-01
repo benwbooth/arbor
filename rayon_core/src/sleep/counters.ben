@@ -1,0 +1,192 @@
+## Auto-ported from counters.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import string
+import sync
+pub from sync import AtomicUsize
+pub from sync import Ordering
+
+pub def _ben_fmt_hex val:i64 width:i64 upper:bool -> String
+  digits = if upper == true then "0123456789ABCDEF" else "0123456789abcdef"
+  if val == 0
+    mut z = "0"
+    while z.length < width
+      z = "0$z"
+    return z
+  mut u = val
+  mut out = ""
+  mut steps: i64 = 0
+  while u != 0 and steps < 16
+    nib = u & 15
+    out = digits[nib:(nib + 1)] + out
+    u = (u >> 4) & 0x0fffffffffffffff
+    steps += 1
+  while out.length < width
+    out = "0$out"
+  out
+pub struct AtomicCounters
+  ## Packs together a number of counters. The counters are ordered as
+  ## follows, from least to most significant bits (here, we assuming
+  ## that [`THREADS_BITS`] is equal to 10):
+  ##
+  ## * Bits 0..10: Stores the number of **sleeping threads**
+  ## * Bits 10..20: Stores the number of **inactive threads**
+  ## * Bits 20..: Stores the **job event counter** (JEC)
+  ##
+  ## This uses 10 bits ([`THREADS_BITS`]) to encode the number of threads. Note
+  ## that the total number of bits (and hence the number of bits used for the
+  ## JEC) will depend on whether we are using a 32- or 64-bit architecture.
+  pub value: sync.AtomicUsize
+
+pub struct Counters
+  pub word: i64
+
+## A value read from the **Jobs Event Counter**.
+## See the [`README.md`](README.md) for more
+## coverage of how the jobs event counter works.
+@derive(Debug, Eq, Ord)
+pub struct JobsEventCounter
+  pub _0: i64
+
+pub def JobsEventCounter _0:i64 -> JobsEventCounter
+  JobsEventCounter { _0 }
+
+impl JobsEventCounter
+  pub def DUMMY -> JobsEventCounter
+    return JobsEventCounter 9223372036854775807
+  pub def as_usize self -> i64
+    self._0
+
+  ## The JEC "is sleepy" if the last thread to increment it was in the
+  ## process of becoming sleepy. This is indicated by its value being *even*.
+  ## When new jobs are posted, they check if the JEC is sleepy, and if so
+  ## they incremented it.
+  pub def is_sleepy self -> bool
+    (self.as_usize & 1) == 0
+
+  ## The JEC "is active" if the last thread to increment it was posting new
+  ## work. This is indicated by its value being *odd*. When threads get
+  ## sleepy, they will check if the JEC is active, and increment it.
+  pub def is_active self -> bool
+    not self.is_sleepy
+
+
+## Number of bits used for the thread counters.
+pub const THREADS_BITS: i64 = 16
+## Bits to shift to select the sleeping threads
+## (used with `select_bits`).
+pub const SLEEPING_SHIFT: i64 = 0 * THREADS_BITS
+## Bits to shift to select the inactive threads
+## (used with `select_bits`).
+pub const INACTIVE_SHIFT: i64 = 1 * THREADS_BITS
+## Bits to shift to select the JEC
+## (use JOBS_BITS).
+pub const JEC_SHIFT: i64 = 2 * THREADS_BITS
+## Max value for the thread counters.
+pub const THREADS_MAX: i64 = (1 << THREADS_BITS) - 1
+## Constant that can be added to add one sleeping thread.
+pub const ONE_SLEEPING: i64 = 1
+## Constant that can be added to add one inactive thread.
+## An inactive thread is either idle, sleepy, or sleeping.
+pub const ONE_INACTIVE: i64 = 1 << INACTIVE_SHIFT
+## Constant that can be added to add one to the JEC.
+pub const ONE_JEC: i64 = 1 << JEC_SHIFT
+impl AtomicCounters
+  pub def new -> AtomicCounters
+    AtomicCounters { value: sync.AtomicUsize.new 0 }
+
+  ## Load and return the current value of the various counters.
+  ## This value can then be given to other method which will
+  ## attempt to update the counters via compare-and-swap.
+  pub def load self ordering:Ordering -> Counters
+    Counters.new (self.value.load ordering)
+
+  pub def try_exchange self old_value:Counters new_value:Counters ordering:Ordering -> bool
+    (self.value.compare_exchange old_value.word new_value.word ordering 0).is_ok
+
+  ## Adds an inactive thread. This cannot fail.
+  ##
+  ## This should be invoked when a thread enters its idle loop looking
+  ## for work. It is decremented when work is found. Note that it is
+  ## not decremented if the thread transitions from idle to sleepy or sleeping;
+  ## so the number of inactive threads is always greater-than-or-equal
+  ## to the number of sleeping threads.
+  pub def add_inactive_thread self -> ()
+    self.value.fetch_add ONE_INACTIVE 0
+
+  ## Increments the jobs event counter if `increment_when`, when applied to
+  ## the current value, is true. Used to toggle the JEC from even (sleepy) to
+  ## odd (active) or vice versa. Returns the final value of the counters, for
+  ## which `increment_when` is guaranteed to return false.
+  pub def increment_jobs_event_counter_if self increment_when:fn (JobsEventCounter) -> bool -> Counters
+    while true
+      mut old_value = self.load 0
+      if increment_when old_value.jobs_counter
+        mut new_value = old_value.increment_jobs_counter
+        if self.try_exchange old_value new_value 0
+          return new_value
+      else
+        return old_value
+    ()
+
+  ## Subtracts an inactive thread. This cannot fail. It is invoked
+  ## when a thread finds work and hence becomes active. It returns the
+  ## number of sleeping threads to wake up (if any).
+  ##
+  ## See `add_inactive_thread`.
+  pub def sub_inactive_thread self -> i64
+    old_value = Counters.new (self.value.fetch_sub ONE_INACTIVE 0)
+    assert (old_value.inactive_threads > 0)
+    assert (old_value.sleeping_threads <= old_value.inactive_threads)
+    mut sleeping_threads = old_value.sleeping_threads
+    Ord.min sleeping_threads 2
+
+  ## Subtracts a sleeping thread. This cannot fail, but it is only
+  ## safe to do if you you know the number of sleeping threads is
+  ## non-zero (i.e., because you have just awoken a sleeping
+  ## thread).
+  pub def sub_sleeping_thread self -> ()
+    old_value = Counters.new (self.value.fetch_sub ONE_SLEEPING 0)
+    assert (old_value.sleeping_threads > 0)
+    assert (old_value.sleeping_threads <= old_value.inactive_threads)
+
+  pub def try_add_sleeping_thread self old_value:Counters -> bool
+    assert (old_value.inactive_threads > 0)
+    assert (old_value.sleeping_threads < THREADS_MAX)
+    mut new_value = old_value
+    new_value.word += ONE_SLEEPING
+    self.try_exchange old_value new_value 0
+
+
+pub def select_thread word:i64 shift:i64 -> i64
+  (word >> shift) & THREADS_MAX
+
+pub def select_jec word:i64 -> i64
+  word >> JEC_SHIFT
+
+impl Counters
+  pub def new word:i64 -> Counters
+    Counters { word: word }
+
+  pub def increment_jobs_counter self -> Counters
+    Counters { word: self.word + ONE_JEC }
+
+  pub def jobs_counter self -> JobsEventCounter
+    JobsEventCounter (select_jec self.word)
+
+  ## The number of threads that are not actively
+  ## executing work. They may be idle, sleepy, or asleep.
+  pub def inactive_threads self -> i64
+    select_thread self.word INACTIVE_SHIFT
+
+  pub def awake_but_idle_threads self -> i64
+    assert (self.sleeping_threads <= self.inactive_threads)
+    self.inactive_threads - self.sleeping_threads
+
+  pub def sleeping_threads self -> i64
+    select_thread self.word SLEEPING_SHIFT
+
+
+impl Debug for Counters
+  def fmt self inout fmt:Formatter -> Result
+    mut word = "${_ben_fmt_hex (self.word as i64) 16 false}"
+    (((((fmt.debug_struct "Counters").field "word" word).field "jobs" self.jobs_counter.0).field "inactive" self.inactive_threads).field "sleeping" self.sleeping_threads).finish

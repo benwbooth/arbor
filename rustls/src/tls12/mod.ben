@@ -1,0 +1,204 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from zeroize import Zeroize
+pub from rustls.common_state import CommonState
+pub from rustls.common_state import Side
+pub from rustls.conn import ConnectionRandoms
+pub from lib import app_crypto
+pub from rustls.app_crypto.cipher import AeadKey
+pub from rustls.app_crypto.cipher import MessageDecrypter
+pub from rustls.app_crypto.cipher import MessageEncrypter
+pub from rustls.app_crypto.cipher import Tls12AeadAlgorithm
+pub from rustls.app_crypto import hash
+pub from rustls.enums import AlertDescription
+pub from rustls.enums import SignatureScheme
+pub from rustls.app_error import Error
+pub from rustls.app_error import InvalidMessage
+pub from rustls.msgs.codec import Codec
+pub from rustls.msgs.codec import Reader
+pub from rustls.msgs.handshake import KeyExchangeAlgorithm
+pub from rustls.msgs.handshake import KxDecode
+pub from rustls.suites import CipherSuiteCommon
+pub from rustls.suites import PartiallyExtractedSecrets
+pub from rustls.suites import SupportedCipherSuite
+
+## A TLS 1.2 cipher suite supported by rustls.
+pub struct Tls12CipherSuite
+  ## Common cipher suite fields.
+  pub common: CipherSuiteCommon
+  ## How to compute the TLS1.2 PRF for the suite's hash function.
+  ##
+  ## If you have a TLS1.2 PRF implementation, you should directly implement the [`crypto::tls12::Prf`] trait.
+  ##
+  ## If not, you can implement the [`crypto::hmac::Hmac`] trait (and associated), and then use
+  ## [`crypto::tls12::PrfUsingHmac`].
+  pub prf_provider: dyn Prf
+  ## How to exchange/agree keys.
+  ##
+  ## In TLS1.2, the key exchange method (eg, Elliptic Curve Diffie-Hellman with Ephemeral keys -- ECDHE)
+  ## is baked into the cipher suite, but the details to achieve it are negotiated separately.
+  ##
+  ## This controls how protocol messages (like the `ClientKeyExchange` message) are interpreted
+  ## once this cipher suite has been negotiated.
+  pub kx: KeyExchangeAlgorithm
+  ## How to sign messages for authentication.
+  ##
+  ## This is a set of [`SignatureScheme`]s that are usable once this cipher suite has been
+  ## negotiated.
+  ##
+  ## The precise scheme used is then chosen from this set by the selected authentication key.
+  pub sign: Array[SignatureScheme]
+  ## How to produce a [`MessageDecrypter`] or [`MessageEncrypter`]
+  ## from raw key material.
+  pub aead_alg: dyn Tls12AeadAlgorithm
+
+impl Tls12CipherSuite
+  ## Resolve the set of supported [`SignatureScheme`]s from the
+  ## offered signature schemes.  If we return an empty
+  ## set, the handshake terminates.
+  pub def resolve_sig_schemes self offered:Array[SignatureScheme] -> Array[SignatureScheme]
+    self.sign.filter fn (pref_in:SignatureScheme)
+      mut pref = pref_in
+      offered.contains pref
+
+  ## Return `true` if this is backed by a FIPS-approved implementation.
+  ##
+  ## This means all the constituent parts that do cryptography return `true` for `fips()`.
+  pub def fips self -> bool
+    (self.common.fips and self.prf_provider.fips) and self.aead_alg.fips
+
+
+impl From[Tls12CipherSuite] for SupportedCipherSuite
+  def r_from s:Tls12CipherSuite -> SupportedCipherSuite
+    SupportedCipherSuite.Tls12 s
+
+impl PartialEq for Tls12CipherSuite
+  def eq self other:Tls12CipherSuite -> bool
+    self.common.suite == other.common.suite
+
+impl fmt.Debug for Tls12CipherSuite
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_struct "Tls12CipherSuite").field "suite" self.common.suite).finish
+
+## TLS1.2 per-connection keying material
+pub struct ConnectionSecrets
+  pub randoms: ConnectionRandoms
+  pub suite: Tls12CipherSuite
+  pub master_secret: Array[u8]
+
+impl ConnectionSecrets
+  pub def from_key_exchange kx:dyn ActiveKeyExchange peer_pub_key:Array[u8] ems_seed:Option[hash.Output] randoms:ConnectionRandoms suite:Tls12CipherSuite -> Result[ConnectionSecrets, Error]
+    mut ret = ConnectionSecrets { randoms: randoms, suite: suite, master_secret: [0; 48] }
+    match_val = match ems_seed
+      Some(mut seed) ->
+        ("extended master secret", Seed.Ems seed)
+      None -> ("master secret", Seed.Randoms (join_randoms ret.randoms.client ret.randoms.server))
+    mut (label, seed) = match_val
+    (ret.suite.prf_provider.for_key_exchange ret.master_secret kx peer_pub_key label.as_bytes seed)?
+    Ok ret
+
+  pub def new_resume randoms:ConnectionRandoms suite:Tls12CipherSuite master_secret:Array[u8] -> ConnectionSecrets
+    mut ret = ConnectionSecrets { randoms: randoms, suite: suite, master_secret: [0; 48] }
+    ret.master_secret.copy_from_slice master_secret
+    ret
+
+  ## Make a `MessageCipherPair` based on the given supported ciphersuite `self.suite`,
+  ## and the session's `secrets`.
+  pub def make_cipher_pair self side:Side -> MessageCipherPair
+    key_block = self.make_key_block
+    mut shape = self.suite.aead_alg.key_block_shape
+    mut (client_write_key, key_block) = key_block.split_at shape.enc_key_len
+    mut (server_write_key, key_block) = key_block.split_at shape.enc_key_len
+    mut (client_write_iv, key_block) = key_block.split_at shape.fixed_iv_len
+    mut (server_write_iv, extra) = key_block.split_at shape.fixed_iv_len
+    match_val = match side
+      Side.Client -> (client_write_key, client_write_iv, server_write_key, server_write_iv)
+      Side.Server -> (server_write_key, server_write_iv, client_write_key, client_write_iv)
+    mut (write_key, write_iv, read_key, read_iv) = match_val
+    (self.suite.aead_alg.decrypter (AeadKey.new read_key) read_iv, self.suite.aead_alg.encrypter (AeadKey.new write_key) write_iv extra)
+
+  pub def make_key_block self -> Array[u8]
+    shape = self.suite.aead_alg.key_block_shape
+    len = ((shape.enc_key_len + shape.fixed_iv_len) * 2) + shape.explicit_nonce_len
+    mut out = [0; len]
+    mut randoms = join_randoms self.randoms.server self.randoms.client
+    self.suite.prf_provider.for_secret out self.master_secret [107, 101, 121, 32, 101, 120, 112, 97, 110, 115, 105, 111, 110] randoms
+    out
+
+  pub def suite self -> Tls12CipherSuite
+    self.suite
+
+  pub def master_secret self -> Array[u8]
+    self.master_secret[:]
+
+  pub def make_verify_data self handshake_hash:hash.Output label:Array[u8] -> Array[u8]
+    mut out = [0; 12]
+    self.suite.prf_provider.for_secret out self.master_secret label handshake_hash
+    out
+
+  pub def client_verify_data self handshake_hash:hash.Output -> Array[u8]
+    self.make_verify_data handshake_hash [99, 108, 105, 101, 110, 116, 32, 102, 105, 110, 105, 115, 104, 101, 100]
+
+  pub def server_verify_data self handshake_hash:hash.Output -> Array[u8]
+    self.make_verify_data handshake_hash [115, 101, 114, 118, 101, 114, 32, 102, 105, 110, 105, 115, 104, 101, 100]
+
+  pub def export_keying_material self inout output:Array[u8] label:Array[u8] context:Option[Array[u8]] -> ()
+    mut randoms = []
+    randoms.extend_from_slice self.randoms.client
+    randoms.extend_from_slice self.randoms.server
+    if let Some(mut context) = context
+      assert (context.length <= 0xffff)
+      (trunc_u16 context.length).encode randoms
+      randoms.extend_from_slice context
+    self.suite.prf_provider.for_secret output self.master_secret label randoms
+
+  pub def extract_secrets self side:Side -> Result[PartiallyExtractedSecrets, Error]
+    key_block = self.make_key_block
+    mut shape = self.suite.aead_alg.key_block_shape
+    mut (client_key, key_block) = key_block.split_at shape.enc_key_len
+    mut (server_key, key_block) = key_block.split_at shape.enc_key_len
+    mut (client_iv, key_block) = key_block.split_at shape.fixed_iv_len
+    mut (server_iv, explicit_nonce) = key_block.split_at shape.fixed_iv_len
+    client_secrets = (self.suite.aead_alg.extract_keys (AeadKey.new client_key) client_iv explicit_nonce)?
+    server_secrets = (self.suite.aead_alg.extract_keys (AeadKey.new server_key) server_iv explicit_nonce)?
+    match_val = match side
+      Side.Client -> (client_secrets, server_secrets)
+      Side.Server -> (server_secrets, client_secrets)
+    (tx, rx) = match_val
+    Ok (PartiallyExtractedSecrets { tx: tx, rx: rx })
+
+
+impl ConnectionSecrets
+  pub def drop inout self -> ()
+    self.master_secret.zeroize
+
+pub enum Seed
+  Ems(hash.Output)
+  Randoms(Array[u8])
+
+impl AsRef[Array[u8]] for Seed
+  ## This is guaranteed to return a non-empty slice.
+  def as_ref self -> Array[u8]
+    match self
+      Seed.Ems(seed) ->
+        seed
+      Seed.Randoms(randoms) ->
+        randoms
+
+pub def join_randoms first:Array[u8] second:Array[u8] -> Array[u8]
+  mut randoms = [0; 64]
+  randoms[:32].copy_from_slice first
+  randoms[32:].copy_from_slice second
+  randoms
+
+pub type MessageCipherPair = (dyn MessageDecrypter, dyn MessageEncrypter)
+pub def decode_kx_params[T: KxDecode] kx_algorithm:KeyExchangeAlgorithm inout common:CommonState kx_params:Array[u8] -> Result[T, Error]
+  mut rd = Reader.init kx_params
+  mut kx_params = (T.decode rd kx_algorithm)?
+  match rd.any_left
+    false ->
+      Ok kx_params
+    true ->
+      Err (common.send_fatal_alert AlertDescription.DecodeError InvalidMessage.InvalidDhParams)
+
+pub const DOWNGRADE_SENTINEL: Array[u8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]

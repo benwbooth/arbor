@@ -1,0 +1,346 @@
+## Auto-ported from accel.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import util
+pub from regex_automata.util.int import Pointer
+import regex_automata.util.memchr as memchr
+import regex_automata.util.wire as wire
+pub from regex_automata.util.wire import DeserializeError
+pub from regex_automata.util.wire import Endian
+pub from regex_automata.util.wire import SerializeError
+
+## The base type used to represent a collection of accelerators.
+##
+## While an `Accel` is represented as a fixed size array of bytes, a
+## *collection* of `Accel`s (called `Accels`) is represented internally as a
+## slice of u32. While it's a bit unnatural to do this and costs us a bit of
+## fairly low-risk not-safe code, it lets us remove the need for a second type
+## parameter in the definition of dense::DFA. (Which really wants everything
+## to be a slice of u32.)
+pub type AccelTy = u32
+## The size of the unit of representation for accelerators.
+##
+## ACCEL_CAP *must* be a multiple of this size.
+pub const ACCEL_TY_SIZE: i64 = sizeof AccelTy
+## The maximum length in bytes that a single Accel can be. This is distinct
+## from the capacity of an accelerator in that the length represents only the
+## bytes that should be read.
+pub const ACCEL_LEN: i64 = 4
+## The capacity of each accelerator, in bytes. We set this to 8 since it's a
+## multiple of 4 (our ID size) and because it gives us a little wiggle room
+## if we want to support more accel bytes in the future without a breaking
+## change.
+##
+## This MUST be a multiple of ACCEL_TY_SIZE.
+pub const ACCEL_CAP: i64 = 8
+## Search for between 1 and 3 needle bytes in the given haystack, starting the
+## search at the given position. If `needles` has a length other than 1-3,
+## then this panics.
+pub def find_fwd needles:Array[u8] haystack:Array[u8] at:i64 -> Option[i64]
+  mut bs = needles
+  i = do
+    scrutinee = needles.length
+    match scrutinee
+      1 -> (memchr.memchr bs[0] haystack[at:])?
+      2 -> (memchr.memchr2 bs[0] bs[1] haystack[at:])?
+      3 -> (memchr.memchr3 bs[0] bs[1] bs[2] haystack[at:])?
+      0 -> panic "cannot find with empty needles"
+      _ ->
+        n = scrutinee
+        panic "invalid needles length: $n"
+  Some (at + i)
+
+## Search for between 1 and 3 needle bytes in the given haystack in reverse,
+## starting the search at the given position. If `needles` has a length other
+## than 1-3, then this panics.
+pub def find_rev needles:Array[u8] haystack:Array[u8] at:i64 -> Option[i64]
+  mut bs = needles
+  scrutinee = needles.length
+  match scrutinee
+    1 ->
+      memchr.memrchr bs[0] haystack[:at]
+    2 ->
+      memchr.memrchr2 bs[0] bs[1] haystack[:at]
+    3 ->
+      memchr.memrchr3 bs[0] bs[1] bs[2] haystack[:at]
+    0 ->
+      panic "cannot find with empty needles"
+    _ ->
+      n = scrutinee
+      panic "invalid needles length: $n"
+
+## Represents the accelerators for all accelerated states in a dense DFA.
+##
+## The `A` type parameter represents the type of the underlying bytes.
+## Generally, this is either `&[AccelTy]` or `Vec<AccelTy>`.
+pub struct Accels[A]
+  ## A length prefixed slice of contiguous accelerators. See the top comment
+  ## in this module for more details on how we can jump from a DFA's state
+  ## ID to an accelerator in this list.
+  ##
+  ## The first 4 bytes always correspond to the number of accelerators
+  ## that follow.
+  pub accels: A
+
+impl Accels[Array[AccelTy]]
+  ## Create an empty sequence of accelerators for a DFA.
+  pub def empty -> Accels[Array[AccelTy]]
+    Accels { accels: [0] }
+
+  ## Add an accelerator to this sequence.
+  ##
+  ## This adds to the accelerator to the end of the sequence and therefore
+  ## should be done in correspondence with its state in the DFA.
+  ##
+  ## This panics if this results in more accelerators than AccelTy::MAX.
+  pub def add inout self accel:Accel -> ()
+    self.accels.extend_from_slice accel.as_accel_tys
+    len = self.length
+    self.set_len (len + 1)
+
+  ## Set the number of accelerators in this sequence, which is encoded in
+  ## the first 4 bytes of the underlying bytes.
+  pub def set_len inout self new_len:i64 -> ()
+    mut new_len = (AccelTy.try_from new_len).unwrap
+    self.accels[0] = new_len
+
+
+impl Accels[Array[AccelTy]]
+  ## Deserialize a sequence of accelerators from the given bytes. If there
+  ## was a problem deserializing, then an error is returned.
+  ##
+  ## This is guaranteed to run in constant time. This does not guarantee
+  ## that every accelerator in the returned collection is valid. Thus,
+  ## accessing one may panic, or not-safe code that relies on accelerators
+  ## being correct my result in UB.
+  ##
+  ## Callers may check the validity of every accelerator with the `validate`
+  ## method.
+  pub def from_bytes_unchecked slice_in:Array[u8] -> Result[(Accels[Array[AccelTy]], i64), DeserializeError]
+    mut slice = slice_in
+    slice_start = slice.as_usize
+    mut (accel_len, _) = (wire.try_read_u32_as_usize slice "accelerators length")?
+    mut accel_tys_len = (wire.add ((wire.mul accel_len 2 "total number of accelerator accel_tys")?) 1 "total number of accel_tys")?
+    mut accel_tys_bytes_len = (wire.mul ACCEL_TY_SIZE accel_tys_len "total number of bytes in accelerators")?
+    (wire.check_slice_len slice accel_tys_bytes_len "accelerators")?
+    (wire.check_alignment[AccelTy] slice)?
+    accel_tys = slice[:accel_tys_bytes_len]
+    slice = slice[accel_tys_bytes_len:]
+    accels = slice.from_raw_parts (ffi.addr_of accel_tys) accel_tys_len
+    Ok (Accels { accels: accels }, slice.as_usize - slice_start)
+
+
+impl[A] Accels[A]
+  ## Return an owned version of the accelerators.
+  pub def to_owned self -> Accels[Array[AccelTy]]
+    Accels { accels: self.accels.to_vec }
+
+  ## Return a borrowed version of the accelerators.
+  pub def as_ref self -> Accels[Array[AccelTy]]
+    Accels { accels: self.accels }
+
+  ## Return the bytes representing the serialization of the accelerators.
+  pub def as_bytes self -> Array[u8]
+    accels = self.accels
+    slice.from_raw_parts (ffi.addr_of accels) (accels.length * ACCEL_TY_SIZE)
+
+  ## Returns the memory usage, in bytes, of these accelerators.
+  ##
+  ## The memory usage is computed based on the number of bytes used to
+  ## represent all of the accelerators.
+  ##
+  ## This does **not** include the stack size used by this value.
+  pub def memory_usage self -> i64
+    self.as_bytes.length
+
+  ## Return the bytes to search for corresponding to the accelerator in this
+  ## sequence at index `i`. If no such accelerator exists, then this panics.
+  ##
+  ## The significance of the index is that it should be in correspondence
+  ## with the index of the corresponding DFA. That is, accelerated DFA
+  ## states are stored contiguously in the DFA and have an ordering implied
+  ## by their respective state IDs. The state's index in that sequence
+  ## corresponds to the index of its corresponding accelerator.
+  pub def needles self i:i64 -> Array[u8]
+    if i >= self.length
+      panic "invalid accelerator index $i"
+    mut bytes = self.as_bytes
+    offset = ACCEL_TY_SIZE + (i * ACCEL_CAP)
+    len = usize.r_from bytes[offset]
+    bytes[(offset + 1):((offset + 1) + len)]
+
+  ## Return the total number of accelerators in this sequence.
+  pub def len self -> i64
+    (usize.try_from self.accels[0]).unwrap
+
+  ## Return the accelerator in this sequence at index `i`. If no such
+  ## accelerator exists, then this returns None.
+  ##
+  ## See the docs for `needles` on the significance of the index.
+  pub def get self i:i64 -> Option[Accel]
+    if i >= self.length
+      return None
+    offset = ACCEL_TY_SIZE + (i * ACCEL_CAP)
+    mut accel = (Accel.from_slice self.as_bytes[offset:]).expect "Accels must contain valid accelerators"
+    Some accel
+
+  ## Returns an iterator of accelerators in this sequence.
+  pub def iter self -> IterAccels[A]
+    IterAccels { accels: self, i: 0 }
+
+  ## Writes these accelerators to the given byte buffer using the indicated
+  ## endianness. If the given buffer is too small, then an error is
+  ## returned. Upon success, the total number of bytes written is returned.
+  ## The number of bytes written is guaranteed to be a multiple of 8.
+  pub def write_to[E: Endian] self inout dst:Array[u8] -> Result[i64, SerializeError]
+    mut nwrite = self.write_to_len
+    assert_eq (nwrite % ACCEL_TY_SIZE) 0
+    if dst.length < nwrite
+      return Err (SerializeError.buffer_too_small "accelerators")
+    E.write_u32 (AccelTy.try_from self.length).unwrap dst
+    dst[ACCEL_TY_SIZE:nwrite].copy_from_slice self.as_bytes[ACCEL_TY_SIZE:nwrite]
+    Ok nwrite
+
+  ## Validates that every accelerator in this collection can be successfully
+  ## deserialized as a valid accelerator.
+  pub def validate self -> Result[(), DeserializeError]
+    for _chunk in self.as_bytes[ACCEL_TY_SIZE:].chunks ACCEL_CAP
+      mut chunk = _chunk
+      (Accel.from_slice chunk)?
+    Ok ()
+
+  ## Returns the total number of bytes written by `write_to`.
+  pub def write_to_len self -> i64
+    self.as_bytes.length
+
+
+impl[A] Debug for Accels[A]
+  def fmt self inout f:Formatter -> Result
+    f += "Accels("
+    mut list = f.debug_list
+    for _a in self
+      mut a = _a
+      list.entry a
+    list.finish?
+    f += ")"
+
+@derive(Debug)
+pub struct IterAccels[A]
+  pub accels: Accels[A]
+  pub i: i64
+
+impl[A] Iterator for IterAccels[A]
+  type Item = Accel
+  def next inout self -> Option[Accel]
+    mut accel = (self.accels.get self.i)?
+    self.i += 1
+    Some accel
+
+## Accel represents a structure for determining how to "accelerate" a DFA
+## state.
+##
+## Namely, it contains zero or more bytes that must be seen in order for the
+## DFA to leave the state it is associated with. In practice, the actual range
+## is 1 to 3 bytes.
+##
+## The purpose of acceleration is to identify states whose vast majority
+## of transitions are just loops back to the same state. For example,
+## in the regex `(?-u)^[^a]+b`, the corresponding DFA will have a state
+## (corresponding to `[^a]+`) where all transitions *except* for `a` and
+## `b` loop back to itself. Thus, this state can be "accelerated" by simply
+## looking for the next occurrence of either `a` or `b` instead of explicitly
+## following transitions. (In this case, `b` transitions to the next state
+## where as `a` would transition to the dead state.)
+pub struct Accel
+  ## The first byte is the length. Subsequent bytes are the accelerated
+  ## bytes.
+  ##
+  ## Note that we make every accelerator 8 bytes as a slightly wasteful
+  ## way of making sure alignment is always correct for state ID sizes of
+  ## 1, 2, 4 and 8. This should be okay since accelerated states aren't
+  ## particularly common, especially when Unicode is enabled.
+  pub bytes: Array[u8]
+
+impl Accel
+  ## Returns an empty accel, where no bytes are accelerated.
+  pub def new -> Accel
+    Accel { bytes: [0; ACCEL_CAP] }
+
+  ## Returns a verified accelerator derived from the beginning of the given
+  ## slice.
+  ##
+  ## If the slice is not long enough or contains invalid bytes for an
+  ## accelerator, then this returns an error.
+  pub def from_slice slice_in:Array[u8] -> Result[Accel, DeserializeError]
+    mut slice = slice_in
+    slice = slice[:(cmp.min ACCEL_LEN slice.length)]
+    mut bytes = ((Accel.try_from slice).map_err (fn (_) = DeserializeError.buffer_too_small "accelerator"))?
+    Accel.from_bytes bytes
+
+  ## Returns a verified accelerator derived from raw bytes.
+  ##
+  ## If the given bytes are invalid, then this returns an error.
+  pub def from_bytes bytes:Array[u8] -> Result[Accel, DeserializeError]
+    if (usize.r_from bytes[0]) >= ACCEL_LEN
+      return Err (DeserializeError.generic "accelerator bytes cannot have length more than 3")
+    Ok (Accel.from_bytes_unchecked bytes)
+
+  ## Returns an accelerator derived from raw bytes.
+  ##
+  ## This does not check whether the given bytes are valid. Invalid bytes
+  ## cannot sacrifice memory safety, but may result in panics or silent
+  ## logic bugs.
+  pub def from_bytes_unchecked bytes:Array[u8] -> Accel
+    Accel { bytes: [bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0] }
+
+  ## Attempts to add the given byte to this accelerator. If the accelerator
+  ## is already full or thinks the byte is a poor accelerator, then this
+  ## returns false. Otherwise, returns true.
+  ##
+  ## If the given byte is already in this accelerator, then it panics.
+  pub def add inout self byte:u8 -> bool
+    if self.length >= 3
+      return false
+    if byte == 32
+      return false
+    assert (not (self.contains byte))
+    self.bytes[self.length + 1] = byte
+    self.bytes[0] += 1
+    true
+
+  ## Return the number of bytes in this accelerator.
+  pub def len self -> i64
+    usize.r_from self.bytes[0]
+
+  ## Returns true if and only if there are no bytes in this accelerator.
+  pub def is_empty self -> bool
+    self.length == 0
+
+  ## Returns the slice of bytes to accelerate.
+  ##
+  ## If this accelerator is empty, then this returns an empty slice.
+  pub def needles self -> Array[u8]
+    self.bytes[1:(1 + self.length)]
+
+  ## Returns true if and only if this accelerator will accelerate the given
+  ## byte.
+  pub def contains self byte:u8 -> bool
+    (self.needles.position (fn (b) = b == byte)).is_some
+
+  ## Returns the accelerator bytes as an array of AccelTys.
+  pub def as_accel_tys self -> Array[AccelTy]
+    assert_eq ACCEL_CAP 8
+    first = AccelTy.from_ne_bytes self.bytes[0:4].try_into.unwrap
+    second = AccelTy.from_ne_bytes self.bytes[4:8].try_into.unwrap
+    [first, second]
+
+
+impl Debug for Accel
+  def fmt self inout f:Formatter -> Result
+    f += "Accel("
+    mut set = f.debug_set
+    for _b in self.needles
+      mut b = _b
+      set.entry (util.escape.DebugByte b)
+    set.finish?
+    f += ")"

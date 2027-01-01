@@ -1,0 +1,762 @@
+## Auto-ported from map.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+pub from quick_xml.de.key import QNameDeserializer
+pub from quick_xml.de.resolver import EntityResolver
+pub from quick_xml.de.simple_type import SimpleTypeDeserializer
+pub from quick_xml.de.text import TextDeserializer
+pub from quick_xml.de import DeEvent
+pub from quick_xml.de import Deserializer
+pub from quick_xml.de import XmlRead
+pub from quick_xml.de import TEXT_KEY
+pub from quick_xml.de import VALUE_KEY
+pub from quick_xml.errors.serialize import DeError
+pub from quick_xml.errors import Error
+pub from quick_xml.events.attributes import IterState
+pub from quick_xml.events import BytesStart
+pub from quick_xml.name import QName
+pub from pretty_assertions import assert_eq
+
+## Defines a source that should be used to deserialize a value in the next call
+## to [`next_value_seed()`](MapAccess::next_value_seed)
+@derive(Debug, Eq)
+pub enum ValueSource
+  ## Source are not specified, because [`next_key_seed()`] not yet called.
+  ## This is an initial state and state after deserializing value
+  ## (after call of [`next_value_seed()`]).
+  ##
+  ## Attempt to call [`next_value_seed()`] while accessor in this state would
+  ## return a [`DeError::KeyNotRead`] error.
+  ##
+  ## [`next_key_seed()`]: MapAccess::next_key_seed
+  ## [`next_value_seed()`]: MapAccess::next_value_seed
+  Unknown
+  ## Next value should be deserialized from an attribute value; value is located
+  ## at specified span.
+  Attribute(Range[i64])
+  ## Value should be deserialized from the text content of the XML node, which
+  ## represented or by an ordinary text node, or by a CDATA node:
+  ##
+  ## ```xml
+  ## <any-tag>
+  ## <key>text content</key>
+  ## <!--     ^^^^^^^^^^^^ - this will be used to deserialize map value -->
+  ## </any-tag>
+  ## ```
+  ## ```xml
+  ## <any-tag>
+  ## <key><![CDATA[cdata content]]></key>
+  ## <!--              ^^^^^^^^^^^^^ - this will be used to deserialize a map value -->
+  ## </any-tag>
+  ## ```
+  Text
+  ## Next value should be deserialized from an element with an any name, except
+  ## elements with a name matching one of the struct fields. Corresponding tag
+  ## name will always be associated with a field with name [`VALUE_KEY`].
+  ##
+  ## That state is set when call to [`peek()`] returns a [`Start`] event, which
+  ## [`name()`] is not listed in the [list of known fields] (which for a struct
+  ## is a list of field names, and for a map that is an empty list), _and_
+  ## struct has a field with a special name [`VALUE_KEY`].
+  ##
+  ## When in this state, next event, returned by [`next()`], will be a [`Start`],
+  ## which represents both a key, and a value. Value would be deserialized from
+  ## the whole element and how is will be done determined by the value deserializer.
+  ## The [`ElementMapAccess`] do not consume any events in that state.
+  ##
+  ## Because in that state any encountered `<tag>` is mapped to the [`VALUE_KEY`]
+  ## field, it is possible to use tag name as an enum discriminator, so `enum`s
+  ## can be deserialized from that XMLs:
+  ##
+  ## ```xml
+  ## <any-tag>
+  ## <variant1>...</variant1>
+  ## <!-- ~~~~~~~~               - this data will determine that this is Enum::variant1 -->
+  ## <!--^^^^^^^^^^^^^^^^^^^^^^^ - this data will be used to deserialize a map value -->
+  ## </any-tag>
+  ## ```
+  ## ```xml
+  ## <any-tag>
+  ## <variant2>...</variant2>
+  ## <!-- ~~~~~~~~               - this data will determine that this is Enum::variant2 -->
+  ## <!--^^^^^^^^^^^^^^^^^^^^^^^ - this data will be used to deserialize a map value -->
+  ## </any-tag>
+  ## ```
+  ##
+  ## both can be deserialized into
+  ##
+  ## ```ignore
+  ## enum Enum {
+  ## variant1,
+  ## variant2,
+  ## }
+  ## struct AnyName {
+  ## #[serde(rename = "$value")]
+  ## field: Enum,
+  ## }
+  ## ```
+  ##
+  ## That is possible, because value deserializer have access to the full content
+  ## of a `<variant1>...</variant1>` or `<variant2>...</variant2>` node, including
+  ## the tag name.
+  ##
+  ## [`Start`]: DeEvent::Start
+  ## [`peek()`]: Deserializer::peek()
+  ## [`next()`]: Deserializer::next()
+  ## [`name()`]: BytesStart::name()
+  ## [`Text`]: Self::Text
+  ## [list of known fields]: ElementMapAccess::fields
+  Content
+  ## Next value should be deserialized from an element with a dedicated name.
+  ## If deserialized type is a sequence, then that sequence will collect all
+  ## elements with the same name until it will be filled. If not all elements
+  ## would be consumed, the rest will be ignored.
+  ##
+  ## That state is set when call to [`peek()`] returns a [`Start`] event, which
+  ## [`name()`] represents a field name. That name will be deserialized as a key.
+  ##
+  ## When in this state, next event, returned by [`next()`], will be a [`Start`],
+  ## which represents both a key, and a value. Value would be deserialized from
+  ## the whole element and how is will be done determined by the value deserializer.
+  ## The [`ElementMapAccess`] do not consume any events in that state.
+  ##
+  ## An illustration below shows, what data is used to deserialize key and value:
+  ## ```xml
+  ## <any-tag>
+  ## <key>...</key>
+  ## <!-- ~~~           - this data will be used to deserialize a map key -->
+  ## <!--^^^^^^^^^^^^^^ - this data will be used to deserialize a map value -->
+  ## </any-tag>
+  ## ```
+  ##
+  ## Although value deserializer will have access to the full content of a `<key>`
+  ## node (including the tag name), it will not get much benefits from that,
+  ## because tag name will always be fixed for a given map field (equal to a
+  ## field name). So, if the field type is an `enum`, it cannot select its
+  ## variant based on the tag name. If that is needed, then [`Content`] variant
+  ## of this enum should be used. Such usage is enabled by annotating a struct
+  ## field as "content" field, which implemented as given the field a special
+  ## [`VALUE_KEY`] name.
+  ##
+  ## [`Start`]: DeEvent::Start
+  ## [`peek()`]: Deserializer::peek()
+  ## [`next()`]: Deserializer::next()
+  ## [`name()`]: BytesStart::name()
+  ## [`Content`]: Self::Content
+  Nested
+
+## A deserializer that extracts map-like structures from an XML. This deserializer
+## represents a one XML tag:
+##
+## ```xml
+## <tag>...</tag>
+## ```
+##
+## Name of this tag is stored in a [`Self::start`] property.
+##
+## # Lifetimes
+##
+## - `'de` lifetime represents a buffer, from which deserialized values can
+## borrow their data. Depending on the underlying reader, there can be an
+## internal buffer of deserializer (i.e. deserializer itself) or an input
+## (in that case it is possible to approach zero-copy deserialization).
+##
+## - `'d` lifetime represents a parent deserializer, which could own the data
+## buffer.
+pub struct ElementMapAccess[R, E] where R: XmlRead, E: EntityResolver
+  ## Tag -- owner of attributes
+  pub start: BytesStart
+  pub de: Deserializer[R, E]
+  ## State of the iterator over attributes. Contains the next position in the
+  ## inner `start` slice, from which next attribute should be parsed.
+  pub iter: IterState
+  ## Current state of the accessor that determines what next call to API
+  ## methods should return.
+  pub source: ValueSource
+  ## List of field names of the struct. It is empty for maps
+  pub fields: Array[String]
+  ## If `true`, then the deserialized struct has a field with a special name:
+  ## [`VALUE_KEY`]. That field should be deserialized from the whole content
+  ## of an XML node, including tag name:
+  ##
+  ## ```xml
+  ## <tag>value for VALUE_KEY field<tag>
+  ## ```
+  pub has_value_field: bool
+  ## If `true`, then the deserialized struct has a field with a special name:
+  ## [`TEXT_KEY`].
+  pub has_text_field: bool
+
+impl[R, E] ElementMapAccess[R, E] where R: XmlRead, E: EntityResolver
+  ## Create a new ElementMapAccess
+  pub def new inout de:Deserializer[R, E] start:BytesStart fields:Array[String] -> ElementMapAccess[R, E]
+    ElementMapAccess { de: de, iter: IterState.new start.name.length false, start: start, source: ValueSource.Unknown, fields: fields, has_value_field: fields.contains VALUE_KEY, has_text_field: fields.contains TEXT_KEY }
+
+  ## Determines if subtree started with the specified event shoould be skipped.
+  ##
+  ## Used to map elements with `xsi:nil` attribute set to true to `None` in optional contexts.
+  ##
+  ## We need to handle two attributes:
+  ## - on parent element: `<map xsi:nil="true"><foo/></map>`
+  ## - on this element:   `<map><foo xsi:nil="true"/></map>`
+  ##
+  ## We check parent element too because `xsi:nil` affects only nested elements of the
+  ## tag where it is defined. We can map structure with fields mapped to attributes to
+  ## the `<map>` element and set to `None` all its optional elements.
+  pub def should_skip_subtree self start:BytesStart -> bool
+    (self.de.reader.reader.has_nil_attr self.start) or (self.de.reader.reader.has_nil_attr start)
+
+  ## Skips whitespaces when they are not preserved
+  pub def skip_whitespaces inout self -> Result[(), DeError]
+    self.de.skip_whitespaces
+
+
+impl[R, E] MapAccess for ElementMapAccess[R, E] where R: XmlRead, E: EntityResolver
+  type Error = DeError
+  def next_key_seed[K: DeserializeSeed] inout self seed:K -> Result[Option[json.Json], Self.Error]
+    assert_eq self.source ValueSource.Unknown
+    mut slice = self.start.buf
+    mut decoder = self.start.decoder
+    if let Some(a) = (rs_compat.transpose_opt_result (self.iter.next slice))?
+      (key, value) = a
+      self.source = ValueSource.Attribute (value ?? "")
+      self.de.key_buf.clear
+      self.de.key_buf.push "@"
+      mut de = (QNameDeserializer.from_attr (QName slice[key]) decoder self.de.key_buf)?
+      (seed.deserialize de).map Some
+    else
+      self.skip_whitespaces?
+      match self.de.peek?
+        DeEvent.Text(_) if self.has_value_field and not self.has_text_field ->
+          self.source = ValueSource.Content
+          mut de = BorrowedStrDeserializer__new[DeError] VALUE_KEY
+          (seed.deserialize de).map Some
+        DeEvent.Text(_) ->
+          self.source = ValueSource.Text
+          mut de = BorrowedStrDeserializer__new[DeError] TEXT_KEY
+          (seed.deserialize de).map Some
+        DeEvent.Start(e) if self.has_value_field and (not_in self.fields e)? ->
+          self.source = ValueSource.Content
+          mut de = BorrowedStrDeserializer__new[DeError] VALUE_KEY
+          (seed.deserialize de).map Some
+        DeEvent.Start(mut e) ->
+          self.source = ValueSource.Nested
+          mut de = (QNameDeserializer.from_elem e)?
+          (seed.deserialize de).map Some
+        DeEvent.End(e) ->
+          assert_eq self.start.name e.name
+          self.de.next?
+          Ok None
+        DeEvent.Eof -> Err (Error.missed_end self.start.name self.start.decoder)
+        _ -> panic "non-exhaustive match"
+  def next_value_seed[K: DeserializeSeed] inout self seed:K -> Result[json.Json, Self.Error]
+    mrp_val = self.source
+    self.source = ValueSource.Unknown
+    match mrp_val
+      ValueSource.Attribute(mut value) ->
+        seed.deserialize (SimpleTypeDeserializer.from_part self.start.buf value self.start.decoder)
+      ValueSource.Text ->
+        match self.de.next?
+          DeEvent.Text(mut e) ->
+            seed.deserialize (SimpleTypeDeserializer.from_text_content e)
+          _ -> panic "unreachable"
+      ValueSource.Content ->
+        seed.deserialize (MapValueDeserializer { map: self, fixed_name: false })
+      ValueSource.Nested ->
+        seed.deserialize (MapValueDeserializer { map: self, fixed_name: true })
+      ValueSource.Unknown ->
+        Err DeError.KeyNotRead
+
+## A deserializer for a value of map or struct. That deserializer slightly
+## differently processes events for a primitive types and sequences than
+## a [`Deserializer`].
+##
+## This deserializer used to deserialize two kinds of fields:
+## - usual fields with a dedicated name, such as `field_one` or `field_two`, in
+## that case field [`Self::fixed_name`] is `true`;
+## - the special `$value` field which represents any tag or a textual content
+## in the XML which would be found in the document, in that case field
+## [`Self::fixed_name`] is `false`.
+##
+## This deserializer can see two kind of events at the start:
+## - [`DeEvent::Text`]
+## - [`DeEvent::Start`]
+##
+## which represents two possible variants of items:
+## ```xml
+## <item>A tag item</item>
+## A text item
+## <yet another="tag item"/>
+## ```
+##
+## This deserializer are very similar to a [`ElementDeserializer`]. The only difference
+## in the `deserialize_seq` method. This deserializer will act as an iterator
+## over tags / text within it's parent tag, whereas the [`ElementDeserializer`]
+## will represent sequences as an `xs:list`.
+##
+## This deserializer processes items as following:
+## - primitives (numbers, booleans, strings, characters) are deserialized either
+## from a text content, or unwrapped from a one level of a tag. So, `123` and
+## `<int>123</int>` both can be deserialized into an `u32`;
+## - `Option`:
+## - empty text of [`DeEvent::Text`] is deserialized as `None`;
+## - everything else are deserialized as `Some` using the same deserializer,
+## including `<tag/>` or `<tag></tag>`;
+## - units (`()`) and unit structs consumes the whole text or element subtree;
+## - newtype structs are deserialized by forwarding deserialization of inner type
+## with the same deserializer;
+## - sequences, tuples and tuple structs are deserialized by iterating within the
+## parent tag and deserializing each tag or text content using [`ElementDeserializer`];
+## - structs and maps are deserialized using new instance of [`ElementMapAccess`];
+## - enums:
+## - in case of [`DeEvent::Text`] event the text content is deserialized as
+## a `$text` variant. Enum content is deserialized from the text using
+## [`SimpleTypeDeserializer`];
+## - in case of [`DeEvent::Start`] event the tag name is deserialized as
+## an enum tag, and the content inside are deserialized as an enum content.
+## Depending on a variant kind deserialization is performed as:
+## - unit variants: consuming text content or a subtree;
+## - newtype variants: forward deserialization to the inner type using
+## this deserializer;
+## - tuple variants: call [`deserialize_tuple`] of this deserializer;
+## - struct variants: call [`deserialize_struct`] of this deserializer.
+##
+## [`deserialize_tuple`]: #method.deserialize_tuple
+## [`deserialize_struct`]: #method.deserialize_struct
+pub struct MapValueDeserializer[R, E] where R: XmlRead, E: EntityResolver
+  ## Access to the map that created this deserializer. Gives access to the
+  ## context, such as list of fields, that current map known about.
+  pub map: ElementMapAccess[R, E]
+  ## Whether this deserializer was created for deserialization from an element
+  ## with fixed name, or the elements with different names or even text are allowed.
+  ##
+  ## If this field is `true`, we process `<tag>` element in the following XML shape:
+  ##
+  ## ```xml
+  ## <any-tag>
+  ## <tag>...</tag>
+  ## </any-tag>
+  ## ```
+  ##
+  ## The whole map represented by an `<any-tag>` element, the map key is a `tag`,
+  ## and the value starts with is a `Start("tag")` (the value deserializer will
+  ## see that event first) and extended to the matching `End("tag")` event.
+  ## In order to deserialize primitives (such as `usize`) we need to allow to
+  ## look inside the one levels of tags, so the
+  ##
+  ## ```xml
+  ## <tag>42<tag>
+  ## ```
+  ##
+  ## could be deserialized into `42usize` without problems, and at the same time
+  ##
+  ## ```xml
+  ## <tag>
+  ## <key1/>
+  ## <key2/>
+  ## <!--...-->
+  ## <tag>
+  ## ```
+  ## could be deserialized to a struct.
+  ##
+  ## If this field is `false`, we processes the one of following XML shapes:
+  ##
+  ## ```xml
+  ## <any-tag>
+  ## text value
+  ## </any-tag>
+  ## ```
+  ## ```xml
+  ## <any-tag>
+  ## <![CDATA[cdata value]]>
+  ## </any-tag>
+  ## ```
+  ## ```xml
+  ## <any-tag>
+  ## <any>...</any>
+  ## </any-tag>
+  ## ```
+  ##
+  ## The whole map represented by an `<any-tag>` element, the map key is
+  ## implicit and equals to the [`VALUE_KEY`] constant, and the value is
+  ## a [`Text`], or a [`Start`] event (the value deserializer will see one of
+  ## those events). In the first two cases the value of this field do not matter
+  ## (because we already see the textual event and there no reasons to look
+  ## "inside" something), but in the last case the primitives should raise
+  ## a deserialization error, because that means that you trying to deserialize
+  ## the following struct:
+  ##
+  ## ```ignore
+  ## struct AnyName {
+  ## #[serde(rename = "$value")]
+  ## any_name: String,
+  ## }
+  ## ```
+  ## which means that `any_name` should get a content of the `<any-tag>` element.
+  ##
+  ## Changing this can be valuable for <https://github.com/tafia/quick-xml/issues/383>,
+  ## but those fields should be explicitly marked that they want to get any
+  ## possible markup as a `String` and that mark is different from marking them
+  ## as accepting "text content" which the currently `$text` means.
+  ##
+  ## [`Text`]: DeEvent::Text
+  ## [`Start`]: DeEvent::Start
+  pub fixed_name: bool
+
+impl[R, E] MapValueDeserializer[R, E] where R: XmlRead, E: EntityResolver
+  ## Returns a next string as concatenated content of consequent [`Text`] and
+  ## [`CData`] events, used inside [`deserialize_primitives!()`].
+  ##
+  ## [`Text`]: crate::events::Event::Text
+  ## [`CData`]: crate::events::Event::CData
+  pub def read_string inout self -> Result[String, DeError]
+    self.map.de.read_string_impl self.fixed_name
+
+
+impl[R, E] de.Deserializer for MapValueDeserializer[R, E] where R: XmlRead, E: EntityResolver
+  type Error = DeError
+  def deserialize_unit[V] self visitor:V -> Result[json.Json, Self.Error]
+    self.map.de.deserialize_unit visitor
+  def deserialize_option[V] self visitor:V -> Result[json.Json, Self.Error]
+    self.map.de.peek?
+    match self.map.de.last_peeked
+      DeEvent.Text(t) if t.is_empty -> visitor.visit_none
+      DeEvent.Start(start) if self.map.should_skip_subtree start ->
+        self.map.de.skip_next_tree?
+        visitor.visit_none
+      _ -> visitor.visit_some self
+  ## Forwards deserialization of the inner type. Always calls [`Visitor::visit_newtype_struct`]
+  ## with the same deserializer.
+  def deserialize_newtype_struct[V] self _name:String visitor:V -> Result[json.Json, Self.Error]
+    visitor.visit_newtype_struct self
+  ## Deserializes each `<tag>` in
+  ## ```xml
+  ## <any-tag>
+  ## <tag>...</tag>
+  ## <tag>...</tag>
+  ## <tag>...</tag>
+  ## </any-tag>
+  ## ```
+  ## as a sequence item, where `<any-tag>` represents a Map in a [`Self::map`],
+  ## and a `<tag>` is a sequential field of that map.
+  def deserialize_seq[V] self visitor:V -> Result[json.Json, Self.Error]
+    filter = do
+      if self.fixed_name
+        match self.map.de.peek?
+          DeEvent.Start(e) ->
+            TagFilter.Include e
+          _ ->
+            panic "unreachable"
+      else
+        TagFilter.Exclude self.map.fields self.map.has_text_field
+    visitor.visit_seq (MapValueSeqAccess { map: self.map, filter: filter })
+  def deserialize_struct[V] self name:String fields:Array[String] visitor:V -> Result[json.Json, Self.Error]
+    self.map.de.deserialize_struct name fields visitor
+  def deserialize_enum[V] self _name:String _variants:Array[String] visitor:V -> Result[json.Json, Self.Error]
+    if self.fixed_name
+      match self.map.de.next?
+        DeEvent.Start(e) ->
+          mut text = (self.map.de.read_text e.name)?
+          if text.is_empty
+            visitor.visit_enum (SimpleTypeDeserializer.from_text TEXT_KEY)
+          else
+            visitor.visit_enum (SimpleTypeDeserializer.from_text text)
+        _ ->
+          panic "unreachable"
+    else
+      visitor.visit_enum self
+  def deserialize_any[V] self visitor:V -> Result[json.Json, Self.Error]
+    match self.map.de.peek?
+      DeEvent.Text(_) ->
+        self.deserialize_str visitor
+      _ ->
+        self.deserialize_map visitor
+
+impl[R, E] de.EnumAccess for MapValueDeserializer[R, E] where R: XmlRead, E: EntityResolver
+  type Error = DeError
+  type Variant = MapValueVariantAccess[R, E]
+  def variant_seed[V] self seed:V -> Result[(json.Json, Self.Variant), Self.Error] where V: DeserializeSeed
+    match_val = match self.map.de.peek?
+      DeEvent.Start(mut e) ->
+        ((seed.deserialize ((QNameDeserializer.from_elem e)?))?, false)
+      DeEvent.Text(_) -> ((seed.deserialize (BorrowedStrDeserializer__new[DeError] TEXT_KEY))?, true)
+      _ -> panic "unreachable"
+    (name, is_text) = match_val
+    Ok (name, MapValueVariantAccess { map: self.map, is_text: is_text })
+
+pub struct MapValueVariantAccess[R, E] where R: XmlRead, E: EntityResolver
+  ## Access to the map that created this enum accessor. Gives access to the
+  ## context, such as list of fields, that current map known about.
+  pub map: ElementMapAccess[R, E]
+  ## `true` if variant should be deserialized from a textual content
+  ## and `false` if from tag
+  pub is_text: bool
+
+impl[R, E] de.VariantAccess for MapValueVariantAccess[R, E] where R: XmlRead, E: EntityResolver
+  type Error = DeError
+  def unit_variant self -> Result[(), Self.Error]
+    match self.map.de.next?
+      DeEvent.Start(e) ->
+        self.map.de.read_to_end e.name
+      DeEvent.Text(_) ->
+        Ok ()
+      _ ->
+        panic "Only `Start` or `Text` events are possible here"
+  def newtype_variant_seed[T] self seed:T -> Result[json.Json, Self.Error] where T: DeserializeSeed
+    if self.is_text
+      match self.map.de.next?
+        DeEvent.Text(mut e) ->
+          seed.deserialize (SimpleTypeDeserializer.from_text_content e)
+        _ ->
+          panic "Only `Text` events are possible here"
+    else
+      seed.deserialize (MapValueDeserializer { map: self.map, fixed_name: true })
+  def tuple_variant[V] self len:i64 visitor:V -> Result[json.Json, Self.Error]
+    if self.is_text
+      match self.map.de.next?
+        DeEvent.Text(mut e) ->
+          (SimpleTypeDeserializer.from_text_content e).deserialize_tuple len visitor
+        _ ->
+          panic "Only `Text` events are possible here"
+    else
+      (MapValueDeserializer { map: self.map, fixed_name: true }).deserialize_tuple len visitor
+  def struct_variant[V] self fields:Array[String] visitor:V -> Result[json.Json, Self.Error]
+    match self.map.de.next?
+      DeEvent.Start(mut e) ->
+        visitor.visit_map (ElementMapAccess.new self.map.de e fields)
+      DeEvent.Text(mut e) ->
+        (SimpleTypeDeserializer.from_text_content e).deserialize_struct "" fields visitor
+      _ ->
+        panic "Only `Start` or `Text` events are possible here"
+
+## Check if tag `start` is included in the `fields` list. `decoder` is used to
+## get a string representation of a tag.
+##
+## Returns `true`, if `start` is not in the `fields` list and `false` otherwise.
+pub def not_in fields:Array[String] start:BytesStart -> Result[bool, DeError]
+  tag = (start.decoder.decode start.local_name.into_inner)?
+  Ok (fields.all (fn (field:String) = field != tag))
+
+## A filter that determines, what tags should form a sequence.
+##
+## There are two types of sequences:
+## - sequence where each element represented by tags with the same name
+## - sequence where each element can have a different tag
+##
+## The first variant could represent a collection of structs, the second --
+## a collection of enum variants.
+##
+## In the second case we don't know what tag name should be expected as a
+## sequence element, so we accept any element. Since the sequence are flattened
+## into maps, we skip elements which have dedicated fields in a struct by using an
+## `Exclude` filter that filters out elements with names matching field names
+## from the struct.
+##
+## # Lifetimes
+##
+## `'de` represents a lifetime of the XML input, when filter stores the
+## dedicated tag name
+@derive(Debug)
+pub enum TagFilter
+  ## A `SeqAccess` interested only in tags with specified name to deserialize
+  ## an XML like this:
+  ##
+  ## ```xml
+  ## <...>
+  ## <tag/>
+  ## <tag/>
+  ## <tag/>
+  ## ...
+  ## </...>
+  ## ```
+  ##
+  ## The tag name is stored inside (`b"tag"` for that example)
+  Include(BytesStart)
+  ## A `SeqAccess` interested in tags with any name, except explicitly listed.
+  ## Excluded tags are used as struct field names and therefore should not
+  ## fall into a `$value` category.
+  ##
+  ## The `bool` represents the having of a `$text` special field in fields array.
+  ## It is used to exclude text events when `$text` fields is defined together with
+  ## `$value` fieldб and `$value` accepts sequence.
+  Exclude(Array[String], bool)
+
+impl TagFilter
+  pub def is_suitable self start:BytesStart -> Result[bool, DeError]
+    match self
+      TagFilter.Include(n) ->
+        Ok (n.name == start.name)
+      TagFilter.Exclude(mut fields, _) ->
+        not_in fields start
+
+  pub def need_skip_text self -> bool
+    match self
+      TagFilter.Include(_) ->
+        true
+      TagFilter.Exclude(_, has_text_field) ->
+        has_text_field
+
+
+## An accessor to sequence elements forming a value for struct field.
+## Technically, this sequence is flattened out into structure and sequence
+## elements are overlapped with other fields of a structure. Each call to
+## [`Self::next_element_seed`] consumes a next sub-tree or consequent list
+## of [`Text`] and [`CData`] events.
+##
+## ```xml
+## <>
+## ...
+## <item>The is the one item</item>
+## This is <![CDATA[one another]]> item<!-- even when--> it splitted by comments
+## <tag>...and that is the third!</tag>
+## ...
+## </>
+## ```
+##
+## Depending on [`Self::filter`], only some of that possible constructs would be
+## an element.
+##
+## [`Text`]: crate::events::Event::Text
+## [`CData`]: crate::events::Event::CData
+pub struct MapValueSeqAccess[R, E] where R: XmlRead, E: EntityResolver
+  ## Accessor to a map that creates this accessor and to a deserializer for
+  ## a sequence items.
+  pub map: ElementMapAccess[R, E]
+  ## Filter that determines whether a tag is a part of this sequence.
+  ##
+  ## When feature [`overlapped-lists`] is not activated, iteration will stop
+  ## when found a tag that does not pass this filter.
+  ##
+  ## When feature [`overlapped-lists`] is activated, all tags, that not pass
+  ## this check, will be skipped.
+  ##
+  ## [`overlapped-lists`]: ../../index.html#overlapped-lists
+  pub filter: TagFilter
+
+impl[R, E] SeqAccess for MapValueSeqAccess[R, E] where R: XmlRead, E: EntityResolver
+  type Error = DeError
+  def next_element_seed[T] inout self seed:T -> Result[Option[json.Json], DeError] where T: DeserializeSeed
+    while true
+      self.map.skip_whitespaces?
+      break
+    ()
+
+## A deserializer for a single tag item of a mixed sequence of tags and text.
+##
+## This deserializer are very similar to a [`MapValueDeserializer`] (when it
+## processes the [`DeEvent::Start`] event). The only difference in the
+## [`deserialize_seq`] method. This deserializer will perform deserialization
+## from the textual content between start and end events, whereas the
+## [`MapValueDeserializer`] will iterate over tags / text within it's parent tag.
+##
+## This deserializer processes items as following:
+## - numbers are parsed from a text content between tags using [`FromStr`]. So,
+## `<int>123</int>` can be deserialized into an `u32`;
+## - booleans converted from a text content between tags according to the XML
+## [specification]:
+## - `"true"` and `"1"` converted to `true`;
+## - `"false"` and `"0"` converted to `false`;
+## - strings returned as a text content between tags;
+## - characters also returned as strings. If string contain more than one character
+## or empty, it is responsibility of a type to return an error;
+## - `Option` are always deserialized as `Some` using the same deserializer,
+## including `<tag/>` or `<tag></tag>`;
+## - units (`()`) and unit structs consumes the whole element subtree;
+## - newtype structs forwards deserialization to the inner type using
+## [`SimpleTypeDeserializer`];
+## - sequences, tuples and tuple structs are deserialized using [`SimpleTypeDeserializer`]
+## (this is the difference): text content between tags is passed to
+## [`SimpleTypeDeserializer`];
+## - structs and maps are deserialized using new instance of [`ElementMapAccess`];
+## - enums:
+## - the variant name is deserialized using [`QNameDeserializer`] from the element name;
+## - the content is deserialized using the same deserializer:
+## - unit variants: consuming a subtree and return `()`;
+## - newtype variants forwards deserialization to the inner type using
+## this deserializer;
+## - tuple variants: call [`deserialize_tuple`] of this deserializer;
+## - struct variants: call [`deserialize_struct`] of this deserializer.
+##
+## [`deserialize_seq`]: #method.deserialize_seq
+## [`FromStr`]: std::str::FromStr
+## [specification]: https://www.w3.org/TR/xmlschema11-2/#boolean
+## [`deserialize_tuple`]: #method.deserialize_tuple
+## [`deserialize_struct`]: #method.deserialize_struct
+pub struct ElementDeserializer[R, E] where R: XmlRead, E: EntityResolver
+  pub start: BytesStart
+  pub de: Deserializer[R, E]
+
+impl[R, E] ElementDeserializer[R, E] where R: XmlRead, E: EntityResolver
+  ## Returns a next string as concatenated content of consequent [`Text`] and
+  ## [`CData`] events, used inside [`deserialize_primitives!()`].
+  ##
+  ## [`Text`]: crate::events::Event::Text
+  ## [`CData`]: crate::events::Event::CData
+  pub def read_string inout self -> Result[String, DeError]
+    self.de.read_text self.start.name
+
+
+impl[R, E] de.Deserializer for ElementDeserializer[R, E] where R: XmlRead, E: EntityResolver
+  type Error = DeError
+  def deserialize_unit[V] self visitor:V -> Result[json.Json, Self.Error]
+    (self.de.read_to_end self.start.name)?
+    visitor.visit_unit
+  def deserialize_option[V] self visitor:V -> Result[json.Json, Self.Error]
+    visitor.visit_some self
+  ## Forwards deserialization of the inner type. Always calls [`Visitor::visit_newtype_struct`]
+  ## with this deserializer.
+  def deserialize_newtype_struct[V] self _name:String visitor:V -> Result[json.Json, Self.Error]
+    visitor.visit_newtype_struct self
+  ## This method deserializes a sequence inside of element that itself is a
+  ## sequence element:
+  ##
+  ## ```xml
+  ## <>
+  ## ...
+  ## <self>inner sequence</self>
+  ## <self>inner sequence</self>
+  ## <self>inner sequence</self>
+  ## ...
+  ## </>
+  ## ```
+  def deserialize_seq[V] self visitor:V -> Result[json.Json, Self.Error]
+    mut text = self.read_string?
+    (SimpleTypeDeserializer.from_text text).deserialize_seq visitor
+  def deserialize_struct[V] self _name:String fields:Array[String] visitor:V -> Result[json.Json, Self.Error]
+    visitor.visit_map (ElementMapAccess.new self.de self.start fields)
+  def deserialize_enum[V] self _name:String _variants:Array[String] visitor:V -> Result[json.Json, Self.Error]
+    visitor.visit_enum self
+  def deserialize_any[V] self visitor:V -> Result[json.Json, Self.Error]
+    self.deserialize_map visitor
+
+impl[R, E] de.EnumAccess for ElementDeserializer[R, E] where R: XmlRead, E: EntityResolver
+  type Error = DeError
+  type Variant = ElementDeserializer[R, E]
+  def variant_seed[V] self seed:V -> Result[(json.Json, Self.Variant), Self.Error] where V: DeserializeSeed
+    name = (seed.deserialize ((QNameDeserializer.from_elem self.start)?))?
+    Ok (name, self)
+
+impl[R, E] de.VariantAccess for ElementDeserializer[R, E] where R: XmlRead, E: EntityResolver
+  type Error = DeError
+  def unit_variant self -> Result[(), Self.Error]
+    self.de.read_to_end self.start.name
+  def newtype_variant_seed[T] self seed:T -> Result[json.Json, Self.Error] where T: DeserializeSeed
+    seed.deserialize self
+  def tuple_variant[V] self len:i64 visitor:V -> Result[json.Json, Self.Error]
+    self.deserialize_tuple len visitor
+  def struct_variant[V] self fields:Array[String] visitor:V -> Result[json.Json, Self.Error]
+    self.deserialize_struct "" fields visitor
+
+@test
+pub def test_not_in -> ()
+  mut tag = BytesStart.new "tag"
+  assert_eq (not_in [] tag).unwrap true
+  assert_eq (not_in ["no", "such", "tags"] tag).unwrap true
+  assert_eq (not_in ["some", "tag", "included"] tag).unwrap false
+  mut tag_ns = BytesStart.new "ns1:tag"
+  assert_eq (not_in ["no", "such", "tags"] tag_ns).unwrap true
+  assert_eq (not_in ["some", "tag", "included"] tag_ns).unwrap false
+  assert_eq (not_in ["some", "namespace", "ns1:tag"] tag_ns).unwrap true
+
+test "test_not_in"
+  test_not_in

@@ -1,0 +1,516 @@
+## Auto-ported from runtime.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import path
+import app_env
+import runtime. as
+pub from insta.settings import Settings
+pub from insta.snapshot import MetaData
+pub from insta.snapshot import PendingInlineSnapshot
+pub from insta.snapshot import Snapshot
+pub from insta.snapshot import SnapshotContents
+pub from insta.snapshot import SnapshotKind
+pub from insta.snapshot import TextSnapshotContents
+pub from insta.utils import path_to_storage
+pub from insta.utils import style
+pub from insta.app_env import get_tool_config
+pub from insta.output import SnapshotPrinter
+pub from insta.app_env import memoize_snapshot_file
+pub from insta.app_env import pending_snapshot_path
+pub from insta.app_env import snapshot_update_behavior
+pub from insta.app_env import OutputBehavior
+pub from insta.app_env import SnapshotUpdateBehavior
+pub from insta.app_env import ToolConfig
+pub from insta.snapshot import TextSnapshotKind
+pub from once_cell.sync import Lazy
+
+pub static mut TEST_NAME_COUNTERS: Mutex[Dict[String, i64]] = Mutex.new (Dict {})
+pub static mut TEST_NAME_CLASH_DETECTION: Mutex[Dict[String, bool]] = Mutex.new (Dict {})
+pub static mut INLINE_DUPLICATES: Mutex[Set[String]] = Mutex.new (Set {})
+## Special marker to use an automatic name.
+##
+## This can be passed as a snapshot name in a macro to explicitly tell
+## insta to use the automatic name.  This is useful in ambiguous syntax
+## situations.
+@derive(Debug)
+pub struct AutoName
+
+pub struct InlineValue
+  pub _0: String
+
+pub def InlineValue _0:String -> InlineValue
+  InlineValue { _0 }
+
+## The name of a snapshot, from which the path is derived.
+pub type SnapshotName = Option[String]
+pub struct BinarySnapshotValue
+  pub name_and_extension: String
+  pub content: Array[u8]
+
+pub enum SnapshotValue
+  ## A text snapshot that gets stored along with the metadata in the same file.
+  FileText(name: SnapshotName, content: String)
+  ## An inline snapshot.
+  InlineText(reference_content: String, content: String)
+  ## A binary snapshot that gets stored as a separate file next to the metadata file.
+  Binary(name: SnapshotName, content: Array[u8], extension: String)
+
+impl From[(AutoName, String)] for SnapshotValue
+  def r_from arg:(AutoName, String) -> SnapshotValue
+    mut content = arg.1
+    SnapshotValue.FileText None content
+
+impl From[(Option[String], String)] for SnapshotValue
+  def r_from arg:(Option[String], String) -> SnapshotValue
+    mut name = arg.0
+    mut content = arg.1
+    SnapshotValue.FileText (name.map Cow.Owned) content
+
+impl From[(String, String)] for SnapshotValue
+  def r_from arg:(String, String) -> SnapshotValue
+    mut name = arg.0
+    mut content = arg.1
+    SnapshotValue.FileText (Some name) content
+
+impl From[(InlineValue, String)] for SnapshotValue
+  def r_from arg:(InlineValue, String) -> SnapshotValue
+    mut reference_content = arg.0._0
+    mut content = arg.1
+    SnapshotValue.InlineText reference_content content
+
+impl From[BinarySnapshotValue] for SnapshotValue
+  def r_from arg:BinarySnapshotValue -> SnapshotValue
+    mut name_and_extension = arg.name_and_extension
+    mut content = arg.content
+    split_src = name_and_extension
+    delim = "."
+    split_idx = str_index_of split_src delim
+    helper = fn ()
+      panic "\"$name_and_extension\" does not match the format \"name.extension\""
+    mut (name, extension) = (if split_idx >= 0 then Some (split_src[0:split_idx], split_src[(split_idx + delim.length):]) else None) ?? (panic "\"$name_and_extension\" does not match the format \"name.extension\"")
+    mut name = if (name.is_empty) == true then None else (Some name)
+    SnapshotValue.Binary name content extension
+
+pub def is_doctest function_name:String -> bool
+  function_name.starts_with "rust_out::main::_doctest"
+
+pub def detect_snapshot_name function_name:String module_path:String -> Result[String, String]
+  mut name = (function_name.rsplit "::").next.unwrap
+  branch_val = do
+    text = name
+    prefix_str = "test_"
+    if let Some(mut stripped) = if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None
+      (stripped, true)
+    else
+      (name, false)
+  mut (name, test_prefixed) = branch_val
+  mut name = add_suffix_to_snapshot_name name
+  formatted = module_path.replace "::" "__"
+  mut key = "$formatted::$name"
+  mut name_clash_detection = TEST_NAME_CLASH_DETECTION.with_lock (fn (guard) = guard)
+  match name_clash_detection.get key
+    None ->
+      name_clash_detection.insert key test_prefixed
+    Some(was_test_prefixed) ->
+      if was_test_prefixed != test_prefixed
+        panic "Insta snapshot name clash detected between '$name' and 'test_$name' in '$module_path'. Rename one function."
+  if (allow_duplicates and true)
+    return Ok name
+  mut counters = TEST_NAME_COUNTERS.with_lock (fn (guard_2) = guard_2)
+  mut test_idx = ((counters.get key) ?? 0) + 1
+  mut rv = if (test_idx == 1) == true then name else "$name-$test_idx"
+  counters.insert key test_idx
+  Ok rv
+
+## If there is a suffix on the settings, append it to the snapshot name.
+pub def add_suffix_to_snapshot_name name:String -> String
+  Settings.with fn (settings)
+    (settings.snapshot_suffix.map (fn (suffix) = "$name@$suffix")) ?? name
+
+pub def get_snapshot_filename module_path:String assertion_file:String snapshot_name:String cargo_workspace:Path is_doctest:bool -> Path
+  root = Path cargo_workspace
+  base = Path assertion_file
+  Settings.with fn (settings)
+    block_val = do
+      mut f = ""
+      if settings.prepend_module_to_snapshot
+        if (is_doctest and true)
+          formatted = base.file_name.unwrap.replace "." "_"
+          f += "doctest_${formatted}__"
+        else
+          formatted_2 = module_path.replace "::" "__"
+          f += "${formatted_2}__"
+      formatted_3 = snapshot_name.replace ["/", "\\"][:] "__"
+      f += "$formatted_3.snap"
+      f
+    ((root.join (Some (base.parent)).unwrap).join settings.snapshot_path).join block_val
+
+## The context around a snapshot, such as the reference value, location, etc.
+## (but not including the generated value). Responsible for saving the
+## snapshot.
+@derive(Debug)
+pub struct SnapshotAssertionContext
+  pub tool_config: ToolConfig
+  pub workspace: Path
+  pub module_path: String
+  pub snapshot_name: Option[String]
+  pub snapshot_file: Option[Path]
+  pub duplication_key: Option[String]
+  pub old_snapshot: Option[Snapshot]
+  pub pending_snapshots_path: Option[Path]
+  pub assertion_file: String
+  pub assertion_line: u32
+  pub is_doctest: bool
+  pub snapshot_kind: SnapshotKind
+
+impl SnapshotAssertionContext
+  pub def prepare new_snapshot_value:SnapshotValue workspace:Path function_name:String module_path:String assertion_file:String assertion_line:u32 -> Result[SnapshotAssertionContext, String]
+    tool_config = get_tool_config workspace
+    mut snapshot_name = 0
+    mut duplication_key = None
+    mut snapshot_file = None
+    mut old_snapshot = None
+    mut pending_snapshots_path = None
+    mut is_doctest = is_doctest function_name
+    match new_snapshot_value
+      SnapshotValue.FileText(mut name, _) ->
+        mut name = match name
+          Some(name) -> add_suffix_to_snapshot_name name
+          None ->
+            if (is_doctest and true)
+              panic "Cannot determine reliable names for snapshot in doctests.  Please use explicit names instead."
+            (detect_snapshot_name function_name module_path).unwrap
+        if (allow_duplicates and true)
+          duplication_key = Some "named:$module_path|$name"
+        mut file = get_snapshot_filename module_path assertion_file name workspace is_doctest
+        if (fs.metadata file).is_ok
+          match Snapshot.from_file file
+            Ok(mut snapshot) ->
+              old_snapshot = Some snapshot
+            Err(err) ->
+              formatted = (style "warning").yellow.bold
+              mut msg = "$formatted: Failed to parse snapshot file; a new snapshot will be generated: ${file.display}\n  Error: $err"
+              eprint "$msg"
+              Ok ()
+              app_env.memoize_warning msg
+        snapshot_name = Some name
+        snapshot_file = Some file
+      SnapshotValue.Binary(mut name, _, _) ->
+        mut name = match name
+          Some(name) -> add_suffix_to_snapshot_name name
+          None ->
+            if (is_doctest and true)
+              panic "Cannot determine reliable names for snapshot in doctests.  Please use explicit names instead."
+            (detect_snapshot_name function_name module_path).unwrap
+        if (allow_duplicates and true)
+          duplication_key = Some "named:$module_path|$name"
+        mut file = get_snapshot_filename module_path assertion_file name workspace is_doctest
+        if (fs.metadata file).is_ok
+          match Snapshot.from_file file
+            Ok(mut snapshot) ->
+              old_snapshot = Some snapshot
+            Err(err) ->
+              formatted_2 = (style "warning").yellow.bold
+              mut msg = "$formatted_2: Failed to parse snapshot file; a new snapshot will be generated: ${file.display}\n  Error: $err"
+              eprint "$msg"
+              Ok ()
+              app_env.memoize_warning msg
+        snapshot_name = Some name
+        snapshot_file = Some file
+      SnapshotValue.InlineText(mut contents, _) ->
+        if (allow_duplicates and true)
+          duplication_key = Some "inline:$function_name|$assertion_file|$assertion_line"
+        else
+          prevent_inline_duplicate function_name assertion_file assertion_line
+        snapshot_name = (detect_snapshot_name function_name module_path).ok.map Cow.Owned
+        mut pending_file = workspace.join assertion_file
+        formatted_3 = (pending_file.file_name.expect "no filename").to_str.expect "non unicode filename"
+        pending_file.set_file_name ".$formatted_3.pending-snap"
+        pending_snapshots_path = Some pending_file
+        old_snapshot = Some (Snapshot.from_components (module_path.replace "::" "__") None MetaData.default_val (SnapshotContents.Text (TextSnapshotContents.from_inline_literal contents)))
+    snapshot_type = match new_snapshot_value
+      SnapshotValue.FileText(_, _) -> SnapshotKind.Text
+      SnapshotValue.InlineText(_, _) -> SnapshotKind.Text
+      SnapshotValue.Binary(_, _, extension) -> SnapshotKind.Binary { extension: extension }
+    Ok (SnapshotAssertionContext { tool_config: tool_config, workspace: workspace, module_path: module_path, snapshot_name: snapshot_name, snapshot_file: snapshot_file, old_snapshot: old_snapshot, pending_snapshots_path: pending_snapshots_path, assertion_file: assertion_file, assertion_line: assertion_line, duplication_key: duplication_key, is_doctest: is_doctest, snapshot_kind: snapshot_type })
+
+  ## Given a path returns the local path within the workspace.
+  pub def localize_path self p:Path -> Option[Path]
+    mut workspace = self.workspace.canonicalize.ok?
+    mut p = (self.workspace.join p).canonicalize.ok?
+    text = p
+    prefix_str = workspace
+    (if (text.starts_with prefix_str) == true then Some text[prefix_str.length:] else None).ok.map (fn (x) = x.to_path_buf)
+
+  ## Creates the new snapshot from input values.
+  pub def new_snapshot self contents:SnapshotContents expr:String -> Snapshot
+    assert_eq contents.is_binary (self.snapshot_kind is SnapshotKind.Binary(_))
+    call_res = Settings.with fn (settings)
+      block_val = do
+        source_path = Path self.assertion_file
+        canonicalized_base = self.workspace.canonicalize.ok
+        canonicalized_path = source_path.canonicalize.ok
+        relative = do
+          if let (Some(mut base), Some(mut path)) = (canonicalized_base, canonicalized_path)
+            (path_relative_from path base) ?? source_path.to_path_buf
+          else
+            (path_relative_from source_path self.workspace) ?? source_path.to_path_buf
+        Some (path_to_storage relative)
+      call_res_2 = settings.input_file.and_then fn (x_in)
+        mut x = x_in
+        self.localize_path x
+      call_res_3 = call_res_2.map fn (x_in)
+        mut x = x_in
+        path_to_storage x
+      MetaData { source: block_val, assertion_line: Some self.assertion_line, description: settings.description.map (fn (_x) = Path _x), expression: if (settings.omit_expression) == true then None else (Some expr), info: settings.info.map (fn (_x) = _x), input_file: call_res_3, snapshot_kind: self.snapshot_kind }
+    Snapshot.from_components (self.module_path.replace "::" "__") (self.snapshot_name.map (fn (x:String) = x)) call_res contents
+
+  ## Cleanup logic for passing snapshots.
+  pub def cleanup_passing self -> Result[(), String]
+    if let Some(mut snapshot_file) = self.snapshot_file
+      mut target_path = pending_snapshot_path self.workspace snapshot_file
+      mut new_file = target_path.with_extension "snap.new"
+      (fs.remove_file new_file).ok
+    if let Some(mut pending_snapshots) = self.pending_snapshots_path
+      mut target_path = pending_snapshot_path self.workspace pending_snapshots
+      if (fs.metadata target_path).is_ok
+        ((PendingInlineSnapshot.new None None self.assertion_line).save target_path)?
+    Ok ()
+
+  ## Removes any old .snap.new.* files that belonged to previous pending snapshots. This should
+  ## only ever remove maximum one file because we do this every time before we create a new
+  ## pending snapshot.
+  pub def cleanup_previous_pending_binary_snapshots self -> Result[(), String]
+    if let Some(mut path) = self.snapshot_file
+      target_path = pending_snapshot_path self.workspace path
+      file_name_prefix = "${target_path.file_name.unwrap.to_str.unwrap}.new."
+      read_dir = (Some (target_path.parent)).unwrap.read_dir
+      match read_dir
+        Err(e) if e.kind == "NotFound" -> return Ok ()
+        _ -> ()
+      for entry in read_dir?
+        entry = entry?
+        entry_file_name = entry.file_name
+        if (entry_file_name.to_str.map (fn (f:String) = f.starts_with file_name_prefix)) ?? false
+          (fs.remove_file entry.path)?
+    Ok ()
+
+  ## Writes the changes of the snapshot back.
+  pub def update_snapshot self new_snapshot:Snapshot -> Result[SnapshotUpdateBehavior, String]
+    mut unseen = self.snapshot_file.map_or false fn (x_in)
+      mut x = x_in
+      (fs.metadata x).is_ok
+    should_print = self.tool_config.output_behavior != OutputBehavior.Nothing
+    mut snapshot_update = snapshot_update_behavior self.tool_config unseen
+    mut snapshot_update = if ((snapshot_update == SnapshotUpdateBehavior.InPlace) and self.snapshot_file.is_none) == true then SnapshotUpdateBehavior.NewFile else snapshot_update
+    match snapshot_update
+      SnapshotUpdateBehavior.InPlace ->
+        if let Some(mut snapshot_file) = self.snapshot_file
+          (new_snapshot.save snapshot_file)?
+          if (should_print and true)
+            formatted = (style "updated snapshot").green
+            mut msg = "$formatted ${(style snapshot_file.display).cyan.underlined}"
+            eprint "$msg"
+            Ok ()
+            app_env.memoize_warning msg
+        else
+          panic "unreachable"
+      SnapshotUpdateBehavior.NewFile ->
+        if let Some(mut snapshot_file) = self.snapshot_file
+          mut target_path = pending_snapshot_path self.workspace snapshot_file
+          new_path = (new_snapshot.save_new target_path)?
+          if (should_print and true)
+            formatted_2 = (style "stored new snapshot").green
+            mut msg = "$formatted_2 ${(style new_path.display).cyan.underlined}"
+            eprint "$msg"
+            Ok ()
+            app_env.memoize_warning msg
+        elif self.is_doctest
+          if (should_print and true)
+            formatted_3 = (style "warning: cannot update inline snapshots in doctests").red.bold
+            mut msg = "$formatted_3"
+            eprint "$msg"
+            Ok ()
+            app_env.memoize_warning msg
+        else
+          mut pending_path = self.pending_snapshots_path.unwrap
+          mut target_path = pending_snapshot_path self.workspace pending_path
+          ((PendingInlineSnapshot.new (Some new_snapshot) self.old_snapshot self.assertion_line).save target_path)?
+      SnapshotUpdateBehavior.NoUpdate ->
+        ()
+    Ok snapshot_update
+
+  ## This prints the information about the snapshot
+  pub def print_snapshot_info self new_snapshot:Snapshot -> ()
+    mut printer = SnapshotPrinter.new self.workspace self.old_snapshot new_snapshot
+    printer.set_line (Some self.assertion_line)
+    printer.set_snapshot_file self.snapshot_file
+    printer.set_title (Some "Snapshot Summary")
+    printer.set_show_info true
+    match self.tool_config.output_behavior
+      OutputBehavior.Summary ->
+        printer.r_print
+      OutputBehavior.Diff ->
+        printer.set_show_diff true
+        printer.r_print
+      _ ->
+        ()
+
+  ## Finalizes the assertion when the snapshot comparison fails, potentially
+  ## panicking to fail the test
+  pub def finalize self update_result:SnapshotUpdateBehavior -> ()
+    fail_fast = true
+    if ((fail_fast and (update_result == SnapshotUpdateBehavior.NewFile)) and (self.tool_config.output_behavior != OutputBehavior.Nothing)) and (not self.is_doctest)
+      formatted = (style "To update snapshots run `cargo insta review`").dim
+      print "$formatted"
+    if (update_result != SnapshotUpdateBehavior.InPlace) and (not self.tool_config.force_pass)
+      if fail_fast and (self.tool_config.output_behavior != OutputBehavior.Nothing)
+        mut msg = if ((env.var "INSTA_CARGO_INSTA") == (Ok "1")) == true then "Stopped on the first failure." else "Stopped on the first failure. Run `cargo insta test` to run all snapshots."
+        print "${(style msg).dim}"
+      formatted_2 = self.snapshot_name ?? "unnamed snapshot"
+      panic "snapshot assertion for '$formatted_2' failed in line ${self.assertion_line}"
+
+
+## Computes a relative path from `base` to `path`, returning a path with `../` components
+## if necessary.
+##
+## This function is vendored from the old Rust standard library implementation
+## (pre-1.0, removed in RFC 474) and is distributed under the same terms as the
+## Rust project (MIT/Apache-2.0 dual license).
+##
+## Unlike `Path::strip_prefix`, this function can handle cases where `path` is not
+## a descendant of `base`, making it suitable for finding relative paths between
+## arbitrary directories (e.g., between sibling directories in a workspace).
+pub def path_relative_from path:Path base:Path -> Option[Path]
+  if path.is_absolute != base.is_absolute
+    if path.is_absolute
+      Some (Path path)
+    else
+      None
+  else
+    mut ita = path.components
+    mut itb = base.components
+    mut comps: Array[Component] = []
+    while true
+      match (ita.next, itb.next)
+        (None, None) -> break
+        (Some(mut a), None) ->
+          comps.push a
+          comps.extend ita.by_ref
+          break
+        (None, _) -> comps.push Component.ParentDir
+        (Some(mut a), Some(mut b)) if comps.is_empty and a == b -> ()
+        (Some(mut a), Some(mut _b)) ->
+          comps.push Component.ParentDir
+          for _ in itb
+            comps.push Component.ParentDir
+          comps.push a
+          comps.extend ita.by_ref
+          break
+        _ -> ()
+    Some (comps.map (fn (c:Component) = c.as_os_str))
+
+pub def prevent_inline_duplicate function_name:String assertion_file:String assertion_line:u32 -> ()
+  mut key = "$function_name|$assertion_file|$assertion_line"
+  lock = INLINE_DUPLICATES
+  mut set = lock.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock.raw_store set
+      lock.unlock
+  if set.contains key
+    if lock_held
+      lock.raw_store set
+      lock.unlock
+      lock_held = false
+    panic "Insta does not allow inline snapshot assertions in loops. Wrap your assertions in allow_duplicates! to change this."
+  set.insert key
+
+pub def record_snapshot_duplicate inout results:Dict[String, Snapshot] snapshot:Snapshot ctx:SnapshotAssertionContext -> ()
+  mut key = ctx.duplication_key.unwrap
+  if let Some(mut prev_snapshot) = results.get key
+    if prev_snapshot.contents != snapshot.contents
+      print "Snapshots in allow-duplicates block do not match."
+      mut printer = SnapshotPrinter.new ctx.workspace (Some prev_snapshot) snapshot
+      printer.set_line (Some ctx.assertion_line)
+      printer.set_snapshot_file ctx.snapshot_file
+      printer.set_title (Some "Differences in Block")
+      printer.set_snapshot_hints "previous assertion" "current assertion"
+      if ctx.tool_config.output_behavior == OutputBehavior.Diff
+        printer.set_show_diff true
+      printer.r_print
+      formatted = ctx.snapshot_name ?? "unnamed snapshot"
+      panic "snapshot assertion for '$formatted' failed in line ${ctx.assertion_line}. Result does not match previous snapshot in allow-duplicates block."
+  else
+    results.insert key snapshot
+
+## Do we allow recording of duplicates?
+pub def allow_duplicates -> bool
+  callback = (fn (x) = not x.is_empty)
+  callback RECORDED_DUPLICATES
+
+## Helper function to support perfect duplicate detection.
+pub def with_allow_duplicates[R, F] f:F -> R
+  callback = (fn (x) = x.push (Dict {}))
+  callback RECORDED_DUPLICATES
+  rv = panic.catch_unwind (panic.AssertUnwindSafe f)
+  callback_2 = (fn (x) = x.pop_opt.unwrap)
+  callback_2 RECORDED_DUPLICATES
+  match rv
+    Ok(rv) ->
+      rv
+    Err(mut payload) ->
+      panic.resume_unwind payload
+
+## This function is invoked from the macros to run the main assertion logic.
+##
+## This will create the assertion context, run the main logic to assert
+## on snapshots and write changes to the pending snapshot files.  It will
+## also print the necessary bits of information to the output and fail the
+## assertion with a panic if needed.
+pub def assert_snapshot snapshot_value:SnapshotValue workspace:Path function_name:String module_path:String assertion_file:String assertion_line:u32 expr:String -> Result[(), String]
+  ctx = (SnapshotAssertionContext.prepare snapshot_value workspace function_name module_path assertion_file assertion_line)?
+  ctx.cleanup_previous_pending_binary_snapshots?
+  mut content = match snapshot_value
+    SnapshotValue.FileText(_, content) ->
+      mut kind = match ctx.snapshot_file
+        Some(_) -> TextSnapshotKind.File
+        None -> TextSnapshotKind.Inline
+      TextSnapshotContents.new content kind
+    SnapshotValue.InlineText(_, content) ->
+      mut kind = match ctx.snapshot_file
+        Some(_) -> TextSnapshotKind.File
+        None -> TextSnapshotKind.Inline
+      TextSnapshotContents.new content kind
+    SnapshotValue.Binary(_, mut content, extension) ->
+      assert (extension != "new")
+      assert (not (extension.starts_with "new."))
+      SnapshotContents.Binary content
+  mut new_snapshot = ctx.new_snapshot content expr
+  if let Some(mut snapshot_file) = ctx.snapshot_file
+    memoize_snapshot_file snapshot_file
+  callback = fn (x)
+    if let Some(mut results) = x.last_mut
+      record_snapshot_duplicate results new_snapshot ctx
+      ()
+    else
+      ()
+  callback RECORDED_DUPLICATES
+  pass = Settings.with fn (settings)
+    call_res = ctx.old_snapshot.map fn (x_in:Snapshot)
+      mut x = x_in
+      if (ctx.tool_config.require_full_match) == true then (settings.comparator.matches_fully x new_snapshot) else (settings.comparator.matches x new_snapshot)
+    call_res ?? false
+  if (pass and true)
+    ctx.cleanup_passing?
+    if ctx.tool_config.snapshot_update is env.SnapshotUpdate.Force
+      (ctx.update_snapshot new_snapshot)?
+  else
+    ctx.print_snapshot_info new_snapshot
+    mut update_result = (ctx.update_snapshot new_snapshot)?
+    ctx.finalize update_result
+  Ok ()
+
+pub const _DOCTEST1: bool = false

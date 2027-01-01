@@ -1,0 +1,340 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import cached
+import thread_id
+import unreachable
+pub from cached import CachedIntoIter
+pub from cached import CachedIterMut
+pub from cached import CachedThreadLocal
+pub from sync import AtomicBool
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from thread_id import Thread
+pub from unreachable import UncheckedResultExt
+
+## Per-object thread-local storage
+##
+## This library provides the `ThreadLocal` type which allows a separate copy of
+## an object to be used for each thread. This allows for per-object
+## thread-local storage, unlike the standard library's `thread_local!` macro
+## which only allows static thread-local storage.
+##
+## Per-thread objects are not destroyed when a thread exits. Instead, objects
+## are only destroyed when the `ThreadLocal` containing them is destroyed.
+##
+## You can also iterate over the thread-local values of all thread in a
+## `ThreadLocal` object using the `iter_mut` and `into_iter` methods. This can
+## only be done if you have mutable access to the `ThreadLocal` object, which
+## guarantees that you are the only thread currently accessing it.
+##
+## Note that since thread IDs are recycled when a thread exits, it is possible
+## for one thread to retrieve the object of another thread. Since this can only
+## occur after a thread has exited this does not lead to any race conditions.
+##
+## # Examples
+##
+## Basic usage of `ThreadLocal`:
+##
+## ```rust
+## use thread_local::ThreadLocal;
+## let tls: ThreadLocal<u32> = ThreadLocal::new();
+## assert_eq!(tls.get(), None);
+## assert_eq!(tls.get_or(|| 5), &5);
+## assert_eq!(tls.get(), Some(&5));
+## ```
+##
+## Combining thread-local values into a single result:
+##
+## ```rust
+## use thread_local::ThreadLocal;
+## use std::sync::Arc;
+## use std::cell::Cell;
+## use std::thread;
+##
+## let tls = Arc::new(ThreadLocal::new());
+##
+## // Create a bunch of threads to do stuff
+## for _ in 0..5 {
+## let tls2 = tls.clone();
+## thread::spawn(move || {
+## // Increment a counter to count some event...
+## let cell = tls2.get_or(|| Cell::new(0));
+## cell.set(cell.get() + 1);
+## }).join().unwrap();
+## }
+##
+## // Once all threads are done, collect the counter values and return the
+## // sum of all thread-local counter values.
+## let tls = Arc::try_unwrap(tls).unwrap();
+## let total = tls.into_iter().fold(0, |x, y| x + y.get());
+## assert_eq!(total, 5);
+## ```
+pub const POINTER_WIDTH: u8 = 64
+## The total number of buckets stored in each thread local.
+## All buckets combined can hold up to `usize::MAX - 1` entries.
+pub const BUCKETS: i64 = trunc_i64 (POINTER_WIDTH - 1)
+## Thread-local variable wrapper
+##
+## See the [module-level documentation](index.html) for more.
+pub struct ThreadLocal[T]
+  ## The buckets in the thread local. The nth bucket contains `2^n`
+  ## elements. Each bucket is lazily allocated.
+  pub buckets: Array[AtomicPtr[Entry[T]]]
+  ## The number of values in the thread local. This can be less than the real number of values,
+  ## but is never more.
+  pub values: sync.AtomicUsize
+
+pub struct Entry[T]
+  pub present: sync.AtomicBool
+  pub value: T
+
+impl[T] Entry[T]
+  pub def drop inout self -> ()
+    if self.present.get_mut
+      ptr.drop_in_place 0
+
+impl[T] Sync for ThreadLocal[T]
+
+impl[T] ThreadLocal
+  pub def default -> ThreadLocal[T]
+    ThreadLocal.new
+
+
+impl[T] ThreadLocal[T]
+  pub def drop inout self -> ()
+    for (mut i, mut bucket) in self.buckets.enumerate
+      mut bucket_ptr = bucket.get_mut
+      mut this_bucket_size = 1 << i
+      if bucket_ptr == 0
+        continue
+      deallocate_bucket bucket_ptr this_bucket_size
+
+impl[T] ThreadLocal[T]
+  ## Creates a new empty `ThreadLocal`.
+  pub def new -> ThreadLocal[T]
+    mut buckets = [0[Entry[T]]; BUCKETS]
+    ThreadLocal { buckets: buckets, values: sync.AtomicUsize.new 0 }
+
+  ## Creates a new `ThreadLocal` with an initial capacity. If less than the capacity threads
+  ## access the thread local it will never reallocate. The capacity may be rounded up to the
+  ## nearest power of two.
+  pub def with_capacity capacity:i64 -> ThreadLocal[T]
+    allocated_buckets = (usize.r_from POINTER_WIDTH) - (trunc_i64 capacity.leading_zeros)
+    mut buckets = [0; BUCKETS]
+    for (mut i, mut bucket) in buckets[:allocated_buckets].enumerate
+      bucket = allocate_bucket[T] (1 << i)
+    ThreadLocal { buckets: buckets, values: sync.AtomicUsize.new 0 }
+
+  ## Returns the element for the current thread, if it exists.
+  pub def get self -> Option[T]
+    self.get_inner thread_id.get
+
+  ## Returns the element for the current thread, or creates it if it doesn't
+  ## exist.
+  pub def get_or[F] self create:F -> T
+    (self.get_or_try (fn () = Ok[T, ()] (create ()))).unchecked_unwrap_ok
+
+  ## Returns the element for the current thread, or creates it if it doesn't
+  ## exist. If `create` fails, that error is returned and no element is
+  ## added.
+  pub def get_or_try[F, E] self create:F -> Result[T, E]
+    mut thread = thread_id.get
+    if let Some(mut val) = self.get_inner thread
+      return Ok val
+    Ok (self.insert thread ((create ())?))
+
+  pub def get_inner self thread:Thread -> Option[T]
+    bucket_ptr = (self.buckets.get_unchecked thread.bucket).load 0
+    if bucket_ptr == 0
+      return None
+    entry = bucket_ptr.add thread.index
+    if entry.present.load 0
+      Some entry.value.get
+    else
+      None
+
+  pub def insert self thread:Thread data:T -> T
+    bucket_atomic_ptr = self.buckets.get_unchecked thread.bucket
+    bucket_ptr: i64 = bucket_atomic_ptr.load 0
+    _bucket_ptr5 = do
+      if bucket_ptr == 0
+        mut new_bucket = allocate_bucket thread.bucket_size
+        match bucket_atomic_ptr.compare_exchange 0 new_bucket 0 0
+          Ok(_) ->
+            new_bucket
+          Err(bucket_ptr) ->
+            deallocate_bucket new_bucket thread.bucket_size
+            bucket_ptr
+      else
+        bucket_ptr
+    entry = _bucket_ptr5.add thread.index
+    mut value_ptr = entry.value.get
+    value_ptr.write data
+    entry.present.store true 0
+    self.values.fetch_add 1 0
+    value_ptr
+
+  ## Returns an iterator over the local values of all threads in unspecified
+  ## order.
+  ##
+  ## This call can be done safely, as `T` is required to implement [`Sync`].
+  pub def iter self -> Iter[T]
+    Iter { thread_local: self, raw: RawIter.new }
+
+  ## Returns a mutable iterator over the local values of all threads in
+  ## unspecified order.
+  ##
+  ## Since this call borrows the `ThreadLocal` mutably, this operation can
+  ## be done safely---the mutable borrow statically guarantees no other
+  ## threads are currently accessing their associated values.
+  pub def iter_mut inout self -> IterMut[T]
+    IterMut { thread_local: self, raw: RawIter.new }
+
+  ## Removes all thread-specific values from the `ThreadLocal`, effectively
+  ## reseting it to its original state.
+  ##
+  ## Since this call borrows the `ThreadLocal` mutably, this operation can
+  ## be done safely---the mutable borrow statically guarantees no other
+  ## threads are currently accessing their associated values.
+  pub def clear inout self -> ()
+    self = ThreadLocal.new
+
+
+impl[T] IntoIterator for ThreadLocal[T]
+  type Item = T
+  type IntoIter = IntoIter[T]
+  def into_iter self -> IntoIter[T]
+    IntoIter { thread_local: self, raw: RawIter.new }
+
+impl[T] ThreadLocal[T]
+  ## Returns the element for the current thread, or creates a default one if
+  ## it doesn't exist.
+  pub def get_or_default self -> T
+    self.get_or __DEFAULT__
+
+
+impl[T] fmt.Debug for ThreadLocal[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "ThreadLocal { local_data: ${self.get} }"
+
+impl[T: UnwindSafe] UnwindSafe for ThreadLocal[T]
+
+@derive(Debug)
+pub struct RawIter
+  pub yielded: i64
+  pub bucket: i64
+  pub bucket_size: i64
+  pub index: i64
+
+impl RawIter
+  pub def new -> RawIter
+    RawIter { yielded: 0, bucket: 0, bucket_size: 1, index: 0 }
+
+  pub def next[T] inout self thread_local:ThreadLocal[T] -> Option[T]
+    while self.bucket < BUCKETS
+      bucket = thread_local.buckets.get_unchecked self.bucket
+      bucket_val = bucket.load 0
+      if not (bucket_val == 0)
+        while self.index < self.bucket_size
+          entry = bucket_val.add self.index
+          self.index += 1
+          if entry.present.load 0
+            self.yielded += 1
+            return Some entry.value.get
+      self.next_bucket
+    None
+
+  pub def next_mut[T] inout self inout thread_local:ThreadLocal[T] -> Option[Entry[T]]
+    if thread_local.values.get_mut == self.yielded
+      return None
+    while true
+      bucket = thread_local.buckets.get_unchecked_mut self.bucket
+      bucket_val = bucket.get_mut
+      if not (bucket_val == 0)
+        while self.index < self.bucket_size
+          mut entry = bucket_val.add self.index
+          self.index += 1
+          if entry.present.get_mut
+            self.yielded += 1
+            return Some entry
+      self.next_bucket
+    ()
+
+  pub def next_bucket inout self -> ()
+    self.bucket_size = (self.bucket_size << 1)
+    self.bucket += 1
+    self.index = 0
+
+  pub def size_hint[T] self thread_local:ThreadLocal[T] -> (i64, Option[i64])
+    total = thread_local.values.load 0
+    (total - self.yielded, None)
+
+  pub def size_hint_frozen[T] self thread_local:ThreadLocal[T] -> (i64, Option[i64])
+    total = trunc_i64 (trunc_i64 thread_local.values)
+    mut remaining = total - self.yielded
+    (remaining, Some remaining)
+
+
+## Iterator over the contents of a `ThreadLocal`.
+@derive(Debug)
+pub struct Iter[T]
+  pub thread_local: ThreadLocal[T]
+  pub raw: RawIter
+
+impl[T] Iterator for Iter[T]
+  type Item = T
+  def next inout self -> Option[Self.Item]
+    self.raw.next self.thread_local
+  def size_hint self -> (i64, Option[i64])
+    self.raw.size_hint self.thread_local
+
+impl[T] FusedIterator for Iter[T]
+
+## Mutable iterator over the contents of a `ThreadLocal`.
+pub struct IterMut[T]
+  pub thread_local: ThreadLocal[T]
+  pub raw: RawIter
+
+impl[T] Iterator for IterMut[T]
+  type Item = T
+  def next inout self -> Option[T]
+    (self.raw.next_mut self.thread_local).map fn (entry)
+      0
+  def size_hint self -> (i64, Option[i64])
+    self.raw.size_hint_frozen self.thread_local
+
+impl[T] ExactSizeIterator for IterMut[T]
+
+impl[T] FusedIterator for IterMut[T]
+
+impl[T] fmt.Debug for IterMut[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_struct "IterMut").field "raw" self.raw).finish
+
+## An iterator that moves out of a `ThreadLocal`.
+@derive(Debug)
+pub struct IntoIter[T]
+  pub thread_local: ThreadLocal[T]
+  pub raw: RawIter
+
+impl[T] Iterator for IntoIter[T]
+  type Item = T
+  def next inout self -> Option[T]
+    (self.raw.next_mut self.thread_local).map fn (entry)
+      entry.present.get_mut = false
+      mrp_val = entry.value.get
+      entry.value.get = panic "MaybeUninit without type"
+      mrp_val
+  def size_hint self -> (i64, Option[i64])
+    self.raw.size_hint_frozen self.thread_local
+
+impl[T] ExactSizeIterator for IntoIter[T]
+
+impl[T] FusedIterator for IntoIter[T]
+
+pub def allocate_bucket[T] size:i64 -> Ptr[Entry[T]]
+  trunc_i64 0
+
+pub def deallocate_bucket[T] bucket:Ptr[Entry[T]] size:i64 -> ()
+  Box.from_raw (slice.from_raw_parts_mut bucket size)

@@ -1,0 +1,123 @@
+## Auto-ported from wait.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+import process
+import lib
+pub from async_channel import Receiver
+pub from async_channel import Sender
+pub from async_task import Runnable
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from async_io import Async
+pub from rustix import process
+
+## The zombie process reaper.
+pub struct Reaper
+  ## The channel for sending new runnables.
+  pub sender: Channel[Runnable]
+  ## The channel for receiving new runnables.
+  pub recv: Channel[Runnable]
+  ## Number of zombie processes.
+  pub zombies: sync.AtomicUsize
+
+impl Reaper
+  ## Create a new reaper.
+  pub def new -> Reaper
+    (sender, recv) = async_channel.unbounded
+    Reaper { sender: sender, recv: recv, zombies: sync.AtomicUsize.new 0 }
+
+  ## Reap zombie processes forever.
+  pub def reap self -> ()
+    while true
+      task = do
+        received = self.recv.recv
+        match if (received.is_some) == true then Ok (received.unwrap) else Err "closed"
+          Ok(task) -> task
+          Err(_) -> panic "sender should never be closed"
+      task.run
+    ()
+
+  ## Register a child into this reaper.
+  pub def register self child:process.Child -> Result[ChildGuard, String]
+    Ok (ChildGuard { inner: Some ((WaitableChild.new child)?) })
+
+  ## Wait for a child to complete.
+  pub def status self child:Mutex[ChildGuard] -> Result[ExitStatus, String]
+    future.poll_fn fn (cx_in)
+      mut cx = cx_in
+      lock = child
+      mut child = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store child
+          lock.unlock
+      inner = match child.inner
+        ChildGuard.Wait(inner) -> inner
+        _ -> panic "unreachable"
+      inner.inner.unwrap.poll_wait cx
+
+  ## Do we have any registered zombie processes?
+  pub def has_zombies self -> bool
+    (self.zombies.load 0) > 0
+
+
+## The wrapper around the child.
+pub struct ChildGuard
+  pub inner: Option[WaitableChild]
+
+impl ChildGuard
+  ## Get a mutable reference to the inner child.
+  pub def get_mut inout self -> process.Child
+    self.inner.unwrap.get_mut
+
+  ## Begin the reaping process for this child.
+  pub def reap inout self reaper:Reaper -> ()
+    mut future = do
+      mut inner = self.inner.take.unwrap
+      reaper.zombies.fetch_add 1 0
+      _guard = lib.CallOnDrop fn ()
+        reaper.zombies.fetch_sub 1 0
+        ()
+      result = future.poll_fn fn (cx_in)
+        mut cx = cx_in
+        inner.poll_wait cx
+      if let Err(_e) = result
+        ()
+      else
+        ()
+    helper = fn (runnable_in)
+      mut runnable = runnable_in
+      (reaper.sender.try_send runnable).ok
+      ()
+    mut schedule = helper
+    (runnable, task) = async_task.spawn future schedule
+    task.detach
+    runnable.schedule
+
+
+## Waitable version of `std::process::Child`
+pub struct WaitableChild
+  pub child: process.Child
+  pub handle: Async[OwnedFd]
+
+impl WaitableChild
+  pub def new child:process.Child -> Result[WaitableChild, String]
+    mut pidfd = (process.pidfd_open (app_process.Pid.from_child child) app_process.PidfdFlags.empty)?
+    Ok (WaitableChild { child: child, handle: (Async.new pidfd)? })
+
+  pub def get_mut inout self -> process.Child
+    self.child
+
+  pub def poll_wait inout self inout cx:Context -> Poll[Result[ExitStatus, String]]
+    while true
+      if let Some(mut status) = self.child.try_wait?
+        return Poll.Ready (Ok status)
+      (futures_lite.ready (self.handle.poll_readable cx))?
+    ()
+
+
+## Tell if we are able to use this backend.
+pub def available -> bool
+  result = process.pidfd_open process.getpid app_process.PidfdFlags.empty
+  result.is_ok

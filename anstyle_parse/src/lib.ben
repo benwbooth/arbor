@@ -1,0 +1,296 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import utf8parse as utf8
+import params
+import state
+pub from params import Params
+pub from params import ParamsIter
+pub from state import state_change
+pub from state import Action
+pub from state import State
+
+pub const MAX_INTERMEDIATES: i64 = 2
+pub const MAX_OSC_PARAMS: i64 = 16
+## Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
+@derive(Default, Debug, Eq)
+pub struct Parser[C]
+  pub state: State
+  pub intermediates: Array[u8]
+  pub intermediate_idx: i64
+  pub params: Params
+  pub param: u16
+  pub MAX_OSC_RAW: i64
+  >: i64
+  pub osc_raw: Array[u8]
+  pub osc_params: Array[(i64, i64)]
+  pub osc_num_params: i64
+  pub ignoring: bool
+  pub utf8_parser: C
+
+impl[C] Parser[C] where C: CharAccumulator
+  ## Create a new Parser
+  pub def new -> Parser
+    Parser.default_val
+
+  pub def params self -> Params
+    self.params
+
+  pub def intermediates self -> Array[u8]
+    self.intermediates[:self.intermediate_idx]
+
+  ## Advance the parser state
+  ##
+  ## Requires a [`Perform`] in case `byte` triggers an action
+  pub def advance[P: Perform] inout self inout performer:P byte:u8 -> ()
+    if let State.Utf8 = self.state
+      self.process_utf8 performer byte
+      return ()
+    mut (state, action) = state_change self.state byte
+    self.perform_state_change performer state action byte
+
+  pub def process_utf8[P] inout self inout performer:P byte:u8 -> () where P: Perform
+    if let Some(mut c) = self.utf8_parser.add byte
+      performer.r_print c
+      self.state = State.Ground
+
+  pub def perform_state_change[P] inout self inout performer:P state:State action:Action byte:u8 -> () where P: Perform
+    match state
+      State.Anywhere ->
+        self.perform_action performer action byte
+      _ ->
+        match self.state
+          State.DcsPassthrough ->
+            self.perform_action performer Action.Unhook byte
+          State.OscString ->
+            self.perform_action performer Action.OscEnd byte
+          _ ->
+            ()
+        match action
+          Action.Nop ->
+            ()
+          _ ->
+            mut action = action
+            self.perform_action performer action byte
+        match state
+          State.CsiEntry ->
+            self.perform_action performer Action.Clear byte
+          State.DcsEntry ->
+            self.perform_action performer Action.Clear byte
+          State.Escape ->
+            self.perform_action performer Action.Clear byte
+          State.DcsPassthrough ->
+            self.perform_action performer Action.Hook byte
+          State.OscString ->
+            self.perform_action performer Action.OscStart byte
+          _ ->
+            ()
+        self.state = state
+
+  ## Separate method for `osc_dispatch` that borrows self as read-only
+  ##
+  ## The aliasing is needed here for multiple slices into `self.osc_raw`
+  pub def osc_dispatch[P: Perform] self inout performer:P byte:u8 -> ()
+    mut slices: Array[Array[u8]] = panic "MaybeUninit without type"
+    for (mut i, mut slice) in slices.enumerate.take self.osc_num_params
+      indices = self.osc_params[i]
+      slice = self.osc_raw[indices.0:indices.1]
+    num_params = self.osc_num_params
+    mut params = trunc_i64 (trunc_i64 slices[:num_params])
+    performer.osc_dispatch params (byte == 0x07)
+
+  pub def perform_action[P: Perform] inout self inout performer:P action:Action byte:u8 -> ()
+    match action
+      Action.Print ->
+        performer.r_print (byte as String)
+      Action.Execute ->
+        performer.execute byte
+      Action.Hook ->
+        if self.params.is_full
+          self.ignoring = true
+        else
+          self.params.push self.param
+        performer.hook self.params self.intermediates self.ignoring byte
+      Action.Put ->
+        performer.put byte
+      Action.OscStart ->
+        self.osc_raw.clear
+        self.osc_num_params = 0
+      Action.OscPut ->
+        idx = self.osc_raw.length
+        if byte == 59
+          param_idx = self.osc_num_params
+          match param_idx
+            MAX_OSC_PARAMS ->
+              return ()
+            0 ->
+              self.osc_params[param_idx] = (0, idx)
+            _ ->
+              prev = self.osc_params[param_idx - 1]
+              begin = prev.1
+              self.osc_params[param_idx] = (begin, idx)
+          self.osc_num_params += 1
+        else
+          self.osc_raw.push byte
+      Action.OscEnd ->
+        param_idx = self.osc_num_params
+        idx = self.osc_raw.length
+        match param_idx
+          MAX_OSC_PARAMS ->
+            ()
+          0 ->
+            self.osc_params[param_idx] = (0, idx)
+            self.osc_num_params += 1
+          _ ->
+            prev = self.osc_params[param_idx - 1]
+            begin = prev.1
+            self.osc_params[param_idx] = (begin, idx)
+            self.osc_num_params += 1
+        self.osc_dispatch performer byte
+      Action.Unhook ->
+        performer.unhook
+      Action.CsiDispatch ->
+        if self.params.is_full
+          self.ignoring = true
+        else
+          self.params.push self.param
+        performer.csi_dispatch self.params self.intermediates self.ignoring byte
+      Action.EscDispatch ->
+        performer.esc_dispatch self.intermediates self.ignoring byte
+      Action.Collect ->
+        if self.intermediate_idx == MAX_INTERMEDIATES
+          self.ignoring = true
+        else
+          self.intermediates[self.intermediate_idx] = byte
+          self.intermediate_idx += 1
+      Action.Param ->
+        if self.params.is_full
+          self.ignoring = true
+          return ()
+        if byte == 59
+          self.params.push self.param
+          self.param = 0
+        elif byte == 58
+          self.params.extend self.param
+          self.param = 0
+        else
+          self.param = self.param.saturating_mul 10
+          self.param = self.param + (trunc_u16 (byte - 48))
+      Action.Clear ->
+        self.intermediate_idx = 0
+        self.ignoring = false
+        self.param = 0
+        self.params.clear
+      Action.BeginUtf8 ->
+        self.process_utf8 performer byte
+      Action.Ignore ->
+        ()
+      Action.Nop ->
+        ()
+
+
+## Build a `char` out of bytes
+pub protocol CharAccumulator
+  ## Build a `char` out of bytes
+  ##
+  ## Return `None` when more data is needed
+  def add inout self byte:u8 -> Option[String]
+
+## Most flexible [`CharAccumulator`] for [`Parser`] based on active features
+pub type DefaultCharAccumulator = Utf8Parser
+## Only allow parsing 7-bit ASCII
+@derive(Default, Debug, Eq)
+pub struct AsciiParser
+
+impl AsciiParser
+  pub def default -> AsciiParser
+    AsciiParser {}
+  pub def default_val -> AsciiParser = AsciiParser.default
+
+impl CharAccumulator for AsciiParser
+  def add inout self _byte:u8 -> Option[String]
+    panic "multi-byte UTF8 characters are unsupported"
+
+## Allow parsing UTF-8
+@derive(Default, Debug, Eq)
+pub struct Utf8Parser
+  pub utf8_parser: utf8.Parser
+
+impl Utf8Parser
+  pub def default -> Utf8Parser
+    Utf8Parser
+      utf8_parser: utf8.Parser.default_val
+  pub def default_val -> Utf8Parser = Utf8Parser.default
+
+impl CharAccumulator for Utf8Parser
+  def add inout self byte:u8 -> Option[String]
+    mut c = None
+    mut receiver = VtUtf8Receiver c
+    self.utf8_parser.advance receiver byte
+    c
+
+pub struct VtUtf8Receiver
+  pub _0: Option[String]
+
+pub def VtUtf8Receiver _0:Option[String] -> VtUtf8Receiver
+  VtUtf8Receiver { _0 }
+
+impl Channel for VtUtf8Receiver
+  def codepoint inout self c:String -> ()
+    self._0 = Some c
+  def invalid_sequence inout self -> ()
+    self._0 = Some "�"
+
+## Performs actions requested by the [`Parser`]
+##
+## Actions in this case mean, for example, handling a CSI escape sequence describing cursor
+## movement, or simply printing characters to the screen.
+##
+## The methods on this type correspond to actions described in
+## <http://vt100.net/emu/dec_ansi_parser>. I've done my best to describe them in
+## a useful way in my own words for completeness, but the site should be
+## referenced if something isn't clear. If the site disappears at some point in
+## the future, consider checking archive.org.
+pub protocol Perform
+  ## Draw a character to the screen and update states.
+  def r_print inout self _c:String -> ()
+    ()
+  ## Execute a C0 or C1 control function.
+  def execute inout self _byte:u8 -> ()
+    ()
+  ## Invoked when a final character arrives in first part of device control string.
+  ##
+  ## The control function should be determined from the private marker, final character, and
+  ## execute with a parameter list. A handler should be selected for remaining characters in the
+  ## string; the handler function should subsequently be called by `put` for every character in
+  ## the control string.
+  ##
+  ## The `ignore` flag indicates that more than two intermediates arrived and
+  ## subsequent characters were ignored.
+  def hook inout self _params:Params _intermediates:Array[u8] _ignore:bool _action:u8 -> ()
+    ()
+  ## Pass bytes as part of a device control string to the handle chosen in `hook`. C0 controls
+  ## will also be passed to the handler.
+  def put inout self _byte:u8 -> ()
+    ()
+  ## Called when a device control string is terminated.
+  ##
+  ## The previously selected handler should be notified that the DCS has
+  ## terminated.
+  def unhook inout self -> ()
+    ()
+  ## Dispatch an operating system command.
+  def osc_dispatch inout self _params:Array[Array[u8]] _bell_terminated:bool -> ()
+    ()
+  ## A final character has arrived for a CSI sequence
+  ##
+  ## The `ignore` flag indicates that either more than two intermediates arrived
+  ## or the number of parameters exceeded the maximum supported length,
+  ## and subsequent characters were ignored.
+  def csi_dispatch inout self _params:Params _intermediates:Array[u8] _ignore:bool _action:u8 -> ()
+    ()
+  ## The final character of an escape sequence has arrived.
+  ##
+  ## The `ignore` flag indicates that more than two intermediates arrived and
+  ## subsequent characters were ignored.
+  def esc_dispatch inout self _intermediates:Array[u8] _ignore:bool _byte:u8 -> ()
+    ()

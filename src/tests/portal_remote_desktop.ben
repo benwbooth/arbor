@@ -1,0 +1,422 @@
+## Auto-ported from portal_remote_desktop.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import fs
+import env
+import path
+import sync
+import log
+import dbus
+import net
+import global_shortcuts
+import app_dbus
+import smithay.reexports
+import smithay.reexports.rustix.pipe
+import clipboard_persist
+import smithay.app_wayland
+import smithay.app_wayland.selection.data_device
+pub from arbor_config import Config
+pub from smithay.input.keyboard import xkb
+pub from smithay.input.keyboard import Keycode
+pub from smithay.input.keyboard import Keysym
+pub from tests.server import Server
+pub from reis import ei
+pub from reis import PendingRequestResult
+pub from global_shortcuts import GlobalShortcuts
+pub from app_dbus import DBusServers
+pub from smithay.app_wayland.selection.data_device import current_data_device_selection_userdata
+pub from smithay.app_wayland.selection import SelectionHandler
+pub from smithay.app_wayland.selection import SelectionTarget
+pub from clipboard_persist import SelectionData
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub type ObjectPath = String
+pub const DEST: String = "org.freedesktop.impl.portal.desktop.arbor"
+pub const PATH: String = "/org/freedesktop/portal/desktop"
+pub const IFACE: String = "org.freedesktop.impl.portal.RemoteDesktop"
+pub const KEY_A: u32 = 30
+pub const KEY_LEFTSHIFT: u32 = 42
+pub const KEY_BACKSPACE: u32 = 14
+pub type Results = Dict[String, json.Json]
+pub def run_until inout server:Server done_in:fn (inout Server) -> bool -> ()
+  mut done = done_in
+  mut start = os_monotonic_ms
+  while not (done server)
+    assert ((os_monotonic_ms - start) < (10 * 1000))
+    server.dispatch
+    sync.sleep_ms 5
+
+## What the client thread asks the compositor thread to check or do.
+@derive(Debug)
+pub enum Step
+  AnswerDialog(Keysym)
+  ## A client pastes the remote session's selection (compositor side of the paste).
+  Paste(String)
+  ExpectPasted(String)
+  ## arbor's own clipboard holds this text.
+  SetLocalSelection(String)
+  ExpectPressed(Array[u32])
+  ExpectKeymapChanged(bool)
+  Done
+
+pub def call conn:dbus.ZbusConn iface:String method:String body:Serialize -> Result[Message, String]
+  conn.call_method (Some DEST) PATH (Some iface) method body
+
+pub def start_session conn:dbus.ZbusConn n:u32 restore:Option[json.Json] -> (String, u32, Results)
+  start_session_with conn n restore false
+
+pub def start_session_with conn:dbus.ZbusConn n:u32 restore:Option[json.Json] clipboard:bool -> (String, u32, Results)
+  session = (ObjectPath.try_from "/org/freedesktop/portal/desktop/session/1_1/rd$n").unwrap
+  request = (ObjectPath.try_from "/org/freedesktop/portal/desktop/request/1_1/rd$n").unwrap
+  mut reply = (call conn IFACE "CreateSession" (request, session, "com.example.Typer", HashMap__new[String, Value])).unwrap
+  let (response, _) = reply.body.deserialize.unwrap
+  assert_eq response 0
+  mut options: Dict[String, Value] = Dict {}
+  options.insert "types" (json.empty_obj 1)
+  options.insert "persist_mode" (json.empty_obj 2)
+  if let Some(restore) = restore
+    options.insert "restore_data" (json.empty_obj restore)
+  mut reply_2 = (call conn IFACE "SelectDevices" (request, session, "com.example.Typer", options)).unwrap
+  let (response, _) = reply_2.body.deserialize.unwrap
+  assert_eq response 0
+  if (clipboard and true)
+    (call conn "org.freedesktop.impl.portal.Clipboard" "RequestClipboard" (session, HashMap__new[String, Value])).unwrap
+  mut reply_3 = (call conn IFACE "Start" (request, session, "com.example.Typer", "", HashMap__new[String, Value])).unwrap
+  let (response, results) = reply_3.body.deserialize.unwrap
+  (session, response, results)
+
+pub def notify conn:dbus.ZbusConn session:String method:String code:i32 down:bool -> ()
+  (call conn IFACE method (session, HashMap__new[String, Value], code, u32.r_from down)).unwrap
+
+## Minimal libei sender: binds the keyboard, presses and releases `key` (evdev), calling
+## `check(true)` after the press and `check(false)` after the release.
+pub def eis_press_key stream:UnixStream key:u32 inout check:fn (bool) -> () -> ()
+  mut context = (ei.Context.new stream).unwrap
+  mut keyboard_devices: Dict[ei.Device, Option[ei.Keyboard]] = Dict {}
+  mut start = os_monotonic_ms
+  while true
+    assert ((os_monotonic_ms - start) < (10 * 1000))
+    context.get
+    while let Some(result) = context.pending_event
+      let PendingRequestResult.Request(event) = result else
+        continue
+      match event
+        ei.Event.Handshake(mut handshake, ei.handshake.Event.HandshakeVersion { .. }) ->
+          handshake.handshake_version 1
+          handshake.name "arbor-test"
+          handshake.context_type ei.handshake.ContextType.Sender
+          for (mut interface, mut version) in [("ei_callback", 1), ("ei_connection", 1), ("ei_seat", 1), ("ei_device", 1), ("ei_pingpong", 1), ("ei_keyboard", 1)]
+            handshake.interface_version interface version
+          handshake.finish
+        ei.Event.Connection(_, ei.connection.Event.Ping { mut ping }) -> ping.done 0
+        ei.Event.Seat(mut seat, ei.seat.Event.Capability { mut mask, interface }) ->
+          if interface == "ei_keyboard"
+            seat.bind mask
+        ei.Event.Seat(_, ei.seat.Event.Device { mut device }) ->
+          keyboard_devices.insert device None
+        ei.Event.Device(mut device, ei.device.Event.Interface { mut object }) ->
+          if let Some(kb) = object.downcast
+            keyboard_devices.insert device (Some kb)
+        ei.Event.Device(mut device, ei.device.Event.Resumed { serial }) ->
+          mut last_serial = serial
+          if let Some(Some(mut kb)) = keyboard_devices.get device
+            device.start_emulating last_serial 1
+            kb.key key ei.keyboard.KeyState.Press
+            device.frame last_serial 1
+            context.flush.unwrap
+            check true
+            kb.key key ei.keyboard.KeyState.Released
+            device.frame last_serial 2
+            device.stop_emulating last_serial
+            context.flush.unwrap
+            check false
+            return ()
+        _ -> ()
+    context.flush.unwrap
+
+@test
+pub def test_portal_remote_desktop_over_dbus -> ()
+  if (env.get "ARBOR_TEST_PRIVATE_DBUS").is_none
+    eprint "skipping: set ARBOR_TEST_PRIVATE_DBUS=1 and run under dbus-run-session"
+    return ()
+  mut config = Config.default_val
+  config.debug.dbus_interfaces_in_non_session_instances = true
+  mut server = Server.new config
+  server.state.arbor.global_shortcuts = GlobalShortcuts.with_path None
+  DBusServers.start server.state false
+  _ch0 = make_chan[Step] 0
+  let (mut steps_tx, mut steps_rx) = (_ch0, _ch0)
+  _ch1 = make_chan[()] 0
+  let (mut ack_tx, mut ack_rx) = (_ch1, _ch1)
+  _sp24 = fn ()
+    value = fn (mut s: Step)
+      (steps_tx.send s).unwrap
+      _rcv2 = ack_rx.recv
+      (if (_rcv2.is_some) == true then Ok (_rcv2.unwrap) else Err "closed").unwrap
+      ()
+    step = value
+    mut conn = dbus.zbus_session.unwrap
+    _sp3 = fn ()
+      mut steps_tx_2 = steps_tx
+      fn () = (steps_tx_2.send (Step.AnswerDialog Keysym.Return)).unwrap
+    mut dialog = spawn _sp3
+    let (mut session, response, mut results) = start_session conn 1 None
+    dialog.join.unwrap
+    _rcv4 = ack_rx.recv
+    (if (_rcv4.is_some) == true then Ok (_rcv4.unwrap) else Err "closed").unwrap
+    assert_eq response 0
+    devices: u32 = (u32.try_from results["devices"]).unwrap
+    assert_eq devices 1
+    persist: u32 = (u32.try_from results["persist_mode"]).unwrap
+    assert_eq persist 2
+    restore = results["restore_data"].try_clone.unwrap
+    notify conn session "NotifyKeyboardKeycode" (trunc_i32 KEY_BACKSPACE) true
+    call_res = do
+      mut s: Step = Step.ExpectPressed [KEY_BACKSPACE]
+      (steps_tx.send s).unwrap
+      _rcv5 = ack_rx.recv
+      (if (_rcv5.is_some) == true then Ok (_rcv5.unwrap) else Err "closed").unwrap
+      ()
+    call_res
+    notify conn session "NotifyKeyboardKeycode" (trunc_i32 KEY_BACKSPACE) false
+    call_res_2 = do
+      mut s: Step = Step.ExpectPressed []
+      (steps_tx.send s).unwrap
+      _rcv6 = ack_rx.recv
+      (if (_rcv6.is_some) == true then Ok (_rcv6.unwrap) else Err "closed").unwrap
+      ()
+    call_res_2
+    notify conn session "NotifyKeyboardKeysym" 65 true
+    call_res_3 = do
+      mut s: Step = Step.ExpectPressed [KEY_LEFTSHIFT, KEY_A]
+      (steps_tx.send s).unwrap
+      _rcv7 = ack_rx.recv
+      (if (_rcv7.is_some) == true then Ok (_rcv7.unwrap) else Err "closed").unwrap
+      ()
+    call_res_3
+    notify conn session "NotifyKeyboardKeysym" 65 false
+    call_res_4 = do
+      mut s: Step = Step.ExpectPressed []
+      (steps_tx.send s).unwrap
+      _rcv8 = ack_rx.recv
+      (if (_rcv8.is_some) == true then Ok (_rcv8.unwrap) else Err "closed").unwrap
+      ()
+    call_res_4
+    mut em_dash: i32 = 0x01002014
+    notify conn session "NotifyKeyboardKeysym" em_dash true
+    call_res_5 = do
+      mut s: Step = Step.ExpectKeymapChanged true
+      (steps_tx.send s).unwrap
+      _rcv9 = ack_rx.recv
+      (if (_rcv9.is_some) == true then Ok (_rcv9.unwrap) else Err "closed").unwrap
+      ()
+    call_res_5
+    notify conn session "NotifyKeyboardKeysym" em_dash false
+    call_res_6 = do
+      mut s: Step = Step.ExpectKeymapChanged false
+      (steps_tx.send s).unwrap
+      _rcv10 = ack_rx.recv
+      (if (_rcv10.is_some) == true then Ok (_rcv10.unwrap) else Err "closed").unwrap
+      ()
+    call_res_6
+    call_res_7 = do
+      mut s: Step = Step.ExpectPressed []
+      (steps_tx.send s).unwrap
+      _rcv11 = ack_rx.recv
+      (if (_rcv11.is_some) == true then Ok (_rcv11.unwrap) else Err "closed").unwrap
+      ()
+    call_res_7
+    err = call conn IFACE "NotifyPointerMotion" (session, HashMap__new[String, Value], 1.0, 1.0)
+    assert err.is_err
+    notify conn session "NotifyKeyboardKeycode" (trunc_i32 KEY_A) true
+    call_res_8 = do
+      mut s: Step = Step.ExpectPressed [KEY_A]
+      (steps_tx.send s).unwrap
+      _rcv12 = ack_rx.recv
+      (if (_rcv12.is_some) == true then Ok (_rcv12.unwrap) else Err "closed").unwrap
+      ()
+    call_res_8
+    (conn.call_method (Some DEST) session (Some "org.freedesktop.impl.portal.Session") "Close" ()).unwrap
+    call_res_9 = do
+      mut s: Step = Step.ExpectPressed []
+      (steps_tx.send s).unwrap
+      _rcv13 = ack_rx.recv
+      (if (_rcv13.is_some) == true then Ok (_rcv13.unwrap) else Err "closed").unwrap
+      ()
+    call_res_9
+    let (mut session, response, mut results) = start_session conn 2 (Some restore)
+    assert_eq response 0
+    assert (results.contains_key "restore_data")
+    notify conn session "NotifyKeyboardKeycode" (trunc_i32 KEY_A) true
+    call_res_10 = do
+      mut s: Step = Step.ExpectPressed [KEY_A]
+      (steps_tx.send s).unwrap
+      _rcv14 = ack_rx.recv
+      (if (_rcv14.is_some) == true then Ok (_rcv14.unwrap) else Err "closed").unwrap
+      ()
+    call_res_10
+    notify conn session "NotifyKeyboardKeycode" (trunc_i32 KEY_A) false
+    call_res_11 = do
+      mut s: Step = Step.ExpectPressed []
+      (steps_tx.send s).unwrap
+      _rcv15 = ack_rx.recv
+      (if (_rcv15.is_some) == true then Ok (_rcv15.unwrap) else Err "closed").unwrap
+      ()
+    call_res_11
+    mut reply = (call conn IFACE "ConnectToEIS" (session, "com.example.Typer", HashMap__new[String, Value])).unwrap
+    fd: OwnedFd = reply.body.deserialize.unwrap
+    mut stream = UnixStream.r_from (OwnedFd.r_from fd)
+    eis_press_key stream KEY_A fn (down)
+      call_res_12 = do
+        mut s: Step = Step.ExpectPressed (if (down) == true then [KEY_A] else [])
+        (steps_tx.send s).unwrap
+        _rcv16 = ack_rx.recv
+        (if (_rcv16.is_some) == true then Ok (_rcv16.unwrap) else Err "closed").unwrap
+        ()
+      call_res_12
+    CLIP: String = "org.freedesktop.impl.portal.Clipboard"
+    mut clip_proxy = (dbus.zbus_proxy conn DEST PATH CLIP).unwrap
+    mut owner_changed = (clip_proxy.receive_signal "SelectionOwnerChanged").unwrap
+    mut transfer = (clip_proxy.receive_signal "SelectionTransfer").unwrap
+    _sp17 = fn ()
+      mut steps_tx_3 = steps_tx
+      fn () = (steps_tx_3.send (Step.AnswerDialog Keysym.Return)).unwrap
+    mut dialog_2 = spawn _sp17
+    let (mut session, response, mut results) = start_session_with conn 4 None true
+    dialog_2.join.unwrap
+    _rcv18 = ack_rx.recv
+    (if (_rcv18.is_some) == true then Ok (_rcv18.unwrap) else Err "closed").unwrap
+    assert_eq response 0
+    enabled: bool = results["clipboard_enabled"].try_into.unwrap
+    assert enabled
+    mut msg = owner_changed.next.unwrap
+    let (_, _options) = msg.body.deserialize.unwrap
+    mut options: Dict[String, Value] = Dict {}
+    options.insert "mime_types" (json.empty_obj ["text/plain;charset=utf-8"])
+    (call conn CLIP "SetSelection" (session, options)).unwrap
+    mut msg_2 = owner_changed.next.unwrap
+    let (_, mut options) = msg_2.body.deserialize.unwrap
+    is_owner: bool = options["session_is_owner"].try_into.unwrap
+    assert is_owner
+    (steps_tx.send (Step.Paste "text/plain;charset=utf-8")).unwrap
+    _rcv19 = ack_rx.recv
+    (if (_rcv19.is_some) == true then Ok (_rcv19.unwrap) else Err "closed").unwrap
+    mut msg_3 = transfer.next.unwrap
+    let (_, mut mime, serial) = msg_3.body.deserialize.unwrap
+    assert_eq mime "text/plain;charset=utf-8"
+    mut reply_2 = (call conn CLIP "SelectionWrite" (session, serial)).unwrap
+    fd_2: OwnedFd = reply_2.body.deserialize.unwrap
+    mut file = fs.File.r_from (OwnedFd.r_from fd_2)
+    (file.write_all [102, 114, 111, 109, 32, 116, 104, 101, 32, 114, 101, 109, 111, 116, 101]).unwrap
+    (call conn CLIP "SelectionWriteDone" (session, serial, true)).unwrap
+    call_res_13 = do
+      mut s: Step = Step.ExpectPasted "from the remote"
+      (steps_tx.send s).unwrap
+      _rcv20 = ack_rx.recv
+      (if (_rcv20.is_some) == true then Ok (_rcv20.unwrap) else Err "closed").unwrap
+      ()
+    call_res_13
+    call_res_14 = do
+      mut s: Step = Step.SetLocalSelection "from arbor"
+      (steps_tx.send s).unwrap
+      _rcv21 = ack_rx.recv
+      (if (_rcv21.is_some) == true then Ok (_rcv21.unwrap) else Err "closed").unwrap
+      ()
+    call_res_14
+    mut reply_3 = (call conn CLIP "SelectionRead" (session, "text/plain")).unwrap
+    fd_3: OwnedFd = reply_3.body.deserialize.unwrap
+    mut text = ""
+    ((fs.File.r_from (OwnedFd.r_from fd_3)).read_to_string text).unwrap
+    assert_eq text "from arbor"
+    _sp22 = fn ()
+      mut steps_tx_4 = steps_tx
+      fn () = (steps_tx_4.send (Step.AnswerDialog Keysym.Escape)).unwrap
+    mut dialog_3 = spawn _sp22
+    let (_, response, _) = start_session conn 3 None
+    dialog_3.join.unwrap
+    _rcv23 = ack_rx.recv
+    (if (_rcv23.is_some) == true then Ok (_rcv23.unwrap) else Err "closed").unwrap
+    assert_eq response 1
+    (steps_tx.send Step.Done).unwrap
+    ()
+  mut client = spawn _sp24
+  call_res_15 = do
+    mut server_2: Server = server
+    mut keyboard = server_2.state.arbor.seat.get_keyboard.unwrap
+    mut state = server_2.state
+    keyboard.with_xkb_state state fn (mut ctx)
+      lock_mtx = ctx.xkb
+      mut xkb = lock_mtx.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock_mtx.raw_store xkb
+          lock_mtx.unlock
+      unsafe_val = unsafe
+        xkb.keymap
+      unsafe_val.get_as_string xkb.KEYMAP_FORMAT_TEXT_V1
+  original_keymap = call_res_15
+  mut pasted: Option[OwnedFd] = None
+  while true
+    mut loop_res = None
+    while true
+      _trv25 = steps_rx.try_recv
+      match if (_trv25.is_some) == true then Ok (_trv25.unwrap) else Err "empty"
+        Ok(step) ->
+          loop_res = Some (step)
+          break
+        Err(mpsc.TryRecvError.Empty) ->
+          server.dispatch
+          sync.sleep_ms 2
+        Err(mpsc.TryRecvError.Disconnected) -> panic "client thread failed"
+    step = loop_res.unwrap
+    match step
+      Step.AnswerDialog(mut key) ->
+        run_until server (fn (mut s) = s.state.arbor.portal_dialog.is_open)
+        server.state.arbor.portal_dialog.key key
+      Step.ExpectPressed(codes) ->
+        mut expected: Array[Keycode] = codes.map (fn (c) = Keycode.new (c + 8))
+        expected.sort_by_key (fn (mut k) = k.raw)
+        run_until server fn (mut s)
+          mut pressed: Array[Keycode] = s.state.arbor.seat.get_keyboard.unwrap.pressed_keys
+          pressed.sort_by_key (fn (mut k) = k.raw)
+          pressed == expected
+      Step.ExpectKeymapChanged(changed) ->
+        run_until server fn (mut s)
+          call_res_16 = do
+            mut server_3: Server = s
+            mut keyboard = server_3.state.arbor.seat.get_keyboard.unwrap
+            mut state = server_3.state
+            keyboard.with_xkb_state state fn (mut ctx)
+              lock_mtx_2 = ctx.xkb
+              mut xkb = lock_mtx_2.raw_lock
+              mut lock_held_2 = true
+              defer
+                if lock_held_2
+                  lock_mtx_2.raw_store xkb
+                  lock_mtx_2.unlock
+              unsafe_val_2 = unsafe
+                xkb.keymap
+              unsafe_val_2.get_as_string xkb.KEYMAP_FORMAT_TEXT_V1
+          (call_res_16 != original_keymap) == changed
+      Step.Paste(mut mime) ->
+        mut seat = server.state.arbor.seat
+        mut data = (current_data_device_selection_userdata seat).expect "remote selection"
+        let (read, mut write) = smithay.reexports.rustix.pipe.pipe.unwrap
+        server.state.send_selection SelectionTarget.Clipboard mime write seat data
+        pasted = Some read
+      Step.ExpectPasted(text) ->
+        mut got = ""
+        ((fs.File.r_from pasted.take.unwrap).read_to_string got).unwrap
+        assert_eq got text
+      Step.SetLocalSelection(mut text) ->
+        mut dh = server.state.arbor.display_handle
+        mut seat = server.state.arbor.seat
+        mut data = SelectionData.single "text/plain" (Arc.r_from text.into_bytes)
+        smithay.app_wayland.selection.data_device.set_data_device_selection dh seat data.mime_types data
+      Step.Done -> break
+    (ack_tx.send ()).unwrap
+  client.join.unwrap
+
+test "portal_remote_desktop_over_dbus"
+  test_portal_remote_desktop_over_dbus

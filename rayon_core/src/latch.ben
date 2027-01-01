@@ -1,0 +1,316 @@
+## Auto-ported from latch.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+pub from sync import AtomicUsize
+pub from sync import Ordering
+pub from rayon_core.registry import Registry
+pub from rayon_core.registry import WorkerThread
+pub from rayon_core.app_sync import Condvar
+pub from rayon_core.app_sync import Mutex
+
+## We define various kinds of latches, which are all a primitive signaling
+## mechanism. A latch starts as false. Eventually someone calls `set()` and
+## it becomes true. You can test if it has been set by calling `probe()`.
+##
+## Some kinds of latches, but not all, support a `wait()` operation
+## that will wait until the latch is set, blocking efficiently. That
+## is not part of the trait since it is not possibly to do with all
+## latches.
+##
+## The intention is that `set()` is called once, but `probe()` may be
+## called any number of times. Once `probe()` returns true, the memory
+## effects that occurred before `set()` become visible.
+##
+## It'd probably be better to refactor the API into two paired types,
+## but that's a bit of work, and this is not a public API.
+##
+## ## Memory ordering
+##
+## Latches need to guarantee two things:
+##
+## - Once `probe()` returns true, all memory effects from the `set()`
+## are visible (in other words, the set should synchronize-with
+## the probe).
+## - Once `set()` occurs, the next `probe()` *will* observe it.  This
+## typically requires a seq-cst ordering. See [the "tickle-then-get-sleepy" scenario in the sleep
+## README](/src/sleep/README.md#tickle-then-get-sleepy) for details.
+pub protocol Latch
+  ## Set the latch, signalling others.
+  ##
+  ## # WARNING
+  ##
+  ## Setting a latch triggers other threads to wake up and (in some
+  ## cases) complete. This may, in turn, cause memory to be
+  ## deallocated and so forth. One must be very careful about this,
+  ## and it's typically better to read all the fields you will need
+  ## to access *before* a latch is set!
+  ##
+  ## This function operates on `*const Self` instead of `&self` to allow it
+  ## to become dangling during this call. The caller must ensure that the
+  ## pointer is valid upon entry, and not invalidated during the call by any
+  ## actions other than `set` itself.
+  def set this:Ptr[Latch] -> ()
+
+pub protocol AsCoreLatch
+  def as_core_latch self -> CoreLatch
+
+## Latch is not set, owning thread is awake
+pub const UNSET: i64 = 0
+## Latch is not set, owning thread is going to sleep on this latch
+## (but has not yet fallen asleep).
+pub const SLEEPY: i64 = 1
+## Latch is not set, owning thread is asleep on this latch and
+## must be awoken.
+pub const SLEEPING: i64 = 2
+## Latch is set.
+pub const SET: i64 = 3
+## Spin latches are the simplest, most efficient kind, but they do
+## not support a `wait()` operation. They just have a boolean flag
+## that becomes true when `set()` is called.
+@derive(Debug)
+pub struct CoreLatch
+  pub state: sync.AtomicUsize
+
+impl CoreLatch
+  pub def new -> CoreLatch
+    CoreLatch { state: sync.AtomicUsize.new 0 }
+
+  ## Invoked by owning thread as it prepares to sleep. Returns true
+  ## if the owning thread may proceed to fall asleep, false if the
+  ## latch was set in the meantime.
+  pub def get_sleepy self -> bool
+    (self.state.compare_exchange UNSET SLEEPY 0 0).is_ok
+
+  ## Invoked by owning thread as it falls asleep sleep. Returns
+  ## true if the owning thread should block, or false if the latch
+  ## was set in the meantime.
+  pub def fall_asleep self -> bool
+    (self.state.compare_exchange SLEEPY SLEEPING 0 0).is_ok
+
+  ## Invoked by owning thread as it falls asleep sleep. Returns
+  ## true if the owning thread should block, or false if the latch
+  ## was set in the meantime.
+  pub def wake_up self -> ()
+    if not self.probe
+      self.state.compare_exchange SLEEPING UNSET 0 0
+
+  ## Set the latch. If this returns true, the owning thread was sleeping
+  ## and must be awoken.
+  ##
+  ## This is private because, typically, setting a latch involves
+  ## doing some wakeups; those are encapsulated in the surrounding
+  ## latch code.
+  pub def set this:Ptr[CoreLatch] -> bool
+    old_state = this.state.swap SET 0
+    old_state == SLEEPING
+
+  ## Test if this latch has been set.
+  pub def probe self -> bool
+    (self.state.load 0) == SET
+
+
+impl AsCoreLatch for CoreLatch
+  def as_core_latch self -> CoreLatch
+    self
+
+## Spin latches are the simplest, most efficient kind, but they do
+## not support a `wait()` operation. They just have a boolean flag
+## that becomes true when `set()` is called.
+pub struct SpinLatch
+  pub core_latch: CoreLatch
+  pub registry: Registry
+  pub target_worker_index: i64
+  pub cross: bool
+
+impl SpinLatch
+  ## Creates a new spin latch that is owned by `thread`. This means
+  ## that `thread` is the only thread that should be blocking on
+  ## this latch -- it also means that when the latch is set, we
+  ## will wake `thread` if it is sleeping.
+  pub def new thread:WorkerThread -> SpinLatch
+    SpinLatch { core_latch: CoreLatch.new, registry: thread.registry, target_worker_index: thread.index, cross: false }
+
+  ## Creates a new spin latch for cross-thread-pool blocking.  Notably, we
+  ## need to make sure the registry is kept alive after setting, so we can
+  ## safely call the notification.
+  pub def cross thread:WorkerThread -> SpinLatch
+    base_val = SpinLatch.new thread
+    SpinLatch { core_latch: base_val.core_latch, registry: base_val.registry, target_worker_index: base_val.target_worker_index, cross: true }
+
+  pub def probe self -> bool
+    self.core_latch.probe
+
+
+impl AsCoreLatch for SpinLatch
+  def as_core_latch self -> CoreLatch
+    self.core_latch
+
+impl Latch for SpinLatch
+  def set this:Ptr[SpinLatch] -> ()
+    registry: Registry = if (this.cross) == true then (Arc.clone this.registry) else this.registry
+    mut target_worker_index = this.target_worker_index
+    if CoreLatch.set this.core_latch
+      registry.notify_worker_latch_is_set target_worker_index
+
+## A Latch starts as false and eventually becomes true. You can block
+## until it becomes true.
+@derive(Debug)
+pub struct LockLatch
+  pub m: Mutex[bool]
+  pub v: Condvar
+
+impl LockLatch
+  pub def new -> LockLatch
+    LockLatch { m: Mutex.new false, v: Condvar.new }
+
+  ## Block until latch is set, then resets this lock latch so it can be reused again.
+  pub def wait_and_reset self -> ()
+    lock = self.m
+    mut guard = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store guard
+        lock.unlock
+    while not guard
+      guard = (self.v.wait guard).unwrap
+    guard = false
+
+  ## Block until latch is set.
+  pub def wait self -> ()
+    lock = self.m
+    mut guard = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store guard
+        lock.unlock
+    while not guard
+      guard = (self.v.wait guard).unwrap
+
+
+impl Latch for LockLatch
+  def set this:Ptr[LockLatch] -> ()
+    lock = this.m
+    mut guard = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store guard
+        lock.unlock
+    guard = true
+    this.v.notify_all
+
+## Once latches are used to implement one-time blocking, primarily
+## for the termination flag of the threads in the pool.
+##
+## Note: like a `SpinLatch`, once-latches are always associated with
+## some registry that is probing them, which must be tickled when
+## they are set. *Unlike* a `SpinLatch`, they don't themselves hold a
+## reference to that registry. This is because in some cases the
+## registry owns the once-latch, and that would create a cycle. So a
+## `OnceLatch` must be given a reference to its owning registry when
+## it is set. For this reason, it does not implement the `Latch`
+## trait (but it doesn't have to, as it is not used in those generic
+## contexts).
+@derive(Debug)
+pub struct OnceLatch
+  pub core_latch: CoreLatch
+
+impl OnceLatch
+  pub def new -> OnceLatch
+    OnceLatch { core_latch: CoreLatch.new }
+
+  ## Set the latch, then tickle the specific worker thread,
+  ## which should be the one that owns this latch.
+  pub def set_and_tickle_one this:Ptr[OnceLatch] registry:Registry target_worker_index:i64 -> ()
+    if CoreLatch.set this.core_latch
+      registry.notify_worker_latch_is_set target_worker_index
+
+
+impl AsCoreLatch for OnceLatch
+  def as_core_latch self -> CoreLatch
+    self.core_latch
+
+## Counting latches are used to implement scopes. They track a
+## counter. Unlike other latches, calling `set()` does not
+## necessarily make the latch be considered `set()`; instead, it just
+## decrements the counter. The latch is only "set" (in the sense that
+## `probe()` returns true) once the counter reaches zero.
+@derive(Debug)
+pub struct CountLatch
+  pub counter: sync.AtomicUsize
+  pub kind: CountLatchKind
+
+pub enum CountLatchKind
+  ## A latch for scopes created on a rayon thread which will participate in work
+  ## stealing while it waits for completion. This thread is not necessarily part
+  ## of the same registry as the scope itself!
+  Stealing(latch: CoreLatch, registry: Registry, worker_index: i64)
+  ## A latch for scopes created on a non-rayon thread which will block to wait.
+  Blocking(latch: LockLatch)
+
+impl Debug for CountLatchKind
+  def fmt self inout f:Formatter -> Result
+    match self
+      CountLatchKind.Stealing(mut latch, _, _) ->
+        ((f.debug_tuple "Stealing").field latch).finish
+      CountLatchKind.Blocking(mut latch) ->
+        ((f.debug_tuple "Blocking").field latch).finish
+
+impl CountLatch
+  pub def new owner:Option[WorkerThread] -> CountLatch
+    CountLatch.with_count 1 owner
+
+  pub def with_count count:i64 owner:Option[WorkerThread] -> CountLatch
+    match_val = match owner
+      Some(owner) -> CountLatchKind.Stealing CoreLatch.new (Arc.clone owner.registry) owner.index
+      None -> CountLatchKind.Blocking LockLatch.new
+    CountLatch { counter: sync.AtomicUsize.new count, kind: match_val }
+
+  pub def increment self -> ()
+    old_counter = self.counter.fetch_add 1 0
+    assert (old_counter != 0)
+
+  pub def wait self owner:Option[WorkerThread] -> ()
+    match self.kind
+      CountLatchKind.Stealing(mut latch, registry, worker_index) ->
+        owner_val = owner.expect "owner thread"
+        assert_eq registry.id owner_val.registry.id
+        assert_eq worker_index owner_val.index
+        owner_val.wait_until latch
+      CountLatchKind.Blocking(latch) ->
+        latch.wait
+
+
+impl Latch for CountLatch
+  def set this:Ptr[CountLatch] -> ()
+    if (this.counter.fetch_sub 1 0) == 1
+      match this.kind
+        CountLatchKind.Stealing(mut latch, mut registry, mut worker_index) ->
+          mut registry = Arc.clone registry
+          if CoreLatch.set latch
+            registry.notify_worker_latch_is_set worker_index
+        CountLatchKind.Blocking(mut latch) ->
+          LockLatch.set latch
+
+## `&L` without any implication of `dereferenceable` for `Latch::set`
+pub struct LatchRef[L]
+  pub inner: Ptr[L]
+  pub marker: ()
+
+impl[L] LatchRef[L]
+  pub def new inner:L -> LatchRef[L]
+    LatchRef { inner: inner, marker: () }
+
+
+impl[L] Sync for LatchRef[L]
+
+impl[L] Deref for LatchRef[L]
+  type Target = L
+  def deref self -> L
+    self.inner
+
+impl[L: Latch] Latch for LatchRef[L]
+  def set this:Ptr[LatchRef[L]] -> ()
+    L.set this.inner

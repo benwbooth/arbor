@@ -1,0 +1,712 @@
+## Auto-ported from decompress.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fdeflate.huffman as huffman
+import fdeflate.tables as tables
+pub from simd_adler32 import Adler32
+pub from fdeflate.huffman import build_table
+pub from fdeflate.tables import CLCL_ORDER
+pub from fdeflate.tables import DIST_SYM_TO_DIST_BASE
+pub from fdeflate.tables import DIST_SYM_TO_DIST_EXTRA
+pub from fdeflate.tables import FIXED_DIST_TABLE
+pub from fdeflate.tables import FIXED_LITLEN_TABLE
+pub from fdeflate.tables import LEN_SYM_TO_LEN_BASE
+pub from fdeflate.tables import LEN_SYM_TO_LEN_EXTRA
+pub from fdeflate.tables import LITLEN_TABLE_ENTRIES
+
+## An error encountered while decompressing a deflate stream.
+@derive(Debug, Eq)
+pub enum DecompressionError
+  ## The zlib header is corrupt.
+  BadZlibHeader
+  ## All input was consumed, but the end of the stream hasn't been reached.
+  InsufficientInput
+  ## A block header specifies an invalid block type.
+  InvalidBlockType
+  ## An uncompressed block's NLEN value is invalid.
+  InvalidUncompressedBlockLength
+  ## Too many literals were specified.
+  InvalidHlit
+  ## Too many distance codes were specified.
+  InvalidHdist
+  ## Attempted to repeat a previous code before reading any codes, or past the end of the code
+  ## lengths.
+  InvalidCodeLengthRepeat
+  ## The stream doesn't specify a valid huffman tree.
+  BadCodeLengthHuffmanTree
+  ## The stream doesn't specify a valid huffman tree.
+  BadLiteralLengthHuffmanTree
+  ## The stream doesn't specify a valid huffman tree.
+  BadDistanceHuffmanTree
+  ## The stream contains a literal/length code that was not allowed by the header.
+  InvalidLiteralLengthCode
+  ## The stream contains a distance code that was not allowed by the header.
+  InvalidDistanceCode
+  ## The stream contains contains back-reference as the first symbol.
+  InputStartsWithRun
+  ## The stream contains a back-reference that is too far back.
+  DistanceTooFarBack
+  ## The deflate stream checksum is incorrect.
+  WrongChecksum
+  ## Extra input data.
+  ExtraInput
+
+pub struct BlockHeader
+  pub hlit: i64
+  pub hdist: i64
+  pub hclen: i64
+  pub num_lengths_read: i64
+  ## Low 3-bits are code length code length, high 5-bits are code length code.
+  pub table: Array[u32]
+  pub code_lengths: Array[u8]
+
+pub const LITERAL_ENTRY: u32 = 0x8000
+pub const EXCEPTIONAL_ENTRY: u32 = 0x4000
+pub const SECONDARY_TABLE_ENTRY: u32 = 0x2000
+## The Decompressor state for a compressed block.
+@derive(Eq, Debug)
+pub struct CompressedBlock
+  pub litlen_table: Array[u32]
+  pub secondary_table: Array[u16]
+  pub dist_table: Array[u32]
+  pub dist_secondary_table: Array[u16]
+  pub eof_code: u16
+  pub eof_mask: u16
+  pub eof_bits: u8
+
+@derive(Debug, Eq)
+pub enum State
+  ZlibHeader
+  BlockHeader
+  CodeLengthCodes
+  CodeLengths
+  CompressedData
+  UncompressedData
+  Checksum
+  Done
+
+## Decompressor for arbitrary zlib streams.
+pub struct Decompressor
+  ## State for decoding a compressed block.
+  pub compression: CompressedBlock
+  pub r_header: BlockHeader
+  pub uncompressed_bytes_left: u16
+  pub buffer: u64
+  pub nbits: u8
+  pub queued_rle: Option[(u8, i64)]
+  pub queued_backref: Option[(i64, i64)]
+  pub last_block: bool
+  pub fixed_table: bool
+  pub state: State
+  pub checksum: Adler32
+  pub ignore_adler32: bool
+
+impl Decompressor
+  pub def default -> Decompressor
+    Decompressor.new
+
+  pub def default_val -> Decompressor = Decompressor.default
+
+impl Decompressor
+  ## Create a new decompressor.
+  pub def new -> Decompressor
+    Decompressor { buffer: 0, nbits: 0, compression: CompressedBlock { litlen_table: [0; 4096], dist_table: [0; 512], secondary_table: [], dist_secondary_table: [], eof_code: 0, eof_mask: 0, eof_bits: 0 }, r_header: BlockHeader, uncompressed_bytes_left: 0, queued_rle: None, queued_backref: None, checksum: Adler32.new, state: State.ZlibHeader, last_block: false, ignore_adler32: false, fixed_table: false }
+
+  ## Ignore the checksum at the end of the stream.
+  pub def ignore_adler32 inout self -> ()
+    self.ignore_adler32 = true
+
+  pub def fill_buffer inout self inout input:Array[u8] -> ()
+    if input.length >= 8
+      self.buffer = (self.buffer | ((u64.from_le_bytes input[:8].try_into.unwrap) << self.nbits))
+      input = input[((63 - (trunc_i64 self.nbits)) / 8):]
+      self.nbits = (self.nbits | 56)
+    else
+      min_val = input.length
+      min_val_2 = (63 - (trunc_i64 self.nbits)) / 8
+      nbytes = if (min_val < min_val_2) == true then min_val else min_val_2
+      mut input_data = [0; 8]
+      input_data[:nbytes].copy_from_slice input[:nbytes]
+      self.buffer = (self.buffer | (((u64.from_le_bytes input_data).checked_shl (trunc_u32 self.nbits)) ?? 0))
+      self.nbits += (trunc_u8 nbytes) * 8
+      input = input[nbytes:]
+
+  pub def peak_bits inout self nbits:u8 -> u64
+    assert ((nbits <= 56) and (nbits <= self.nbits))
+    self.buffer & ((1 << nbits) - 1)
+
+  pub def consume_bits inout self nbits:u8 -> ()
+    assert (self.nbits >= nbits)
+    self.buffer = (self.buffer >> nbits)
+    self.nbits -= nbits
+
+  pub def read_block_header inout self inout remaining_input:Array[u8] -> Result[(), DecompressionError]
+    self.fill_buffer remaining_input
+    if self.nbits < 10
+      return Ok ()
+    start = self.peak_bits 3
+    self.last_block = (start & 1) != 0
+    match start >> 1
+      0b00 ->
+        align_bits = (self.nbits - 3) % 8
+        mut header_bits = (3 + 32) + align_bits
+        if self.nbits < header_bits
+          return Ok ()
+        len = trunc_u16 ((self.peak_bits (align_bits + 19)) >> (align_bits + 3))
+        nlen = trunc_u16 ((self.peak_bits header_bits) >> (align_bits + 19))
+        if nlen != (~len)
+          return Err DecompressionError.InvalidUncompressedBlockLength
+        self.state = State.UncompressedData
+        self.uncompressed_bytes_left = len
+        self.consume_bits header_bits
+        Ok ()
+      0b01 ->
+        self.consume_bits 3
+        if (self.peak_bits 7) == 0
+          self.consume_bits 7
+          if self.last_block
+            self.state = State.Checksum
+            return Ok ()
+          while (self.nbits >= 10) and ((self.peak_bits 10) == 0b010)
+            self.consume_bits 10
+            self.fill_buffer remaining_input
+          return self.read_block_header remaining_input
+        if not self.fixed_table
+          self.fixed_table = true
+          for chunk in self.compression.litlen_table.chunks_exact_mut 512
+            chunk.copy_from_slice FIXED_LITLEN_TABLE
+          for chunk in self.compression.dist_table.chunks_exact_mut 32
+            chunk.copy_from_slice FIXED_DIST_TABLE
+          self.compression.eof_bits = 7
+          self.compression.eof_code = 0
+          self.compression.eof_mask = 0x7f
+        self.state = State.CompressedData
+        Ok ()
+      0b10 ->
+        if self.nbits < 17
+          return Ok ()
+        self.r_header.hlit = (trunc_i64 ((self.peak_bits 8) >> 3)) + 257
+        self.r_header.hdist = (trunc_i64 ((self.peak_bits 13) >> 8)) + 1
+        self.r_header.hclen = (trunc_i64 ((self.peak_bits 17) >> 13)) + 4
+        if self.r_header.hlit > 286
+          return Err DecompressionError.InvalidHlit
+        if self.r_header.hdist > 30
+          return Err DecompressionError.InvalidHdist
+        self.consume_bits 17
+        self.state = State.CodeLengthCodes
+        self.fixed_table = false
+        Ok ()
+      0b11 ->
+        Err DecompressionError.InvalidBlockType
+      _ ->
+        panic "unreachable"
+
+  pub def read_code_length_codes inout self inout remaining_input:Array[u8] -> Result[(), DecompressionError]
+    self.fill_buffer remaining_input
+    if ((trunc_i64 self.nbits) + (remaining_input.length * 8)) < (3 * self.r_header.hclen)
+      return Ok ()
+    mut code_length_lengths = [0; 19]
+    for i in 0..self.r_header.hclen
+      code_length_lengths[CLCL_ORDER[i]] = trunc_u8 (self.peak_bits 3)
+      self.consume_bits 3
+      if i == 17
+        self.fill_buffer remaining_input
+    mut codes = [0; 19]
+    if not (build_table code_length_lengths [] codes self.r_header.table [] false false)
+      return Err DecompressionError.BadCodeLengthHuffmanTree
+    self.state = State.CodeLengths
+    self.r_header.num_lengths_read = 0
+    Ok ()
+
+  pub def read_code_lengths inout self inout remaining_input:Array[u8] -> Result[(), DecompressionError]
+    total_lengths = self.r_header.hlit + self.r_header.hdist
+    while self.r_header.num_lengths_read < total_lengths
+      self.fill_buffer remaining_input
+      if self.nbits < 7
+        return Ok ()
+      code = self.peak_bits 7
+      entry = self.r_header.table[trunc_i64 code]
+      mut length = trunc_u8 (entry & 0x7)
+      symbol = trunc_u8 (entry >> 16)
+      assert (length != 0)
+      mut matched = false
+      if not matched
+        if ((symbol >= 0) and (symbol <= 15))
+          matched = true
+          self.r_header.code_lengths[self.r_header.num_lengths_read] = symbol
+          self.r_header.num_lengths_read += 1
+          self.consume_bits length
+      if not matched
+        if ((symbol >= 16) and (symbol <= 18))
+          matched = true
+          match_val = match symbol
+            16 -> (3, 2)
+            17 -> (3, 3)
+            18 -> (11, 7)
+            _ -> panic "unreachable"
+          (base_repeat, extra_bits) = match_val
+          if self.nbits < (length + extra_bits)
+            return Ok ()
+          value = match symbol
+            16 ->
+              opt_val = self.r_header.num_lengths_read.checked_sub 1
+              self.r_header.code_lengths[(if (opt_val.is_some) == true then Ok (opt_val.unwrap) else Err DecompressionError.InvalidCodeLengthRepeat)?]
+            17 -> 0
+            18 -> 0
+            _ -> panic "unreachable"
+          repeat = (trunc_i64 ((self.peak_bits (length + extra_bits)) >> length)) + base_repeat
+          if (self.r_header.num_lengths_read + repeat) > total_lengths
+            return Err DecompressionError.InvalidCodeLengthRepeat
+          for i in 0..repeat
+            self.r_header.code_lengths[self.r_header.num_lengths_read + i] = value
+          self.r_header.num_lengths_read += repeat
+          self.consume_bits (length + extra_bits)
+      if not matched
+        matched = true
+        panic "unreachable"
+    self.r_header.code_lengths.copy_within (self.r_header.hlit..total_lengths) 288
+    for i in self.r_header.hlit..288
+      self.r_header.code_lengths[i] = 0
+    for i in (288 + self.r_header.hdist)..320
+      self.r_header.code_lengths[i] = 0
+    (Decompressor.build_tables self.r_header.hlit self.r_header.code_lengths self.compression)?
+    self.state = State.CompressedData
+    Ok ()
+
+  pub def build_tables hlit:i64 code_lengths:Array[u8] inout compression:CompressedBlock -> Result[(), DecompressionError]
+    if code_lengths[256] == 0
+      return Err DecompressionError.BadLiteralLengthHuffmanTree
+    mut codes = [0; 288]
+    compression.secondary_table.clear
+    if not (huffman.build_table code_lengths[:hlit] LITLEN_TABLE_ENTRIES codes[:hlit] compression.litlen_table compression.secondary_table false true)
+      return Err DecompressionError.BadCodeLengthHuffmanTree
+    compression.eof_code = codes[256]
+    compression.eof_mask = (1 << code_lengths[256]) - 1
+    compression.eof_bits = code_lengths[256]
+    mut lengths = code_lengths[288:320]
+    if lengths == [0; 32]
+      compression.dist_table.fill 0
+    else
+      mut dist_codes = [0; 32]
+      if not (huffman.build_table lengths tables.DISTANCE_TABLE_ENTRIES dist_codes compression.dist_table compression.dist_secondary_table true false)
+        return Err DecompressionError.BadDistanceHuffmanTree
+    Ok ()
+
+  pub def read_compressed inout self inout remaining_input:Array[u8] inout output:Array[u8] output_index_in:i64 -> Result[i64, DecompressionError]
+    mut output_index = output_index_in
+    self.fill_buffer remaining_input
+    mut litlen_entry = self.compression.litlen_table[trunc_i64 (self.buffer & 0xfff)]
+    while ((self.state == State.CompressedData) and ((output_index + 8) <= output.length)) and (remaining_input.length >= 8)
+      mut bits = 0
+      mut litlen_code_bits = trunc_u8 litlen_entry
+      if (litlen_entry & LITERAL_ENTRY) != 0
+        litlen_entry2 = self.compression.litlen_table[trunc_i64 ((self.buffer >> litlen_code_bits) & 0xfff)]
+        litlen_code_bits2 = trunc_u8 litlen_entry2
+        litlen_entry3 = self.compression.litlen_table[trunc_i64 ((self.buffer >> (litlen_code_bits + litlen_code_bits2)) & 0xfff)]
+        litlen_code_bits3 = trunc_u8 litlen_entry3
+        litlen_entry4 = self.compression.litlen_table[trunc_i64 ((self.buffer >> ((litlen_code_bits + litlen_code_bits2) + litlen_code_bits3)) & 0xfff)]
+        advance_output_bytes = trunc_i64 ((litlen_entry & 0xf00) >> 8)
+        output[output_index] = trunc_u8 (litlen_entry >> 16)
+        output[output_index + 1] = trunc_u8 (litlen_entry >> 24)
+        output_index += advance_output_bytes
+        if (litlen_entry2 & LITERAL_ENTRY) != 0
+          advance_output_bytes2 = trunc_i64 ((litlen_entry2 & 0xf00) >> 8)
+          output[output_index] = trunc_u8 (litlen_entry2 >> 16)
+          output[output_index + 1] = trunc_u8 (litlen_entry2 >> 24)
+          output_index += advance_output_bytes2
+          if (litlen_entry3 & LITERAL_ENTRY) != 0
+            advance_output_bytes3 = trunc_i64 ((litlen_entry3 & 0xf00) >> 8)
+            output[output_index] = trunc_u8 (litlen_entry3 >> 16)
+            output[output_index + 1] = trunc_u8 (litlen_entry3 >> 24)
+            output_index += advance_output_bytes3
+            litlen_entry = litlen_entry4
+            self.consume_bits ((litlen_code_bits + litlen_code_bits2) + litlen_code_bits3)
+            self.fill_buffer remaining_input
+            continue
+          else
+            self.consume_bits (litlen_code_bits + litlen_code_bits2)
+            litlen_entry = litlen_entry3
+            litlen_code_bits = litlen_code_bits3
+            self.fill_buffer remaining_input
+            bits = self.buffer
+        else
+          self.consume_bits litlen_code_bits
+          bits = self.buffer
+          litlen_entry = litlen_entry2
+          litlen_code_bits = litlen_code_bits2
+          if self.nbits < 48
+            self.fill_buffer remaining_input
+      else
+        bits = self.buffer
+      branch_val = do
+        if (litlen_entry & EXCEPTIONAL_ENTRY) == 0
+          (litlen_entry >> 16, trunc_u8 (litlen_entry >> 8), litlen_code_bits)
+        elif (litlen_entry & SECONDARY_TABLE_ENTRY) != 0
+          secondary_table_index = (litlen_entry >> 16) + ((trunc_u32 (bits >> 12)) & (litlen_entry & 0xff))
+          secondary_entry = self.compression.secondary_table[trunc_i64 secondary_table_index]
+          litlen_symbol = secondary_entry >> 4
+          mut litlen_code_bits = trunc_u8 (secondary_entry & 0xf)
+          match litlen_symbol
+            0..=255 ->
+              self.consume_bits litlen_code_bits
+              litlen_entry = self.compression.litlen_table[trunc_i64 (self.buffer & 0xfff)]
+              self.fill_buffer remaining_input
+              output[output_index] = trunc_u8 litlen_symbol
+              output_index += 1
+              continue
+              ()
+            256 ->
+              self.consume_bits litlen_code_bits
+              match_val = match self.last_block
+                true -> State.Checksum
+                false -> State.BlockHeader
+              self.state = match_val
+              break
+              ()
+            _ ->
+              (trunc_u32 LEN_SYM_TO_LEN_BASE[(trunc_i64 litlen_symbol) - 257], LEN_SYM_TO_LEN_EXTRA[(trunc_i64 litlen_symbol) - 257], litlen_code_bits)
+        elif litlen_code_bits == 0
+          return Err DecompressionError.InvalidLiteralLengthCode
+          ()
+        else
+          self.consume_bits litlen_code_bits
+          match_val_2 = match self.last_block
+            true -> State.Checksum
+            false -> State.BlockHeader
+          self.state = match_val_2
+          break
+          ()
+      mut (length_base, length_extra_bits, litlen_code_bits) = branch_val
+      bits = (bits >> litlen_code_bits)
+      length_extra_mask = (1 << length_extra_bits) - 1
+      length = (trunc_i64 length_base) + (trunc_i64 (bits & length_extra_mask))
+      bits = (bits >> length_extra_bits)
+      dist_entry = self.compression.dist_table[trunc_i64 (bits & 0x1ff)]
+      branch_val_2 = do
+        if (dist_entry & LITERAL_ENTRY) != 0
+          (trunc_u16 (dist_entry >> 16), (trunc_u8 (dist_entry >> 8)) & 0xf, trunc_u8 dist_entry)
+        elif (dist_entry >> 8) == 0
+          return Err DecompressionError.InvalidDistanceCode
+          ()
+        else
+          secondary_table_index = (dist_entry >> 16) + ((trunc_u32 (bits >> 9)) & (dist_entry & 0xff))
+          secondary_entry = self.compression.dist_secondary_table[trunc_i64 secondary_table_index]
+          dist_symbol = trunc_i64 (secondary_entry >> 4)
+          if dist_symbol >= 30
+            return Err DecompressionError.InvalidDistanceCode
+          (DIST_SYM_TO_DIST_BASE[dist_symbol], DIST_SYM_TO_DIST_EXTRA[dist_symbol], trunc_u8 (secondary_entry & 0xf))
+      (dist_base, dist_extra_bits, dist_code_bits) = branch_val_2
+      bits = (bits >> dist_code_bits)
+      dist = (trunc_i64 dist_base) + (trunc_i64 (bits & ((1 << dist_extra_bits) - 1)))
+      if dist > output_index
+        return Err DecompressionError.DistanceTooFarBack
+      self.consume_bits (((litlen_code_bits + length_extra_bits) + dist_code_bits) + dist_extra_bits)
+      self.fill_buffer remaining_input
+      litlen_entry = self.compression.litlen_table[trunc_i64 (self.buffer & 0xfff)]
+      min_val = output.length - output_index
+      copy_length = if (length < min_val) == true then length else min_val
+      if dist == 1
+        mut last = output[output_index - 1]
+        output[output_index:][:copy_length].fill last
+        if copy_length < length
+          self.queued_rle = Some (last, length - copy_length)
+          output_index = output.length
+          break
+      elif ((output_index + length) + 15) <= output.length
+        start = output_index - dist
+        output.copy_within (start..(start + 16)) output_index
+        if (length > 16) or (dist < 16)
+          min_val_2 = 16
+          for i in ((((0..length).step_by) (if (dist < min_val_2) == true then dist else min_val_2)).skip) 1
+            output.copy_within (start + i)..((start + i) + 16) (output_index + i)
+      else
+        if dist < copy_length
+          for i in 0..copy_length
+            output[output_index + i] = output[(output_index + i) - dist]
+        else
+          output.copy_within (output_index - dist)..((output_index + copy_length) - dist) output_index
+        if copy_length < length
+          self.queued_backref = Some (dist, length - copy_length)
+          output_index = output.length
+          break
+      output_index += copy_length
+    while let State.CompressedData = self.state
+      self.fill_buffer remaining_input
+      if output_index == output.length
+        break
+      mut bits = self.buffer
+      mut litlen_entry = self.compression.litlen_table[trunc_i64 (bits & 0xfff)]
+      mut litlen_code_bits = trunc_u8 litlen_entry
+      if (litlen_entry & LITERAL_ENTRY) != 0
+        advance_output_bytes = trunc_i64 ((litlen_entry & 0xf00) >> 8)
+        if self.nbits < litlen_code_bits
+          break
+        elif (output_index + 1) < output.length
+          output[output_index] = trunc_u8 (litlen_entry >> 16)
+          output[output_index + 1] = trunc_u8 (litlen_entry >> 24)
+          output_index += advance_output_bytes
+          self.consume_bits litlen_code_bits
+          continue
+        elif (output_index + advance_output_bytes) == output.length
+          assert_eq advance_output_bytes 1
+          output[output_index] = trunc_u8 (litlen_entry >> 16)
+          output_index += 1
+          self.consume_bits litlen_code_bits
+          break
+        else
+          assert_eq advance_output_bytes 2
+          output[output_index] = trunc_u8 (litlen_entry >> 16)
+          self.queued_rle = Some (trunc_u8 (litlen_entry >> 24), 1)
+          output_index += 1
+          self.consume_bits litlen_code_bits
+          break
+      branch_val_3 = do
+        if (litlen_entry & EXCEPTIONAL_ENTRY) == 0
+          (litlen_entry >> 16, trunc_u8 (litlen_entry >> 8), litlen_code_bits)
+        elif (litlen_entry & SECONDARY_TABLE_ENTRY) != 0
+          secondary_table_index = (litlen_entry >> 16) + ((trunc_u32 (bits >> 12)) & (litlen_entry & 0xff))
+          secondary_entry = self.compression.secondary_table[trunc_i64 secondary_table_index]
+          litlen_symbol = secondary_entry >> 4
+          mut litlen_code_bits = trunc_u8 (secondary_entry & 0xf)
+          if self.nbits < litlen_code_bits
+            break
+          elif litlen_symbol < 256
+            self.consume_bits litlen_code_bits
+            output[output_index] = trunc_u8 litlen_symbol
+            output_index += 1
+            continue
+          elif litlen_symbol == 256
+            self.consume_bits litlen_code_bits
+            match_val_3 = match self.last_block
+              true -> State.Checksum
+              false -> State.BlockHeader
+            self.state = match_val_3
+            break
+          (trunc_u32 LEN_SYM_TO_LEN_BASE[(trunc_i64 litlen_symbol) - 257], LEN_SYM_TO_LEN_EXTRA[(trunc_i64 litlen_symbol) - 257], litlen_code_bits)
+        elif litlen_code_bits == 0
+          return Err DecompressionError.InvalidLiteralLengthCode
+          ()
+        else
+          if self.nbits < litlen_code_bits
+            break
+          self.consume_bits litlen_code_bits
+          match_val_4 = match self.last_block
+            true -> State.Checksum
+            false -> State.BlockHeader
+          self.state = match_val_4
+          break
+          ()
+      mut (length_base, length_extra_bits, litlen_code_bits) = branch_val_3
+      bits = (bits >> litlen_code_bits)
+      length_extra_mask = (1 << length_extra_bits) - 1
+      length = (trunc_i64 length_base) + (trunc_i64 (bits & length_extra_mask))
+      bits = (bits >> length_extra_bits)
+      dist_entry = self.compression.dist_table[trunc_i64 (bits & 0x1ff)]
+      branch_val_4 = do
+        if (dist_entry & LITERAL_ENTRY) != 0
+          (trunc_u16 (dist_entry >> 16), (trunc_u8 (dist_entry >> 8)) & 0xf, trunc_u8 dist_entry)
+        elif self.nbits > ((litlen_code_bits + length_extra_bits) + 9)
+          if (dist_entry >> 8) == 0
+            return Err DecompressionError.InvalidDistanceCode
+          secondary_table_index = (dist_entry >> 16) + ((trunc_u32 (bits >> 9)) & (dist_entry & 0xff))
+          secondary_entry = self.compression.dist_secondary_table[trunc_i64 secondary_table_index]
+          dist_symbol = trunc_i64 (secondary_entry >> 4)
+          if dist_symbol >= 30
+            return Err DecompressionError.InvalidDistanceCode
+          (DIST_SYM_TO_DIST_BASE[dist_symbol], DIST_SYM_TO_DIST_EXTRA[dist_symbol], trunc_u8 (secondary_entry & 0xf))
+        else
+          break
+          ()
+      (dist_base, dist_extra_bits, dist_code_bits) = branch_val_4
+      bits = (bits >> dist_code_bits)
+      dist = (trunc_i64 dist_base) + (trunc_i64 (bits & ((1 << dist_extra_bits) - 1)))
+      mut total_bits = ((litlen_code_bits + length_extra_bits) + dist_code_bits) + dist_extra_bits
+      if self.nbits < total_bits
+        break
+      elif dist > output_index
+        return Err DecompressionError.DistanceTooFarBack
+      self.consume_bits total_bits
+      min_val_3 = output.length - output_index
+      copy_length = if (length < min_val_3) == true then length else min_val_3
+      if dist == 1
+        mut last = output[output_index - 1]
+        output[output_index:][:copy_length].fill last
+        if copy_length < length
+          self.queued_rle = Some (last, length - copy_length)
+          output_index = output.length
+          break
+      elif ((output_index + length) + 15) <= output.length
+        start = output_index - dist
+        output.copy_within (start..(start + 16)) output_index
+        if (length > 16) or (dist < 16)
+          min_val_4 = 16
+          for i in ((((0..length).step_by) (if (dist < min_val_4) == true then dist else min_val_4)).skip) 1
+            output.copy_within (start + i)..((start + i) + 16) (output_index + i)
+      else
+        if dist < copy_length
+          for i in 0..copy_length
+            output[output_index + i] = output[(output_index + i) - dist]
+        else
+          output.copy_within (output_index - dist)..((output_index + copy_length) - dist) output_index
+        if copy_length < length
+          self.queued_backref = Some (dist, length - copy_length)
+          output_index = output.length
+          break
+      output_index += copy_length
+    if ((((self.state == State.CompressedData) and self.queued_backref.is_none) and self.queued_rle.is_none) and (self.nbits >= 15)) and (((trunc_u16 (self.peak_bits 15)) & self.compression.eof_mask) == self.compression.eof_code)
+      self.consume_bits self.compression.eof_bits
+      match_val_5 = match self.last_block
+        true -> State.Checksum
+        false -> State.BlockHeader
+      self.state = match_val_5
+    Ok output_index
+
+  ## Decompresses a chunk of data.
+  ##
+  ## Returns the number of bytes read from `input` and the number of bytes written to `output`,
+  ## or an error if the deflate stream is not valid. `input` is the compressed data. `output` is
+  ## the buffer to write the decompressed data to, starting at index `output_position`.
+  ## `end_of_input` indicates whether more data may be available in the future.
+  ##
+  ## The contents of `output` after `output_position` are ignored. However, this function may
+  ## write additional data to `output` past what is indicated by the return value.
+  ##
+  ## When this function returns `Ok`, at least one of the following is true:
+  ## - The input is fully consumed.
+  ## - The output is full but there are more bytes to output.
+  ## - The deflate stream is complete (and `is_done` will return true).
+  ##
+  ## # Panics
+  ##
+  ## This function will panic if `output_position` is out of bounds.
+  pub def read inout self input:Array[u8] inout output:Array[u8] output_position:i64 end_of_input:bool -> Result[(i64, i64), DecompressionError]
+    if let State.Done = self.state
+      return Ok (0, 0)
+    assert (output_position <= output.length)
+    mut remaining_input = input
+    mut output_index = output_position
+    if let Some((mut data, mut len)) = self.queued_rle.take
+      min_val = output.length - output_index
+      n = if (len < min_val) == true then len else min_val
+      output[output_index:][:n].fill data
+      output_index += n
+      if n < len
+        self.queued_rle = Some (data, len - n)
+        return Ok (0, n)
+    if let Some((mut dist, mut len)) = self.queued_backref.take
+      min_val_2 = output.length - output_index
+      n = if (len < min_val_2) == true then len else min_val_2
+      for i in 0..n
+        output[output_index + i] = output[(output_index + i) - dist]
+      output_index += n
+      if n < len
+        self.queued_backref = Some (dist, len - n)
+        return Ok (0, n)
+    mut last_state = None
+    while last_state != (Some self.state)
+      last_state = Some self.state
+      match self.state
+        State.ZlibHeader ->
+          self.fill_buffer remaining_input
+          if self.nbits < 16
+            break
+          input0 = self.peak_bits 8
+          input1 = ((self.peak_bits 16) >> 8) & 0xff
+          if ((((input0 & 0x0f) != 0x08) or ((input0 & 0xf0) > 0x70)) or ((input1 & 0x20) != 0)) or ((((input0 << 8) | input1) % 31) != 0)
+            return Err DecompressionError.BadZlibHeader
+          self.consume_bits 16
+          self.state = State.BlockHeader
+        State.BlockHeader ->
+          (self.read_block_header remaining_input)?
+        State.CodeLengthCodes ->
+          (self.read_code_length_codes remaining_input)?
+        State.CodeLengths ->
+          (self.read_code_lengths remaining_input)?
+        State.CompressedData ->
+          output_index = (self.read_compressed remaining_input output output_index)?
+        State.UncompressedData ->
+          assert_eq (self.nbits % 8) 0
+          while ((self.nbits > 0) and (self.uncompressed_bytes_left > 0)) and (output_index < output.length)
+            output[output_index] = trunc_u8 (self.peak_bits 8)
+            self.consume_bits 8
+            output_index += 1
+            self.uncompressed_bytes_left -= 1
+          if self.nbits == 0
+            self.buffer = 0
+          min_val_3 = trunc_i64 self.uncompressed_bytes_left
+          min_val_4 = remaining_input.length
+          min_val_5 = if (min_val_3 < min_val_4) == true then min_val_3 else min_val_4
+          min_val_6 = output.length - output_index
+          copy_bytes = if (min_val_5 < min_val_6) == true then min_val_5 else min_val_6
+          output[output_index:][:copy_bytes].copy_from_slice remaining_input[:copy_bytes]
+          remaining_input = remaining_input[copy_bytes:]
+          output_index += copy_bytes
+          self.uncompressed_bytes_left -= trunc_u16 copy_bytes
+          if self.uncompressed_bytes_left == 0
+            self.state = if (self.last_block) == true then State.Checksum else State.BlockHeader
+        State.Checksum ->
+          self.fill_buffer remaining_input
+          mut align_bits = self.nbits % 8
+          if self.nbits >= (32 + align_bits)
+            self.checksum.write output[output_position:output_index]
+            if align_bits != 0
+              self.consume_bits align_bits
+            if (not self.ignore_adler32) and ((trunc_u32 (self.peak_bits 32)).swap_bytes != self.checksum.finish)
+              return Err DecompressionError.WrongChecksum
+            self.state = State.Done
+            self.consume_bits 32
+            break
+        State.Done ->
+          panic "unreachable"
+    if (not self.ignore_adler32) and (self.state != State.Done)
+      self.checksum.write output[output_position:output_index]
+    if ((self.state == State.Done) or (not end_of_input)) or (output_index == output.length)
+      input_left = remaining_input.length
+      Ok (input.length - input_left, output_index - output_position)
+    else
+      Err DecompressionError.InsufficientInput
+
+  ## Returns true if the decompressor has finished decompressing the input.
+  pub def is_done self -> bool
+    self.state == State.Done
+
+
+## Decompress the given data.
+pub def decompress_to_vec input:Array[u8] -> Result[Array[u8], DecompressionError]
+  match decompress_to_vec_bounded input 9223372036854775807
+    Ok(mut output) -> Ok output
+    Err(BoundedDecompressionError.DecompressionError(mut inner)) -> Err inner
+    Err(BoundedDecompressionError.OutputTooLarge(_)) -> panic "Impossible to allocate more than isize::MAX bytes"
+    _ -> panic "non-exhaustive match"
+
+## An error encountered while decompressing a deflate stream given a bounded maximum output.
+pub enum BoundedDecompressionError
+  ## The input is not a valid deflate stream.
+  DecompressionError(inner: DecompressionError)
+  ## The output is too large.
+  OutputTooLarge(partial_output: Array[u8])
+
+impl From[DecompressionError] for BoundedDecompressionError
+  def r_from inner:DecompressionError -> BoundedDecompressionError
+    BoundedDecompressionError.DecompressionError inner
+
+## Decompress the given data, returning an error if the output is larger than
+## `maxlen` bytes.
+pub def decompress_to_vec_bounded input:Array[u8] maxlen:i64 -> Result[Array[u8], BoundedDecompressionError]
+  mut decoder = Decompressor.new
+  min_val = 1024
+  mut output = [0; if (min_val < maxlen) == true then min_val else maxlen]
+  mut input_index = 0
+  mut output_index = 0
+  while true
+    (consumed, produced) = (decoder.read input[input_index:] output output_index true)?
+    input_index += consumed
+    output_index += produced
+    if decoder.is_done or (output_index == maxlen)
+      break
+    min_val_2 = output_index + (32 * 1024)
+    output.resize (if (min_val_2 < maxlen) == true then min_val_2 else maxlen) 0
+  output.resize output_index 0
+  if decoder.is_done
+    Ok output
+  else
+    Err (BoundedDecompressionError.OutputTooLarge output)

@@ -1,0 +1,2225 @@
+## Auto-ported from atomic.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import path
+import sync
+import log
+import tracing
+import tracing.__macro_support
+import tracing.metadata
+import tracing.callsite
+import tracing.subscriber
+import tracing.level_filters
+import tracing.field
+import tracing.log
+import tracing.dispatcher
+import backend
+import bitflags
+pub from drm.control import Device as ControlDevice
+pub from drm.control.atomic import AtomicModeReq
+pub from drm.control.connector import Interface
+pub from drm.control.property import ValueType
+pub from drm.control import AtomicCommitFlags
+pub from drm.control import Mode
+pub from drm.control import PlaneType
+pub from drm.control import connector
+pub from drm.control import crtc
+pub from drm.control.dumbbuffer import DumbBuffer
+pub from drm.control import framebuffer
+pub from drm.control import plane
+pub from drm.control import property
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from smithay.backend.drm.app_error import AccessError
+pub from smithay.utils import Coordinate
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Transform
+pub from smithay.backend.allocator.format import get_bpp
+pub from smithay.backend.allocator.format import get_depth
+pub from smithay.backend.drm import DrmDeviceFd
+pub from smithay.backend.drm.device import DrmDeviceInternal
+pub from smithay.backend.drm.device.atomic import PropMapping
+pub from smithay.backend.drm.device.atomic import map_props
+pub from smithay.backend.drm.app_error import Error
+pub from smithay.backend.drm import plane_type
+pub from smithay.utils import DevPath
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from backend.drm.surface import PlaneConfig
+pub from backend.drm.surface import PlaneState
+pub from backend.drm.surface import VrrSupport
+pub from tracing import Level
+pub from tracing import Span
+pub from tracing import Event
+pub from bitflags import Flag
+
+pub struct State
+  pub active: bool
+  pub mode: Mode
+  pub blob: property.Value
+  pub vrr: bool
+  pub connectors: Set[connector.Handle]
+
+impl Debug for State
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field5_finish f "State" "active" self.active "mode" self.mode "blob" self.blob "vrr" self.vrr "connectors" self.connectors
+
+impl State
+  pub def clone self -> State
+    State { active: Clone.clone self.active, mode: Clone.clone self.mode, blob: Clone.clone self.blob, vrr: Clone.clone self.vrr, connectors: Clone.clone self.connectors }
+
+impl PartialEq for State
+  def eq self other:State -> bool
+    (((self.active == other.active) and (self.mode == other.mode)) and (self.vrr == other.vrr)) and (self.connectors == other.connectors)
+
+impl State
+  pub def current_state[A: DevPath + ControlDevice] fd:A crtc:crtc.Handle inout prop_mapping:PropMapping -> Result[State, Error]
+    call_res = (fd.get_crtc crtc).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Error loading crtc info", dev: fd.dev_path, source: source })
+    crtc_info = call_res?
+    helper = fn ()
+      Err (())
+    current_mode = (crtc_info.mode) ?? ()
+    current_blob = match crtc_info.mode
+      Some(mut mode) ->
+        call_res_2 = (fd.create_property_blob mode).map_err fn (source)
+          Error.Access (AccessError { errmsg: "Failed to create Property Blob for mode", dev: fd.dev_path, source: source })
+        call_res_2?
+      None -> property.Value.Unknown 0
+    call_res_3 = fd.resource_handles.map_err fn (source)
+      Error.Access (AccessError { errmsg: "Error loading drm resources", dev: fd.dev_path, source: source })
+    res_handles = call_res_3?
+    mut current_connectors = Set {}
+    (map_props fd res_handles.connectors prop_mapping.connectors)?
+    for _conn in res_handles.connectors
+      mut conn = _conn
+      mut crtc_prop = (prop_mapping.conn_prop_handle conn "CRTC_ID")?
+      if let (Ok(mut crtc_prop_info), Ok(mut props)) = (fd.get_property crtc_prop, fd.get_properties conn)
+        (ids, vals) = props.as_props_and_values
+        for (mut id, mut val) in ids.zip vals
+          if id == crtc_prop
+            if let property.Value.CRTC(Some(mut conn_crtc)) = crtc_prop_info.value_type.convert_value val
+              if conn_crtc == crtc
+                current_connectors.insert conn
+            break
+    mut active = None
+    mut vrr = None
+    if let Ok(props) = fd.get_properties crtc
+      active_prop = (prop_mapping.crtcs.get crtc).and_then (fn (m:Dict[String, property.Handle]) = m.get "ACTIVE")
+      vrr_prop = (prop_mapping.crtcs.get crtc).and_then (fn (m:Dict[String, property.Handle]) = m.get "VRR_ENABLED")
+      (ids, vals) = props.as_props_and_values
+      for (mut id, mut val) in ids.zip vals
+        if (Some id) == active_prop
+          active = (property.ValueType.Boolean.convert_value val).as_boolean
+          break
+        if (Some id) == vrr_prop
+          vrr = (property.ValueType.Boolean.convert_value val).as_boolean
+          break
+    Ok (State { active: active ?? false, mode: current_mode, blob: current_blob, vrr: vrr ?? false, connectors: current_connectors })
+
+  pub def clear inout self -> ()
+    self.mode = Mode.default_val
+    self.blob = property.Value.Unknown 0
+    self.connectors.clear
+    self.active = false
+    self.vrr = false
+
+
+pub struct AtomicDrmSurface
+  pub fd: DrmDeviceInternal
+  pub active: sync.AtomicBool
+  pub crtc: crtc.Handle
+  pub plane: plane.Handle
+  pub used_planes: Mutex[Set[plane.Handle]]
+  pub prop_mapping: Mutex[PropMapping]
+  pub state: Mutex[State]
+  pub pending: Mutex[State]
+  pub span: Span
+
+impl Debug for AtomicDrmSurface
+  def fmt self inout f:Formatter -> Result
+    mut names = ["fd", "active", "crtc", "plane", "used_planes", "prop_mapping", "state", "pending", "span"]
+    mut values: Array[dyn Debug] = [self.fd, self.active, self.crtc, self.plane, self.used_planes, self.prop_mapping, self.state, self.pending, self.span]
+    Formatter.debug_struct_fields_finish f "AtomicDrmSurface" names values
+
+impl AtomicDrmSurface
+  pub def new fd:DrmDeviceInternal active:sync.AtomicBool crtc:crtc.Handle plane:plane.Handle prop_mapping:Mutex[PropMapping] mode:Mode connectors:Array[connector.Handle] -> Result[AtomicDrmSurface, Error]
+    span = do
+      __CALLSITE: DefaultCallsite = do
+        block_val = do
+          NAME: FieldName[__cg920578730_230] = tracing.__macro_support.FieldName.new "crtc"
+          NAME
+        META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "drm_atomic" "smithay::backend::drm::surface::atomic" tracing.Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 189) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new [block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+        tracing.callsite.DefaultCallsite.new META
+      mut interest = tracing.subscriber.Interest.never
+      mut cond = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+      if cond
+        cond = do
+          interest = __CALLSITE.interest
+          not interest.is_never
+      if cond and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut meta = __CALLSITE.metadata
+        block_val_2 = do
+          meta.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug crtc)]
+        Span.new meta block_val_2
+      else
+        span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+        match_val = match Level.INFO
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            block_val_3 = do
+              __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug crtc)]
+            span.record_all block_val_3
+          else
+            ()
+        else
+          ()
+        span
+    mut _guard = span.enter
+    __CALLSITE: DefaultCallsite = do
+      META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:191" "smithay::backend::drm::surface::atomic" Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 191) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+      tracing.callsite.DefaultCallsite.new META
+    mut cond_2 = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+    if cond_2
+      cond_2 = do
+        mut interest = __CALLSITE.interest
+        (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+    mut enabled = cond_2
+    if (enabled and true)
+      block_val_4 = do
+        __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Initializing drm surface ($crtc:$plane) with mode $mode and connectors $connectors"]
+      helper = fn (value_set_in:ValueSet)
+        mut value_set = value_set_in
+        mut meta = __CALLSITE.metadata
+        Event.dispatch meta value_set
+        match_val_2 = match Level.INFO
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.INFO
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                tracing.__macro_support.__tracing_log meta logger log_meta value_set
+          else
+            ()
+        else
+          ()
+        ()
+      helper block_val_4
+    else
+      match_val_3 = match Level.INFO
+        tracing.Level.ERROR -> tracing.log.Level.Error
+        tracing.Level.WARN -> tracing.log.Level.Warn
+        tracing.Level.INFO -> tracing.log.Level.Info
+        tracing.Level.DEBUG -> tracing.log.Level.Debug
+        _ -> tracing.log.Level.Trace
+      if match_val_3 <= tracing.log.STATIC_MAX_LEVEL
+        if not tracing.dispatcher.has_been_set
+          mut level = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if level <= log.max_level
+            mut meta = __CALLSITE.metadata
+            mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+            mut logger = log.logger
+            if logger.enabled log_meta
+              block_val_5 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Initializing drm surface ($crtc:$plane) with mode $mode and connectors $connectors"]
+              tracing.__macro_support.__tracing_log meta logger log_meta block_val_5
+        else
+          ()
+      else
+        ()
+    mut state = (State.current_state fd crtc prop_mapping.get)?
+    call_res = (fd.create_property_blob mode).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Failed to create Property Blob for mode", dev: fd.dev_path, source: source })
+    blob = call_res?
+    mut pending = State { active: true, mode: mode, blob: blob, vrr: false, connectors: connectors }
+    mut surface = AtomicDrmSurface { fd: fd, active: active, crtc: crtc, plane: plane, used_planes: Mutex.new (Set {}), prop_mapping: prop_mapping, state: Mutex.new state, pending: Mutex.new pending, span: span }
+    Ok surface
+
+  pub def create_test_buffer self size:(u16, u16) plane:plane.Handle -> Result[TestBuffer, Error]
+    (w, h) = size
+    needs_alpha = ((plane_type self.fd plane)?) != PlaneType.Primary
+    mut format = if (needs_alpha) == true then backend.allocator.Fourcc.Argb8888 else backend.allocator.Fourcc.Xrgb8888
+    call_res = (self.fd.create_dumb_buffer (trunc_u32 w, trunc_u32 h) format (trunc_u32 (get_bpp format).unwrap)).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Failed to create dumb buffer", dev: self.fd.dev_path, source: source })
+    mut db = call_res?
+    fb_result = (self.fd.add_framebuffer db (trunc_u32 (get_depth format).unwrap) (trunc_u32 (get_bpp format).unwrap)).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Failed to create framebuffer", dev: self.fd.dev_path, source: source })
+    match fb_result
+      Ok(fb) ->
+        Ok (TestBuffer { fd: self.fd, db: db, fb: fb })
+      Err(mut err) ->
+        self.fd.destroy_dumb_buffer db
+        Err err
+
+  pub def current_connectors self -> Set[connector.Handle]
+    self.state.get.connectors
+
+  pub def pending_connectors self -> Set[connector.Handle]
+    self.pending.get.connectors
+
+  pub def current_mode self -> Mode
+    self.state.get.mode
+
+  pub def pending_mode self -> Mode
+    self.pending.get.mode
+
+  pub def ensure_props_known self conns:Array[connector.Handle] -> Result[(), Error]
+    mapping_exists = do
+      lock = self.prop_mapping
+      mut prop_mapping = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store prop_mapping
+          lock.unlock
+      conns.all fn (conn_in:connector.Handle)
+        mut conn = conn_in
+        prop_mapping.connectors.contains_key conn
+    if not mapping_exists
+      call_res = self.fd.resource_handles.map_err fn (source)
+        Error.Access (AccessError { errmsg: "Error loading connector info", dev: self.fd.dev_path, source: source })
+      (map_props self.fd (call_res?).connectors self.prop_mapping.get.connectors)?
+    Ok ()
+
+  pub def add_connector self conn:connector.Handle -> Result[(), Error]
+    mut __tracing_attr_span = 0
+    mut __tracing_attr_guard = 0
+    mut cond = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+    if not cond
+      cond = do
+        match_val = match Level.INFO
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            true
+          else
+            false
+        else
+          false
+    if (cond and true)
+      __tracing_attr_span = do
+        __CALLSITE: MacroCallsite = do
+          block_val = do
+            NAME: FieldName[__cg920578730_231] = tracing.__macro_support.FieldName.new "conn"
+            NAME
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "add_connector" "smithay::backend::drm::surface::atomic" Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 320) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new [block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+          tracing.callsite.DefaultCallsite.new META
+        mut interest = tracing.subscriber.Interest.never
+        mut cond_2 = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+        if cond_2
+          cond_2 = do
+            interest = __CALLSITE.interest
+            not interest.is_never
+        if cond_2 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          mut meta = __CALLSITE.metadata
+          block_val_2 = do
+            meta.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug conn)]
+          Span.child_of self.span meta block_val_2
+        else
+          span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+          match_val_2 = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              block_val_3 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug conn)]
+              span.record_all block_val_3
+            else
+              ()
+          else
+            ()
+          span
+      __tracing_attr_guard = __tracing_attr_span.enter
+    if (false and true)
+      mut match_result: Option[Result[(), Error]] = None
+      while true
+        ()
+      __tracing_attr_fake_return: Result[(), Error] = match_result.unwrap
+      return __tracing_attr_fake_return
+    if not (self.active.load 0)
+      return Err Error.DeviceInactive
+    (self.ensure_props_known [conn])?
+    call_res = (self.fd.get_connector conn false).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Error loading connector info", dev: self.fd.dev_path, source: source })
+    info = call_res?
+    lock = self.pending
+    mut pending = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store pending
+        lock.unlock
+    if info.modes.contains pending.mode
+      test_buffer = (self.create_test_buffer pending.mode.size self.plane)?
+      lock_2 = self.prop_mapping
+      mut prop_mapping = lock_2.raw_lock
+      mut lock_held_2 = true
+      defer
+        if lock_held_2
+          lock_2.raw_store prop_mapping
+          lock_2.unlock
+      plane_state = PlaneState { handle: self.plane, config: Some (PlaneConfig { src: (Rectangle.from_size pending.mode.size).to_f64, dst: Rectangle.from_size (trunc_i32 pending.mode.size.0, trunc_i32 pending.mode.size.1), transform: Transform.Normal, alpha: 1.0, damage_clips: None, fb: test_buffer.fb, fence: None }) }
+      mut connectors = pending.connectors
+      connectors.insert conn
+      req = (AtomicRequest.build_request prop_mapping self.crtc (Some pending.blob) pending.vrr connectors [] [plane_state])?
+      ((self.fd.atomic_commit (AtomicCommitFlags.ALLOW_MODESET | AtomicCommitFlags.TEST_ONLY) (req.build?)).map_err (fn (_) = Error.TestFailed self.crtc))?
+      pending.connectors.insert conn
+      Ok ()
+    else
+      Err (Error.ModeNotSuitable pending.mode)
+
+  pub def remove_connector self conn:connector.Handle -> Result[(), Error]
+    mut __tracing_attr_span = 0
+    mut __tracing_attr_guard = 0
+    mut cond = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+    if not cond
+      cond = do
+        match_val = match Level.INFO
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            true
+          else
+            false
+        else
+          false
+    if (cond and true)
+      __tracing_attr_span = do
+        __CALLSITE: MacroCallsite = do
+          block_val = do
+            NAME: FieldName[__cg920578730_232] = tracing.__macro_support.FieldName.new "conn"
+            NAME
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "remove_connector" "smithay::backend::drm::surface::atomic" Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 385) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new [block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+          tracing.callsite.DefaultCallsite.new META
+        mut interest = tracing.subscriber.Interest.never
+        mut cond_2 = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+        if cond_2
+          cond_2 = do
+            interest = __CALLSITE.interest
+            not interest.is_never
+        if cond_2 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          mut meta = __CALLSITE.metadata
+          block_val_2 = do
+            meta.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug conn)]
+          Span.child_of self.span meta block_val_2
+        else
+          span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+          match_val_2 = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              block_val_3 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug conn)]
+              span.record_all block_val_3
+            else
+              ()
+          else
+            ()
+          span
+      __tracing_attr_guard = __tracing_attr_span.enter
+    if (false and true)
+      mut match_result: Option[Result[(), Error]] = None
+      while true
+        ()
+      __tracing_attr_fake_return: Result[(), Error] = match_result.unwrap
+      return __tracing_attr_fake_return
+    if not (self.active.load 0)
+      return Err Error.DeviceInactive
+    lock = self.pending
+    mut pending = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store pending
+        lock.unlock
+    if (pending.connectors.contains conn) and (pending.connectors.length == 1)
+      return Err (Error.SurfaceWithoutConnectors self.crtc)
+    test_buffer = (self.create_test_buffer pending.mode.size self.plane)?
+    lock_2 = self.prop_mapping
+    mut prop_mapping = lock_2.raw_lock
+    mut lock_held_2 = true
+    defer
+      if lock_held_2
+        lock_2.raw_store prop_mapping
+        lock_2.unlock
+    plane_state = PlaneState { handle: self.plane, config: Some (PlaneConfig { src: (Rectangle.from_size pending.mode.size).to_f64, dst: Rectangle.from_size (trunc_i32 pending.mode.size.0, trunc_i32 pending.mode.size.1), transform: Transform.Normal, alpha: 1.0, damage_clips: None, fb: test_buffer.fb, fence: None }) }
+    mut connectors = pending.connectors
+    connectors.remove conn
+    req = (AtomicRequest.build_request prop_mapping self.crtc (Some pending.blob) pending.vrr connectors [conn] [plane_state])?
+    ((self.fd.atomic_commit (AtomicCommitFlags.ALLOW_MODESET | AtomicCommitFlags.TEST_ONLY) (req.build?)).map_err (fn (_) = Error.TestFailed self.crtc))?
+    pending.connectors.remove conn
+    Ok ()
+
+  pub def set_connectors self connectors:Array[connector.Handle] -> Result[(), Error]
+    mut __tracing_attr_span = 0
+    mut __tracing_attr_guard = 0
+    mut cond = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+    if not cond
+      cond = do
+        match_val = match Level.INFO
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            true
+          else
+            false
+        else
+          false
+    if (cond and true)
+      __tracing_attr_span = do
+        __CALLSITE: MacroCallsite = do
+          block_val = do
+            NAME: FieldName[__cg920578730_233] = tracing.__macro_support.FieldName.new "connectors"
+            NAME
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "set_connectors" "smithay::backend::drm::surface::atomic" Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 441) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new [block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+          tracing.callsite.DefaultCallsite.new META
+        mut interest = tracing.subscriber.Interest.never
+        mut cond_2 = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+        if cond_2
+          cond_2 = do
+            interest = __CALLSITE.interest
+            not interest.is_never
+        if cond_2 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          mut meta = __CALLSITE.metadata
+          block_val_2 = do
+            meta.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug connectors)]
+          Span.child_of self.span meta block_val_2
+        else
+          span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+          match_val_2 = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              block_val_3 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug connectors)]
+              span.record_all block_val_3
+            else
+              ()
+          else
+            ()
+          span
+      __tracing_attr_guard = __tracing_attr_span.enter
+    if (false and true)
+      mut match_result: Option[Result[(), Error]] = None
+      while true
+        ()
+      __tracing_attr_fake_return: Result[(), Error] = match_result.unwrap
+      return __tracing_attr_fake_return
+    if connectors.is_empty
+      return Err (Error.SurfaceWithoutConnectors self.crtc)
+    if not (self.active.load 0)
+      return Err Error.DeviceInactive
+    lock = self.state
+    mut current = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store current
+        lock.unlock
+    lock_2 = self.pending
+    mut pending = lock_2.raw_lock
+    mut lock_held_2 = true
+    defer
+      if lock_held_2
+        lock_2.raw_store pending
+        lock_2.unlock
+    (self.ensure_props_known connectors)?
+    mut conns = connectors
+    mut removed = current.connectors.difference conns
+    test_buffer = (self.create_test_buffer pending.mode.size self.plane)?
+    lock_3 = self.prop_mapping
+    mut prop_mapping = lock_3.raw_lock
+    mut lock_held_3 = true
+    defer
+      if lock_held_3
+        lock_3.raw_store prop_mapping
+        lock_3.unlock
+    plane_state = PlaneState { handle: self.plane, config: Some (PlaneConfig { src: (Rectangle.from_size pending.mode.size).to_f64, dst: Rectangle.from_size (trunc_i32 pending.mode.size.0, trunc_i32 pending.mode.size.1), transform: Transform.Normal, alpha: 1.0, damage_clips: None, fb: test_buffer.fb, fence: None }) }
+    req = (AtomicRequest.build_request prop_mapping self.crtc (Some pending.blob) pending.vrr conns removed [plane_state])?
+    ((self.fd.atomic_commit (AtomicCommitFlags.ALLOW_MODESET | AtomicCommitFlags.TEST_ONLY) (req.build?)).map_err (fn (_) = Error.TestFailed self.crtc))?
+    pending.connectors = conns
+    Ok ()
+
+  pub def use_mode self mode:Mode -> Result[(), Error]
+    mut __tracing_attr_span = 0
+    mut __tracing_attr_guard = 0
+    mut cond = ((Level.DEBUG <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.DEBUG <= tracing.level_filters.LevelFilter.current))
+    if not cond
+      cond = do
+        match_val = match Level.DEBUG
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            true
+          else
+            false
+        else
+          false
+    if (cond and true)
+      __tracing_attr_span = do
+        __CALLSITE: MacroCallsite = do
+          block_val = do
+            NAME: FieldName[__cg920578730_234] = tracing.__macro_support.FieldName.new "mode"
+            NAME
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "use_mode" "smithay::backend::drm::surface::atomic" Level.DEBUG (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 498) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new [block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+          tracing.callsite.DefaultCallsite.new META
+        mut interest = tracing.subscriber.Interest.never
+        mut cond_2 = ((Level.DEBUG <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.DEBUG <= tracing.level_filters.LevelFilter.current))
+        if cond_2
+          cond_2 = do
+            interest = __CALLSITE.interest
+            not interest.is_never
+        if cond_2 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          mut meta = __CALLSITE.metadata
+          block_val_2 = do
+            meta.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug mode)]
+          Span.child_of self.span meta block_val_2
+        else
+          span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+          match_val_2 = match Level.DEBUG
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              block_val_3 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some (tracing.field.debug mode)]
+              span.record_all block_val_3
+            else
+              ()
+          else
+            ()
+          span
+      __tracing_attr_guard = __tracing_attr_span.enter
+    if (false and true)
+      mut match_result: Option[Result[(), Error]] = None
+      while true
+        ()
+      __tracing_attr_fake_return: Result[(), Error] = match_result.unwrap
+      return __tracing_attr_fake_return
+    if not (self.active.load 0)
+      return Err Error.DeviceInactive
+    lock = self.pending
+    mut pending = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store pending
+        lock.unlock
+    call_res = (self.fd.create_property_blob mode).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Failed to create Property Blob for mode", dev: self.fd.dev_path, source: source })
+    mut new_blob = call_res?
+    test_buffer = (self.create_test_buffer mode.size self.plane)?
+    lock_2 = self.prop_mapping
+    mut prop_mapping = lock_2.raw_lock
+    mut lock_held_2 = true
+    defer
+      if lock_held_2
+        lock_2.raw_store prop_mapping
+        lock_2.unlock
+    plane_state = PlaneState { handle: self.plane, config: Some (PlaneConfig { src: (Rectangle.from_size mode.size).to_f64, dst: Rectangle.from_size (trunc_i32 mode.size.0, trunc_i32 mode.size.1), transform: Transform.Normal, alpha: 1.0, damage_clips: None, fb: test_buffer.fb, fence: None }) }
+    req = (AtomicRequest.build_request prop_mapping self.crtc (Some new_blob) pending.vrr pending.connectors [] [plane_state])?
+    if let Err(mut err) = (self.fd.atomic_commit (AtomicCommitFlags.ALLOW_MODESET | AtomicCommitFlags.TEST_ONLY) (req.build?)).map_err (fn (_) = Error.TestFailed self.crtc)
+      self.fd.destroy_property_blob new_blob
+      return Err err
+    pending.mode = mode
+    pending.blob = new_blob
+    Ok ()
+
+  pub def vrr_supported self conn:connector.Handle -> Result[VrrSupport, Error]
+    if not (self.active.load 0)
+      return Err Error.DeviceInactive
+    lock = self.prop_mapping
+    mut props = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store props
+        lock.unlock
+    if (self.prop_mapping.with_lock (fn (guard) = guard.crtc_prop_handle self.crtc "VRR_ENABLED")).is_err
+      return Ok VrrSupport.NotSupported
+    if let Some(vrr_prop) = (props.connectors.get conn).and_then (fn (props:Dict[String, property.Handle]) = props.get "vrr_capable")
+      call_res = (self.fd.get_properties conn).map_err fn (source)
+        Error.Access (AccessError { errmsg: "Error querying properties", dev: self.fd.dev_path, source: source })
+      for (mut prop, mut value) in call_res?
+        if prop == vrr_prop
+          call_res_2 = (self.fd.get_connector conn false).map_err fn (source)
+            Error.Access (AccessError { errmsg: "Error querying connector", dev: self.fd.dev_path, source: source })
+          interface = (call_res_2?).interface
+          match_val = match (ValueType.Boolean.convert_value value).as_boolean.unwrap
+            true if (interface == Interface.HDMIA) or (interface == Interface.HDMIB) -> VrrSupport.RequiresModeset
+            true -> VrrSupport.Supported
+            false -> VrrSupport.NotSupported
+          return Ok match_val
+    Ok VrrSupport.NotSupported
+
+  pub def vrr_enabled self -> bool
+    self.pending.get.vrr
+
+  pub def use_vrr self value:bool -> Result[(), Error]
+    lock = self.state
+    mut current = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store current
+        lock.unlock
+    lock_2 = self.pending
+    mut pending = lock_2.raw_lock
+    mut lock_held_2 = true
+    defer
+      if lock_held_2
+        lock_2.raw_store pending
+        lock_2.unlock
+    if pending.vrr == value
+      return Ok ()
+    lock_3 = self.prop_mapping
+    mut prop_mapping = lock_3.raw_lock
+    mut lock_held_3 = true
+    defer
+      if lock_held_3
+        lock_3.raw_store prop_mapping
+        lock_3.unlock
+    if value and (prop_mapping.crtc_prop_handle self.crtc "VRR_ENABLED").is_err
+      return Err (Error.UnknownProperty self.crtc "VRR_ENABLED")
+    test_buffer = (self.create_test_buffer pending.mode.size self.plane)?
+    plane_config = PlaneState { handle: self.plane, config: Some (PlaneConfig { src: (Rectangle.from_size pending.mode.size).to_f64, dst: Rectangle.from_size (trunc_i32 pending.mode.size.0, trunc_i32 pending.mode.size.1), transform: Transform.Normal, alpha: 1.0, damage_clips: None, fb: test_buffer.fb, fence: None }) }
+    req = (AtomicRequest.build_request prop_mapping self.crtc (Some pending.blob) value pending.connectors [] [plane_config])?
+    if current == pending
+      if (self.fd.atomic_commit AtomicCommitFlags.TEST_ONLY (req.build?)).is_ok
+        pending.vrr = value
+        current.vrr = value
+        return Ok ()
+    ((self.fd.atomic_commit (AtomicCommitFlags.ALLOW_MODESET | AtomicCommitFlags.TEST_ONLY) (req.build?)).map_err (fn (_) = Error.TestFailed self.crtc))?
+    pending.vrr = value
+    Ok ()
+
+  pub def commit_pending self -> bool
+    self.pending.get != self.state.get
+
+  pub def test_state self planes:IntoIterator allow_modeset:bool -> Result[(), Error]
+    mut __tracing_attr_span = 0
+    mut __tracing_attr_guard = 0
+    mut cond = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+    if not cond
+      cond = do
+        match_val = match Level.TRACE
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            true
+          else
+            false
+        else
+          false
+    if (cond and true)
+      __tracing_attr_span = do
+        __CALLSITE: MacroCallsite = do
+          block_val = do
+            NAME: FieldName[__cg920578730_235] = tracing.__macro_support.FieldName.new "allow_modeset"
+            NAME
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "test_state" "smithay::backend::drm::surface::atomic" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 692) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new [block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+          tracing.callsite.DefaultCallsite.new META
+        mut interest = tracing.subscriber.Interest.never
+        mut cond_2 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+        if cond_2
+          cond_2 = do
+            interest = __CALLSITE.interest
+            not interest.is_never
+        if cond_2 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          mut meta = __CALLSITE.metadata
+          block_val_2 = do
+            meta.fields.value_set_all [tracing.__macro_support.Option.Some allow_modeset]
+          Span.child_of self.span meta block_val_2
+        else
+          span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+          match_val_2 = match Level.TRACE
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              block_val_3 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some allow_modeset]
+              span.record_all block_val_3
+            else
+              ()
+          else
+            ()
+          span
+      __tracing_attr_guard = __tracing_attr_span.enter
+    if (false and true)
+      mut match_result: Option[Result[(), Error]] = None
+      while true
+        ()
+      __tracing_attr_fake_return: Result[(), Error] = match_result.unwrap
+      return __tracing_attr_fake_return
+    if not (self.active.load 0)
+      return Err Error.DeviceInactive
+    lock = self.state
+    mut current = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store current
+        lock.unlock
+    lock_2 = self.pending
+    mut pending = lock_2.raw_lock
+    mut lock_held_2 = true
+    defer
+      if lock_held_2
+        lock_2.raw_store pending
+        lock_2.unlock
+    self.test_state_internal planes allow_modeset current pending
+
+  pub def test_state_internal self planes:IntoIterator allow_modeset:bool current:State pending:State -> Result[(), Error]
+    current_conns = current.connectors
+    mut pending_conns = pending.connectors
+    mut removed = current_conns.difference pending_conns
+    lock = self.prop_mapping
+    mut prop_mapping = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store prop_mapping
+        lock.unlock
+    req = (AtomicRequest.build_request prop_mapping self.crtc (Some pending.blob) pending.vrr pending_conns removed planes)?
+    mut flags = if (allow_modeset) == true then (AtomicCommitFlags.ALLOW_MODESET | AtomicCommitFlags.TEST_ONLY) else AtomicCommitFlags.TEST_ONLY
+    (self.fd.atomic_commit flags (req.build?)).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Error testing state", dev: self.fd.dev_path, source: source })
+
+  pub def commit self planes:IntoIterator event:bool -> Result[(), Error]
+    mut __tracing_attr_span = 0
+    mut __tracing_attr_guard = 0
+    mut cond = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+    if not cond
+      cond = do
+        match_val = match Level.TRACE
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            true
+          else
+            false
+        else
+          false
+    if (cond and true)
+      __tracing_attr_span = do
+        __CALLSITE: MacroCallsite = do
+          block_val = do
+            NAME: FieldName[__cg920578730_236] = tracing.__macro_support.FieldName.new "event"
+            NAME
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "commit" "smithay::backend::drm::surface::atomic" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 747) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new [block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+          tracing.callsite.DefaultCallsite.new META
+        mut interest = tracing.subscriber.Interest.never
+        mut cond_2 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+        if cond_2
+          cond_2 = do
+            interest = __CALLSITE.interest
+            not interest.is_never
+        if cond_2 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          mut meta = __CALLSITE.metadata
+          block_val_2 = do
+            meta.fields.value_set_all [tracing.__macro_support.Option.Some event]
+          Span.child_of self.span meta block_val_2
+        else
+          span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+          match_val_2 = match Level.TRACE
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              block_val_3 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some event]
+              span.record_all block_val_3
+            else
+              ()
+          else
+            ()
+          span
+      __tracing_attr_guard = __tracing_attr_span.enter
+    if (false and true)
+      mut match_result: Option[Result[(), Error]] = None
+      while true
+        ()
+      __tracing_attr_fake_return: Result[(), Error] = match_result.unwrap
+      return __tracing_attr_fake_return
+    if not (self.active.load 0)
+      return Err Error.DeviceInactive
+    lock = self.state
+    mut current = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store current
+        lock.unlock
+    lock_2 = self.used_planes
+    mut used_planes = lock_2.raw_lock
+    mut lock_held_2 = true
+    defer
+      if lock_held_2
+        lock_2.raw_store used_planes
+        lock_2.unlock
+    lock_3 = self.pending
+    mut pending = lock_3.raw_lock
+    mut lock_held_3 = true
+    defer
+      if lock_held_3
+        lock_3.raw_store pending
+        lock_3.unlock
+    __CALLSITE: DefaultCallsite = do
+      block_val_4 = do
+        NAME: FieldName[__cg920578730_237] = tracing.__macro_support.FieldName.new "current"
+        NAME
+      block_val_5 = do
+        NAME: FieldName[__cg920578730_238] = tracing.__macro_support.FieldName.new "pending"
+        NAME
+      block_val_6 = do
+        NAME: FieldName[__cg920578730_239] = tracing.__macro_support.FieldName.new "planes"
+        NAME
+      META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:763" "smithay::backend::drm::surface::atomic" Level.DEBUG (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 763) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message", block_val_4, block_val_5, block_val_6] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+      tracing.callsite.DefaultCallsite.new META
+    mut cond_3 = ((Level.DEBUG <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.DEBUG <= tracing.level_filters.LevelFilter.current))
+    if cond_3
+      cond_3 = do
+        mut interest = __CALLSITE.interest
+        (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+    mut enabled = cond_3
+    if (enabled and true)
+      block_val_7 = do
+        __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Preparing Commit", tracing.__macro_support.Option.Some (tracing.field.debug current), tracing.__macro_support.Option.Some (tracing.field.debug pending), tracing.__macro_support.Option.Some (tracing.field.debug planes)]
+      helper = fn (value_set_in:ValueSet)
+        mut value_set = value_set_in
+        mut meta = __CALLSITE.metadata
+        Event.dispatch meta value_set
+        match_val_3 = match Level.DEBUG
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_3 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.DEBUG
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                tracing.__macro_support.__tracing_log meta logger log_meta value_set
+          else
+            ()
+        else
+          ()
+        ()
+      helper block_val_7
+    else
+      match_val_4 = match Level.DEBUG
+        tracing.Level.ERROR -> tracing.log.Level.Error
+        tracing.Level.WARN -> tracing.log.Level.Warn
+        tracing.Level.INFO -> tracing.log.Level.Info
+        tracing.Level.DEBUG -> tracing.log.Level.Debug
+        _ -> tracing.log.Level.Trace
+      if match_val_4 <= tracing.log.STATIC_MAX_LEVEL
+        if not tracing.dispatcher.has_been_set
+          mut level = match Level.DEBUG
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if level <= log.max_level
+            mut meta = __CALLSITE.metadata
+            mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+            mut logger = log.logger
+            if logger.enabled log_meta
+              block_val_8 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Preparing Commit", tracing.__macro_support.Option.Some (tracing.field.debug current), tracing.__macro_support.Option.Some (tracing.field.debug pending), tracing.__macro_support.Option.Some (tracing.field.debug planes)]
+              tracing.__macro_support.__tracing_log meta logger log_meta block_val_8
+        else
+          ()
+      else
+        ()
+    current_conns = current.connectors
+    mut pending_conns = pending.connectors
+    mut removed = current_conns.difference pending_conns
+    for _conn in removed
+      mut conn = _conn
+      if let Ok(info) = self.fd.get_connector conn false
+        __CALLSITE: DefaultCallsite = do
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:772" "smithay::backend::drm::surface::atomic" Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 772) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        mut cond_4 = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+        if cond_4
+          cond_4 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut enabled = cond_4
+        if (enabled and true)
+          block_val_9 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Removing connector: ${info.interface}"]
+          helper_2 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            match_val_5 = match Level.INFO
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if match_val_5 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                mut level = match Level.INFO
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          helper_2 block_val_9
+        else
+          match_val_6 = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_6 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.INFO
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  block_val_10 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Removing connector: ${info.interface}"]
+                  tracing.__macro_support.__tracing_log meta logger log_meta block_val_10
+            else
+              ()
+          else
+            ()
+      else
+        __CALLSITE: DefaultCallsite = do
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:774" "smithay::backend::drm::surface::atomic" Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 774) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        mut cond_5 = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+        if cond_5
+          cond_5 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut enabled = cond_5
+        if (enabled and true)
+          block_val_11 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Removing unknown connector"]
+          helper_3 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            match_val_7 = match Level.INFO
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if match_val_7 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                mut level = match Level.INFO
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          helper_3 block_val_11
+        else
+          match_val_8 = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_8 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.INFO
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  block_val_12 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Removing unknown connector"]
+                  tracing.__macro_support.__tracing_log meta logger log_meta block_val_12
+            else
+              ()
+          else
+            ()
+    for _conn in pending_conns
+      mut conn = _conn
+      if let Ok(info) = self.fd.get_connector conn false
+        __CALLSITE: DefaultCallsite = do
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:780" "smithay::backend::drm::surface::atomic" Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 780) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        mut cond_6 = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+        if cond_6
+          cond_6 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut enabled = cond_6
+        if (enabled and true)
+          block_val_13 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Adding connector: ${info.interface}"]
+          helper_4 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            match_val_9 = match Level.INFO
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if match_val_9 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                mut level = match Level.INFO
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          helper_4 block_val_13
+        else
+          match_val_10 = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_10 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.INFO
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  block_val_14 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Adding connector: ${info.interface}"]
+                  tracing.__macro_support.__tracing_log meta logger log_meta block_val_14
+            else
+              ()
+          else
+            ()
+      else
+        __CALLSITE: DefaultCallsite = do
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:782" "smithay::backend::drm::surface::atomic" Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 782) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        mut cond_7 = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+        if cond_7
+          cond_7 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut enabled = cond_7
+        if (enabled and true)
+          block_val_15 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Adding unknown connector"]
+          helper_5 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            match_val_11 = match Level.INFO
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if match_val_11 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                mut level = match Level.INFO
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          helper_5 block_val_15
+        else
+          match_val_12 = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_12 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.INFO
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  block_val_16 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Adding unknown connector"]
+                  tracing.__macro_support.__tracing_log meta logger log_meta block_val_16
+            else
+              ()
+          else
+            ()
+    if current.mode != pending.mode
+      __CALLSITE: DefaultCallsite = do
+        META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:787" "smithay::backend::drm::surface::atomic" Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 787) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+        tracing.callsite.DefaultCallsite.new META
+      mut cond_8 = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+      if cond_8
+        cond_8 = do
+          mut interest = __CALLSITE.interest
+          (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+      mut enabled = cond_8
+      if (enabled and true)
+        block_val_17 = do
+          __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Setting new mode: ${pending.mode.name}"]
+        helper_6 = fn (value_set_in:ValueSet)
+          mut value_set = value_set_in
+          mut meta = __CALLSITE.metadata
+          Event.dispatch meta value_set
+          match_val_13 = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_13 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.INFO
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  tracing.__macro_support.__tracing_log meta logger log_meta value_set
+            else
+              ()
+          else
+            ()
+          ()
+        helper_6 block_val_17
+      else
+        match_val_14 = match Level.INFO
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_14 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.INFO
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                block_val_18 = do
+                  __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Setting new mode: ${pending.mode.name}"]
+                tracing.__macro_support.__tracing_log meta logger log_meta block_val_18
+          else
+            ()
+        else
+          ()
+    __CALLSITE: DefaultCallsite = do
+      META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:790" "smithay::backend::drm::surface::atomic" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 790) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+      tracing.callsite.DefaultCallsite.new META
+    mut cond_9 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+    if cond_9
+      cond_9 = do
+        mut interest = __CALLSITE.interest
+        (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+    mut enabled = cond_9
+    if (enabled and true)
+      block_val_19 = do
+        __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Testing screen config"]
+      helper_7 = fn (value_set_in:ValueSet)
+        mut value_set = value_set_in
+        mut meta = __CALLSITE.metadata
+        Event.dispatch meta value_set
+        match_val_15 = match Level.TRACE
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_15 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.TRACE
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                tracing.__macro_support.__tracing_log meta logger log_meta value_set
+          else
+            ()
+        else
+          ()
+        ()
+      helper_7 block_val_19
+    else
+      match_val_16 = match Level.TRACE
+        tracing.Level.ERROR -> tracing.log.Level.Error
+        tracing.Level.WARN -> tracing.log.Level.Warn
+        tracing.Level.INFO -> tracing.log.Level.Info
+        tracing.Level.DEBUG -> tracing.log.Level.Debug
+        _ -> tracing.log.Level.Trace
+      if match_val_16 <= tracing.log.STATIC_MAX_LEVEL
+        if not tracing.dispatcher.has_been_set
+          mut level = match Level.TRACE
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if level <= log.max_level
+            mut meta = __CALLSITE.metadata
+            mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+            mut logger = log.logger
+            if logger.enabled log_meta
+              block_val_20 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Testing screen config"]
+              tracing.__macro_support.__tracing_log meta logger log_meta block_val_20
+        else
+          ()
+      else
+        ()
+    lock_4 = self.prop_mapping
+    mut prop_mapping = lock_4.raw_lock
+    mut lock_held_4 = true
+    defer
+      if lock_held_4
+        lock_4.raw_store prop_mapping
+        lock_4.unlock
+    req_val = do
+      req = (AtomicRequest.build_request prop_mapping self.crtc (Some pending.blob) pending.vrr pending_conns removed planes)?
+      if let Err(err) = self.fd.atomic_commit (AtomicCommitFlags.ALLOW_MODESET | AtomicCommitFlags.TEST_ONLY) (req.build?)
+        __CALLSITE: DefaultCallsite = do
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:809" "smithay::backend::drm::surface::atomic" Level.WARN (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 809) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        mut cond_10 = ((Level.WARN <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.WARN <= tracing.level_filters.LevelFilter.current))
+        if cond_10
+          cond_10 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut enabled = cond_10
+        if (enabled and true)
+          block_val_21 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "New screen configuration invalid!:\n\t$req\n\t$err\n"]
+          helper_8 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            match_val_17 = match Level.WARN
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if match_val_17 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                mut level = match Level.WARN
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          helper_8 block_val_21
+        else
+          match_val_18 = match Level.WARN
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_18 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.WARN
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  block_val_22 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "New screen configuration invalid!:\n\t$req\n\t$err\n"]
+                  tracing.__macro_support.__tracing_log meta logger log_meta block_val_22
+            else
+              ()
+          else
+            ()
+        return Err (Error.TestFailed self.crtc)
+        ()
+      else
+        if current.mode != pending.mode
+          if let Err(mut err) = self.fd.destroy_property_blob current.blob
+            __CALLSITE: DefaultCallsite = do
+              META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:815" "smithay::backend::drm::surface::atomic" Level.WARN (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 815) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+              tracing.callsite.DefaultCallsite.new META
+            mut cond_11 = ((Level.WARN <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.WARN <= tracing.level_filters.LevelFilter.current))
+            if cond_11
+              cond_11 = do
+                mut interest = __CALLSITE.interest
+                (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+            mut enabled = cond_11
+            if (enabled and true)
+              block_val_23 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Failed to destroy old mode property blob: $err"]
+              helper_9 = fn (value_set_in:ValueSet)
+                mut value_set = value_set_in
+                mut meta = __CALLSITE.metadata
+                Event.dispatch meta value_set
+                match_val_19 = match Level.WARN
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if match_val_19 <= tracing.log.STATIC_MAX_LEVEL
+                  if not tracing.dispatcher.has_been_set
+                    mut level = match Level.WARN
+                      tracing.Level.ERROR -> tracing.log.Level.Error
+                      tracing.Level.WARN -> tracing.log.Level.Warn
+                      tracing.Level.INFO -> tracing.log.Level.Info
+                      tracing.Level.DEBUG -> tracing.log.Level.Debug
+                      _ -> tracing.log.Level.Trace
+                    if level <= log.max_level
+                      mut meta = __CALLSITE.metadata
+                      mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                      mut logger = log.logger
+                      if logger.enabled log_meta
+                        tracing.__macro_support.__tracing_log meta logger log_meta value_set
+                  else
+                    ()
+                else
+                  ()
+                ()
+              helper_9 block_val_23
+            else
+              match_val_20 = match Level.WARN
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if match_val_20 <= tracing.log.STATIC_MAX_LEVEL
+                if not tracing.dispatcher.has_been_set
+                  mut level = match Level.WARN
+                    tracing.Level.ERROR -> tracing.log.Level.Error
+                    tracing.Level.WARN -> tracing.log.Level.Warn
+                    tracing.Level.INFO -> tracing.log.Level.Info
+                    tracing.Level.DEBUG -> tracing.log.Level.Debug
+                    _ -> tracing.log.Level.Trace
+                  if level <= log.max_level
+                    mut meta = __CALLSITE.metadata
+                    mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                    mut logger = log.logger
+                    if logger.enabled log_meta
+                      block_val_24 = do
+                        __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Failed to destroy old mode property blob: $err"]
+                      tracing.__macro_support.__tracing_log meta logger log_meta block_val_24
+                else
+                  ()
+              else
+                ()
+        req
+    __CALLSITE: DefaultCallsite = do
+      META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:824" "smithay::backend::drm::surface::atomic" Level.DEBUG (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 824) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+      tracing.callsite.DefaultCallsite.new META
+    mut cond_12 = ((Level.DEBUG <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.DEBUG <= tracing.level_filters.LevelFilter.current))
+    if cond_12
+      cond_12 = do
+        mut interest = __CALLSITE.interest
+        (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+    mut enabled = cond_12
+    if (enabled and true)
+      block_val_25 = do
+        __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Setting screen: $req_val"]
+      helper_10 = fn (value_set_in:ValueSet)
+        mut value_set = value_set_in
+        mut meta = __CALLSITE.metadata
+        Event.dispatch meta value_set
+        match_val_21 = match Level.DEBUG
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_21 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.DEBUG
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                tracing.__macro_support.__tracing_log meta logger log_meta value_set
+          else
+            ()
+        else
+          ()
+        ()
+      helper_10 block_val_25
+    else
+      match_val_22 = match Level.DEBUG
+        tracing.Level.ERROR -> tracing.log.Level.Error
+        tracing.Level.WARN -> tracing.log.Level.Warn
+        tracing.Level.INFO -> tracing.log.Level.Info
+        tracing.Level.DEBUG -> tracing.log.Level.Debug
+        _ -> tracing.log.Level.Trace
+      if match_val_22 <= tracing.log.STATIC_MAX_LEVEL
+        if not tracing.dispatcher.has_been_set
+          mut level = match Level.DEBUG
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if level <= log.max_level
+            mut meta = __CALLSITE.metadata
+            mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+            mut logger = log.logger
+            if logger.enabled log_meta
+              block_val_26 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Setting screen: $req_val"]
+              tracing.__macro_support.__tracing_log meta logger log_meta block_val_26
+        else
+          ()
+      else
+        ()
+    result = (self.fd.atomic_commit (if (event) == true then (AtomicCommitFlags.PAGE_FLIP_EVENT | AtomicCommitFlags.ALLOW_MODESET) else AtomicCommitFlags.ALLOW_MODESET) (req_val.build?)).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Error setting crtc", dev: self.fd.dev_path, source: source })
+    if result.is_ok
+      current = pending
+      for _plane in planes
+        mut plane = _plane
+        if plane.config.is_some
+          used_planes.insert plane.handle
+        else
+          used_planes.remove plane.handle
+    result
+
+  pub def page_flip self planes:IntoIterator event:bool -> Result[(), Error]
+    mut __tracing_attr_span = 0
+    mut __tracing_attr_guard = 0
+    mut cond = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+    if not cond
+      cond = do
+        match_val = match Level.TRACE
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            true
+          else
+            false
+        else
+          false
+    if (cond and true)
+      __tracing_attr_span = do
+        __CALLSITE: MacroCallsite = do
+          block_val = do
+            NAME: FieldName[__cg920578730_240] = tracing.__macro_support.FieldName.new "event"
+            NAME
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "page_flip" "smithay::backend::drm::surface::atomic" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 866) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new [block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.SPAN
+          tracing.callsite.DefaultCallsite.new META
+        mut interest = tracing.subscriber.Interest.never
+        mut cond_2 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+        if cond_2
+          cond_2 = do
+            interest = __CALLSITE.interest
+            not interest.is_never
+        if cond_2 and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          mut meta = __CALLSITE.metadata
+          block_val_2 = do
+            meta.fields.value_set_all [tracing.__macro_support.Option.Some event]
+          Span.child_of self.span meta block_val_2
+        else
+          span = tracing.__macro_support.__disabled_span __CALLSITE.metadata
+          match_val_2 = match Level.TRACE
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              block_val_3 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some event]
+              span.record_all block_val_3
+            else
+              ()
+          else
+            ()
+          span
+      __tracing_attr_guard = __tracing_attr_span.enter
+    if (false and true)
+      mut match_result: Option[Result[(), Error]] = None
+      while true
+        ()
+      __tracing_attr_fake_return: Result[(), Error] = match_result.unwrap
+      return __tracing_attr_fake_return
+    if not (self.active.load 0)
+      return Err Error.DeviceInactive
+    lock = self.used_planes
+    mut used_planes = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store used_planes
+        lock.unlock
+    lock_2 = self.prop_mapping
+    mut prop_mapping = lock_2.raw_lock
+    mut lock_held_2 = true
+    defer
+      if lock_held_2
+        lock_2.raw_store prop_mapping
+        lock_2.unlock
+    req = (AtomicRequest.build_request prop_mapping self.crtc None self.state.get.vrr [] [] planes)?
+    __CALLSITE: DefaultCallsite = do
+      block_val_4 = do
+        NAME: FieldName[__cg920578730_241] = tracing.__macro_support.FieldName.new "planes"
+        NAME
+      META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:895" "smithay::backend::drm::surface::atomic" Level.TRACE (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 895) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message", block_val_4] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+      tracing.callsite.DefaultCallsite.new META
+    mut cond_3 = ((Level.TRACE <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.TRACE <= tracing.level_filters.LevelFilter.current))
+    if cond_3
+      cond_3 = do
+        mut interest = __CALLSITE.interest
+        (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+    mut enabled = cond_3
+    if (enabled and true)
+      block_val_5 = do
+        __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Queueing page flip: $req", tracing.__macro_support.Option.Some (tracing.field.debug planes)]
+      helper = fn (value_set_in:ValueSet)
+        mut value_set = value_set_in
+        mut meta = __CALLSITE.metadata
+        Event.dispatch meta value_set
+        match_val_3 = match Level.TRACE
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_3 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.TRACE
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                tracing.__macro_support.__tracing_log meta logger log_meta value_set
+          else
+            ()
+        else
+          ()
+        ()
+      helper block_val_5
+    else
+      match_val_4 = match Level.TRACE
+        tracing.Level.ERROR -> tracing.log.Level.Error
+        tracing.Level.WARN -> tracing.log.Level.Warn
+        tracing.Level.INFO -> tracing.log.Level.Info
+        tracing.Level.DEBUG -> tracing.log.Level.Debug
+        _ -> tracing.log.Level.Trace
+      if match_val_4 <= tracing.log.STATIC_MAX_LEVEL
+        if not tracing.dispatcher.has_been_set
+          mut level = match Level.TRACE
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if level <= log.max_level
+            mut meta = __CALLSITE.metadata
+            mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+            mut logger = log.logger
+            if logger.enabled log_meta
+              block_val_6 = do
+                __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Queueing page flip: $req", tracing.__macro_support.Option.Some (tracing.field.debug planes)]
+              tracing.__macro_support.__tracing_log meta logger log_meta block_val_6
+        else
+          ()
+      else
+        ()
+    res = (self.fd.atomic_commit (if (event) == true then (AtomicCommitFlags.PAGE_FLIP_EVENT | AtomicCommitFlags.NONBLOCK) else AtomicCommitFlags.NONBLOCK) (req.build?)).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Page flip commit failed", dev: self.fd.dev_path, source: source })
+    if res.is_ok
+      for _plane in planes
+        mut plane = _plane
+        if plane.config.is_some
+          used_planes.insert plane.handle
+        else
+          used_planes.remove plane.handle
+    res
+
+  pub def clear_plane self plane:plane.Handle -> Result[(), Error]
+    if not (self.active.load 0)
+      return Err Error.DeviceInactive
+    lock = self.prop_mapping
+    mut mapping = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store mapping
+        lock.unlock
+    mut req = AtomicRequest.new mapping
+    (req.reset_plane plane)?
+    mut req = req.build?
+    result = (self.fd.atomic_commit AtomicCommitFlags.empty req).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Failed to commit on clear_plane", dev: self.fd.dev_path, source: source })
+    if result.is_ok
+      self.used_planes.with_lock (fn (guard) = guard.remove plane)
+    result
+
+  pub def clear_state self -> Result[(), Error]
+    if not (self.active.load 0)
+      return Err Error.DeviceInactive
+    _guard = self.span.enter
+    lock = self.prop_mapping
+    mut prop_mapping = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store prop_mapping
+        lock.unlock
+    mut req = AtomicRequest.new prop_mapping
+    for _plane in self.used_planes.get
+      mut plane = _plane
+      (req.reset_plane plane)?
+    lock_2 = self.state
+    mut current = lock_2.raw_lock
+    mut lock_held_2 = true
+    defer
+      if lock_held_2
+        lock_2.raw_store current
+        lock_2.unlock
+    for _conn in current.connectors
+      mut conn = _conn
+      (req.reset_connector conn)?
+    (req.reset_crtc self.crtc)?
+    res = (self.fd.atomic_commit AtomicCommitFlags.ALLOW_MODESET (req.build?)).map_err fn (source)
+      Error.Access (AccessError { errmsg: "Failed to commit on clear_state", dev: self.fd.dev_path, source: source })
+    if res.is_ok
+      self.used_planes.with_lock (fn (guard) = guard.clear)
+      self.state.with_lock (fn (guard_2) = guard_2.clear)
+    res
+
+  pub def reset_state[B: DevPath + ControlDevice] self fd:Option[B] -> Result[(), Error]
+    branch_val = do
+      if let Some(mut fd) = fd
+        (State.current_state fd self.crtc self.prop_mapping.get)?
+      else
+        (State.current_state self.fd self.crtc self.prop_mapping.get)?
+    self.state.set branch_val
+    Ok ()
+
+  pub def device_fd self -> DrmDeviceFd
+    self.fd.device_fd
+
+  pub def clear self -> Result[(), Error]
+    self.clear_state
+
+
+pub struct TestBuffer
+  pub fd: DrmDeviceInternal
+  pub db: DumbBuffer
+  pub fb: framebuffer.Handle
+
+impl AsRef[framebuffer.Handle] for TestBuffer
+  def as_ref self -> framebuffer.Handle
+    self.fb
+
+impl TestBuffer
+  pub def drop inout self -> ()
+    self.fd.destroy_framebuffer self.fb
+    self.fd.destroy_dumb_buffer self.db
+
+impl AtomicDrmSurface
+  pub def drop inout self -> ()
+    if not (self.active.load 0)
+      return ()
+    _guard = self.span.enter
+    if let Err(err) = self.clear_state
+      __CALLSITE: DefaultCallsite = do
+        META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/backend/drm/surface/atomic.rs:1054" "smithay::backend::drm::surface::atomic" Level.WARN (tracing_core.__macro_support.Option.Some "vendor/smithay/src/backend/drm/surface/atomic.rs") (tracing_core.__macro_support.Option.Some 1054) (tracing_core.__macro_support.Option.Some "smithay::backend::drm::surface::atomic") (tracing_core.field.FieldSet.new ["message"] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+        tracing.callsite.DefaultCallsite.new META
+      mut cond = ((Level.WARN <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.WARN <= tracing.level_filters.LevelFilter.current))
+      if cond
+        cond = do
+          mut interest = __CALLSITE.interest
+          (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+      mut enabled = cond
+      if (enabled and true)
+        block_val = do
+          __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Unable to clear state: $err"]
+        helper = fn (value_set_in:ValueSet)
+          mut value_set = value_set_in
+          mut meta = __CALLSITE.metadata
+          Event.dispatch meta value_set
+          match_val = match Level.WARN
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.WARN
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  tracing.__macro_support.__tracing_log meta logger log_meta value_set
+            else
+              ()
+          else
+            ()
+          ()
+        helper block_val
+      else
+        match_val_2 = match Level.WARN
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.WARN
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                block_val_2 = do
+                  __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Unable to clear state: $err"]
+                tracing.__macro_support.__tracing_log meta logger log_meta block_val_2
+          else
+            ()
+        else
+          ()
+
+pub def to_fixed[N: Coordinate] n:N -> u32
+  trunc_u32 (f64.round (n.to_f64 * ((trunc_i64 (1 << 16)) as f64)))
+
+pub struct DrmRotation
+  pub _0: u8
+
+pub def DrmRotation _0:u8 -> DrmRotation
+  DrmRotation { _0 }
+
+impl TrivialClone for DrmRotation
+
+impl DrmRotation
+  pub def clone self -> DrmRotation
+    self
+
+impl Copy for DrmRotation
+
+impl Debug for DrmRotation
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_tuple_field1_finish f "DrmRotation" self._0
+
+impl StructuralPartialEq for DrmRotation
+
+impl PartialEq for DrmRotation
+  def eq self other:DrmRotation -> bool
+    self._0 == other._0
+
+impl Eq for DrmRotation
+  def assert_fields_are_eq self -> ()
+
+impl Hash for DrmRotation
+  def hash[__H] self inout state:__H -> ()
+    Hash.hash self._0 state
+
+impl DrmRotation
+  pub def ROTATE_0 -> DrmRotation
+    return DrmRotation.from_bits_retain 0b00000001
+  pub def ROTATE_90 -> DrmRotation
+    return DrmRotation.from_bits_retain 0b00000010
+  pub def ROTATE_180 -> DrmRotation
+    return DrmRotation.from_bits_retain 0b00000100
+  pub def ROTATE_270 -> DrmRotation
+    return DrmRotation.from_bits_retain 0b00001000
+  pub def REFLECT_X -> DrmRotation
+    return DrmRotation.from_bits_retain 0b00010000
+  pub def REFLECT_Y -> DrmRotation
+    return DrmRotation.from_bits_retain 0b00100000
+
+impl bitflags.Flags for DrmRotation
+  pub def FLAGS -> Array[Flag[DrmRotation]]
+    return [bitflags.Flag.new "ROTATE_0" DrmRotation.ROTATE_0, Flag.new "ROTATE_90" DrmRotation.ROTATE_90, Flag.new "ROTATE_180" DrmRotation.ROTATE_180, Flag.new "ROTATE_270" DrmRotation.ROTATE_270, Flag.new "REFLECT_X" DrmRotation.REFLECT_X, Flag.new "REFLECT_Y" DrmRotation.REFLECT_Y]
+  type Bits = u8
+  def bits self -> u8
+    self._0
+  def from_bits_retain bits:u8 -> DrmRotation
+    DrmRotation bits
+
+impl From[Transform] for DrmRotation
+  def r_from transform:Transform -> DrmRotation
+    match transform
+      Transform.Normal ->
+        DrmRotation.ROTATE_0
+      Transform._90 ->
+        DrmRotation.ROTATE_90
+      Transform._180 ->
+        DrmRotation.ROTATE_180
+      Transform._270 ->
+        DrmRotation.ROTATE_270
+      Transform.Flipped ->
+        DrmRotation.REFLECT_Y
+      Transform.Flipped90 ->
+        DrmRotation.REFLECT_Y | DrmRotation.ROTATE_90
+      Transform.Flipped180 ->
+        DrmRotation.REFLECT_Y | DrmRotation.ROTATE_180
+      Transform.Flipped270 ->
+        DrmRotation.REFLECT_Y | DrmRotation.ROTATE_270
+
+pub struct AtomicRequest
+  pub mapping: PropMapping
+  pub crtc_props: Dict[crtc.Handle, Dict[String, property.Value]]
+  pub connector_props: Dict[connector.Handle, Dict[String, property.Value]]
+  pub plane_props: Dict[plane.Handle, Dict[String, property.Value]]
+
+impl fmt.Debug for AtomicRequest
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((((f.debug_struct "AtomicRequest").field "crtcs" self.crtc_props).field "connectors" self.connector_props).field "plane" self.plane_props).finish
+
+impl AtomicRequest
+  pub def new mapping:PropMapping -> AtomicRequest
+    AtomicRequest { mapping: mapping, crtc_props: Dict {}, connector_props: Dict {}, plane_props: Dict {} }
+
+  pub def set_connector inout self conn:connector.Handle crtc:crtc.Handle -> Result[(), Error]
+    mut connector_props = (self.connector_props.entry conn).or_default
+    connector_props.insert "CRTC_ID" (property.Value.CRTC (Some crtc))
+    Ok ()
+
+  pub def reset_connector inout self conn:connector.Handle -> Result[(), Error]
+    mut connector_props = (self.connector_props.entry conn).or_default
+    connector_props.insert "CRTC_ID" (property.Value.CRTC None)
+    Ok ()
+
+  pub def set_crtc inout self crtc:crtc.Handle mode:Option[property.Value] vrr:bool -> Result[(), Error]
+    mut crtc_props = (self.crtc_props.entry crtc).or_default
+    crtc_props.insert "ACTIVE" (property.Value.Boolean true)
+    if let Some(mut blob) = mode
+      crtc_props.insert "MODE_ID" blob
+    if (self.mapping.crtc_prop_handle crtc "VRR_ENABLED").is_ok
+      crtc_props.insert "VRR_ENABLED" (property.Value.Boolean vrr)
+    elif (vrr and true)
+      return Err (Error.UnknownProperty crtc "VRR_ENABLED")
+    Ok ()
+
+  pub def reset_crtc inout self crtc:crtc.Handle -> Result[(), Error]
+    mut crtc_props = (self.crtc_props.entry crtc).or_default
+    crtc_props.insert "ACTIVE" (property.Value.Boolean false)
+    crtc_props.insert "MODE_ID" (property.Value.Blob 0)
+    if (self.mapping.crtc_prop_handle crtc "VRR_ENABLED").is_ok
+      crtc_props.insert "VRR_ENABLED" (property.Value.Boolean false)
+    Ok ()
+
+  pub def set_plane inout self crtc:crtc.Handle plane_state:PlaneState -> Result[(), Error]
+    mut handle = plane_state.handle
+    mut plane_props = (self.plane_props.entry handle).or_default
+    if let Some(mut config) = plane_state.config
+      plane_props.insert "CRTC_ID" (property.Value.CRTC (Some crtc))
+      plane_props.insert "FB_ID" (property.Value.Framebuffer (Some config.fb))
+      plane_props.insert "SRC_X" (property.Value.UnsignedRange (trunc_u64 (to_fixed config.src.loc.x)))
+      plane_props.insert "SRC_Y" (property.Value.UnsignedRange (trunc_u64 (to_fixed config.src.loc.y)))
+      plane_props.insert "SRC_W" (property.Value.UnsignedRange (trunc_u64 (to_fixed config.src.size.w)))
+      plane_props.insert "SRC_H" (property.Value.UnsignedRange (trunc_u64 (to_fixed config.src.size.h)))
+      plane_props.insert "CRTC_X" (property.Value.SignedRange (trunc_i64 config.dst.loc.x))
+      plane_props.insert "CRTC_Y" (property.Value.SignedRange (trunc_i64 config.dst.loc.y))
+      plane_props.insert "CRTC_W" (property.Value.UnsignedRange (trunc_u64 config.dst.size.w))
+      plane_props.insert "CRTC_H" (property.Value.UnsignedRange (trunc_u64 config.dst.size.h))
+      if (self.mapping.plane_prop_handle handle "rotation").is_ok
+        plane_props.insert "rotation" (property.Value.Bitmask (trunc_u64 (DrmRotation.r_from config.transform).bits))
+      elif config.transform != Transform.Normal
+        return Err (Error.UnknownProperty handle "rotation")
+      if (self.mapping.plane_prop_handle handle "alpha").is_ok
+        plane_props.insert "alpha" (property.Value.UnsignedRange (trunc_u64 (trunc_i32 (math_round (config.alpha * ((trunc_i64 65535) as f32))))))
+      elif config.alpha != 1.0
+        return Err (Error.UnknownProperty handle "alpha")
+      if (self.mapping.plane_prop_handle handle "FB_DAMAGE_CLIPS").is_ok
+        if let Some(mut damage) = config.damage_clips
+          plane_props.insert "FB_DAMAGE_CLIPS" damage
+        else
+          plane_props.insert "FB_DAMAGE_CLIPS" (property.Value.Blob 0)
+      if (self.mapping.plane_prop_handle handle "IN_FENCE_FD").is_ok
+        if let Some(fence) = config.fence.map (fn (f) = 0)
+          plane_props.insert "IN_FENCE_FD" (property.Value.SignedRange (trunc_i64 fence))
+        else
+          plane_props.insert "IN_FENCE_FD" (property.Value.SignedRange -1)
+      elif config.fence.is_some
+        return Err (Error.UnknownProperty handle "IN_FENCE_FD")
+    else
+      (self.reset_plane handle)?
+    Ok ()
+
+  pub def reset_plane inout self plane:plane.Handle -> Result[(), Error]
+    mut plane_props = (self.plane_props.entry plane).or_default
+    plane_props.insert "CRTC_ID" (property.Value.CRTC None)
+    plane_props.insert "FB_ID" (property.Value.Framebuffer None)
+    plane_props.insert "SRC_X" (property.Value.UnsignedRange 0)
+    plane_props.insert "SRC_Y" (property.Value.UnsignedRange 0)
+    plane_props.insert "SRC_W" (property.Value.UnsignedRange 0)
+    plane_props.insert "SRC_H" (property.Value.UnsignedRange 0)
+    plane_props.insert "CRTC_X" (property.Value.SignedRange 0)
+    plane_props.insert "CRTC_Y" (property.Value.SignedRange 0)
+    plane_props.insert "CRTC_W" (property.Value.UnsignedRange 0)
+    plane_props.insert "CRTC_H" (property.Value.UnsignedRange 0)
+    if (self.mapping.plane_prop_handle plane "rotation").is_ok
+      plane_props.insert "rotation" (property.Value.Bitmask (trunc_u64 (DrmRotation.r_from Transform.Normal).bits))
+    if (self.mapping.plane_prop_handle plane "alpha").is_ok
+      plane_props.insert "alpha" (property.Value.UnsignedRange 0xffff)
+    if (self.mapping.plane_prop_handle plane "FB_DAMAGE_CLIPS").is_ok
+      plane_props.insert "FB_DAMAGE_CLIPS" (property.Value.Blob 0)
+    if (self.mapping.plane_prop_handle plane "IN_FENCE_FD").is_ok
+      plane_props.insert "IN_FENCE_FD" (property.Value.SignedRange -1)
+    Ok ()
+
+  pub def build self -> Result[AtomicModeReq, Error]
+    mut req = AtomicModeReq.new
+    entries = self.crtc_props
+    for key in entries.keys
+      mut crtc = key
+      mut props = entries[key]
+      for (mut name, mut value) in props
+        req.add_property crtc ((self.mapping.crtc_prop_handle crtc name)?) value
+    entries_2 = self.connector_props
+    for key_2 in entries_2.keys
+      mut conn = key_2
+      mut props = entries_2[key_2]
+      for (mut name, mut value) in props
+        req.add_property conn ((self.mapping.conn_prop_handle conn name)?) value
+    entries_3 = self.plane_props
+    for key_3 in entries_3.keys
+      mut plane = key_3
+      mut props = entries_3[key_3]
+      for (mut name, mut value) in props
+        req.add_property plane ((self.mapping.plane_prop_handle plane name)?) value
+    Ok req
+
+
+impl AtomicRequest
+  pub def build_request mapping:PropMapping crtc:crtc.Handle blob:Option[property.Value] vrr:bool connectors:IntoIterator removed_connectors:IntoIterator planes:IntoIterator -> Result[AtomicRequest, Error]
+    mut req = AtomicRequest.new mapping
+    for _conn in connectors
+      mut conn = _conn
+      (req.set_connector conn crtc)?
+    for _conn in removed_connectors
+      mut conn = _conn
+      (req.reset_connector conn)?
+    (req.set_crtc crtc blob vrr)?
+    for _plane_state in planes
+      mut plane_state = _plane_state
+      (req.set_plane crtc plane_state)?
+    Ok req
+
+
+pub const __cg920578730_230 = tracing.__macro_support.FieldName.len "crtc"
+pub const __cg920578730_231 = tracing.__macro_support.FieldName.len "conn"
+pub const __cg920578730_232 = tracing.__macro_support.FieldName.len "conn"
+pub const __cg920578730_233 = tracing.__macro_support.FieldName.len "connectors"
+pub const __cg920578730_234 = tracing.__macro_support.FieldName.len "mode"
+pub const __cg920578730_235 = tracing.__macro_support.FieldName.len "allow_modeset"
+pub const __cg920578730_236 = tracing.__macro_support.FieldName.len "event"
+pub const __cg920578730_237 = tracing.__macro_support.FieldName.len "current"
+pub const __cg920578730_238 = tracing.__macro_support.FieldName.len "pending"
+pub const __cg920578730_239 = tracing.__macro_support.FieldName.len "planes"
+pub const __cg920578730_240 = tracing.__macro_support.FieldName.len "event"
+pub const __cg920578730_241 = tracing.__macro_support.FieldName.len "planes"

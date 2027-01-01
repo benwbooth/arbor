@@ -1,0 +1,518 @@
+## Auto-ported from runner.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import json
+import fs
+import env
+import sync
+import process
+import rusty_fork
+import proptest.strategy
+import proptest.test_runner.config
+import proptest.test_runner.errors
+import proptest.test_runner.reason
+import proptest.test_runner.result_cache
+import test_runner
+import rusty_fork.fork_test
+import proptest.test_runner.replay.ReplayFileStatus
+pub from proptest.std_facade import Arc
+pub from proptest.std_facade import BTreeMap
+pub from proptest.std_facade import Box
+pub from proptest.std_facade import String
+pub from proptest.std_facade import Vec
+pub from sync import AtomicUsize
+pub from proptest.test_runner.failure_persistence import PersistedSeed
+import proptest.test_runner.replay as replay
+pub from proptest.test_runner.rng import TestRng
+pub from proptest.test_runner.replay import open_file
+pub from proptest.test_runner.replay import Replay
+
+pub def forkfile_size forkfile:Option[NamedTempFile] -> u64
+  forkfile.map_or 0 fn (ff)
+    (ff.as_file.metadata.map (fn (md) = md.length)) ?? 0
+
+
+pub const ENV_FORK_FILE: String = "_PROPTEST_FORKFILE"
+pub const ALWAYS: u32 = 0
+## Verbose level 1 to show failures. In state machine tests this level is used
+## to print transitions.
+pub const INFO_LOG: u32 = 1
+pub const TRACE: u32 = 2
+pub type RejectionDetail = Dict[Reason, u32]
+## State used when running a proptest test.
+pub struct TestRunner
+  pub config: Config
+  pub successes: u32
+  pub local_rejects: u32
+  pub global_rejects: u32
+  pub rng: TestRng
+  pub flat_map_regens: sync.AtomicUsize
+  pub local_reject_detail: RejectionDetail
+  pub global_reject_detail: RejectionDetail
+
+impl fmt.Debug for TestRunner
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((((((((f.debug_struct "TestRunner").field "config" self.config).field "successes" self.successes).field "local_rejects" self.local_rejects).field "global_rejects" self.global_rejects).field "rng" "<TestRng>").field "flat_map_regens" self.flat_map_regens).field "local_reject_detail" self.local_reject_detail).field "global_reject_detail" self.global_reject_detail).finish
+
+impl fmt.Display for TestRunner
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "\tsuccesses: ${self.successes}\n\tlocal rejects: ${self.local_rejects}\n"
+    for (mut whence, mut count) in self.local_reject_detail
+      f += "\t\t$count times at $whence" + "\n"
+    f += "\tglobal rejects: ${self.global_rejects}" + "\n"
+    for (mut whence, mut count) in self.global_reject_detail
+      f += "\t\t$count times at $whence" + "\n"
+    Ok ()
+
+## Equivalent to: `TestRunner::new(Config::default())`.
+impl TestRunner
+  pub def default -> TestRunner
+    TestRunner.new Config.default_val
+
+  pub def default_val -> TestRunner = TestRunner.default
+
+@derive(Debug)
+pub struct ForkOutput
+  pub file: Option[fs.File]
+
+impl ForkOutput
+  pub def append inout self result:TestCaseResult -> ()
+    if let Some(mut file) = self.file
+      (replay.append file result).expect "Failed to append to replay file"
+
+  pub def ping inout self -> ()
+    if let Some(mut file) = self.file
+      (replay.ping file).expect "Failed to append to replay file"
+
+  pub def terminate inout self -> ()
+    if let Some(mut file) = self.file
+      (replay.terminate file).expect "Failed to append to replay file"
+
+  pub def empty -> ForkOutput
+    ForkOutput { file: None }
+
+  pub def is_in_fork self -> bool
+    self.file.is_some
+
+
+pub def call_test[V, F, R] inout runner:TestRunner case:V test:F inout replay_from_fork:R inout result_cache:dyn ResultCache inout fork_output:ForkOutput is_from_persisted_seed:bool -> TestCaseResultV2
+  timeout = runner.config.timeout
+  if let Some(result) = replay_from_fork.next
+    return result.map (fn (_) = TestCaseOk.ReplayFromForkSuccess)
+  fork_output.ping
+  if runner.config.verbose >= TRACE
+    eprint "${"proptest: " + "Next test input: {:?}" case}"
+  mut cache_key = result_cache.key (ResultCacheKey.new case)
+  if let Some(mut result) = result_cache.get cache_key
+    if runner.config.verbose >= TRACE
+      eprint "${"proptest: " + "Test input hit cache, skipping execution"}"
+    return result.map (fn (_) = TestCaseOk.CacheHitSuccess)
+  time_start = os_monotonic_ms
+  call_res = test_runner.scoped_panic_hook.with_hook (fn (_) = ()) fn ()
+    panic.catch_unwind (AssertUnwindSafe (fn () = test case))
+  mut result = unwrap_or call_res what
+  call_res_2 = (what.downcast.map (fn (s) = s)).or_else fn (what)
+    what.downcast.map (fn (b) = b)
+  call_res_3 = call_res_2.or_else fn (what)
+    what.downcast.map (fn (b) = b)
+  Err (TestCaseError.Fail (call_res_3 ?? "<unknown panic value>"))
+  if (timeout > 0) and result.is_ok
+    elapsed = os_monotonic_ms - time_start
+    elapsed_millis = ((trunc_u32 (elapsed / 1000)) * 1000) + (((elapsed % 1000) * 1000000) / 1000000)
+    if elapsed_millis > timeout
+      result = Err (TestCaseError.r_fail "Timeout of $timeout ms exceeded: test took $elapsed_millis ms")
+  result_cache.put cache_key result
+  fork_output.append result
+  mut matched = false
+  if not matched
+    if ((result.is_ok) and ((result.unwrap) == ()))
+      matched = true
+      if runner.config.verbose >= TRACE
+        eprint "${"proptest: " + "Test case passed"}"
+  if not matched
+    match result
+      Err(inner) ->
+        match inner
+          TestCaseError.Reject(reason) ->
+            matched = true
+            if runner.config.verbose >= INFO_LOG
+              eprint "${"proptest: " + "Test case rejected: {}" reason}"
+          _ -> ()
+      _ -> ()
+  if not matched
+    match result
+      Err(inner_2) ->
+        match inner_2
+          TestCaseError.Fail(reason) ->
+            matched = true
+            if runner.config.verbose >= INFO_LOG
+              eprint "${"proptest: " + "Test case failed: {}" reason}"
+          _ -> ()
+      _ -> ()
+  result.map fn (_)
+    if (is_from_persisted_seed and true)
+      TestCaseOk.PersistedCaseSuccess
+    else
+      TestCaseOk.NewCaseSuccess
+
+pub type TestRunResult[S] = Result[(), TestError[json.Json]]
+impl TestRunner
+  ## Create a fresh `TestRunner` with the given configuration.
+  ##
+  ## The runner will use an RNG with a generated seed and the default
+  ## algorithm.
+  ##
+  ## In `no_std` environments, every `TestRunner` will use the same
+  ## hard-coded seed. This seed is not contractually guaranteed and may be
+  ## changed between releases without notice.
+  pub def new config:Config -> TestRunner
+    mut seed = config.rng_seed
+    mut algorithm = config.rng_algorithm
+    TestRunner.new_with_rng config (TestRng.default_rng seed algorithm)
+
+  ## Create a fresh `TestRunner` with the standard deterministic RNG.
+  ##
+  ## This is sugar for the following:
+  ##
+  ## ```rust
+  ## # use proptest::test_runner::*;
+  ## let config = Config::default();
+  ## let algorithm = config.rng_algorithm;
+  ## TestRunner::new_with_rng(
+  ## config,
+  ## TestRng::deterministic_rng(algorithm));
+  ## ```
+  ##
+  ## Refer to `TestRng::deterministic_rng()` for more information on the
+  ## properties of the RNG used here.
+  pub def deterministic -> TestRunner
+    mut config = Config.default_val
+    mut algorithm = config.rng_algorithm
+    TestRunner.new_with_rng config (TestRng.deterministic_rng algorithm)
+
+  ## Create a fresh `TestRunner` with the given configuration and RNG.
+  pub def new_with_rng config:Config rng:TestRng -> TestRunner
+    TestRunner { config: config, successes: 0, local_rejects: 0, global_rejects: 0, rng: rng, flat_map_regens: sync.AtomicUsize.new 0, local_reject_detail: Dict {}, global_reject_detail: Dict {} }
+
+  ## Create a fresh `TestRunner` with the same config and global counters as
+  ## this one, but with local state reset and an independent `Rng` (but
+  ## deterministic).
+  pub def partial_clone inout self -> TestRunner
+    TestRunner { config: self.config, successes: 0, local_rejects: 0, global_rejects: 0, rng: self.new_rng, flat_map_regens: Arc.clone self.flat_map_regens, local_reject_detail: Dict {}, global_reject_detail: Dict {} }
+
+  ## Returns the RNG for this test run.
+  pub def rng inout self -> TestRng
+    self.rng
+
+  ## Create a new, independent but deterministic RNG from the RNG in this
+  ## runner.
+  pub def new_rng inout self -> TestRng
+    self.rng.gen_rng
+
+  ## Returns the configuration of this runner.
+  pub def config self -> Config
+    self.config
+
+  ## Dumps the bytes obtained from the RNG so far (only works if the RNG is
+  ## set to `Recorder`).
+  ##
+  ## ## Panics
+  ##
+  ## Panics if the RNG does not capture generated data.
+  pub def bytes_used self -> Array[u8]
+    self.rng.bytes_used
+
+  ## Run test cases against `f`, choosing inputs via `strategy`.
+  ##
+  ## If any failure cases occur, try to find a minimal failure case and
+  ## report that. If invoking `f` panics, the panic is turned into a
+  ## `TestCaseError::Fail`.
+  ##
+  ## If failure persistence is enabled, all persisted failing cases are
+  ## tested first. If a later non-persisted case fails, its seed is
+  ## persisted before returning failure.
+  ##
+  ## Returns success or failure indicating why the test as a whole failed.
+  pub def run[S: Strategy] inout self strategy:S test:fn (json.Json) -> TestCaseResult -> TestRunResult[S]
+    if self.config.fork
+      self.run_in_fork strategy test
+    else
+      self.run_in_process strategy test
+
+  pub def run_in_fork[S: Strategy] inout self strategy:S test:fn (json.Json) -> TestCaseResult -> TestRunResult[S]
+    mut test = Some test
+    mut test_name = rusty_fork.fork_test.fix_module_path (self.config.test_name.expect "Must supply test_name when forking enabled")
+    forkfile: Option[NamedTempFile] = None
+    init_forkfile_size = Mutex.new 0
+    seed = self.rng.new_rng_seed
+    mut replay = replay.Replay { seed: seed, steps: [] }
+    mut child_count = 0
+    timeout = self.config.timeout
+    while true
+      callback = fn (cmd)
+        mut forkfile = forkfile
+        if forkfile.is_none
+          forkfile = Some (fs.new.expect "Failed to create temporary file for fork")
+          (replay.init_file forkfile.unwrap).expect "Failed to initialise temporary file for fork"
+        init_forkfile_size.set (forkfile_size forkfile)
+        cmd.env ENV_FORK_FILE forkfile.unwrap.path
+        ()
+      callback_2 = fn (child_in, _)
+        mut child = child_in
+        await_child child forkfile.unwrap timeout
+      call_res = rusty_fork.fork test_name rusty_fork_id callback callback_2 fn ()
+        match self.run_in_process strategy test.take.unwrap
+          Ok(_) -> ()
+          Err(e) -> panic "Test failed normally in child process.\n$e\n$self"
+      (child_error, last_fork_file_len) = call_res.expect "Fork failed"
+      parsed = (replay.Replay.parse_from forkfile.unwrap).expect "Failed to re-read fork file"
+      match parsed
+        replay.ReplayFileStatus.InProgress(new_replay) ->
+          replay = new_replay
+        replay.ReplayFileStatus.Terminated(new_replay) ->
+          replay = new_replay
+          break
+        replay.ReplayFileStatus.Corrupt ->
+          panic "Child process corrupted replay file"
+      curr_forkfile_size = forkfile_size forkfile
+      if curr_forkfile_size == init_forkfile_size.get
+        return Err (TestError.Abort "Child process crashed or timed out before the first test started running; giving up.")
+      call_res_2 = last_fork_file_len.map_or true fn (last_fork_file_len)
+        last_fork_file_len == curr_forkfile_size
+      if (call_res_2 and true)
+        mut error = Err (child_error ?? (TestCaseError.r_fail "Child process was terminated abruptly but with successful status"))
+        (replay.append forkfile.unwrap error).expect "Failed to append to replay file"
+        replay.steps.push error
+      child_count += 1
+      if child_count >= 10000
+        return Err (TestError.Abort "Giving up after 10000 child processes crashed")
+    self.rng.set_seed replay.seed
+    callback_3 = fn (_)
+      panic "Ran past the end of the replay"
+    self.run_in_process_with_replay strategy callback_3 replay.steps ForkOutput.empty
+
+  pub def run_in_process[S: Strategy] inout self strategy:S test:fn (json.Json) -> TestCaseResult -> TestRunResult[S]
+    mut (replay_steps, fork_output) = init_replay self.rng
+    self.run_in_process_with_replay strategy test replay_steps fork_output
+
+  pub def run_in_process_with_replay[S: Strategy] inout self strategy:S test:fn (json.Json) -> TestCaseResult replay_from_fork_in:Iterator fork_output_in:ForkOutput -> TestRunResult[S]
+    mut replay_from_fork = replay_from_fork_in
+    mut fork_output = fork_output_in
+    old_rng = self.rng
+    persisted_failure_seeds: Array[PersistedSeed] = (self.config.failure_persistence.map (fn (f) = f.load_persisted_failures2 self.config.source_file)) ?? []
+    mut result_cache = self.new_cache
+    for entry in persisted_failure_seeds.rev
+      mut persisted_seed = entry._0
+      self.rng.set_seed persisted_seed
+      (self.gen_and_run_case strategy test replay_from_fork result_cache fork_output true)?
+    self.rng = old_rng
+    while self.successes < self.config.cases
+      mut seed = self.rng.gen_get_seed
+      result = self.gen_and_run_case strategy test replay_from_fork result_cache fork_output false
+      if let Err(TestError.Fail(_, mut value)) = result
+        if let Some(mut failure_persistence) = self.config.failure_persistence
+          mut source_file = self.config.source_file
+          if not fork_output.is_in_fork
+            failure_persistence.save_persisted_failure2 source_file (PersistedSeed seed) value
+      if let Err(e) = result
+        fork_output.terminate
+        return Err e
+    fork_output.terminate
+    Ok ()
+
+  pub def gen_and_run_case[S: Strategy] inout self strategy:S f:fn (json.Json) -> TestCaseResult inout replay_from_fork:Iterator inout result_cache:dyn ResultCache inout fork_output:ForkOutput is_from_persisted_seed:bool -> TestRunResult[S]
+    mut case = unwrap_or (strategy.new_tree self) msg
+    return Err (TestError.Abort msg)
+    ok_type = (self.run_one_with_replay case f replay_from_fork result_cache fork_output is_from_persisted_seed)?
+    match ok_type
+      TestCaseOk.NewCaseSuccess ->
+        self.successes += 1
+      TestCaseOk.ReplayFromForkSuccess ->
+        self.successes += 1
+      TestCaseOk.PersistedCaseSuccess ->
+        ()
+      TestCaseOk.CacheHitSuccess ->
+        ()
+      TestCaseOk.Reject ->
+        ()
+    Ok ()
+
+  ## Run one specific test case against this runner.
+  ##
+  ## If the test fails, finds the minimal failing test case. If the test
+  ## does not fail, returns whether it succeeded or was filtered out.
+  ##
+  ## This does not honour the `fork` config, and will not be able to
+  ## terminate the run if it runs for longer than `timeout`. However, if the
+  ## test function returns but took longer than `timeout`, the test case
+  ## will fail.
+  pub def run_one[V: ValueTree] inout self case:V test:fn (json.Json) -> TestCaseResult -> Result[bool, TestError[json.Json]]
+    mut result_cache = self.new_cache
+    (self.run_one_with_replay case test iter.empty[TestCaseResult].fuse result_cache ForkOutput.empty false).map fn (ok_type)
+      match ok_type
+        TestCaseOk.Reject -> false
+        _ -> true
+
+  pub def run_one_with_replay[V: ValueTree] inout self case_in:V test:fn (json.Json) -> TestCaseResult inout replay_from_fork:Iterator inout result_cache:dyn ResultCache inout fork_output:ForkOutput is_from_persisted_seed:bool -> Result[TestCaseOk, TestError[json.Json]]
+    mut case = case_in
+    result = call_test self case.current test replay_from_fork result_cache fork_output is_from_persisted_seed
+    match result
+      Ok(mut success_type) -> Ok success_type
+      Err(TestCaseError.Fail(mut why)) ->
+        mut why = (self.shrink case test replay_from_fork result_cache fork_output is_from_persisted_seed) ?? why
+        Err (TestError.Fail why case.current)
+      Err(TestCaseError.Reject(mut whence)) ->
+        (self.reject_global whence)?
+        Ok TestCaseOk.Reject
+      _ -> panic "non-exhaustive match"
+
+  pub def shrink[V: ValueTree] inout self inout case:V test:fn (json.Json) -> TestCaseResult inout replay_from_fork:Iterator inout result_cache:dyn ResultCache inout fork_output:ForkOutput is_from_persisted_seed:bool -> Option[Reason]
+    if self.config.max_shrink_iters == 0
+      if self.config.verbose >= INFO_LOG
+        eprint "${"proptest: " + "Shrinking disabled by configuration"}"
+      return None
+    start_time = os_monotonic_ms
+    mut last_failure = None
+    mut iterations = 0
+    if self.config.verbose >= TRACE
+      eprint "${"proptest: " + "Starting shrinking"}"
+    if case.simplify
+      while true
+        mut timed_out: Option[u64] = None
+        if self.config.max_shrink_time > 0
+          elapsed = os_monotonic_ms - start_time
+          mut elapsed_ms = ((elapsed / 1000).saturating_mul 1000) + (elapsed % 1000)
+          if elapsed_ms > (trunc_u64 self.config.max_shrink_time)
+            timed_out = Some elapsed_ms
+        bail = do
+          if iterations >= self.config.max_shrink_iters
+            CONTROLLER: String = "the PROPTEST_MAX_SHRINK_ITERS environment variable or ProptestConfig.max_shrink_iters"
+            if self.config.verbose >= ALWAYS
+              eprint "${"proptest: " + "Aborting shrinking after {} iterations (set {} to a large(r) value to shrink more; current configuration: {} iterations)" CONTROLLER self.config.max_shrink_iters iterations}"
+            true
+          elif let Some(ms) = timed_out
+            CONTROLLER: String = "the PROPTEST_MAX_SHRINK_TIME environment variable or ProptestConfig.max_shrink_time"
+            current = self.config.max_shrink_time
+            if self.config.verbose >= ALWAYS
+              eprint "${"proptest: " + "Aborting shrinking after taking too long: {} ms (set {} to a large(r) value to shrink more; current configuration: {} ms)" ms CONTROLLER current}"
+            true
+          else
+            false
+        if (bail and true)
+          while case.complicate
+            fork_output.append (Ok ())
+          break
+        iterations += 1
+        result = call_test self case.current test replay_from_fork result_cache fork_output is_from_persisted_seed
+        mut matched = false
+        if not matched
+          if (result.is_ok)
+            matched = true
+            if not case.complicate
+              if self.config.verbose >= TRACE
+                eprint "${"proptest: " + "Cannot complicate further"}"
+              break
+        if not matched
+          match result
+            Err(inner) ->
+              match inner
+                TestCaseError.Reject ->
+                  matched = true
+                  if not case.complicate
+                    if self.config.verbose >= TRACE
+                      eprint "${"proptest: " + "Cannot complicate further"}"
+                    break
+                _ -> ()
+            _ -> ()
+        if not matched
+          match result
+            Err(inner_2) ->
+              match inner_2
+                TestCaseError.Fail(inner_3) ->
+                  mut why = inner_3
+                  matched = true
+                  last_failure = Some why
+                  if not case.simplify
+                    if self.config.verbose >= TRACE
+                      eprint "${"proptest: " + "Cannot simplify further"}"
+                    break
+                _ -> ()
+            _ -> ()
+    last_failure
+
+  ## Update the state to account for a local rejection from `whence`, and
+  ## return `Ok` if the caller should keep going or `Err` to abort.
+  pub def reject_local inout self whence:Reason -> Result[(), Reason]
+    if self.local_rejects >= self.config.max_local_rejects
+      Err "Too many local rejects"
+    else
+      self.local_rejects += 1
+      TestRunner.insert_or_increment self.local_reject_detail whence
+      Ok ()
+
+  ## Update the state to account for a global rejection from `whence`, and
+  ## return `Ok` if the caller should keep going or `Err` to abort.
+  pub def reject_global[T] inout self whence:Reason -> Result[(), TestError[T]]
+    if self.global_rejects >= self.config.max_global_rejects
+      Err (TestError.Abort "Too many global rejects")
+    else
+      self.global_rejects += 1
+      TestRunner.insert_or_increment self.global_reject_detail whence
+      Ok ()
+
+  ## Insert 1 or increment the rejection detail at key for whence.
+  pub def insert_or_increment inout into:RejectionDetail whence:Reason -> ()
+    helper = fn (count_in)
+      mut count = count_in
+      count += 1
+    call_res = (into.entry whence).and_modify fn (count_in)
+      mut count = count_in
+      count += 1
+    call_res.or_insert 1
+
+  ## Increment the counter of flat map regenerations and return whether it
+  ## is still under the configured limit.
+  pub def flat_map_regen self -> bool
+    (self.flat_map_regens.fetch_add 1 SeqCst) < (trunc_i64 self.config.max_flat_map_regens)
+
+  pub def new_cache self -> dyn ResultCache
+    self.config.result_cache ()
+
+
+pub def init_replay inout rng:TestRng -> (Array[TestCaseResult], ForkOutput)
+  if let Some(mut path) = env.var_os ENV_FORK_FILE
+    mut file = (open_file path).expect "Failed to open replay file"
+    loaded = (Replay.parse_from file).expect "Failed to read replay file"
+    match loaded
+      InProgress(mut replay) ->
+        rng.set_seed replay.seed
+        (replay.steps, ForkOutput { file: Some file })
+      Terminated(_) ->
+        panic "Replay file for child process is terminated?"
+      Corrupt ->
+        panic "Replay file for child process is corrupt"
+  else
+    ([], ForkOutput.empty)
+
+pub def await_child_without_timeout inout child:rusty_fork.ChildWrapper -> (Option[TestCaseError], Option[u64])
+  status = child.wait.expect "Failed to wait for child process"
+  if status.success
+    (None, None)
+  else
+    (Some (TestCaseError.r_fail "Child process exited with $status"), None)
+
+pub def await_child inout child:rusty_fork.ChildWrapper inout forkfile:NamedTempFile timeout:u32 -> (Option[TestCaseError], Option[u64])
+  if 0 == timeout
+    return await_child_without_timeout child
+  mut last_forkfile_len = (forkfile.as_file.metadata.map (fn (md) = md.length)) ?? 0
+  while true
+    if let Some(status) = (child.wait_timeout timeout).expect "Failed to wait for child process"
+      if status.success
+        return (None, None)
+      else
+        return (Some (TestCaseError.r_fail "Child process exited with $status"), None)
+    mut current_len = (forkfile.as_file.metadata.map (fn (md) = md.length)) ?? 0
+    if current_len <= last_forkfile_len
+      return (Some (TestCaseError.r_fail "Timed out waiting for child process"), Some current_len)
+    else
+      last_forkfile_len = current_len
+  ()

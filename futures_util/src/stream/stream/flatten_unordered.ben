@@ -1,0 +1,289 @@
+## Auto-ported from flatten_unordered.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sync
+pub from sync import Ordering
+pub from pin_project_lite import pin_project
+pub from futures_core.future import Future
+pub from futures_core import ready
+pub from futures_core.stream import FusedStream
+pub from futures_core.stream import Stream
+pub from futures_core.task import Context
+pub from futures_core.task import Poll
+pub from futures_core.task import Waker
+pub from futures_task import waker
+pub from futures_task import ArcWake
+pub from futures_util.stream import FuturesUnordered
+
+## Stream for the [`flatten_unordered`](super::StreamExt::flatten_unordered)
+## method.
+pub type FlattenUnordered[St] = FlattenUnorderedWithFlowController[St, ()]
+## There is nothing to poll and stream isn't being polled/waking/woken at the moment.
+pub const NONE: u8 = 0
+## Inner streams need to be polled.
+pub const NEED_TO_POLL_INNER_STREAMS: u8 = 1
+## The base stream needs to be polled.
+pub const NEED_TO_POLL_STREAM: u8 = 0b10
+## Both base stream and inner streams need to be polled.
+pub const NEED_TO_POLL_ALL: u8 = NEED_TO_POLL_INNER_STREAMS | NEED_TO_POLL_STREAM
+## The current stream is being polled at the moment.
+pub const POLLING: u8 = 0b100
+## Stream is being woken at the moment.
+pub const WAKING: u8 = 0b1000
+## The stream was waked and will be polled.
+pub const WOKEN: u8 = 0b10000
+## Internal polling state of the stream.
+@derive(Debug)
+pub struct SharedPollState
+  pub state: sync.AtomicUsize
+
+impl SharedPollState
+  ## Constructs new `SharedPollState` with the given state.
+  pub def new value:u8 -> SharedPollState
+    SharedPollState { state: sync.AtomicUsize.new value }
+
+  ## Attempts to start polling, returning stored state in case of success.
+  ## Returns `None` if either waker is waking at the moment.
+  pub def start_polling self -> Option[(u8, PollStateBomb[fn (SharedPollState) -> u8])]
+    call_res = self.state.fetch_update 0 0 fn (value)
+      if (value & WAKING) == NONE
+        Some POLLING
+      else
+        None
+    value = call_res.ok?
+    bomb = PollStateBomb.new self SharedPollState.reset
+    Some (value, bomb)
+
+  ## Attempts to start the waking process and performs bitwise or with the given value.
+  ##
+  ## If some waker is already in progress or stream is already woken/being polled, waking process won't start, however
+  ## state will be disjuncted with the given value.
+  pub def start_waking self to_poll:u8 -> Option[(u8, PollStateBomb[fn (SharedPollState) -> u8])]
+    call_res = self.state.fetch_update 0 0 fn (value)
+      mut next_value = value | to_poll
+      if (value & (WOKEN | POLLING)) == NONE
+        next_value = (next_value | WAKING)
+      if next_value != value
+        Some next_value
+      else
+        None
+    value = call_res.ok?
+    if (value & ((WOKEN | POLLING) | WAKING)) == NONE
+      bomb = PollStateBomb.new self SharedPollState.stop_waking
+      Some (value, bomb)
+    else
+      None
+
+  ## Sets current state to
+  ## - `!POLLING` allowing to use wakers
+  ## - `WOKEN` if the state was changed during `POLLING` phase as waker will be called,
+  ## or `will_be_woken` flag supplied
+  ## - `!WAKING` as
+  ## * Wakers called during the `POLLING` phase won't propagate their calls
+  ## * `POLLING` phase can't start if some of the wakers are active
+  ## So no wrapped waker can touch the inner waker's cell, it's safe to poll again.
+  pub def stop_polling self to_poll:u8 will_be_woken:bool -> u8
+    call_res = self.state.fetch_update 0 0 fn (value_in)
+      mut value = value_in
+      mut next_value = to_poll
+      value = (value & NEED_TO_POLL_ALL)
+      if (value != NONE) or will_be_woken
+        next_value = (next_value | WOKEN)
+      next_value = (next_value | value)
+      Some ((next_value & (not POLLING)) & (not WAKING))
+    call_res.unwrap
+
+  ## Toggles state to non-waking, allowing to start polling.
+  pub def stop_waking self -> u8
+    call_res = self.state.fetch_update 0 0 fn (value)
+      next_value = (value & (not WAKING)) | WOKEN
+      if next_value != value
+        Some next_value
+      else
+        None
+    value = if (call_res.is_some) == true then call_res.unwrap else identity
+    assert ((value & ((WOKEN | POLLING) | WAKING)) == WAKING)
+    value
+
+  ## Resets current state allowing to poll the stream and wake up wakers.
+  pub def reset self -> u8
+    self.state.swap NEED_TO_POLL_ALL 0
+
+
+## Used to execute some function on the given state when dropped.
+pub struct PollStateBomb[F]
+  pub state: SharedPollState
+  pub drop: Option[F]
+
+impl[F] PollStateBomb[F]
+  ## Constructs new bomb with the given state.
+  pub def new state:SharedPollState drop:F -> PollStateBomb[F]
+    PollStateBomb { state: state, drop: Some (fn (_x) = ()) }
+
+  ## Deactivates bomb, forces it to not call provided function when dropped.
+  pub def deactivate self_in:PollStateBomb -> ()
+    mut self = self_in
+    self.drop.take
+
+
+impl[F] PollStateBomb[F]
+  pub def drop inout self -> ()
+    if let Some(drop) = self.drop.take
+      ()
+
+## Will update state with the provided value on `wake_by_ref` call
+## and then, if there is a need, call `inner_waker`.
+pub struct WrappedWaker
+  pub inner_waker: Option[Waker]
+  pub poll_state: SharedPollState
+  pub need_to_poll: u8
+
+impl Send for WrappedWaker
+
+impl Sync for WrappedWaker
+
+impl WrappedWaker
+  ## Replaces given waker's inner_waker for polling stream/futures which will
+  ## update poll state on `wake_by_ref` call. Use only if you need several
+  ## contexts.
+  ##
+  ## ## Safety
+  ##
+  ## This function will modify waker's `inner_waker` via `UnsafeCell`, so
+  ## it should be used only during `POLLING` phase by one thread at the time.
+  pub def replace_waker inout self_arc:WrappedWaker cx:Context -> ()
+    self_arc.inner_waker = cx.waker
+
+  ## Attempts to start the waking process for the waker with the given value.
+  ## If succeeded, then the stream isn't yet woken and not being polled at the moment.
+  pub def start_waking self -> Option[(u8, PollStateBomb[fn (SharedPollState) -> u8])]
+    self.poll_state.start_waking self.need_to_poll
+
+
+impl ArcWake for WrappedWaker
+  def wake_by_ref self_arc:WrappedWaker -> ()
+    if let Some(entry) = self_arc.start_waking
+      mut state_bomb = entry.1
+      waker_opt = self_arc.inner_waker.unwrap
+      if let Some(inner_waker) = waker_opt
+        inner_waker.wake
+
+impl[St] PollStreamFut[St]
+  ## Constructs new `PollStreamFut` using given `stream`.
+  pub def new stream:Option[St] -> PollStreamFut[St]
+    PollStreamFut { stream: stream }
+
+
+impl[St] Future for PollStreamFut[St]
+  type Output = Option[(Item, PollStreamFut[St])]
+  def poll inout self inout cx:Context -> Poll[Self.Output]
+    mut stream = self.project.stream
+    item = do
+      if let Some(mut stream) = stream.as_pin_mut
+        rpoll_val = stream.poll_next cx
+        rval_val = match rpoll_val
+          Poll.Ready(rvp_val) -> rvp_val
+          Poll.Pending -> return Poll.Pending
+        rval_val
+      else
+        None
+    next_item_fut = PollStreamFut.new stream.get_mut.take
+    mut out = item.map (fn (item) = (item, next_item_fut))
+    Poll.Ready out
+
+impl[St, Fc] fmt.Debug for FlattenUnorderedWithFlowController[St, Fc]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((((((f.debug_struct "FlattenUnorderedWithFlowController").field "poll_state" self.poll_state).field "inner_streams" self.inner_streams).field "limit" self.limit).field "stream" self.stream).field "is_stream_done" self.is_stream_done).field "flow_controller" self.flow_controller).finish
+
+impl[St, Fc] FlattenUnorderedWithFlowController[St, Fc] where Fc: FlowController
+  pub def new stream:St limit:Option[i64] -> FlattenUnorderedWithFlowController[St, Fc]
+    poll_state = SharedPollState.new NEED_TO_POLL_STREAM
+    FlattenUnorderedWithFlowController { inner_streams: FuturesUnordered.new, stream: stream, is_stream_done: false, limit: limit.and_then NonZeroUsize.new, inner_streams_waker: WrappedWaker { inner_waker: UnsafeCell.new None, poll_state: poll_state, need_to_poll: NEED_TO_POLL_INNER_STREAMS }, stream_waker: WrappedWaker { inner_waker: UnsafeCell.new None, poll_state: poll_state, need_to_poll: NEED_TO_POLL_STREAM }, poll_state: poll_state, flow_controller: () }
+
+
+## Returns the next flow step based on the received item.
+pub protocol FlowController[I, O]
+  ## Handles an item producing `FlowStep` describing the next flow step.
+  def next_step item:I -> FlowStep[I, O]
+
+impl[I, O] FlowController[I, O] for ()
+  def next_step item:I -> FlowStep[I, O]
+    FlowStep.Continue item
+
+## Describes the next flow step.
+@derive(Debug)
+pub enum FlowStep[C, R]
+  ## Just yields an item and continues standard flow.
+  Continue(C)
+  ## Immediately returns an underlying item from the function.
+  Return(R)
+
+impl[St, Fc] FlattenUnorderedWithFlowControllerProj[St, Fc]
+  ## Checks if current `inner_streams` bucket size is greater than optional limit.
+  pub def is_exceeded_limit self -> bool
+    self.limit.map_or false (fn (limit) = self.inner_streams.length >= limit.get)
+
+
+impl[St, Fc] FusedStream for FlattenUnorderedWithFlowController[St, Fc] where St: FusedStream, Fc: FlowController
+  def is_terminated self -> bool
+    self.stream.is_terminated and self.inner_streams.is_empty
+
+impl[St, Fc] Stream for FlattenUnorderedWithFlowController[St, Fc] where Fc: FlowController
+  type Item = Item
+  def poll_next inout self inout cx:Context -> Poll[Option[Self.Item]]
+    mut next_item = None
+    mut need_to_poll_next = NONE
+    mut this = self.project
+    mut match_result = None
+    while true
+      if let Some(value) = this.poll_state.start_polling
+        match_result = Some (value)
+        break
+    mut (poll_state_value, state_bomb) = match_result.unwrap
+    WrappedWaker.replace_waker this.stream_waker cx
+    WrappedWaker.replace_waker this.inner_streams_waker cx
+    if (poll_state_value & NEED_TO_POLL_STREAM) != NONE
+      mut stream_waker = None
+      while true
+        if this.is_exceeded_limit or this.is_stream_done
+          if not this.is_stream_done
+            need_to_poll_next = (need_to_poll_next | NEED_TO_POLL_STREAM)
+          break
+        else
+          mut cx = Context.from_waker (stream_waker.get_or_insert_with (fn () = waker this.stream_waker))
+          match this.stream.poll_next cx
+            Poll.Ready(Some(mut item)) ->
+              mut next_item_fut = match Fc.next_step item
+                FlowStep.Return(mut item) ->
+                  need_to_poll_next = (need_to_poll_next | (NEED_TO_POLL_STREAM | (poll_state_value & NEED_TO_POLL_INNER_STREAMS)))
+                  poll_state_value = (poll_state_value & (not NEED_TO_POLL_INNER_STREAMS))
+                  next_item = Some item
+                  break
+                  ()
+                FlowStep.Continue(mut inner_stream) ->
+                  PollStreamFut.new inner_stream
+              this.inner_streams.push next_item_fut
+              poll_state_value = (poll_state_value | NEED_TO_POLL_INNER_STREAMS)
+            Poll.Ready(None) -> this.is_stream_done = true
+            Poll.Pending -> break
+            _ -> ()
+    if (poll_state_value & NEED_TO_POLL_INNER_STREAMS) != NONE
+      mut inner_streams_waker = waker this.inner_streams_waker
+      mut cx = Context.from_waker inner_streams_waker
+      match this.inner_streams.poll_next cx
+        Poll.Ready(Some(Some((mut item, mut next_item_fut)))) ->
+          this.inner_streams.push next_item_fut
+          next_item = Some item
+          need_to_poll_next = (need_to_poll_next | NEED_TO_POLL_INNER_STREAMS)
+        Poll.Ready(Some(None)) -> need_to_poll_next = (need_to_poll_next | NEED_TO_POLL_INNER_STREAMS)
+        _ -> ()
+    state_bomb.deactivate
+    mut force_wake = (((need_to_poll_next & NEED_TO_POLL_STREAM) != NONE) and (not this.is_exceeded_limit)) or ((need_to_poll_next & NEED_TO_POLL_INNER_STREAMS) != NONE)
+    poll_state_value = this.poll_state.stop_polling need_to_poll_next force_wake
+    force_wake = (force_wake | ((poll_state_value & NEED_TO_POLL_ALL) != NONE))
+    is_done = this.is_stream_done and this.inner_streams.is_empty
+    if next_item.is_some or is_done
+      Poll.Ready next_item
+    else
+      if (force_wake and true)
+        cx.waker.wake_by_ref
+      Poll.Pending

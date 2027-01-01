@@ -1,0 +1,1061 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import path
+import log
+import dbus
+import connection.builder as builder
+import connection.socket as socket
+import connection.socket_reader as socket_reader
+import connection.handshake as handshake
+import tracing
+pub from async_broadcast import InactiveReceiver
+pub from async_broadcast import Receiver
+pub from async_broadcast import Sender as Broadcaster
+pub from async_broadcast import broadcast
+pub from enumflags2 import BitFlags
+pub from event_listener import Event
+pub from event_listener import EventListener
+pub from ordered_stream import OrderedFuture
+pub from ordered_stream import OrderedStream
+pub from ordered_stream import PollResult
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from zbus_names import BusName
+pub from zbus_names import ErrorName
+pub from zbus_names import InterfaceName
+pub from zbus_names import MemberName
+pub from zbus_names import OwnedUniqueName
+pub from zbus_names import WellKnownName
+pub from zvariant import ObjectPath
+pub from futures_core import Future
+pub from lib import DBusError
+pub from lib import Error
+pub from lib import Executor
+pub from lib import MatchRule
+pub from lib import MessageStream
+pub from lib import ObjectServer
+pub from lib import OwnedGuid
+pub from lib import OwnedMatchRule
+pub from lib import Result
+pub from lib import Task
+pub from zbus.async_lock import Mutex
+pub from zbus.async_lock import Semaphore
+pub from zbus.async_lock import SemaphorePermit
+pub from zbus.fdo import ConnectionCredentials
+pub from zbus.fdo import ReleaseNameReply
+pub from zbus.fdo import RequestNameFlags
+pub from zbus.fdo import RequestNameReply
+pub from lib import is_flatpak
+pub from zbus.message import Flags
+pub from zbus.message import Message
+pub from zbus.message import Type
+pub from zbus.timeout import timeout
+pub from connection.builder  import Builder
+pub from connection.socket  import Socket
+pub from connection.socket_reader  import SocketReader
+pub from connection.handshake  import AuthMechanism
+pub from connection.handshake  import Authenticated
+pub from dbus import serve_at, build, request_name_with_flags, RequestNameFlags, RequestNameReply
+
+pub const DEFAULT_MAX_QUEUED: i64 = 64
+pub const DEFAULT_MAX_METHOD_RETURN_QUEUED: i64 = 8
+## Inner state shared by Connection and WeakConnection
+@derive(Debug)
+pub struct ConnectionInner
+  pub server_guid: OwnedGuid
+  pub cap_unix_fd: bool
+  pub unique_name: Option[OwnedUniqueName]
+  pub registered_names: Mutex[Dict[WellKnownName, NameStatus]]
+  pub activity_event: Event
+  pub socket_write: Mutex[dyn WriteHalf]
+  pub executor: Executor
+  pub socket_reader_task: Option[Task[()]]
+  pub msg_receiver: InactiveReceiver[Result[Message, String]]
+  pub method_return_receiver: InactiveReceiver[Result[Message, String]]
+  pub msg_senders: Mutex[Dict[Option[OwnedMatchRule], MsgBroadcaster]]
+  pub subscriptions: Mutex[Subscriptions]
+  pub object_server: Option[ObjectServer]
+  pub object_server_dispatch_task: Option[Task[()]]
+  pub drop_event: Event
+  pub method_timeout: Option[i64]
+  pub credentials: Option[ConnectionCredentials]
+
+impl ConnectionInner
+  pub def drop inout self -> ()
+    self.drop_event.notify 9223372036854775807
+
+pub type Subscriptions = Dict[OwnedMatchRule, (u64, InactiveReceiver[Result[Message, String]])]
+pub type MsgBroadcaster = Broadcaster[Result[Message, String]]
+## A D-Bus connection.
+##
+## A connection to a D-Bus bus, or a direct peer.
+##
+## Once created, the connection is authenticated and negotiated and messages can be sent or
+## received, such as [method calls] or [signals].
+##
+## For higher-level message handling (typed functions, introspection, documentation reasons etc),
+## it is recommended to wrap the low-level D-Bus messages into Rust functions with the
+## [`macro@crate::proxy`] and [`macro@crate::interface`] macros instead of doing it directly on a
+## `Connection`.
+##
+## Typically, a connection is made to the session bus with [`Connection::session`], or to the
+## system bus with [`Connection::system`]. Then the connection is used with [`crate::Proxy`]
+## instances or the on-demand [`ObjectServer`] instance that can be accessed through
+## [`Connection::object_server`].
+##
+## `Connection` implements [`Clone`] and cloning it is a very cheap operation, as the underlying
+## data is not cloned. This makes it very convenient to share the connection between different
+## parts of your code. `Connection` also implements [`std::marker::Sync`] and [`std::marker::Send`]
+## so you can send and share a connection instance across threads as well.
+##
+## `Connection` keeps internal queues of incoming message. The default capacity of each of these is
+## 64. The capacity of the main (unfiltered) queue is configurable through the [`set_max_queued`]
+## method. When the queue is full, no more messages can be received until room is created for more.
+## This is why it's important to ensure that all [`crate::MessageStream`] and
+## [`crate::blocking::MessageIterator`] instances are continuously polled and iterated on,
+## respectively.
+##
+## For sending messages you can use the [`Connection::send`] method.
+##
+## To gracefully close a connection while waiting for any outstanding method calls to complete,
+## use [`Connection::graceful_shutdown`]. To immediately close a connection in a way that will
+## disrupt any outstanding method calls, use [`Connection::close`]. If you do not need the
+## shutdown to be immediate and do not care about waiting for outstanding method calls, you can
+## also simply drop the `Connection` instance, which will act similarly to spawning
+## `graceful_shutdown` in the background.
+##
+## [method calls]: struct.Connection.html#method.call_method
+## [signals]: struct.Connection.html#method.emit_signal
+## [`Clone`]: https://doc.rust-lang.org/std/clone/trait.Clone.html
+## [`set_max_queued`]: struct.Connection.html#method.set_max_queued
+##
+## ### Examples
+##
+## #### Get the session bus ID
+##
+## ```
+## # zbus::block_on(async {
+## use zbus::Connection;
+##
+## let connection = Connection::session().await?;
+##
+## let reply_body = connection
+## .call_method(
+## Some("org.freedesktop.DBus"),
+## "/org/freedesktop/DBus",
+## Some("org.freedesktop.DBus"),
+## "GetId",
+## &(),
+## )
+## .await?
+## .body();
+##
+## let id: &str = reply_body.deserialize()?;
+## println!("Unique ID of the bus: {}", id);
+## # Ok::<(), zbus::Error>(())
+## # }).unwrap();
+## ```
+##
+## #### Monitoring all messages
+##
+## Let's eavesdrop on the session bus 😈 using the [Monitor] interface:
+##
+## ```rust,no_run
+## # zbus::block_on(async {
+## use futures_util::stream::TryStreamExt;
+## use zbus::{Connection, MessageStream};
+##
+## let connection = Connection::session().await?;
+##
+## connection
+## .call_method(
+## Some("org.freedesktop.DBus"),
+## "/org/freedesktop/DBus",
+## Some("org.freedesktop.DBus.Monitoring"),
+## "BecomeMonitor",
+## &(&[] as &[&str], 0u32),
+## )
+## .await?;
+##
+## let mut stream = MessageStream::from(connection);
+## while let Some(msg) = stream.try_next().await? {
+## println!("Got message: {}", msg);
+## }
+##
+## # Ok::<(), zbus::Error>(())
+## # }).unwrap();
+## ```
+##
+## This should print something like:
+##
+## ```console
+## Got message: Signal NameAcquired from org.freedesktop.DBus
+## Got message: Signal NameLost from org.freedesktop.DBus
+## Got message: Method call GetConnectionUnixProcessID from :1.1324
+## Got message: Error org.freedesktop.DBus.Error.NameHasNoOwner:
+## Could not get PID of name ':1.1332': no such name from org.freedesktop.DBus
+## Got message: Method call AddMatch from :1.918
+## Got message: Method return from org.freedesktop.DBus
+## ```
+##
+## [Monitor]: https://dbus.freedesktop.org/doc/dbus-specification.html#bus-messages-become-monitor
+@derive(Debug)
+pub struct Connection
+  pub inner: ConnectionInner
+
+## A method call whose completion can be awaited or joined with other streams.
+##
+## This is useful for cache population method calls, where joining the [`JoinableStream`] with
+## an update signal stream can be used to ensure that cache updates are not overwritten by a cache
+## population whose task is scheduled later.
+@derive(Debug)
+pub struct PendingMethodCall
+  pub stream: Option[MessageStream]
+  pub serial: i64
+
+impl Future for PendingMethodCall
+  type Output = Result[Message, String]
+  def poll inout self inout cx:Context -> Poll[Self.Output]
+    (self.poll_before cx None).map fn (ret)
+      helper = fn ()
+        Err (Error.InputOutput "socket closed")
+      (ret.map (fn (pair) = pair.1)) ?? (Err (Error.InputOutput "socket closed"))
+
+impl OrderedFuture for PendingMethodCall
+  type Output = Result[Message, String]
+  type Ordering = Sequence
+  def poll_before inout self inout cx:Context before:Option[Self.Ordering] -> Poll[Option[(Self.Ordering, Self.Output)]]
+    mut this = self.get_mut
+    if let Some(mut stream) = this.stream
+      while true
+        scrutinee = stream.poll_next_before cx before
+        mut matched = false
+        if not matched
+          match scrutinee
+            Poll.Ready(inner) ->
+              if (inner.data.is_ok)
+                mut msg = (inner.data.unwrap)
+                mut ordering = inner.ordering
+                matched = true
+                if msg.r_header.reply_serial != (Some this.serial)
+                  continue
+                res = match msg.message_type
+                  Type.Error -> Err msg
+                  Type.MethodReturn -> Ok msg
+                  _ -> continue
+                this.stream = None
+                return Poll.Ready (Some (ordering, res))
+            _ -> ()
+        if not matched
+          match scrutinee
+            Poll.Ready(inner_2) ->
+              match inner_2.data
+                Err(inner_3) ->
+                  mut e = inner_3
+                  mut ordering = inner_2.ordering
+                  matched = true
+                  return Poll.Ready (Some (ordering, Err e))
+                _ -> ()
+            _ -> ()
+        if not matched
+          match scrutinee
+            Poll.Ready(inner_4) ->
+              if (inner_4 == PollResult.NoneBefore)
+                matched = true
+                return Poll.Ready None
+            _ -> ()
+        if not matched
+          match scrutinee
+            Poll.Ready(inner_5) ->
+              if (inner_5 == PollResult.Terminated)
+                matched = true
+                return Poll.Ready None
+            _ -> ()
+        if not matched
+          if (scrutinee == Poll.Pending)
+            matched = true
+            return Poll.Pending
+    Poll.Ready None
+
+impl Connection
+  ## Send `msg` to the peer.
+  pub def send self msg:Message -> Result[(), String]
+    if (not msg.data.fds.is_empty) and (not self.inner.cap_unix_fd)
+      return Err Error.Unsupported
+    self.inner.activity_event.notify 9223372036854775807
+    lock = self.inner.socket_write
+    mut write = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store write
+        lock.unlock
+    write.send_message msg
+
+  ## Send a method call.
+  ##
+  ## Create a method-call message, send it over the connection, then wait for the reply.
+  ##
+  ## On successful reply, an `Ok(Message)` is returned. On error, an `Err` is returned. D-Bus
+  ## error replies are returned as [`Error::MethodError`].
+  pub def call_method[D, P, I, M, B] self destination:Option[D] path:P interface:Option[I] method_name:M body:B -> Result[Message, String]
+    mut method = ((self.call_method_raw destination path interface method_name BitFlags.empty body)?).expect "no reply"
+    if let Some(mut tout) = self.method_timeout
+      timeout method tout
+    else
+      method
+
+  ## Send a method call.
+  ##
+  ## Send the given message, which must be a method call, over the connection and return an
+  ## object that allows the reply to be retrieved.  Typically you'd want to use
+  ## [`Connection::call_method`] instead.
+  ##
+  ## If the `flags` do not contain `MethodFlags::NoReplyExpected`, the return value is
+  ## guaranteed to be `Ok(Some(_))`, if there was no error encountered.
+  ##
+  ## INTERNAL NOTE: If this method is ever made pub, flags should become `BitFlags<MethodFlags>`.
+  pub def call_method_raw[D, P, I, M, B] self destination:Option[D] path:P interface:Option[I] method_name:M flags:BitFlags[Flags] body:B -> Result[Option[PendingMethodCall], String]
+    _permit = acquire_serial_num_semaphore
+    mut builder = (Message.method_call path method_name)?
+    if let Some(mut sender) = self.unique_name
+      builder = (builder.sender sender)?
+    if let Some(mut destination) = destination
+      builder = (builder.destination destination)?
+    if let Some(mut interface) = interface
+      builder = (builder.interface interface)?
+    for _flag in flags
+      mut flag = _flag
+      builder = (builder.with_flags flag)?
+    mut msg = (builder.build body)?
+    mut msg_receiver = self.inner.method_return_receiver.activate_cloned
+    stream = Some (MessageStream.for_subscription_channel msg_receiver None self)
+    serial = msg.primary_header.serial_num
+    (self.send msg)?
+    if flags.contains Flags.NoReplyExpected
+      Ok None
+    else
+      Ok (Some (PendingMethodCall { stream: stream, serial: serial }))
+
+  ## Emit a signal.
+  ##
+  ## Create a signal message, and send it over the connection.
+  pub def emit_signal[D, P, I, M, B] self destination:Option[D] path:P interface:I signal_name:M body:B -> Result[(), String]
+    _permit = acquire_serial_num_semaphore
+    mut b = (Message.signal path interface signal_name)?
+    if let Some(mut sender) = self.unique_name
+      b = (b.sender sender)?
+    if let Some(mut destination) = destination
+      b = (b.destination destination)?
+    mut m = (b.build body)?
+    self.send m
+
+  ## Reply to a message.
+  ##
+  ## Given an existing message (likely a method call), send a reply back to the caller with the
+  ## given `body`.
+  pub def reply[B] self call:Header body:B -> Result[(), String]
+    _permit = acquire_serial_num_semaphore
+    mut b = (Message.method_return call)?
+    if let Some(mut sender) = self.unique_name
+      b = (b.sender sender)?
+    mut m = (b.build body)?
+    self.send m
+
+  ## Reply an error to a message.
+  ##
+  ## Given an existing message (likely a method call), send an error reply back to the caller
+  ## with the given `error_name` and `body`.
+  pub def reply_error[E, B] self call:Header error_name:E body:B -> Result[(), String]
+    _permit = acquire_serial_num_semaphore
+    mut b = (Message.error call error_name)?
+    if let Some(mut sender) = self.unique_name
+      b = (b.sender sender)?
+    mut m = (b.build body)?
+    self.send m
+
+  ## Reply an error to a message.
+  ##
+  ## Given an existing message (likely a method call), send an error reply back to the caller
+  ## using one of the standard interface reply types.
+  pub def reply_dbus_error self call:Header err:DBusError -> Result[(), String]
+    _permit = acquire_serial_num_semaphore
+    mut m = (err.create_reply call)?
+    self.send m
+
+  ## Register a well-known name for this connection.
+  ##
+  ## When connecting to a bus, the name is requested from the bus. In case of p2p connection, the
+  ## name (if requested) is used for self-identification.
+  ##
+  ## You can request multiple names for the same connection. Use [`Connection::release_name`] for
+  ## deregistering names registered through this method.
+  ##
+  ## Note that exclusive ownership without queueing is requested (using
+  ## [`RequestNameFlags::ReplaceExisting`] and [`RequestNameFlags::DoNotQueue`] flags) since that
+  ## is the most typical case. If that is not what you want, you should use
+  ## [`Connection::request_name_with_flags`] instead (but make sure then that name is requested
+  ## **after** you've set up your service implementation with the `ObjectServer`).
+  ##
+  ## # Caveats
+  ##
+  ## The associated `ObjectServer` will only handle method calls destined for the unique name of
+  ## this connection or any of the registered well-known names. If no well-known name is
+  ## registered, the method calls destined to all well-known names will be handled.
+  ##
+  ## Since names registered through any other means than `Connection` or [`Builder`]
+  ## API are not known to the connection, method calls destined to those names will only be
+  ## handled by the associated `ObjectServer` if none of the names are registered through
+  ## `Connection*` API. Simply put, either register all the names through `Connection*` API or
+  ## none of them.
+  ##
+  ## # Errors
+  ##
+  ## Fails with `zbus::Error::NameTaken` if the name is already owned by another peer.
+  pub def request_name[W] self well_known_name:W -> Result[(), String]
+    (self.request_name_with_flags well_known_name BitFlags.default_val).map (fn (_) = ())
+
+  ## Register a well-known name for this connection.
+  ##
+  ## This is the same as [`Connection::request_name`] but allows to specify the flags to use when
+  ## requesting the name.
+  ##
+  ## If the [`RequestNameFlags::DoNotQueue`] flag is not specified and request ends up in the
+  ## queue, you can use [`crate::fdo::NameAcquiredStream`] to be notified when the name is
+  ## acquired. A queued name request can be cancelled using [`Connection::release_name`].
+  ##
+  ## If the [`RequestNameFlags::AllowReplacement`] flag is specified, the requested name can be
+  ## lost if another peer requests the same name. You can use [`crate::fdo::NameLostStream`] to
+  ## be notified when the name is lost
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## #
+  ## # zbus::block_on(async {
+  ## use zbus::{Connection, fdo::{DBusProxy, RequestNameFlags, RequestNameReply}};
+  ## use enumflags2::BitFlags;
+  ## use futures_util::stream::StreamExt;
+  ##
+  ## let name = "org.freedesktop.zbus.QueuedNameTest";
+  ## let conn1 = Connection::session().await?;
+  ## // This should just work right away.
+  ## conn1.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()).await?;
+  ##
+  ## let conn2 = Connection::session().await?;
+  ## // A second request from the another connection will fail with `DoNotQueue` flag, which is
+  ## // implicit with `request_name` method.
+  ## assert!(conn2.request_name(name).await.is_err());
+  ##
+  ## // Now let's try w/o `DoNotQueue` and we should be queued.
+  ## let reply = conn2
+  ## .request_name_with_flags(name, RequestNameFlags::AllowReplacement.into())
+  ## .await?;
+  ## assert_eq!(reply, RequestNameReply::InQueue);
+  ## // Another request should just give us the same response.
+  ## let reply = conn2
+  ## // The flags on subsequent requests will however be ignored.
+  ## .request_name_with_flags(name, BitFlags::empty())
+  ## .await?;
+  ## assert_eq!(reply, RequestNameReply::InQueue);
+  ## let mut acquired_stream = DBusProxy::new(&conn2)
+  ## .await?
+  ## .receive_name_acquired()
+  ## .await?;
+  ## assert!(conn1.release_name(name).await?);
+  ## // This would have waited forever if `conn1` hadn't just release the name.
+  ## let acquired = acquired_stream.next().await.unwrap();
+  ## assert_eq!(acquired.args().unwrap().name, name);
+  ##
+  ## // conn2 made the mistake of being too nice and allowed name replacemnt, so conn1 should be
+  ## // able to take it back.
+  ## let mut lost_stream = DBusProxy::new(&conn2)
+  ## .await?
+  ## .receive_name_lost()
+  ## .await?;
+  ## conn1.request_name(name).await?;
+  ## let lost = lost_stream.next().await.unwrap();
+  ## assert_eq!(lost.args().unwrap().name, name);
+  ##
+  ## # Ok::<(), zbus::Error>(())
+  ## # }).unwrap();
+  ## ```
+  ##
+  ## # Caveats
+  ##
+  ## * Same as that of [`Connection::request_name`].
+  ## * If you wish to track changes to name ownership after this call, make sure that the
+  ## [`crate::fdo::NameAcquired`] and/or [`crate::fdo::NameLostStream`] instance(s) are created
+  ## **before** calling this method. Otherwise, you may loose the signal if it's emitted after
+  ## this call but just before the stream instance get created.
+  pub def request_name_with_flags[W] self well_known_name:W flags:BitFlags[RequestNameFlags] -> Result[RequestNameReply, String]
+    mut well_known_name = ((RequestNameReply.try_from well_known_name).map_err (fn (_e) = "$_e"))?
+    if self.is_bus and self.inner.object_server.is_none
+      log.warn "Requesting name `$well_known_name` before setting up the object server. Method calls arriving before interfaces are registered may be lost. Consider using `connection::Builder::serve_at()` and `::name()` instead."
+    lock = self.inner.registered_names
+    mut names = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store names
+        lock.unlock
+    match names.get well_known_name
+      Some(NameStatus.Owner(_)) -> return Ok RequestNameReply.AlreadyOwner
+      Some(NameStatus.Queued(_)) -> return Ok RequestNameReply.InQueue
+      None -> ()
+      _ -> ()
+    if not self.is_bus
+      names.insert well_known_name (NameStatus.Owner None)
+      return Ok RequestNameReply.PrimaryOwner
+    acquired_match_rule = ((MatchRule.fdo_signal_builder "NameAcquired").arg 0 well_known_name).unwrap.build
+    mut acquired_stream = (self.add_match acquired_match_rule None)?
+    lost_match_rule = ((MatchRule.fdo_signal_builder "NameLost").arg 0 well_known_name).unwrap.build
+    mut lost_stream = (self.add_match lost_match_rule None)?
+    mut reply = ((self.call_method (Some "org.freedesktop.DBus") "/org/freedesktop/DBus" (Some "org.freedesktop.DBus") "RequestName" (well_known_name, flags))?).body.deserialize?
+    lost_task_name = "monitor_name_lost{name=$well_known_name}"
+    mut lost_task_name_span = tracing.span "monitor_name_lost"
+    name_lost_fut = do
+      if flags.contains RequestNameFlags.AllowReplacement
+        weak_conn = WeakConnection.r_from self
+        block_val = do
+          while true
+            signal = lost_stream.next
+            inner = match weak_conn.upgrade
+              Some(conn) -> conn.inner
+              None -> break
+            match signal
+              Some(signal) ->
+                match signal
+                  Ok(_) ->
+                    log.info "Connection `${inner.unique_name.get.unwrap}` lost name `$well_known_name`"
+                    inner.registered_names.with_lock (fn (guard) = guard.remove well_known_name)
+                    break
+                  Err(e) ->
+                    log.warn "Failed to parse `NameLost` signal: $e"
+              None ->
+                log.trace "`NameLost` signal stream closed"
+                break
+          ()
+        Some (block_val.instrument lost_task_name_span)
+      else
+        None
+    mut status = match reply
+      RequestNameReply.InQueue ->
+        _weak_conn33 = WeakConnection.r_from self
+        mut task_name = "monitor_name_acquired{name=$well_known_name}"
+        mut task_name_span = tracing.span "monitor_name_acquired"
+        block_val_2 = do
+          while true
+            signal = acquired_stream.next
+            inner = match _weak_conn33.upgrade
+              Some(conn) -> conn.inner
+              None -> break
+            match signal
+              Some(signal) ->
+                match signal
+                  Ok(_) ->
+                    lock_2 = inner.registered_names
+                    mut names = lock_2.raw_lock
+                    mut lock_held_2 = true
+                    defer
+                      if lock_held_2
+                        lock_2.raw_store names
+                        lock_2.unlock
+                    if let Some(mut status) = names.get_mut well_known_name
+                      mut task = name_lost_fut.map fn (fut_in)
+                        mut fut = fut_in
+                        inner.executor.spawn fut lost_task_name
+                      status = NameStatus.Owner task
+                      break
+                  Err(e) ->
+                    log.warn "Failed to parse `NameAcquired` signal: $e"
+              None ->
+                log.trace "`NameAcquired` signal stream closed"
+                break
+          ()
+        mut task = self.executor.spawn (block_val_2.instrument task_name_span) task_name
+        NameStatus.Queued task
+      RequestNameReply.PrimaryOwner ->
+        mut task = name_lost_fut.map fn (fut_in)
+          mut fut = fut_in
+          self.executor.spawn fut lost_task_name
+        NameStatus.Owner task
+      RequestNameReply.AlreadyOwner ->
+        mut task = name_lost_fut.map fn (fut_in)
+          mut fut = fut_in
+          self.executor.spawn fut lost_task_name
+        NameStatus.Owner task
+      RequestNameReply.Exists -> return Err Error.NameTaken
+    names.insert well_known_name status
+    Ok reply
+
+  ## Deregister a previously registered well-known name for this service on the bus.
+  ##
+  ## Use this method to deregister a well-known name, registered through
+  ## [`Connection::request_name`].
+  ##
+  ## Unless an error is encountered, returns `Ok(true)` if name was previously registered with
+  ## the bus through `self` and it has now been successfully deregistered, `Ok(false)` if name
+  ## was not previously registered or already deregistered.
+  pub def release_name[W] self well_known_name:W -> Result[bool, String]
+    mut well_known_name: WellKnownName = ((WellKnownName.try_from well_known_name).map_err (fn (_e) = "$_e"))?
+    lock = self.inner.registered_names
+    mut names = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store names
+        lock.unlock
+    rem_key = well_known_name
+    rem_val = names.get rem_key
+    _ = names.remove rem_key
+    if rem_val.is_none
+      return Ok false
+    if not self.is_bus
+      return Ok true
+    ((self.call_method (Some "org.freedesktop.DBus") "/org/freedesktop/DBus" (Some "org.freedesktop.DBus") "ReleaseName" well_known_name)?).body.deserialize.map (fn (r) = r == ReleaseNameReply.Released)
+
+  ## Check if `self` is a connection to a message bus.
+  ##
+  ## This will return `false` for p2p connections. When the `p2p` feature is disabled, this will
+  ## always return `true`.
+  pub def is_bus self -> bool
+    true
+
+  ## The unique name of the connection, if set/applicable.
+  ##
+  ## The unique name is assigned by the message bus, or set manually using
+  ## [`Connection::set_unique_name`].
+  pub def unique_name self -> Option[OwnedUniqueName]
+    self.inner.unique_name
+
+  ## The capacity of the main (unfiltered) queue.
+  pub def max_queued self -> i64
+    self.inner.msg_receiver.capacity
+
+  ## Set the capacity of the main (unfiltered) queue.
+  pub def set_max_queued inout self max:i64 -> ()
+    self.inner.msg_receiver.set_capacity max
+
+  ## The server's GUID.
+  pub def server_guid self -> OwnedGuid
+    self.inner.server_guid
+
+  ## The underlying executor.
+  ##
+  ## When a connection is built with internal_executor set to false, zbus will not spawn a
+  ## thread to run the executor. You're responsible to continuously [tick the executor][tte].
+  ## Failure to do so will result in hangs.
+  ##
+  ## # Examples
+  ##
+  ## Here is how one would typically run the zbus executor through tokio's scheduler:
+  ##
+  ## ```
+  ## use zbus::connection::Builder;
+  ## use tokio::task::spawn;
+  ##
+  ## # struct SomeIface;
+  ## #
+  ## # #[zbus::interface]
+  ## # impl SomeIface {
+  ## # }
+  ## #
+  ## #[tokio::main]
+  ## async fn main() {
+  ## let conn = Builder::session()
+  ## .unwrap()
+  ## .internal_executor(false)
+  ## #         // This is only for testing a deadlock that used to happen with this combo.
+  ## #         .serve_at("/some/iface", SomeIface)
+  ## #         .unwrap()
+  ## .build()
+  ## .await
+  ## .unwrap();
+  ## {
+  ## let conn = conn.clone();
+  ## spawn(async move {
+  ## loop {
+  ## conn.executor().tick().await;
+  ## }
+  ## });
+  ## }
+  ##
+  ## // All your other async code goes here.
+  ## }
+  ## ```
+  ##
+  ## **Note**: zbus 2.1 added support for tight integration with tokio. This means, if you use
+  ## zbus with tokio, you do not need to worry about this at all. All you need to do is enable
+  ## `tokio` feature. You should also disable the (default) `async-io` feature in your
+  ## `Cargo.toml` to avoid unused dependencies. Also note that **prior** to zbus 3.0, disabling
+  ## `async-io` was required to enable tight `tokio` integration.
+  ##
+  ## [tte]: https://docs.rs/async-executor/1.4.1/async_executor/struct.Executor.html#method.tick
+  pub def executor self -> Executor
+    self.inner.executor
+
+  ## Get a reference to the associated [`ObjectServer`].
+  ##
+  ## The `ObjectServer` is created on-demand.
+  ##
+  ## **Note**: Once the `ObjectServer` is created, it will be replying to all method calls
+  ## received on `self`. If you want to manually reply to method calls, do not use this
+  ## method (or any of the `ObjectServer` related API).
+  pub def object_server self -> ObjectServer
+    self.ensure_object_server true
+
+  pub def ensure_object_server self start:bool -> ObjectServer
+    self.inner.object_server ?? (self.setup_object_server start None)
+
+  pub def setup_object_server self start:bool started_event:Option[Event] -> ObjectServer
+    if (start and true)
+      self.start_object_server started_event
+    ObjectServer.new self
+
+  pub def start_object_server self started_event:Option[Event] -> ()
+    helper = fn ()
+      log.trace "starting ObjectServer task"
+      weak_conn = WeakConnection.r_from self
+      block_val = do
+        mut stream = match weak_conn.upgrade
+          Some(conn) ->
+            mut builder = MatchRule.builder.msg_type Type.MethodCall
+            if let Some(mut unique_name) = conn.unique_name
+              builder = (builder.destination unique_name).expect "unique name"
+            rule = builder.build
+            match conn.add_match rule None
+              Ok(stream) ->
+                stream
+              Err(e) ->
+                log.debug "Failed to create message stream: $e"
+                return ()
+                ()
+          None ->
+            log.trace "Connection is gone, stopping associated object server task"
+            return ()
+            ()
+        if let Some(mut started_event) = started_event
+          started_event.notify 1
+        log.trace ("waiting for incoming method call messages..")
+        while true
+          next_item = stream.next.and_then fn (m)
+            if let Err(e) = m
+              log.debug "Error while reading from object server stream: $e"
+            m.ok
+          if not ((next_item.is_some))
+            break
+          mut msg = (next_item.unwrap)
+          if let Some(conn) = weak_conn.upgrade
+            hdr = msg.r_header
+            if not conn.is_bus
+              match hdr.destination
+                Some(BusName.Unique(_)) | None -> ()
+                Some(BusName.WellKnown(mut dest)) ->
+                  lock = conn.inner.registered_names
+                  mut names = lock.raw_lock
+                  mut lock_held = true
+                  defer
+                    if lock_held
+                      lock.raw_store names
+                      lock.unlock
+                  if (not names.is_empty) and (not (names.contains_key dest))
+                    log.trace "Got a method call for a different destination: $dest"
+                    continue
+                _ -> ()
+            server = conn.object_server
+            if let Err(e) = server.dispatch_call msg hdr
+              log.debug "Error dispatching message. Message: $msg, error: $e"
+          else
+            log.trace "Connection is gone, stopping associated object server task"
+            break
+        ()
+      self.inner.executor.spawn (block_val.instrument (tracing.span "obj_server_task")) "obj_server_task"
+    block_val_2 = do
+      log.trace "starting ObjectServer task"
+      weak_conn = WeakConnection.r_from self
+      block_val_3 = do
+        mut stream = match weak_conn.upgrade
+          Some(conn) ->
+            mut builder = MatchRule.builder.msg_type Type.MethodCall
+            if let Some(mut unique_name) = conn.unique_name
+              builder = (builder.destination unique_name).expect "unique name"
+            rule = builder.build
+            match conn.add_match rule None
+              Ok(stream) ->
+                stream
+              Err(e) ->
+                log.debug "Failed to create message stream: $e"
+                return ()
+                ()
+          None ->
+            log.trace "Connection is gone, stopping associated object server task"
+            return ()
+            ()
+        if let Some(mut started_event) = started_event
+          started_event.notify 1
+        log.trace ("waiting for incoming method call messages..")
+        while true
+          next_item_2 = stream.next.and_then fn (m)
+            if let Err(e) = m
+              log.debug "Error while reading from object server stream: $e"
+            m.ok
+          if not ((next_item_2.is_some))
+            break
+          mut msg = (next_item_2.unwrap)
+          if let Some(conn) = weak_conn.upgrade
+            hdr = msg.r_header
+            if not conn.is_bus
+              match hdr.destination
+                Some(BusName.Unique(_)) | None -> ()
+                Some(BusName.WellKnown(mut dest)) ->
+                  lock_2 = conn.inner.registered_names
+                  mut names = lock_2.raw_lock
+                  mut lock_held_2 = true
+                  defer
+                    if lock_held_2
+                      lock_2.raw_store names
+                      lock_2.unlock
+                  if (not names.is_empty) and (not (names.contains_key dest))
+                    log.trace "Got a method call for a different destination: $dest"
+                    continue
+                _ -> ()
+            server = conn.object_server
+            if let Err(e) = server.dispatch_call msg hdr
+              log.debug "Error dispatching message. Message: $msg, error: $e"
+          else
+            log.trace "Connection is gone, stopping associated object server task"
+            break
+        ()
+      self.inner.executor.spawn (block_val_3.instrument (tracing.span "obj_server_task")) "obj_server_task"
+    self.inner.object_server_dispatch_task ?? block_val_2
+
+  pub def add_match self rule:OwnedMatchRule max_queued:Option[i64] -> Result[Channel[Result[Message, String]], String]
+    if self.inner.msg_senders.with_lock (fn (guard) = guard.is_empty)
+      return Err (Error.InputOutput "Socket reader task has errored out")
+    lock = self.inner.subscriptions
+    mut subscriptions = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store subscriptions
+        lock.unlock
+    msg_type = rule.msg_type ?? Type.Signal
+    match subscriptions.entry rule
+      Entry.Vacant(mut e) ->
+        mut max_queued = max_queued ?? DEFAULT_MAX_QUEUED
+        mut (sender, receiver) = broadcast max_queued
+        receiver.set_await_active false
+        if self.is_bus and (msg_type == Type.Signal)
+          (self.call_method (Some "org.freedesktop.DBus") "/org/freedesktop/DBus" (Some "org.freedesktop.DBus") "AddMatch" e.key)?
+        e.insert (1, receiver.deactivate)
+        self.inner.msg_senders.with_lock (fn (guard_2) = guard_2.insert (Some rule) sender)
+        Ok receiver
+      Entry.Occupied(mut e) ->
+        mut (num_subscriptions, receiver) = e.get_mut
+        num_subscriptions += 1
+        if let Some(mut max_queued) = max_queued
+          if max_queued > receiver.capacity
+            receiver.set_capacity max_queued
+        Ok receiver.activate_cloned
+
+  pub def remove_match self rule:OwnedMatchRule -> Result[bool, String]
+    lock = self.inner.subscriptions
+    mut subscriptions = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store subscriptions
+        lock.unlock
+    msg_type = rule.msg_type ?? Type.Signal
+    match subscriptions.entry rule
+      Entry.Vacant(_) ->
+        Ok false
+      Entry.Occupied(mut e) ->
+        mut rule = e.key.inner
+        e.get_mut.0 -= 1
+        if e.get.0 == 0
+          if self.is_bus and (msg_type == Type.Signal)
+            (self.call_method (Some "org.freedesktop.DBus") "/org/freedesktop/DBus" (Some "org.freedesktop.DBus") "RemoveMatch" rule)?
+          e.remove
+          self.inner.msg_senders.with_lock (fn (guard) = (fn (_rk) = (fn (_rv) = (fn (_) = _rv) (guard.remove _rk)) (guard.get _rk)) Some rule)
+        Ok true
+
+  pub def queue_remove_match self rule:OwnedMatchRule -> ()
+    conn = self
+    mut task_name = "Remove match `$rule`"
+    mut remove_match = (conn.remove_match rule).instrument (tracing.span "{}")
+    (self.inner.executor.spawn remove_match task_name).detach
+
+  ## The method_timeout (if any). See [Builder::method_timeout] for details.
+  pub def method_timeout self -> Option[i64]
+    self.inner.method_timeout
+
+  pub def new auth:Authenticated bus_connection:bool executor:Executor method_timeout:Option[i64] -> Result[Connection, String]
+    cap_unix_fd = auth.cap_unix_fd
+    block_val = do
+      mut (msg_sender, msg_receiver) = broadcast DEFAULT_MAX_QUEUED
+      mut msg_receiver = msg_receiver.deactivate
+      msg_receiver.set_await_active false
+      (msg_sender, msg_receiver)
+    mut (msg_sender, msg_receiver) = block_val
+    mut msg_senders = Dict {}
+    msg_senders.insert None msg_sender
+    block_val_2 = do
+      mut (msg_sender, msg_receiver) = broadcast DEFAULT_MAX_METHOD_RETURN_QUEUED
+      mut msg_receiver = msg_receiver.deactivate
+      msg_receiver.set_await_active false
+      (msg_sender, msg_receiver)
+    mut (method_return_sender, method_return_receiver) = block_val_2
+    mut rule = (MatchRule.builder.msg_type Type.MethodReturn).build
+    msg_senders.insert (Some rule) method_return_sender
+    mut rule = (MatchRule.builder.msg_type Type.Error).build
+    msg_senders.insert (Some rule) method_return_sender
+    mut msg_senders = Mutex.new msg_senders
+    subscriptions = Mutex.new (Dict {})
+    mut connection = Connection { inner: ConnectionInner { activity_event: Event.new, socket_write: Mutex.new auth.socket_write, server_guid: auth.server_guid, cap_unix_fd: cap_unix_fd, unique_name: None, subscriptions: subscriptions, object_server: None, object_server_dispatch_task: None, executor: executor, socket_reader_task: None, msg_senders: msg_senders, msg_receiver: msg_receiver, method_return_receiver: method_return_receiver, registered_names: Mutex.new (Dict {}), drop_event: Event.new, method_timeout: method_timeout, credentials: None } }
+    if let Some(mut unique_name) = auth.unique_name
+      connection.set_unique_name_ unique_name
+    Ok connection
+
+  ## Create a `Connection` to the session/user message bus.
+  pub def session -> Result[Connection, String]
+    (Builder.session?).build
+
+  ## Create a `Connection` to the system-wide message bus.
+  pub def system -> Result[Connection, String]
+    (Builder.system?).build
+
+  ## Return a listener, notified on various connection activity.
+  ##
+  ## This function is meant for the caller to implement idle or timeout on inactivity.
+  pub def monitor_activity self -> EventListener
+    self.inner.activity_event.listen
+
+  ## Return the peer credentials.
+  ##
+  ## The fields are populated on the best effort basis. Some or all fields may not even make
+  ## sense for certain sockets or on certain platforms and hence will be set to `None`.
+  ##
+  ## This method caches the credentials on the first call for you.
+  ##
+  ## # Caveats
+  ##
+  ## Currently `linux_security_label` field is not populated.
+  pub def peer_creds self -> Result[ConnectionCredentials, String]
+    lock = self.inner.socket_write
+    mut socket_write = lock.raw_lock
+    mut lock_held = true
+    defer
+      if lock_held
+        lock.raw_store socket_write
+        lock.unlock
+    if let Some(mut creds) = self.inner.credentials
+      return Ok creds
+    self.inner.credentials = Some ((socket_write.peer_credentials.map (fn (_x) = _x))?)
+    (Ok ()).expect "credentials cache set more than once"
+    Ok (self.inner.credentials.expect "credentials should have been set")
+
+  ## Return the peer credentials.
+  ##
+  ## The fields are populated on the best effort basis. Some or all fields may not even make
+  ## sense for certain sockets or on certain platforms and hence will be set to `None`.
+  ##
+  ## # Caveats
+  ##
+  ## Currently `linux_security_label` field is not populated.
+  pub def peer_credentials self -> Result[ConnectionCredentials, String]
+    self.inner.socket_write.with_lock (fn (guard) = guard.peer_credentials)
+
+  ## Close the connection.
+  ##
+  ## After this call, all reading and writing operations will fail.
+  pub def close self -> Result[(), String]
+    self.inner.activity_event.notify 9223372036854775807
+    (self.inner.socket_write.with_lock (fn (guard) = guard.close)).map_err (fn (_e) = "$_e")
+
+  ## Gracefully close the connection, waiting for all other references to be dropped.
+  ##
+  ## This will not disrupt any incoming or outgoing method calls, and will await their
+  ## completion.
+  ##
+  ## # Caveats
+  ##
+  ## * This will not prevent new incoming messages from keeping the connection alive (and
+  ## indefinitely delaying this method's completion).
+  ##
+  ## * The shutdown will not complete until the underlying connection is fully dropped, so beware
+  ## of deadlocks if you are holding any other clones of this `Connection`.
+  ##
+  ## # Example
+  ##
+  ## ```
+  ## # use std::error::Error;
+  ## # use zbus::connection::Builder;
+  ## # use zbus::interface;
+  ## #
+  ## # struct MyInterface;
+  ## #
+  ## # #[interface(name = "foo.bar.baz")]
+  ## # impl MyInterface {
+  ## #     async fn do_thing(&self) {}
+  ## # }
+  ## #
+  ## # #[tokio::main]
+  ## # async fn main() -> Result<(), Box<dyn Error>> {
+  ## let conn = Builder::session()?
+  ## .name("foo.bar.baz")?
+  ## .serve_at("/foo/bar/baz", MyInterface)?
+  ## .build()
+  ## .await?;
+  ##
+  ## # let some_exit_condition = std::future::ready(());
+  ## some_exit_condition.await;
+  ##
+  ## conn.graceful_shutdown().await;
+  ## #
+  ## # Ok(())
+  ## # }
+  ## ```
+  pub def graceful_shutdown self -> ()
+    listener = self.inner.drop_event.listen
+    listener
+
+  pub def init_socket_reader self socket_read:dyn ReadHalf already_read:Array[u8] already_received_fds:Array[OwnedFd] -> ()
+    mut inner = self.inner
+    inner.socket_reader_task = Some ((SocketReader.new socket_read inner.msg_senders already_read already_received_fds inner.activity_event).spawn inner.executor)
+    (Ok ()).expect "Attempted to set `socket_reader_task` twice"
+
+  pub def set_unique_name_ self name:OwnedUniqueName -> ()
+    self.inner.unique_name = Some name
+    (Ok ()).expect "unique name already set"
+
+
+impl From[Connection] for Connection
+  def r_from conn:Connection -> Connection
+    conn.into_inner
+
+@derive(Debug)
+pub struct WeakConnection
+  pub inner: Weak[ConnectionInner]
+
+impl WeakConnection
+  ## Upgrade to a Connection.
+  pub def upgrade self -> Option[Connection]
+    self.inner.upgrade.map (fn (inner) = Connection { inner: inner })
+
+
+impl From[Connection] for WeakConnection
+  def r_from conn:Connection -> WeakConnection
+    WeakConnection { inner: Arc.downgrade conn.inner }
+
+@derive(Debug)
+pub enum NameStatus
+  Owner(Option[Task[()]])
+  Queued(Task[()])
+
+pub static mut SERIAL_NUM_SEMAPHORE: Semaphore = Semaphore.new 1
+pub def acquire_serial_num_semaphore -> Option[SemaphorePermit]
+  if (is_flatpak and true)
+    Some SERIAL_NUM_SEMAPHORE.acquire
+  else
+    None

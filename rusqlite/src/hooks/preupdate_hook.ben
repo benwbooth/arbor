@@ -1,0 +1,153 @@
+## Auto-ported from preupdate_hook.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import sqlite
+pub from hooks import Action
+pub from hooks import expect_utf8
+pub from lib import Connection
+pub from lib import Result
+pub from rusqlite.app_error import check
+pub from lib import app_ffi
+pub from rusqlite.inner_connection import InnerConnection
+pub from rusqlite.types import ValueRef
+
+pub def call_boxed_closure[F] p_arg:i64 sqlite:i64 action_code:i32 db_name:i64 tbl_name:i64 old_row_id:i64 new_row_id:i64 -> ()
+  action = Action.r_from action_code
+  preupdate_case = match action
+    Action.SQLITE_INSERT -> PreUpdateCase.Insert (PreUpdateNewValueAccessor { db: sqlite, new_row_id: new_row_id })
+    Action.SQLITE_DELETE -> PreUpdateCase.Delete (PreUpdateOldValueAccessor { db: sqlite, old_row_id: old_row_id })
+    Action.SQLITE_UPDATE -> PreUpdateCase.Update (PreUpdateOldValueAccessor { db: sqlite, old_row_id: old_row_id }) (PreUpdateNewValueAccessor { db: sqlite, new_row_id: new_row_id })
+    Action.UNKNOWN -> PreUpdateCase.Unknown
+  call_res = catch_unwind fn ()
+    boxed_hook: Ptr[F] = p_arg
+    boxed_hook action (expect_utf8 db_name "database name") (expect_utf8 tbl_name "table name") preupdate_case
+    ()
+
+
+## The possible cases for when a PreUpdateHook gets triggered. Allows access to the relevant
+## functions for each case through the contained values.
+@derive(Debug)
+pub enum PreUpdateCase
+  ## Pre-update hook was triggered by an insert.
+  Insert(PreUpdateNewValueAccessor)
+  ## Pre-update hook was triggered by a delete.
+  Delete(PreUpdateOldValueAccessor)
+  ## Pre-update hook was triggered by an update.
+  Update(old_value_accessor: PreUpdateOldValueAccessor, new_value_accessor: PreUpdateNewValueAccessor)
+  ## This variant is not normally produced by SQLite. You may encounter it
+  ## if you're using a different version than what's supported by this library.
+  Unknown
+
+impl From[PreUpdateCase] for Action
+  def r_from puc:PreUpdateCase -> Action
+    match puc
+      PreUpdateCase.Insert(_) ->
+        Action.SQLITE_INSERT
+      PreUpdateCase.Delete(_) ->
+        Action.SQLITE_DELETE
+      PreUpdateCase.Update(_, _) ->
+        Action.SQLITE_UPDATE
+      PreUpdateCase.Unknown ->
+        Action.UNKNOWN
+
+## An accessor to access the old values of the row being deleted/updated during the preupdate callback.
+@derive(Debug)
+pub struct PreUpdateOldValueAccessor
+  pub db: i64
+  pub old_row_id: i64
+
+impl PreUpdateOldValueAccessor
+  ## Get the amount of columns in the row being deleted/updated.
+  pub def get_column_count self -> i32
+    sqlite3_preupdate_count self.db
+
+  ## Get the depth of the query that triggered the preupdate hook.
+  ## Returns 0 if the preupdate callback was invoked as a result of
+  ## a direct insert, update, or delete operation;
+  ## 1 for inserts, updates, or deletes invoked by top-level triggers;
+  ## 2 for changes resulting from triggers called by top-level triggers; and so forth.
+  pub def get_query_depth self -> i32
+    sqlite3_preupdate_depth self.db
+
+  ## Get the row id of the row being updated/deleted.
+  pub def get_old_row_id self -> i64
+    self.old_row_id
+
+  ## Get the value of the row being updated/deleted at the specified index.
+  pub def get_old_column_value self i:i32 -> Result[ValueRef, String]
+    mut p_value: i64 = 0
+    (check (sqlite3_preupdate_old self.db i p_value))?
+    Ok (ValueRef.from_value p_value)
+
+
+## An accessor to access the new values of the row being inserted/updated
+## during the preupdate callback.
+@derive(Debug)
+pub struct PreUpdateNewValueAccessor
+  pub db: i64
+  pub new_row_id: i64
+
+impl PreUpdateNewValueAccessor
+  ## Get the amount of columns in the row being inserted/updated.
+  pub def get_column_count self -> i32
+    sqlite3_preupdate_count self.db
+
+  ## Get the depth of the query that triggered the preupdate hook.
+  ## Returns 0 if the preupdate callback was invoked as a result of
+  ## a direct insert, update, or delete operation;
+  ## 1 for inserts, updates, or deletes invoked by top-level triggers;
+  ## 2 for changes resulting from triggers called by top-level triggers; and so forth.
+  pub def get_query_depth self -> i32
+    sqlite3_preupdate_depth self.db
+
+  ## Get the row id of the row being inserted/updated.
+  pub def get_new_row_id self -> i64
+    self.new_row_id
+
+  ## Get the value of the row being updated/deleted at the specified index.
+  pub def get_new_column_value self i:i32 -> Result[ValueRef, String]
+    mut p_value: i64 = 0
+    (check (sqlite3_preupdate_new self.db i p_value))?
+    Ok (ValueRef.from_value p_value)
+
+
+impl sqlite.Connection
+  ## Register a callback function to be invoked before
+  ## a row is updated, inserted or deleted.
+  ##
+  ## The callback parameters are:
+  ##
+  ## - the name of the database ("main", "temp", ...),
+  ## - the name of the table that is updated,
+  ## - a variant of the PreUpdateCase enum which allows access to extra functions depending
+  ## on whether it's an update, delete or insert.
+  pub def preupdate_hook[F] inout self hook:Option[F] -> Result[(), String]
+    (self.db.preupdate_hook hook)?
+    Ok ()
+
+
+impl InnerConnection
+  ## ```compile_fail
+  ## use rusqlite::{Connection, Result, hooks::PreUpdateCase};
+  ## fn main() -> Result<()> {
+  ## let db = Connection::open_in_memory()?;
+  ## {
+  ## let mut called = std::sync::atomic::AtomicBool::new(false);
+  ## db.preupdate_hook(Some(|action, db: &str, tbl: &str, case: &PreUpdateCase| {
+  ## called.store(true, std::sync::atomic::Ordering::Relaxed);
+  ## }));
+  ## }
+  ## db.execute_batch("CREATE TABLE foo AS SELECT 1 AS bar;")
+  ## }
+  ## ```
+  pub def preupdate_hook[F] inout self hook:Option[F] -> Result[(), String]
+    x_pre_update = hook.map (fn (_) = call_boxed_closure)
+    call_res = self.set_clientdata "sqlite3_preupdate_hook" hook fn (db_in, bh_in)
+      mut db = db_in
+      mut bh = bh_in
+      if bh == 0
+        sqlite3_preupdate_hook db None bh
+      else
+        sqlite3_preupdate_hook db x_pre_update bh
+      SQLITE_OK
+    call_res?
+    Ok ()

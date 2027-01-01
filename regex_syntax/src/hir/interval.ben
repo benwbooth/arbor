@@ -1,0 +1,367 @@
+## Auto-ported from interval.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import cmp
+import rs_compat
+import pty
+import regex_syntax.unicode as unicode
+
+@derive(Debug)
+pub struct IntervalSet[I]
+  ## A sorted set of non-overlapping ranges.
+  pub ranges: Array[I]
+  ## While not required at all for correctness, we keep track of whether an
+  ## interval set has been case folded or not. This helps us avoid doing
+  ## redundant work if, for example, a set has already been cased folded.
+  ## And note that whether a set is folded or not is preserved through
+  ## all of the pairwise set operations. That is, if both interval sets
+  ## have been case folded, then any of difference, union, intersection or
+  ## symmetric difference all produce a case folded set.
+  ##
+  ## Note that when this is true, it *must* be the case that the set is case
+  ## folded. But when it's false, the set *may* be case folded. In other
+  ## words, we only set this to true when we know it to be case, but we're
+  ## okay with it being false if it would otherwise be costly to determine
+  ## whether it should be true. This means code cannot assume that a false
+  ## value necessarily indicates that the set is not case folded.
+  ##
+  ## Bottom line: this is a performance optimization.
+  pub folded: bool
+
+impl[I: Interval] Eq for IntervalSet[I]
+
+impl[I: Interval] PartialEq for IntervalSet[I]
+  def eq self other:IntervalSet[I] -> bool
+    self.ranges.eq other.ranges
+
+impl[I: Interval] IntervalSet[I]
+  ## Create a new set from a sequence of intervals. Each interval is
+  ## specified as a pair of bounds, where both bounds are inclusive.
+  ##
+  ## The given ranges do not need to be in any specific order, and ranges
+  ## may overlap.
+  pub def new[T] intervals:T -> IntervalSet[I]
+    ranges: Array[I] = intervals
+    folded = ranges.is_empty
+    mut set = IntervalSet { ranges: ranges, folded: folded }
+    set.canonicalize
+    set
+
+  ## Add a new interval to this set.
+  pub def push inout self interval:I -> ()
+    self.ranges.push interval
+    self.canonicalize
+    self.folded = false
+
+  ## Return an iterator over all intervals in this set.
+  ##
+  ## The iterator yields intervals in ascending order.
+  pub def iter self -> IntervalSetIter[I]
+    IntervalSetIter self.ranges
+
+  ## Return an immutable slice of intervals in this set.
+  ##
+  ## The sequence returned is in canonical ordering.
+  pub def intervals self -> Array[I]
+    self.ranges
+
+  ## Expand this interval set such that it contains all case folded
+  ## characters. For example, if this class consists of the range `a-z`,
+  ## then applying case folding will result in the class containing both the
+  ## ranges `a-z` and `A-Z`.
+  ##
+  ## This returns an error if the necessary case mapping data is not
+  ## available.
+  pub def case_fold_simple inout self -> Result[(), unicode.CaseFoldError]
+    if self.folded
+      return Ok ()
+    len = self.ranges.length
+    for i in 0..len
+      range = self.ranges[i]
+      if let Err(mut err) = range.case_fold_simple self.ranges
+        self.canonicalize
+        return Err err
+    self.canonicalize
+    self.folded = true
+    Ok ()
+
+  ## Union this set with the given set, in place.
+  pub def union inout self other:IntervalSet[I] -> ()
+    if other.ranges.is_empty or (self.ranges == other.ranges)
+      return ()
+    self.ranges.extend other.ranges
+    self.canonicalize
+    self.folded = self.folded and other.folded
+
+  ## Intersect this set with the given set, in place.
+  pub def intersect inout self other:IntervalSet[I] -> ()
+    if self.ranges.is_empty
+      return ()
+    if other.ranges.is_empty
+      self.ranges.clear
+      self.folded = true
+      return ()
+    drain_end = self.ranges.length
+    mut ita = 0..drain_end
+    mut itb = 0..other.ranges.length
+    mut a = ita.next.unwrap
+    mut b = itb.next.unwrap
+    while true
+      if let Some(mut ab) = self.ranges[a].intersect other.ranges[b]
+        self.ranges.push ab
+      mut (it, aorb) = if (self.ranges[a].upper < other.ranges[b].upper) == true then (ita, a) else (itb, b)
+      match it.next
+        Some(v) ->
+          aorb = v
+        None ->
+          break
+    self.ranges.drain (0..drain_end)
+    self.folded = self.folded and other.folded
+
+  ## Subtract the given set from this set, in place.
+  pub def difference inout self other:IntervalSet[I] -> ()
+    if self.ranges.is_empty or other.ranges.is_empty
+      return ()
+    drain_end = self.ranges.length
+    mut (a, b) = (0, 0)
+    mut _brk_LOOP = false
+    mut _cnt_LOOP = false
+    while (a < drain_end) and (b < other.ranges.length)
+      if other.ranges[b].upper < self.ranges[a].lower
+        b += 1
+        continue
+      if self.ranges[a].upper < other.ranges[b].lower
+        mut range = self.ranges[a]
+        self.ranges.push range
+        a += 1
+        continue
+      assert (not (self.ranges[a].is_intersection_empty other.ranges[b]))
+      mut range = self.ranges[a]
+      while (b < other.ranges.length) and (not (range.is_intersection_empty other.ranges[b]))
+        old_range = range
+        range = match range.difference other.ranges[b]
+          (None, None) ->
+            a += 1
+            _cnt_LOOP = true
+            break
+            ()
+          (Some(mut range1), None) -> range1
+          (None, Some(mut range1)) -> range1
+          (Some(mut range1), Some(mut range2)) ->
+            self.ranges.push range1
+            range2
+          _ -> panic "non-exhaustive match"
+        if other.ranges[b].upper > old_range.upper
+          break
+        b += 1
+      if _brk_LOOP
+        break
+      if _cnt_LOOP
+        _cnt_LOOP = false
+        continue
+      self.ranges.push range
+      a += 1
+    while a < drain_end
+      mut range = self.ranges[a]
+      self.ranges.push range
+      a += 1
+    self.ranges.drain (0..drain_end)
+    self.folded = self.folded and other.folded
+
+  ## Compute the symmetric difference of the two sets, in place.
+  ##
+  ## This computes the symmetric difference of two interval sets. This
+  ## removes all elements in this set that are also in the given set,
+  ## but also adds all elements from the given set that aren't in this
+  ## set. That is, the set will contain all elements in either set,
+  ## but will not contain any elements that are in both sets.
+  pub def symmetric_difference inout self other:IntervalSet[I] -> ()
+    mut intersection = self
+    intersection.intersect other
+    self.union other
+    self.difference intersection
+
+  ## Negate this interval set.
+  ##
+  ## For all `x` where `x` is any element, if `x` was in this set, then it
+  ## will not be in this set after negation.
+  pub def negate inout self -> ()
+    if self.ranges.is_empty
+      mut (min, max) = (I.Bound.min_value, I.Bound.max_value)
+      self.ranges.push (I.create min max)
+      self.folded = true
+      return ()
+    drain_end = self.ranges.length
+    if self.ranges[0].lower > I.Bound.min_value
+      mut upper = self.ranges[0].lower.decrement
+      self.ranges.push (I.create I.Bound.min_value upper)
+    for i in 1..drain_end
+      mut lower = self.ranges[i - 1].upper.increment
+      mut upper = self.ranges[i].lower.decrement
+      self.ranges.push (I.create lower upper)
+    if self.ranges[drain_end - 1].upper < I.Bound.max_value
+      mut lower = self.ranges[drain_end - 1].upper.increment
+      self.ranges.push (I.create lower I.Bound.max_value)
+    self.ranges.drain (0..drain_end)
+
+  ## Converts this set into a canonical ordering.
+  pub def canonicalize inout self -> ()
+    if self.is_canonical
+      return ()
+    self.ranges.sort
+    assert (not self.ranges.is_empty)
+    drain_end = self.ranges.length
+    for oldi in 0..drain_end
+      if self.ranges.length > drain_end
+        mut (last, rest) = self.ranges.split_last_mut.unwrap
+        if let Some(union) = last.union rest[oldi]
+          last = union
+          continue
+      mut range = self.ranges[oldi]
+      self.ranges.push range
+    self.ranges.drain (0..drain_end)
+
+  ## Returns true if and only if this class is in a canonical ordering.
+  pub def is_canonical self -> bool
+    for _pair in self.ranges.windows 2
+      mut pair = _pair
+      if pair[0] >= pair[1]
+        return false
+      if pair[0].is_contiguous pair[1]
+        return false
+    true
+
+
+## An iterator over intervals.
+@derive(Debug)
+pub struct IntervalSetIter[I]
+  pub _0: Iter[I]
+
+pub def IntervalSetIter[I] _0:Iter[I] -> IntervalSetIter[I]
+  IntervalSetIter { _0 }
+
+impl[I] Iterator for IntervalSetIter[I]
+  type Item = I
+  def next inout self -> Option[I]
+    self._0.next
+
+pub protocol Interval
+  type Bound
+  def lower self -> Self.Bound
+  def upper self -> Self.Bound
+  def set_lower inout self bound:Self.Bound -> ()
+  def set_upper inout self bound:Self.Bound -> ()
+  def case_fold_simple self inout intervals:Array[Interval] -> Result[(), unicode.CaseFoldError]
+  ## Create a new interval.
+  def create lower:Self.Bound upper:Self.Bound -> Interval
+    mut int = Self.default_val
+    if lower <= upper
+      int.set_lower lower
+      int.set_upper upper
+    else
+      int.set_lower upper
+      int.set_upper lower
+    int
+  ## Union the given overlapping range into this range.
+  ##
+  ## If the two ranges aren't contiguous, then this returns `None`.
+  def union self other:Interval -> Option[Interval]
+    if not (self.is_contiguous other)
+      return None
+    mut lower = cmp.min self.lower other.lower
+    mut upper = cmp.max self.upper other.upper
+    Some (Self.create lower upper)
+  ## Intersect this range with the given range and return the result.
+  ##
+  ## If the intersection is empty, then this returns `None`.
+  def intersect self other:Interval -> Option[Interval]
+    mut lower = cmp.max self.lower other.lower
+    mut upper = cmp.min self.upper other.upper
+    if lower <= upper
+      Some (Self.create lower upper)
+    else
+      None
+  ## Subtract the given range from this range and return the resulting
+  ## ranges.
+  ##
+  ## If subtraction would result in an empty range, then no ranges are
+  ## returned.
+  def difference self other:Interval -> (Option[Interval], Option[Interval])
+    if self.is_subset other
+      return (None, None)
+    if self.is_intersection_empty other
+      return (Some self, None)
+    add_lower = other.lower > self.lower
+    add_upper = other.upper < self.upper
+    assert (add_lower or add_upper)
+    mut ret = (None, None)
+    if (add_lower and true)
+      mut upper = other.lower.decrement
+      ret.0 = Some (Self.create self.lower upper)
+    if (add_upper and true)
+      mut lower = other.upper.increment
+      mut range = Self.create lower self.upper
+      if ret.0.is_none
+        ret.0 = Some range
+      else
+        ret.1 = Some range
+    ret
+  ## Returns true if and only if the two ranges are contiguous. Two ranges
+  ## are contiguous if and only if the ranges are either overlapping or
+  ## adjacent.
+  def is_contiguous self other:Interval -> bool
+    mut lower1 = self.lower.as_u32
+    mut upper1 = self.upper.as_u32
+    mut lower2 = other.lower.as_u32
+    mut upper2 = other.upper.as_u32
+    (cmp.max lower1 lower2) <= ((cmp.min upper1 upper2) + 1)
+  ## Returns true if and only if the intersection of this range and the
+  ## other range is empty.
+  def is_intersection_empty self other:Interval -> bool
+    mut (lower1, upper1) = (self.lower, self.upper)
+    mut (lower2, upper2) = (other.lower, other.upper)
+    (cmp.max lower1 lower2) > (cmp.min upper1 upper2)
+  ## Returns true if and only if this range is a subset of the other range.
+  def is_subset self other:Interval -> bool
+    (lower1, upper1) = (self.lower, self.upper)
+    (lower2, upper2) = (other.lower, other.upper)
+    ((lower2 <= lower1) and (lower1 <= upper2)) and ((lower2 <= upper1) and (upper1 <= upper2))
+
+pub protocol Bound
+  def min_value -> Bound
+  def max_value -> Bound
+  def as_u32 self -> u32
+  def increment self -> Bound
+  def decrement self -> Bound
+
+impl Bound for u8
+  def min_value -> u8
+    0
+  def max_value -> u8
+    255
+  def as_u32 self -> u32
+    u32.r_from self
+  def increment self -> u8
+    (self.checked_add 1).unwrap
+  def decrement self -> u8
+    (self.checked_sub 1).unwrap
+
+impl Bound for String
+  def min_value -> String
+    "\x00"
+  def max_value -> String
+    "\u{10FFFF}"
+  def as_u32 self -> u32
+    u32.r_from self
+  def increment self -> String
+    match self
+      "\u{D7FF}" ->
+        "\u{E000}"
+      _ ->
+        mut c = self
+        (char.from_u32 ((u32.r_from c).checked_add 1).unwrap).unwrap
+  def decrement self -> String
+    match self
+      "\u{E000}" ->
+        "\u{D7FF}"
+      _ ->
+        mut c = self
+        (char.from_u32 ((u32.r_from c).checked_sub 1).unwrap).unwrap

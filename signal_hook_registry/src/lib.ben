@@ -1,0 +1,413 @@
+## Auto-ported from lib.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import libc
+import errno
+import app_libc
+import half_lock
+import vec_map
+import sync
+pub from sync import Ordering
+pub from errno import Errno
+pub from half_lock import HalfLock
+pub from vec_map import VecMap
+
+pub type SigAction = fn (i32, i64, i64) -> ()
+
+@derive(Debug, Eq, Ord, Hash)
+pub struct ActionId
+  pub _0: i64
+
+pub def ActionId _0:i64 -> ActionId
+  ActionId { _0 }
+
+## An ID of registered action.
+##
+## This is returned by all the registration routines and can be used to remove the action later on
+## with a call to [`unregister`].
+@derive(Debug, Eq, Ord, Hash)
+pub struct SigId
+  pub signal: i32
+  pub action: ActionId
+
+pub type Action = fn (siginfo_t) -> ()
+pub struct Slot
+  pub prev: Prev
+  pub actions: VecMap[ActionId, Action]
+
+impl Slot
+  pub def new signal:i32 -> Result[Slot, Error]
+    mut new: libc.sigaction = libc.sigaction {}
+    new.sa_sigaction = trunc_i64 0
+    flags = libc.SA_RESTART
+    mut siginfo = flags
+    siginfo = libc.SA_SIGINFO
+    flags_val = flags | siginfo
+    new.sa_flags = flags_val
+    mut old: libc.sigaction = libc.sigaction {}
+    if (libc.sigaction signal new old) != 0
+      return Err (libc.strerror libc.errno)
+    Ok (Slot { prev: Prev { signal: signal, info: old }, actions: VecMap.new })
+
+
+pub struct SignalData
+  pub signals: VecMap[i32, Slot]
+  pub next_id: i64
+
+pub struct Prev
+  pub signal: i32
+  pub info: sigaction
+
+impl Prev
+  pub def detect signal:i32 -> Result[Prev, Error]
+    mut old: libc.sigaction = libc.sigaction {}
+    if (libc.sigaction signal 0 old) != 0
+      return Err (libc.strerror libc.errno)
+    Ok (Prev { signal: signal, info: old })
+
+  pub def execute self sig:i32 info:i64 data:i64 -> ()
+    mut fptr = self.info.sa_sigaction
+    if ((fptr != 0) and (fptr != libc.SIG_DFL)) and (fptr != libc.SIG_IGN)
+      mut fptr = trunc_i64 fptr
+      mut siginfo = self.info.sa_flags
+      siginfo = libc.SA_SIGINFO
+      if (self.info.sa_flags & siginfo) == 0
+        action = (fptr) as fn (i32) -> ()
+        action sig
+      else
+        action = (fptr) as SigAction
+        action sig info data
+
+
+## Lazy-initiated data structure with our global variables.
+##
+## Used inside a structure to cut down on boilerplate code to lazy-initialize stuff. We don't dare
+## use anything fancy like lazy-static or once-cell, since we are not sure they are
+## async-signal-safe in their access. Our code uses the [Once], but only on the write end outside
+## of signal handler. The handler assumes it has already been initialized.
+pub struct GlobalData
+  ## The data structure describing what needs to be run for each signal.
+  pub data: HalfLock[SignalData]
+  ## A fallback to fight/minimize a race condition during signal initialization.
+  ##
+  ## See the comment inside [`register_unchecked_impl`].
+  pub race_fallback: HalfLock[Option[Prev]]
+
+pub static mut GLOBAL_DATA: AtomicPtr[GlobalData] = AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) }
+pub static mut GLOBAL_INIT: Once = ONCE_INIT
+impl GlobalData
+  pub def get -> GlobalData
+    data = GLOBAL_DATA.load 0
+    data.expect "We shall be set up already"
+
+  pub def ensure -> GlobalData
+    helper = fn ()
+      data = 0
+      old = GLOBAL_DATA.swap data 0
+      assert (old == 0)
+      ()
+    GLOBAL_INIT.call_once fn ()
+      data = 0
+      old = GLOBAL_DATA.swap data 0
+      assert (old == 0)
+      ()
+    GlobalData.get
+
+
+pub def handler sig:i32 info:i64 data:i64 -> ()
+  _errno = ErrnoGuard.new
+  globals = GlobalData.get
+  lock = globals.race_fallback
+  mut fallback = lock.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock.raw_store fallback
+      lock.unlock
+  lock_2 = globals.data
+  mut sigdata = lock_2.raw_lock
+  mut lock_held_2 = true
+  defer
+    if lock_held_2
+      lock_2.raw_store sigdata
+      lock_2.unlock
+  if let Some(mut slot) = sigdata.signals.get sig
+    slot.prev.execute sig info data
+    helper = fn ()
+      MSG: Array[u8] = [80, 108, 97, 116, 102, 111, 114, 109, 32, 98, 114, 111, 107, 101, 110, 44, 32, 103, 111, 116, 32, 78, 85, 76, 76, 32, 97, 115, 32, 115, 105, 103, 105, 110, 102, 111, 32, 116, 111, 32, 115, 105, 103, 110, 97, 108, 32, 104, 97, 110, 100, 108, 101, 114, 46, 32, 65, 98, 111, 114, 116, 105, 110, 103]
+      libc.write 2 (trunc_i64 MSG) MSG.length
+      libc.abort
+      ()
+    block_val = do
+      MSG: Array[u8] = [80, 108, 97, 116, 102, 111, 114, 109, 32, 98, 114, 111, 107, 101, 110, 44, 32, 103, 111, 116, 32, 78, 85, 76, 76, 32, 97, 115, 32, 115, 105, 103, 105, 110, 102, 111, 32, 116, 111, 32, 115, 105, 103, 110, 97, 108, 32, 104, 97, 110, 100, 108, 101, 114, 46, 32, 65, 98, 111, 114, 116, 105, 110, 103]
+      libc.write 2 (trunc_i64 MSG) MSG.length
+      libc.abort
+      ()
+    mut info = info ?? block_val
+    for action in slot.actions.values
+      action info
+  elif let Some(mut prev) = fallback
+    if prev.signal == sig
+      prev.execute sig info data
+
+pub struct ErrnoGuard
+  pub _0: Errno
+
+pub def ErrnoGuard _0:Errno -> ErrnoGuard
+  ErrnoGuard { _0 }
+
+impl ErrnoGuard
+  pub def new -> ErrnoGuard
+    ErrnoGuard errno.errno
+
+
+impl ErrnoGuard
+  pub def drop inout self -> ()
+    errno.set_errno self._0
+
+## List of forbidden signals.
+##
+## Some signals are impossible to replace according to POSIX and some are so special that this
+## library refuses to handle them (eg. SIGSEGV). The routines panic in case registering one of
+## these signals is attempted.
+##
+## See [`register`].
+pub const FORBIDDEN: Array[i32] = FORBIDDEN_IMPL
+pub const FORBIDDEN_IMPL: Array[i32] = [SIGKILL, SIGSTOP, SIGILL, SIGFPE, SIGSEGV]
+## Registers an arbitrary action for the given signal.
+##
+## This makes sure there's a signal handler for the given signal. It then adds the action to the
+## ones called each time the signal is delivered. If multiple actions are set for the same signal,
+## all are called, in the order of registration.
+##
+## If there was a previous signal handler for the given signal, it is chained ‒ it will be called
+## as part of this library's signal handler, before any actions set through this function.
+##
+## On success, the function returns an ID that can be used to remove the action again with
+## [`unregister`].
+##
+## # Panics
+##
+## If the signal is one of (see [`FORBIDDEN`]):
+##
+## * `SIGKILL`
+## * `SIGSTOP`
+## * `SIGILL`
+## * `SIGFPE`
+## * `SIGSEGV`
+##
+## The first two are not possible to override (and the underlying C functions simply ignore all
+## requests to do so, which smells of possible bugs, or return errors). The rest can be set, but
+## generally needs very special handling to do so correctly (direct manipulation of the
+## application's address space, `longjmp` and similar). Unless you know very well what you're
+## doing, you'll shoot yourself into the foot and this library won't help you with that.
+##
+## # Errors
+##
+## Since the library manipulates signals using the low-level C functions, all these can return
+## errors. Generally, the errors mean something like the specified signal does not exist on the
+## given platform ‒ after a program is debugged and tested on a given OS, it should never return
+## an error.
+##
+## However, if an error *is* returned, there are no guarantees if the given action was registered
+## or not.
+##
+## # Safety
+##
+## This function is unsafe, because the `action` is run inside a signal handler. While Rust is
+## somewhat vague about the consequences of such, it is reasonably to assume that similar
+## restrictions as specified in C or C++ apply.
+##
+## In particular:
+##
+## * Calling any OS functions that are not async-signal-safe as specified as POSIX is not allowed.
+## * Accessing globals or thread-locals without synchronization is not allowed (however, mutexes
+## are not within the async-signal-safe functions, therefore the synchronization is limited to
+## using atomics).
+##
+## The underlying reason is, signals are asynchronous (they can happen at arbitrary time) and are
+## run in context of arbitrary thread (with some limited control of at which thread they can run).
+## As a consequence, things like mutexes are prone to deadlocks, memory allocators can likely
+## contain mutexes and the compiler doesn't expect the interruption during optimizations.
+##
+## Things that generally are part of the async-signal-safe set (though check specifically) are
+## routines to terminate the program, to further manipulate signals (by the low-level functions,
+## not by this library) and to read and write file descriptors. The async-signal-safety is
+## transitive - that is, a function composed only from computations (with local variables or with
+## variables accessed with proper synchronizations) and other async-signal-safe functions is also
+## safe.
+##
+## As panicking from within a signal handler would be a panic across FFI boundary (which is
+## undefined behavior), the passed handler must not panic.
+##
+## Note that many innocently-looking functions do contain some of the forbidden routines (a lot of
+## things lock or allocate).
+##
+## If you find these limitations hard to satisfy, choose from the helper functions in the
+## [signal-hook](https://docs.rs/signal-hook) crate ‒ these provide safe interface to use some
+## common signal handling patters.
+##
+## # Race condition
+##
+## Upon registering the first hook for a given signal into this library, there's a short race
+## condition under the following circumstances:
+##
+## * The program already has a signal handler installed for this particular signal (through some
+## other library, possibly).
+## * Concurrently, some other thread installs a different signal handler while it is being
+## installed by this library.
+## * At the same time, the signal is delivered.
+##
+## Under such conditions signal-hook might wrongly "chain" to the older signal handler for a short
+## while (until the registration is fully complete).
+##
+## Note that the exact conditions of the race condition might change in future versions of the
+## library. The recommended way to avoid it is to register signals before starting any additional
+## threads, or at least not to register signals concurrently.
+##
+## Alternatively, make sure all signals are handled through this library.
+##
+## # Performance
+##
+## Even when it is possible to repeatedly install and remove actions during the lifetime of a
+## program, the installation and removal is considered a slow operation and should not be done
+## very often. Also, there's limited (though huge) amount of distinct IDs (they are `u128`).
+##
+## # Examples
+##
+## ```rust
+## extern crate signal_hook_registry;
+##
+## use std::io::Error;
+## use std::process;
+##
+## fn main() -> Result<(), Error> {
+## let signal = unsafe {
+## signal_hook_registry::register(signal_hook::consts::SIGTERM, || process::abort())
+## }?;
+## // Stuff here...
+## signal_hook_registry::unregister(signal); // Not really necessary.
+## Ok(())
+## }
+## ```
+pub def register[F] signal:i32 action:F -> Result[SigId, Error]
+  register_sigaction_impl signal (fn (_) = action ())
+
+## Register a signal action.
+##
+## This acts in the same way as [`register`], including the drawbacks, panics and performance
+## characteristics. The only difference is the provided action accepts a [`siginfo_t`] argument,
+## providing information about the received signal.
+##
+## # Safety
+##
+## See the details of [`register`].
+pub def register_sigaction[F] signal:i32 action:F -> Result[SigId, Error]
+  register_sigaction_impl signal action
+
+pub def register_sigaction_impl signal:i32 action:Action -> Result[SigId, Error]
+  assert (not (FORBIDDEN.contains signal))
+  register_unchecked_impl signal action
+
+## Register a signal action without checking for forbidden signals.
+##
+## This acts in the same way as [`register_unchecked`], including the drawbacks, panics and
+## performance characteristics. The only difference is the provided action doesn't accept a
+## [`siginfo_t`] argument.
+##
+## # Safety
+##
+## See the details of [`register`].
+pub def register_signal_unchecked[F] signal:i32 action:F -> Result[SigId, Error]
+  register_unchecked_impl signal (fn (_) = action ())
+
+## Register a signal action without checking for forbidden signals.
+##
+## This acts the same way as [`register_sigaction`], but without checking for the [`FORBIDDEN`]
+## signals. All the signals passed are registered and it is up to the caller to make some sense of
+## them.
+##
+## Note that you really need to know what you're doing if you change eg. the `SIGSEGV` signal
+## handler. Generally, you don't want to do that. But unlike the other functions here, this
+## function still allows you to do it.
+##
+## # Safety
+##
+## See the details of [`register`].
+pub def register_unchecked[F] signal:i32 action:F -> Result[SigId, Error]
+  register_unchecked_impl signal action
+
+pub def register_unchecked_impl signal:i32 action:Action -> Result[SigId, Error]
+  mut globals = GlobalData.ensure
+  lock_2 = globals.data
+  mut lock = lock_2.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock_2.raw_store lock
+      lock_2.unlock
+  mut sigdata = SignalData.clone lock
+  mut id = ActionId sigdata.next_id
+  sigdata.next_id += 1
+  if sigdata.signals.contains signal
+    mut slot = (sigdata.signals.get_mut signal).unwrap
+    assert (slot.actions.insert id action).is_none
+  else
+    globals.race_fallback.with_lock (fn (guard) = guard.store (Some ((Prev.detect signal)?)))
+    mut slot = (Slot.new signal)?
+    slot.actions.insert id action
+    sigdata.signals.insert signal slot
+  lock.store sigdata
+  Ok (SigId { signal: signal, action: id })
+
+## Removes a previously installed action.
+##
+## This function does nothing if the action was already removed. It returns true if it was removed
+## and false if the action wasn't found.
+##
+## It can unregister all the actions installed by [`register`] as well as the ones from downstream
+## crates (like [`signal-hook`](https://docs.rs/signal-hook)).
+##
+## # Warning
+##
+## This does *not* currently return the default/previous signal handler if the last action for a
+## signal was just unregistered. That means that if you replaced for example `SIGTERM` and then
+## removed the action, the program will effectively ignore `SIGTERM` signals from now on, not
+## terminate on them as is the default action. This is OK if you remove it as part of a shutdown,
+## but it is not recommended to remove termination actions during the normal runtime of
+## application (unless the desired effect is to create something that can be terminated only by
+## SIGKILL).
+pub def unregister id:SigId -> bool
+  mut globals = GlobalData.ensure
+  mut replace = false
+  lock_2 = globals.data
+  mut lock = lock_2.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock_2.raw_store lock
+      lock_2.unlock
+  mut sigdata = SignalData.clone lock
+  if let Some(mut slot) = sigdata.signals.get_mut id.signal
+    replace = (slot.actions.remove id.action).is_some
+  if (replace and true)
+    lock.store sigdata
+  replace
+
+pub def unregister_signal signal:i32 -> bool
+  mut globals = GlobalData.ensure
+  mut replace = false
+  lock_2 = globals.data
+  mut lock = lock_2.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock_2.raw_store lock
+      lock_2.unlock
+  mut sigdata = SignalData.clone lock
+  if let Some(mut slot) = sigdata.signals.get_mut signal
+    if not slot.actions.is_empty
+      slot.actions.clear
+      replace = true
+  if (replace and true)
+    lock.store sigdata
+  replace

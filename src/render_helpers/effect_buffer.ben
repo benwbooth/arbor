@@ -1,0 +1,220 @@
+## Auto-ported from effect_buffer.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import tracing
+pub from smithay.backend.allocator import Fourcc
+pub from smithay.backend.renderer.damage import OutputDamageTracker
+pub from smithay.backend.renderer.element import Id
+pub from smithay.backend.renderer.element import RenderElementStates
+pub from smithay.backend.renderer.gles import GlesFrame
+pub from smithay.backend.renderer.gles import GlesRenderer
+pub from smithay.backend.renderer.gles import GlesTexture
+pub from smithay.backend.renderer.utils import CommitCounter
+pub from smithay.backend.renderer import Bind
+pub from smithay.backend.renderer import Color32F
+pub from smithay.backend.renderer import ContextId
+pub from smithay.backend.renderer import FrameContext
+pub from smithay.backend.renderer import Offscreen
+pub from smithay.backend.renderer import Renderer
+pub from smithay.backend.renderer import Texture
+pub from smithay.utils import Buffer
+pub from smithay.utils import Logical
+pub from smithay.utils import Physical
+pub from smithay.utils import Scale
+pub from smithay.utils import Size
+pub from smithay.utils import Transform
+pub from arbor.arbor import OutputRenderElements
+pub from arbor.render_helpers.blur import Blur
+pub from arbor.render_helpers.blur import BlurOptions
+
+@derive(Debug)
+pub struct EffectBuffer
+  ## Id to be used for this effect buffer's elements.
+  pub id: Id
+  ## Size of the effect buffer.
+  pub size: Size[i32, Buffer]
+  ## Scale of the effect buffer.
+  pub scale: Scale[f64]
+  ## Options for blurring.
+  pub blur_options: BlurOptions
+  ## Elements to be rendered on demand.
+  pub elements: Elements
+  ## Offscreen buffer where elements get rendered.
+  pub offscreen: Option[Offscreen]
+  ## Blurring program, if available.
+  pub blur: Option[Blur]
+  ## Commit counter that takes into account both original and blurred texture changes.
+  pub commit_counter: CommitCounter
+
+@derive(Debug)
+pub enum Elements
+  ## Contents remain unchanged.
+  Unchanged(Array[OutputRenderElements[GlesRenderer]])
+  ## New contents, need to check damage and render.
+  New(Array[OutputRenderElements[GlesRenderer]])
+
+@derive(Debug)
+pub struct Offscreen
+  ## The texture with the offscreen contents.
+  pub texture: GlesTexture
+  ## Id of the renderer context that the texture comes from.
+  pub renderer_context_id: ContextId[GlesTexture]
+  ## Scale of the texture.
+  pub scale: Scale[f64]
+  ## Damage tracker for drawing to the texture.
+  pub damage: OutputDamageTracker
+  ## Render element states from the last render into the offscreen.
+  pub states: RenderElementStates
+  ## Rendered blurred version of the texture.
+  ##
+  ## When texture needs to be reblurred, this field must be reset to `None`.
+  pub blurred: Option[GlesTexture]
+
+impl Elements
+  pub def default -> Elements
+    Elements.Unchanged []
+
+  pub def default_val -> Elements = Elements.default
+
+impl EffectBuffer
+  pub def new -> EffectBuffer
+    EffectBuffer { id: Id.new, size: Size.default_val, scale: Scale.r_from 1.0, blur_options: BlurOptions.default_val, elements: Elements.default_val, offscreen: None, blur: None, commit_counter: CommitCounter.default_val }
+
+  pub def id self -> Id
+    self.id
+
+  pub def commit self -> CommitCounter
+    self.commit_counter
+
+  pub def logical_size self -> Size[f64, Logical]
+    self.size.to_f64.to_logical self.scale Transform.Normal
+
+  pub def scale self -> Scale[f64]
+    self.scale
+
+  pub def render_element_states self -> Option[RenderElementStates]
+    self.offscreen.map (fn (o: Offscreen) = o.states)
+
+  pub def update_size inout self size:Size[i32, Physical] scale:Scale[f64] -> ()
+    self.size = (size.to_logical 1).to_buffer 1 Transform.Normal
+    self.scale = scale
+
+  pub def update_blur_options inout self options:BlurOptions -> ()
+    if self.blur_options == options
+      return ()
+    self.blur_options = options
+    if let Some(mut offscreen) = self.offscreen
+      if offscreen.blurred.is_some
+        offscreen.blurred = None
+        self.commit_counter.increment
+
+  pub def elements inout self -> Array[OutputRenderElements[GlesRenderer]]
+    match self.elements
+      Elements.Unchanged(elements) | Elements.New(elements) ->
+        self.elements = Elements.New elements
+    let Elements.New(elements) = self.elements else
+      panic "unreachable"
+    elements
+
+  pub def prepare inout self inout renderer:GlesRenderer blur:bool -> bool
+    if let Err(err) = self.prepare_offscreen renderer
+      log.warn "error preparing offscreen: $err"
+      return false
+    if (blur and true)
+      if let Err(err) = self.prepare_blur renderer
+        log.warn "error preparing blur: $err"
+        return false
+    true
+
+  pub def prepare_offscreen inout self inout renderer:GlesRenderer -> Result[(), String]
+    _span = tracing.span "EffectBuffer::prepare_offscreen"
+    mut size_string: String = ""
+    mut reason = ""
+    if let Some(Offscreen { mut texture, renderer_context_id, .. }) = self.offscreen
+      old_size = texture.size
+      if old_size != self.size
+        size_string = "size changed from ${old_size.w} × ${old_size.h} to ${self.size.w} × ${self.size.h}"
+        reason = size_string
+        self.offscreen = None
+      elif not texture.is_unique_reference
+        reason = "not unique"
+        self.offscreen = None
+      elif renderer_context_id != renderer.context_id
+        reason = "renderer id changed"
+        self.offscreen = None
+    else
+      reason = "first render"
+    mut offscreen = if let Some(offscreen) = self.offscreen
+      offscreen
+    else
+      log.trace "creating new offscreen texture: $reason"
+      mut span = tracing.span "creating effect offscreen texture"
+      span.emit_text reason
+      _ctx0 = (renderer.create_buffer Fourcc.Abgr8888 self.size)
+      mut texture: GlesTexture = (if (_ctx0.is_ok) == true then Ok (_ctx0.unwrap) else Err "error creating texture")?
+      mut buffer_size = (self.size.to_logical 1 Transform.Normal).to_physical 1
+      damage = OutputDamageTracker.new buffer_size self.scale Transform.Normal
+      self.offscreen.insert (Offscreen { texture: texture, renderer_context_id: renderer.context_id, scale: self.scale, damage: damage, states: RenderElementStates.default_val, blurred: None })
+    if offscreen.scale != self.scale
+      offscreen.scale = self.scale
+      log.trace "recreating damage tracker due to scale change"
+      mut buffer_size = (self.size.to_logical 1 Transform.Normal).to_physical 1
+      offscreen.damage = OutputDamageTracker.new buffer_size self.scale Transform.Normal
+      self.commit_counter.increment
+      offscreen.blurred = None
+    mut elements = match self.elements
+      Elements.New(elements) -> elements
+      x @ Elements.Unchanged(_) ->
+        self.elements = x
+        return Ok ()
+    mut block_val = do
+      _ctx1 = (renderer.bind offscreen.texture)
+      mut target = (if (_ctx1.is_ok) == true then Ok (_ctx1.unwrap) else Err "error binding texture")?
+      _ctx2 = (offscreen.damage.render_output renderer target 1 elements Color32F.TRANSPARENT)
+      (if (_ctx2.is_ok) == true then Ok (_ctx2.unwrap) else Err "error rendering")?
+    res = block_val
+    offscreen.states = res.states
+    if res.damage.is_some
+      self.commit_counter.increment
+      offscreen.blurred = None
+    elements.clear
+    self.elements = Elements.Unchanged elements
+    Ok ()
+
+  pub def prepare_blur inout self inout renderer:GlesRenderer -> Result[(), String]
+    _ctx3 = self.offscreen
+    mut offscreen = (if (_ctx3.is_some) == true then Ok (_ctx3.unwrap) else Err "missing offscreen")?
+    if offscreen.blurred.is_some
+      return Ok ()
+    if let Some(mut blur) = self.blur
+      if blur.context_id != renderer.context_id
+        log.debug "recreating blur: renderer changed"
+        self.blur = None
+    mut blur = if let Some(blur) = self.blur
+      blur
+    else
+      let Some(mut blur) = Blur.new renderer else
+        return Ok ()
+      self.blur.insert blur
+    if not (offscreen.renderer_context_id == renderer.context_id)
+      return (Err "wrong renderer context id")
+    _ctx4 = (blur.prepare_textures (fn (mut fourcc, mut size) = renderer.create_buffer fourcc size) offscreen.texture self.blur_options)
+    (if (_ctx4.is_ok) == true then Ok (_ctx4.unwrap) else Err "error preparing blur textures")?
+    Ok ()
+
+  pub def render inout self inout frame:GlesFrame blur:bool -> Result[GlesTexture, String]
+    _ctx5 = self.offscreen
+    mut offscreen = (if (_ctx5.is_some) == true then Ok (_ctx5.unwrap) else Err "offscreen is missing")?
+    if not blur
+      return Ok offscreen.texture
+    texture = if let Some(texture) = offscreen.blurred
+      texture
+    else
+      _ctx6 = self.blur
+      mut blur_2 = (if (_ctx6.is_some) == true then Ok (_ctx6.unwrap) else Err "blur is missing")?
+      mut guard = frame.renderer
+      mut renderer = guard
+      _ctx7 = (blur_2.render renderer offscreen.texture self.blur_options)
+      mut blurred = (if (_ctx7.is_ok) == true then Ok (_ctx7.unwrap) else Err "error rendering blur")?
+      offscreen.blurred.insert blurred
+    Ok texture

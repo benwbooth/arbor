@@ -1,0 +1,309 @@
+## Auto-ported from color_pipeline.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import log
+import drm_ffi.r_mode
+import tracing
+pub from arbor_config.output import ColorProfile
+pub from arbor_config.output import Hdr
+pub from bytemuck import cast_slice
+pub from smithay.backend.drm import DrmDevice
+pub from smithay.reexports.drm.control.atomic import AtomicModeReq
+pub from smithay.reexports.drm.control import crtc
+pub from smithay.reexports.drm.control import property
+pub from smithay.reexports.drm.control import AtomicCommitFlags
+pub from smithay.reexports.drm.control import Device
+pub from backend.tty import get_drm_property
+pub from backend.tty import reset_hdr
+pub from backend.tty import ConnectorProperties
+pub from backend.tty import GammaProps
+pub from arbor.backend import color
+pub from arbor.backend.color import Chromaticities
+pub from arbor.backend.color import OutputTransfer
+pub from arbor.backend.color import Xy
+
+@repr(C)
+pub struct drm_color_lut
+  pub red: u16
+  pub green: u16
+  pub blue: u16
+  pub reserved: u16
+
+
+## Handles of the CRTC colour properties besides GAMMA_LUT.
+pub struct ColorProps
+  pub degamma_lut: property.Handle
+  pub degamma_lut_size: property.Handle
+  pub ctm: property.Handle
+  pub previous_degamma_blob: Option[i64]
+  pub previous_ctm_blob: Option[i64]
+
+## Colour state kept alongside the gamma properties.
+@derive(Default)
+pub struct ColorState
+  pub props: Option[ColorProps]
+  ## Last ramp set by a gamma-control client (encoded in, encoded out).
+  pub client_ramp: Option[Array[u16]]
+  ## Panel chromaticities from its EDID.
+  pub edid_chroma: Option[Chromaticities]
+  ## The mapping currently programmed, if any.
+  pub active: Option[Mapping]
+  ## The configured profile.
+  pub profile: ColorProfile
+  ## The configured HDR settings, if HDR is enabled.
+  pub hdr: Option[Hdr]
+
+impl ColorState
+  pub def default -> ColorState
+    ColorState
+      props: None
+      client_ramp: None
+      edid_chroma: None
+      active: None
+      profile: ColorProfile.default_val
+      hdr: None
+  pub def default_val -> ColorState = ColorState.default
+
+## A programmed CRTC colour mapping.
+@derive(Debug, Eq)
+pub struct Mapping
+  pub ctm: Array[u64]
+  pub transfer: OutputTransfer
+
+impl ColorState
+  pub def hdr_active self -> bool
+    self.active is Some(Mapping { transfer: OutputTransfer.Pq { .. }, .. })
+
+
+impl ColorProps
+  pub def new device:DrmDevice crtc:crtc.Handle -> Result[ColorProps, String]
+    mut degamma_lut = None
+    mut degamma_lut_size = None
+    mut ctm = None
+    _ctx0 = (device.get_properties crtc)
+    props = (if (_ctx0.is_ok) == true then Ok (_ctx0.unwrap) else Err "error getting properties")?
+    for (mut prop, _) in props
+      let Ok(mut info) = device.get_property prop else
+        continue
+      match info.name.to_bytes
+        [68, 69, 71, 65, 77, 77, 65, 95, 76, 85, 84] -> degamma_lut = Some prop
+        [68, 69, 71, 65, 77, 77, 65, 95, 76, 85, 84, 95, 83, 73, 90, 69] -> degamma_lut_size = Some prop
+        [67, 84, 77] -> ctm = Some prop
+        _ -> ()
+    _ctx1 = degamma_lut
+    _ctx2 = degamma_lut_size
+    _ctx3 = ctm
+    Ok (ColorProps { degamma_lut: (if (_ctx1.is_ok) == true then Ok (_ctx1.unwrap) else Err "missing DEGAMMA_LUT property")?, degamma_lut_size: (if (_ctx2.is_ok) == true then Ok (_ctx2.unwrap) else Err "missing DEGAMMA_LUT_SIZE property")?, ctm: (if (_ctx3.is_ok) == true then Ok (_ctx3.unwrap) else Err "missing CTM property")?, previous_degamma_blob: None, previous_ctm_blob: None })
+
+
+## Reads the panel chromaticities from the EDID base block.
+pub def edid_chromaticities info:info.Info -> Option[Chromaticities]
+  mut c = (info.edid?).chromaticity_coords
+  call_res = do
+    x: f32 = c.red_x
+    y: f32 = c.red_y
+    Xy { x: f64.r_from x, y: f64.r_from y }
+  call_res_2 = do
+    x: f32 = c.green_x
+    y: f32 = c.green_y
+    Xy { x: f64.r_from x, y: f64.r_from y }
+  call_res_3 = do
+    x: f32 = c.blue_x
+    y: f32 = c.blue_y
+    Xy { x: f64.r_from x, y: f64.r_from y }
+  call_res_4 = do
+    x: f32 = c.white_x
+    y: f32 = c.white_y
+    Xy { x: f64.r_from x, y: f64.r_from y }
+  Some (Chromaticities { red: call_res, green: call_res_2, blue: call_res_3, white: call_res_4 })
+
+## Computes the CTM for a panel; `None` if the chromaticities are unusable.
+pub def edid_ctm chroma:Chromaticities -> Option[Array[u64]]
+  (color.srgb_to_panel chroma).map (fn (mut m) = color.to_drm_ctm m)
+
+pub const DRM_MODE_COLORIMETRY_BT2020_RGB: u64 = 9
+## Turns on HDR signalling on the connector: `max bpc` >= 10, `Colorspace` = BT2020_RGB and
+## PQ `HDR_OUTPUT_METADATA`.
+pub def set_hdr_signalling props:ConnectorProperties hdr:Hdr mastering:Option[Chromaticities] -> Result[(), String]
+  mut device = props.device
+  if let Ok((mut info, value)) = props.find "max bpc"
+    if let property.ValueType.UnsignedRange(_, max) = info.value_type
+      _mn4 = 10
+      mut want = if (_mn4 < max) == true then _mn4 else max
+      if value < want
+        if let Err(err) = device.set_property props.connector info.handle want
+          log.warn "error setting max bpc to $want: $err"
+  let (mut info, _) = (props.find "Colorspace")?
+  let property.ValueType.Enum(mut values) = info.value_type else
+    return (Err "wrong Colorspace property type")
+  mut bt2020 = (values.values.1.find (fn (mut v) = (v.name.to_bytes == [66, 84, 50, 48, 50, 48, 95, 82, 71, 66]))).map_or DRM_MODE_COLORIMETRY_BT2020_RGB (fn (mut v) = v.value)
+  _ctx5 = (device.set_property props.connector info.handle bt2020)
+  (if (_ctx5.is_ok) == true then Ok (_ctx5.unwrap) else Err "error setting Colorspace")?
+  let (mut info, _) = (props.find "HDR_OUTPUT_METADATA")?
+  mut metadata = color.hdr_output_metadata (mastering ?? color.BT2020) hdr.max_luminance 0.0
+  mut blob = (create_blob device metadata)?
+  _ctx6 = (device.set_property props.connector info.handle blob)
+  res = if (_ctx6.is_ok) == true then Ok (_ctx6.unwrap) else Err "error setting HDR_OUTPUT_METADATA"
+  destroy_blob device (Some blob)
+  res
+
+pub def lut_bytes lut:Array[u16] -> Array[u8]
+  mut n = lut.length / 3
+  let (r, mut rest) = lut.split_at n
+  let (g, b) = rest.split_at n
+  mut data = ((0..n).map) (fn (i) = drm_color_lut { red: r[i], green: g[i], blue: b[i], reserved: 0 })
+  (cast_slice data).to_vec
+
+pub def create_blob device:DrmDevice data:Array[u8] -> Result[i64, String]
+  mut data_2 = data.to_vec
+  _ctx7 = (drm_ffi.r_mode.create_property_blob device.as_fd data_2)
+  blob = (if (_ctx7.is_ok) == true then Ok (_ctx7.unwrap) else Err "error creating property blob")?
+  _ctx8 = (if ((u64.r_from blob.blob_id)) != 0 then Some ((u64.r_from blob.blob_id)) else None)
+  if (_ctx8.is_ok) == true then Ok (_ctx8.unwrap) else Err "kernel returned blob id 0"
+
+pub def destroy_blob device:DrmDevice blob:Option[i64] -> ()
+  if let Some(mut blob) = blob
+    if let Err(err) = device.destroy_property_blob blob
+      log.warn "error destroying property blob: $err"
+
+pub def blob_value blob:Option[i64] -> property.RawValue
+  property.Value.Blob (blob.map_or 0 NonZeroU64.get)
+
+## Sets several CRTC properties together: one atomic commit if possible, so the screen never
+## shows a half-programmed pipeline.
+pub def set_crtc_props device:DrmDevice crtc:crtc.Handle props:Array[(property.Handle, property.RawValue)] -> Result[(), String]
+  if device.is_atomic
+    mut req = AtomicModeReq.new
+    for (mut prop, mut value) in props
+      req.add_raw_property crtc prop value
+    match device.atomic_commit AtomicCommitFlags.empty req
+      Ok(()) -> return Ok ()
+      Err(err) -> log.debug "atomic colour commit failed, setting one by one: $err"
+  for (mut prop, mut value) in props
+    _ctx9 = (device.set_property crtc prop value)
+    (if (_ctx9.is_ok) == true then Ok (_ctx9.unwrap) else Err "error setting colour property")?
+  Ok ()
+
+impl GammaProps
+  ## The GAMMA_LUT contents for the current state, or `None` for "no LUT".
+  pub def effective_gamma_lut self device:DrmDevice -> Result[Option[Array[u16]], String]
+    self.gamma_lut_for device (self.color.active.map (fn (m) = m.transfer))
+
+  pub def gamma_lut_for self device:DrmDevice transfer:Option[OutputTransfer] -> Result[Option[Array[u16]], String]
+    mut ramp = self.color.client_ramp
+    let Some(mut transfer) = transfer else
+      return Ok (ramp.map to_vec)
+    _ctx10 = (self.gamma_size device)
+    mut size = trunc_i64 ((if (_ctx10.is_ok) == true then Ok (_ctx10.unwrap) else Err "error getting gamma size")?)
+    Ok (Some (color.output_lut size ramp transfer))
+
+  ## The mapping that the configuration asks for, if it can be honoured.
+  pub def wanted_mapping self -> Option[Mapping]
+    self.color.props?
+    if let Some(mut hdr) = self.color.hdr
+      mut m = (color.srgb_to_panel color.BT2020)?
+      return Some (Mapping { ctm: color.to_drm_ctm m, transfer: OutputTransfer.Pq { sdr_white: hdr.sdr_brightness } })
+    match self.color.profile
+      ColorProfile.Srgb -> None
+      ColorProfile.Edid -> Some (Mapping { ctm: (edid_ctm (self.color.edid_chroma?))?, transfer: OutputTransfer.Srgb })
+
+  ## Applies the colour configuration to the CRTC and the connector. `force` reprograms even
+  ## if nothing changed (used on startup to clear state left behind by a previous DRM
+  ## master).
+  pub def set_color_config inout self props:ConnectorProperties profile:ColorProfile hdr:Option[Hdr] force:bool -> Result[(), String]
+    mut device = props.device
+    self.color.profile = profile
+    self.color.hdr = hdr
+    mut wanted = self.wanted_mapping
+    if wanted.is_none and (hdr.is_some or (profile == ColorProfile.Edid))
+      if self.color.props.is_none
+        log.warn "color-profile/hdr: CRTC has no DEGAMMA_LUT/CTM, ignoring"
+      else
+        log.warn "color-profile edid: no usable EDID chromaticities, ignoring"
+    if (not force) and (wanted == self.color.active)
+      return Ok ()
+    was_hdr = self.color.hdr_active
+    wants_hdr = wanted is Some(Mapping { transfer: OutputTransfer.Pq { .. }, .. })
+    if was_hdr and (not wants_hdr)
+      if let Err(err) = reset_hdr props
+        log.warn "error resetting HDR signalling: $err"
+    (self.program_color device wanted)?
+    if (wants_hdr and true)
+      mut hdr_2 = self.color.hdr.unwrap
+      if let Err(err) = set_hdr_signalling props hdr_2 self.color.edid_chroma
+        log.warn "error enabling HDR signalling, falling back to SDR: $err"
+        reset_hdr props
+        self.color.hdr = None
+        mut fallback = self.wanted_mapping
+        (self.program_color device fallback)?
+    Ok ()
+
+  ## Re-enables HDR signalling after something reset the connector (VT switch).
+  pub def restore_hdr_signalling self props:ConnectorProperties -> ()
+    if not self.color.hdr_active
+      return ()
+    if let Some(mut hdr) = self.color.hdr
+      if let Err(err) = set_hdr_signalling props hdr self.color.edid_chroma
+        log.warn "error restoring HDR signalling: $err"
+
+  pub def program_color inout self device:DrmDevice mapping:Option[Mapping] -> Result[(), String]
+    _span = tracing.span "GammaProps::program_color"
+    let Some(mut props) = self.color.props else
+      self.color.active = None
+      return Ok ()
+    let (degamma_prop, mut degamma_size_prop, ctm_prop) = (props.degamma_lut, props.degamma_lut_size, props.ctm)
+    mut new_blobs = []
+    value = fn ()
+      branch_val = if let Some(Mapping { mut ctm, .. }) = mapping
+        _ctx11 = (get_drm_property device self.crtc degamma_size_prop)
+        mut size = trunc_i64 ((if (_ctx11.is_ok) == true then Ok (_ctx11.unwrap) else Err "missing DEGAMMA_LUT_SIZE")?)
+        if not (size >= 2)
+          return (Err "DEGAMMA_LUT_SIZE too small")
+        mut degamma = (create_blob device (lut_bytes (color.degamma_lut size)))?
+        new_blobs.push degamma
+        mut ctm_blob = (create_blob device (cast_slice ctm))?
+        new_blobs.push ctm_blob
+        (Some degamma, Some ctm_blob)
+      else
+        (None, None)
+      let (mut degamma, mut ctm_blob) = branch_val
+      mut gamma_blob = match (self.gamma_lut_for device (mapping.map (fn (m: Mapping) = m.transfer)))?
+        Some(mut lut) ->
+          mut size = trunc_i64 ((self.gamma_size device)?)
+          if not (lut.length == (size * 3))
+            return (Err "wrong gamma length")
+          mut blob = (create_blob device (lut_bytes lut))?
+          new_blobs.push blob
+          Some blob
+        None -> None
+      (set_crtc_props device self.crtc [(degamma_prop, blob_value degamma), (ctm_prop, blob_value ctm_blob), (self.gamma_lut, blob_value gamma_blob)])?
+      Ok (degamma, ctm_blob, gamma_blob)
+    mut result = value
+    result_2 = result ()
+    matched = match result_2
+      Ok(x) -> x
+      Err(err) ->
+        for blob in new_blobs
+          destroy_blob device (Some blob)
+        return Err err
+    let (mut degamma, mut ctm_blob, mut gamma_blob) = matched
+    mut props_2 = self.color.props.unwrap
+    _mrp12 = props_2.previous_degamma_blob
+    props_2.previous_degamma_blob = degamma
+    destroy_blob device _mrp12
+    _mrp13 = props_2.previous_ctm_blob
+    props_2.previous_ctm_blob = ctm_blob
+    destroy_blob device _mrp13
+    _mrp14 = self.previous_blob
+    self.previous_blob = gamma_blob
+    destroy_blob device _mrp14
+    self.color.active = mapping
+    if let Some(mut m) = mapping
+      log.debug "programmed colour mapping ${m.transfer}, CTM ${color.from_drm_ctm m.ctm}"
+    Ok ()
+
+  ## Re-sets our DEGAMMA_LUT and CTM blobs (e.g. after a VT switch); GAMMA_LUT is restored
+  ## separately by `restore_gamma`.
+  pub def restore_color self device:DrmDevice -> Result[(), String]
+    let Some(mut props) = self.color.props else
+      return Ok ()
+    set_crtc_props device self.crtc [(props.degamma_lut, blob_value props.previous_degamma_blob), (props.ctm, blob_value props.previous_ctm_blob), (self.gamma_lut, blob_value self.previous_blob)]

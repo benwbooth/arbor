@@ -1,0 +1,575 @@
+## Auto-ported from internal.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import internal.Needed
+import lib
+pub from lib import app_error
+pub from nom.app_error import ErrorKind
+pub from nom.app_error import FromExternalError
+pub from nom.app_error import ParseError
+pub from nom.lib.app_std import fmt
+pub from nom.lib.app_std.borrow import ToOwned
+pub from nom.lib.app_std.app_string import String
+pub from nom.lib.app_std.vec import Vec
+
+## Holds the result of parsing functions
+##
+## It depends on the input type `I`, the output type `O`, and the error type `E`
+## (by default `(I, nom::ErrorKind)`)
+##
+## The `Ok` side is a pair containing the remainder of the input (the part of the data that
+## was not parsed) and the produced value. The `Err` side contains an instance of `nom::Err`.
+##
+## Outside of the parsing code, you can use the [Finish::finish] method to convert
+## it to a more common result type
+pub type IResult[I, O, E] = Result[(I, O), Err[E]]
+## Helper trait to convert a parser's result to a more manageable type
+pub protocol Finish[I, O, E]
+  ## converts the parser's result to a type that is more consumable by error
+  ## management libraries. It keeps the same `Ok` branch, and merges `Err::Error`
+  ## and `Err::Failure` into the `Err` side.
+  ##
+  ## *warning*: if the result is `Err(Err::Incomplete(_))`, this method will panic.
+  ## - "complete" parsers: It will not be an issue, `Incomplete` is never used
+  ## - "streaming" parsers: `Incomplete` will be returned if there's not enough data
+  ## for the parser to decide, and you should gather more data before parsing again.
+  ## Once the parser returns either `Ok(_)`, `Err(Err::Error(_))` or `Err(Err::Failure(_))`,
+  ## you can get out of the parsing loop and call `finish()` on the parser's result
+  def finish self -> Result[(I, O), E]
+
+impl[I, O, E] Finish[I, O, E] for IResult[I, O, E]
+  def finish self -> Result[(I, O), E]
+    match self
+      Ok(mut res) -> Ok res
+      Err(Err.Error(mut e)) -> Err e
+      Err(Err.Failure(mut e)) -> Err e
+      Err(Err.Incomplete(_)) ->
+        panic "Cannot call `finish()` on `Err(Err::Incomplete(_))`: this result means that the parser does not have enough data to decide, you should gather more data and try to reapply the parser instead"
+      _ -> panic "non-exhaustive match"
+
+## Contains information on needed data if a parser returned `Incomplete`
+@derive(Debug, Eq)
+pub enum Needed
+  ## Needs more data, but we do not know how much
+  Unknown
+  ## Contains the required data size in bytes
+  Size(i64)
+
+impl Needed
+  ## Creates `Needed` instance, returns `Needed::Unknown` if the argument is zero
+  pub def new s:i64 -> Needed
+    match if (s) != 0 then Some (s) else None
+      Some(mut sz) ->
+        Needed.Size sz
+      None ->
+        Needed.Unknown
+
+  ## Indicates if we know how many bytes we need
+  pub def is_known self -> bool
+    self != Unknown
+
+  ## Maps a `Needed` to `Needed` by applying a function to a contained `Size` value.
+  pub def map[F] self f:F -> Needed
+    match self
+      Unknown ->
+        Unknown
+      Size(mut n) ->
+        Needed.new (f n)
+
+
+## The `Err` enum indicates the parser was not successful
+##
+## It has three cases:
+##
+## * `Incomplete` indicates that more data is needed to decide. The `Needed` enum
+## can contain how many additional bytes are necessary. If you are sure your parser
+## is working on full data, you can wrap your parser with the `complete` combinator
+## to transform that case in `Error`
+## * `Error` means some parser did not succeed, but another one might (as an example,
+## when testing different branches of an `alt` combinator)
+## * `Failure` indicates an unrecoverable error. For example, when a prefix has been
+## recognised and the next parser has been confirmed, if that parser fails, then the
+## entire process fails; there are no more parsers to try.
+##
+## Distinguishing `Failure` this from `Error` is only relevant inside the parser's code. For
+## external consumers, both mean that parsing failed.
+##
+## See also: [`Finish`].
+##
+@derive(Debug, Eq)
+pub enum Err[Failure, Error]
+  ## There was not enough data
+  Incomplete(Needed)
+  ## The parser had an error (recoverable)
+  Error(Error)
+  ## The parser had an unrecoverable error: we got to the right
+  ## branch and we know other branches won't work, so backtrack
+  ## as fast as possible
+  Failure(Failure)
+
+impl[E] Err[E]
+  ## Tests if the result is Incomplete
+  pub def is_incomplete self -> bool
+    mut match_result: Option[bool] = Some false
+    mut matched = false
+    if not matched
+      match self
+        Err.Incomplete ->
+          matched = true
+          match_result = Some (true)
+        _ -> ()
+    match_result ?? false
+
+  ## Applies the given function to the inner error
+  pub def map[E2, F] self f:F -> Err[E2]
+    match self
+      Err.Incomplete(mut n) ->
+        Err.Incomplete n
+      Err.Failure(mut t) ->
+        Err.Failure (f t)
+      Err.Error(mut t) ->
+        Err.Error (f t)
+
+  ## Automatically converts between errors if the underlying type supports it
+  pub def convert[F] e:Err[F] -> Err[E]
+    e.map lib.app_std.convert.Into.into
+
+
+impl[T] Err[(T, String)]
+  ## Maps `Err<(T, ErrorKind)>` to `Err<(U, ErrorKind)>` with the given `F: T -> U`
+  pub def map_input[U, F] self f:F -> Err[(U, String)]
+    match self
+      Err.Incomplete(mut n) -> Err.Incomplete n
+      Err.Failure((mut input, mut k)) -> Err.Failure (f input, k)
+      Err.Error((mut input, mut k)) -> Err.Error (f input, k)
+      _ -> panic "non-exhaustive match"
+
+
+impl[T] Err[Error[T]]
+  ## Maps `Err<error::Error<T>>` to `Err<error::Error<U>>` with the given `F: T -> U`
+  pub def map_input[U, F] self f:F -> Err[Error[U]]
+    scrutinee = self
+    mut matched = false
+    mut match_result: Option[Err[Error[U]]] = None
+    if not matched
+      match scrutinee
+        Err.Incomplete(inner) ->
+          mut n = inner
+          matched = true
+          match_result = Some (Err.Incomplete n)
+        _ -> ()
+    if not matched
+      match scrutinee
+        Err.Failure(inner_2) ->
+          mut input = inner_2.input
+          mut code = inner_2.code
+          matched = true
+          match_result = Some (Err.Failure (error.Error { input: f input, code: code }))
+        _ -> ()
+    if not matched
+      match scrutinee
+        Err.Error(inner_3) ->
+          mut input = inner_3.input
+          mut code = inner_3.code
+          matched = true
+          match_result = Some (Err.Error (error.Error { input: f input, code: code }))
+        _ -> ()
+    match_result.unwrap
+
+
+impl Err[(Array[u8], String)]
+  ## Obtaining ownership
+  pub def to_owned self -> Err[(Array[u8], String)]
+    self.map_input (fn (_x) = _x)
+
+
+impl Err[(String, String)]
+  ## Obtaining ownership
+  pub def to_owned self -> Err[(String, String)]
+    self.map_input (fn (_x) = _x)
+
+
+impl Err[Error[Array[u8]]]
+  ## Obtaining ownership
+  pub def to_owned self -> Err[Error[Array[u8]]]
+    self.map_input (fn (_x) = _x)
+
+
+impl Err[Error[String]]
+  ## Obtaining ownership
+  pub def to_owned self -> Err[Error[String]]
+    self.map_input (fn (_x) = _x)
+
+
+impl[E] Eq for Err[E]
+
+impl[E] fmt.Display for Err[E]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self
+      Err.Incomplete(Needed.Size(u)) ->
+        f += "Parsing requires $u bytes/chars"
+        Ok ()
+      Err.Incomplete(Needed.Unknown) ->
+        f += "Parsing requires more data"
+        Ok ()
+      Err.Failure(c) ->
+        f += "Parsing Failure: $c"
+        Ok ()
+      Err.Error(c) ->
+        f += "Parsing Error: $c"
+        Ok ()
+      _ -> panic "non-exhaustive match"
+
+impl[E] Error for Err[E]
+  def source self -> Option[String]
+    None
+
+## Parser mode: influences how combinators build values
+##
+## the [Parser] trait is generic over types implementing [Mode]. Its method are
+## called to produce and manipulate output values or errors.
+##
+## The main implementations of this trait are:
+## * [Emit]: produce a value
+## * [Check]: apply the parser but do not generate a value
+pub protocol Mode
+  type Output
+  ## Produces a value
+  def bind[T, F] f:F -> Self.Output
+  ## Applies a function over the produced value
+  def map[T, U, F] x:Self.Output f:F -> Self.Output
+  ## Combines two values generated by previous parsers
+  def combine[T, U, V, F] x:Self.Output y:Self.Output f:F -> Self.Output
+
+## Produces a value. This is the default behaviour for parsers
+pub struct Emit
+
+impl Mode for Emit
+  type Output = T
+  def bind[T, F] f:F -> Self.Output
+    f ()
+  def map[T, U, F] x:Self.Output f:F -> Self.Output
+    f x
+  def combine[T, U, V, F] x:Self.Output y:Self.Output f:F -> Self.Output
+    f x y
+
+## Applies the parser, but do not a produce a value
+##
+## This has the effect of greatly reducing the amount of code generated and the
+## parser memory usage. Some combinators check for an error in a child parser but
+## discard the error, and for those, using [Check] makes sure the error is not
+## even generated, only the fact that an error happened remains
+pub struct Check
+
+impl Mode for Check
+  type Output = ()
+  def bind[T, F] unused:F -> Self.Output
+    ()
+  def map[T, U, F] unused:Self.Output unused_2:F -> Self.Output
+    ()
+  def combine[T, U, V, F] unused:Self.Output unused_2:Self.Output unused_3:F -> Self.Output
+    ()
+
+## Parser result type
+##
+## * `Ok` branch: a tuple of the remaining input data, and the output value.
+## The output value is of the `O` type if the output mode was [Emit], and `()`
+## if the mode was [Check]
+## * `Err` branch: an error of the `E` type if the erroor mode was [Emit], and `()`
+## if the mode was [Check]
+pub type PResult[OM, I, O, E] = Result[(I, Output[O]), Err[E, Output[E]]]
+## Trait Defining the parser's execution
+##
+## The same parser implementation can vary in behaviour according to the chosen
+## output mode
+pub protocol OutputMode
+  type Output
+  type Error
+  type Incomplete
+
+## Specifies the behaviour when a parser encounters an error that could be due to partial ata
+pub protocol IsStreaming
+  ## called by parsers on partial data errors
+  ## * `needed` can hold the amount of additional data the parser would need to decide
+  ## * `err_f`: produces the error when in "complete" mode
+  def incomplete[E, F] needed:Needed err_f:F -> Err[E]
+  ## Indicates whether the data is in streaming mode or not
+  def is_streaming -> bool
+
+## Indicates that the input data is streaming: more data may be available later
+pub struct Streaming
+
+impl IsStreaming for Streaming
+  def incomplete[E, F] needed:Needed _err_f:F -> Err[E]
+    Err.Incomplete needed
+  def is_streaming -> bool
+    true
+
+## Indicates that the input data is complete: no more data may be added later
+pub struct Complete
+
+impl IsStreaming for Complete
+  def incomplete[E, F] _needed:Needed err_f:F -> Err[E]
+    Err.Error (err_f ())
+  def is_streaming -> bool
+    false
+
+## Holds the parser execution modifiers: output [Mode], error [Mode] and
+## streaming behaviour for input data
+pub struct OutputM[M: Mode, EM: Mode, S: IsStreaming]
+  pub m: ()
+  pub em: ()
+  pub s: ()
+
+impl[M: Mode, EM: Mode, S: IsStreaming] OutputMode for OutputM[M, EM, S]
+  type Output = M
+  type Error = EM
+  type Incomplete = S
+
+## All nom parsers implement this trait
+pub protocol Parser[Input]
+  type Output
+  type Error
+  ## A parser takes in input type, and returns a `Result` containing
+  ## either the remaining input and the output value, or an error
+  def parse inout self input:Input -> IResult[Input, Self.Output, Self.Error]
+    self.process input
+  ## A parser takes in input type, and returns a `Result` containing
+  ## either the remaining input and the output value, or an error
+  def parse_complete inout self input:Input -> IResult[Input, Self.Output, Self.Error]
+    self.process input
+  ## A parser takes in input type, and returns a `Result` containing
+  ## either the remaining input and the output value, or an error
+  def process[OM: OutputMode] inout self input:Input -> PResult[OM, Input, Self.Output, Self.Error]
+  ## Maps a function over the result of a parser
+  def map[G, O2] self g:G -> Map[Parser, G]
+    Map { f: self, g: g }
+  ## Applies a function returning a `Result` over the result of a parser.
+  def map_res[G, O2, E2] self g:G -> MapRes[Parser, G]
+    MapRes { f: self, g: g }
+  ## Applies a function returning an `Option` over the result of a parser.
+  def map_opt[G, O2] self g:G -> MapOpt[Parser, G]
+    MapOpt { f: self, g: g }
+  ## Creates a second parser from the output of the first one, then apply over the rest of the input
+  def flat_map[G, H] self g:G -> FlatMap[Parser, G] where H: Parser
+    FlatMap { f: self, g: g }
+  ## Applies a second parser over the output of the first one
+  def and_then[G] self g:G -> AndThen[Parser, G] where G: Parser
+    AndThen { f: self, g: g }
+  ## Applies a second parser after the first one, return their results as a tuple
+  def r_and[G, O2] self g:G -> And[Parser, G] where G: Parser
+    And { f: self, g: g }
+  ## Applies a second parser over the input if the first one failed
+  def r_or[G] self g:G -> Or[Parser, G] where G: Parser
+    Or { f: self, g: g }
+  ## automatically converts the parser's output and error values to another type, as long as they
+  ## implement the `From` trait
+  def into[O2, E2] self -> Into[Parser, O2, E2]
+    Into { f: self, phantom_out2: (), phantom_err2: () }
+
+impl[I, O, E: ParseError, F] Parser[I] for F
+  type Output = O
+  type Error = E
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    call_res = (self i).map_err fn (e_in)
+      mut e = e_in
+      match e
+        Err.Incomplete(mut i) ->
+          Err.Incomplete i
+        Err.Error(e) -> Err.Error (OM.Error.bind (fn () = e))
+        Err.Failure(mut e) ->
+          Err.Failure e
+    mut (i, o) = call_res?
+    Ok (i, OM.Output.bind (fn () = o))
+
+impl[I, O1, E: ParseError, P1] Parser[I] for P1 where P1: Parser
+  type Output = O1
+  type Error = E
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    unpacked = self
+    mut P1 = unpacked
+    unpacked_2 = (P1.process i)?
+    mut i = unpacked_2.0
+    Ok (i, OM.Output.bind (fn () = (O1,)))
+
+impl[I, O1, O2, E: ParseError, P1, P2] Parser[I] for (P1, P2) where P1: Parser, P2: Parser
+  type Output = (O1, O2)
+  type Error = E
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    mut (P1, P2) = self
+    unpacked = (P1.process i)?
+    mut i = unpacked.0
+    unpacked_2 = (P2.process i)?
+    mut i = unpacked_2.0
+    Ok (i, OM.Output.bind (fn () = (O1, O2)))
+
+impl[I, O1, O2, O3, E: ParseError, P1, P2, P3] Parser[I] for (P1, P2, P3) where P1: Parser, P2: Parser, P3: Parser
+  type Output = (O1, O2, O3)
+  type Error = E
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    mut (P1, P2, P3) = self
+    unpacked = (P1.process i)?
+    mut i = unpacked.0
+    unpacked_2 = (P2.process i)?
+    mut i = unpacked_2.0
+    unpacked_3 = (P3.process i)?
+    mut i = unpacked_3.0
+    Ok (i, OM.Output.bind (fn () = (O1, O2, O3)))
+
+impl[I, O1, O2, O3, O4, E: ParseError, P1, P2, P3, P4] Parser[I] for (P1, P2, P3, P4) where P1: Parser, P2: Parser, P3: Parser, P4: Parser
+  type Output = (O1, O2, O3, O4)
+  type Error = E
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    mut (P1, P2, P3, P4) = self
+    unpacked = (P1.process i)?
+    mut i = unpacked.0
+    unpacked_2 = (P2.process i)?
+    mut i = unpacked_2.0
+    unpacked_3 = (P3.process i)?
+    mut i = unpacked_3.0
+    unpacked_4 = (P4.process i)?
+    mut i = unpacked_4.0
+    Ok (i, OM.Output.bind (fn () = (O1, O2, O3, O4)))
+
+## Implementation of `Parser::map`
+pub struct Map[F, G]
+  pub f: F
+  pub g: G
+
+impl[I, O2, E: ParseError, F: Parser, G] Parser[I] for Map[F, G]
+  type Output = O2
+  type Error = E
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    match self.f.process i
+      Err(mut e) -> Err e
+      Ok((mut i, mut o)) ->
+        call_res = OM.Output.map o fn (o_in)
+          mut o = o_in
+          self.g o
+        Ok (i, call_res)
+      _ -> panic "non-exhaustive match"
+
+## Implementation of `Parser::map_res`
+pub struct MapRes[F, G]
+  pub f: F
+  pub g: G
+
+impl[I, O2, E2, F, G] Parser[I] for MapRes[F, G] where Error: FromExternalError, F: Parser
+  type Output = O2
+  type Error = Error
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    mut (input, o1) = (self.f.process i)?
+    match self.g o1
+      Ok(o2) ->
+        Ok (input, OM.Output.bind (fn () = o2))
+      Err(e) ->
+        call_res = OM.Error.bind fn ()
+          Error.from_external_error i "MapRes" e
+        Err (Err.Error call_res)
+
+## Implementation of `Parser::map_opt`
+pub struct MapOpt[F, G]
+  pub f: F
+  pub g: G
+
+impl[I, O2, F, G] Parser[I] for MapOpt[F, G] where F: Parser
+  type Output = O2
+  type Error = Error
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    mut (input, o1) = (self.f.process i)?
+    match self.g o1
+      Some(o2) ->
+        Ok (input, OM.Output.bind (fn () = o2))
+      None ->
+        call_res = OM.Error.bind fn ()
+          Error.from_error_kind i "MapOpt"
+        Err (Err.Error call_res)
+
+## Implementation of `Parser::flat_map`
+pub struct FlatMap[F, G]
+  pub f: F
+  pub g: G
+
+impl[I, E: ParseError, F: Parser, G, H: Parser] Parser[I] for FlatMap[F, G]
+  type Output = Output
+  type Error = E
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    mut (input, o1) = (self.f.process i)?
+    (self.g o1).process input
+
+## Implementation of `Parser::and_then`
+pub struct AndThen[F, G]
+  pub f: F
+  pub g: G
+
+impl[I, F: Parser, G: Parser] Parser[I] for AndThen[F, G]
+  type Output = Output
+  type Error = Error
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    mut (input, o1) = (self.f.process i)?
+    (_, o2) = (self.g.process o1)?
+    Ok (input, o2)
+
+## Implementation of `Parser::and`
+pub struct And[F, G]
+  pub f: F
+  pub g: G
+
+impl[I, E: ParseError, F: Parser, G: Parser] Parser[I] for And[F, G]
+  type Output = (Output, Output)
+  type Error = E
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    mut (i, o1) = (self.f.process i)?
+    mut (i, o2) = (self.g.process i)?
+    Ok (i, OM.Output.combine o1 o2 (fn (o1, o2) = (o1, o2)))
+
+## Implementation of `Parser::or`
+pub struct Or[F, G]
+  pub f: F
+  pub g: G
+
+impl[I, O, E: ParseError, F: Parser, G: Parser] Parser[I] for Or[F, G]
+  type Output = Output
+  type Error = Error
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    match self.f.process i
+      Err(Err.Error(mut e1)) ->
+        match self.g.process i
+          Err(Err.Error(mut e2)) ->
+            call_res = OM.Error.combine e1 e2 fn (e1, e2_in)
+              mut e2 = e2_in
+              e1.or_else (fn () = e2)
+            Err (Err.Error call_res)
+          mut res -> res
+      mut res -> res
+
+## Implementation of `Parser::into`
+pub struct Into[F, O2, E2]
+  pub f: F
+  pub phantom_out2: ()
+  pub phantom_err2: ()
+
+impl[I, O2, E2: ParseError, F: Parser] Parser[I] for Into[F, O2, E2]
+  type Output = O2
+  type Error = E2
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    match self.f.process i
+      Ok((mut i, mut o)) -> Ok (i, OM.Output.map o (fn (o) = o))
+      Err(Err.Error(mut e)) -> Err (Err.Error (OM.Error.map e (fn (e) = e)))
+      Err(Err.Failure(e)) -> Err (Err.Failure e)
+      Err(Err.Incomplete(mut e)) -> Err (Err.Incomplete e)
+      _ -> panic "non-exhaustive match"
+
+## Alternate between two Parser implementations with the same result type.
+pub enum Either[F, G]
+  Left(F)
+  Right(G)
+
+impl[I, F: Parser, G: Parser] Parser[I] for Either[F, G]
+  type Output = Output
+  type Error = Error
+  def process[OM: OutputMode] inout self i:I -> PResult[OM, I, Self.Output, Self.Error]
+    match self
+      Either.Left(f) ->
+        f.process i
+      Either.Right(g) ->
+        g.process i

@@ -1,0 +1,1013 @@
+## Auto-ported from drm_lease.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import path
+import sync
+import log
+import wayland_protocols.wp.drm_lease.v1.server
+pub from wayland_protocols.wp.drm_lease.v1.server import wp_drm_lease_connector_v1
+pub from wayland_protocols.wp.drm_lease.v1.server import wp_drm_lease_device_v1
+pub from wayland_protocols.wp.drm_lease.v1.server import wp_drm_lease_request_v1
+pub from wayland_protocols.wp.drm_lease.v1.server import wp_drm_lease_v1
+import tracing
+import tracing.__macro_support
+import tracing.metadata
+import tracing.callsite
+import tracing.level_filters
+import tracing.log
+import tracing.dispatcher
+import tracing.field
+import rustix.fs
+import drm_ffi.auth
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from drm.control import Device
+pub from drm.control import RawResourceHandle
+pub from drm.control import connector
+pub from drm.control import crtc
+pub from drm.control import plane
+pub from rustix.fs import OFlags
+pub from wayland_server.backend import GlobalId
+pub from wayland_server import Client
+pub from wayland_server import DataInit
+pub from wayland_server import Dispatch
+pub from wayland_server import DisplayHandle
+pub from wayland_server import GlobalDispatch
+pub from wayland_server import New
+pub from wayland_server import Resource
+pub from smithay.backend.drm import DrmDevice
+pub from smithay.backend.drm import DrmDeviceFd
+pub from smithay.backend.drm import DrmNode
+pub from smithay.backend.drm import NodeType
+pub from smithay.backend.drm import PlaneClaim
+pub from log import Debug, TraceField, TraceEvent, TraceContext, TraceMetadata, TraceVisit, TraceLayer, EnvFilter, ReloadHandle, TraceRegistry, TraceLevel
+pub from tracing import Level
+pub from tracing import Event
+
+## Delegate type for a drm_lease global
+pub struct DrmLeaseState
+  pub node: DrmNode
+  pub dh: DisplayHandle
+  pub global: Option[GlobalId]
+  pub connectors: Array[DrmLeaseConnector]
+  pub known_lease_devices: Array[wp_drm_lease_device_v1.WpDrmLeaseDeviceV1]
+  pub active_leases: Array[DrmLeaseRef]
+
+impl Debug for DrmLeaseState
+  def fmt self inout f:Formatter -> Result
+    mut names = ["node", "dh", "global", "connectors", "known_lease_devices", "active_leases"]
+    mut values: Array[dyn Debug] = [self.node, self.dh, self.global, self.connectors, self.known_lease_devices, self.active_leases]
+    Formatter.debug_struct_fields_finish f "DrmLeaseState" names values
+
+pub struct DrmLeaseConnector
+  pub name: String
+  pub description: String
+  pub node: DrmNode
+  pub handle: connector.Handle
+  pub enabled: bool
+  pub known_instances: Array[wp_drm_lease_connector_v1.WpDrmLeaseConnectorV1]
+
+impl Debug for DrmLeaseConnector
+  def fmt self inout f:Formatter -> Result
+    mut names = ["name", "description", "node", "handle", "enabled", "known_instances"]
+    mut values: Array[dyn Debug] = [self.name, self.description, self.node, self.handle, self.enabled, self.known_instances]
+    Formatter.debug_struct_fields_finish f "DrmLeaseConnector" names values
+
+## Data attached to wp_drm_lease_request_v1 objects
+pub struct DrmLeaseRequestData
+  pub node: DrmNode
+  pub connectors: Mutex[Array[wp_drm_lease_connector_v1.WpDrmLeaseConnectorV1]]
+
+impl Debug for DrmLeaseRequestData
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "DrmLeaseRequestData" "node" self.node "connectors" self.connectors
+
+## DRM lease request containing a set of requested connectors
+pub struct DrmLeaseRequest
+  ## requested connectors
+  pub connectors: Array[connector.Handle]
+
+impl Debug for DrmLeaseRequest
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field1_finish f "DrmLeaseRequest" "connectors" self.connectors
+
+## Builder struct to collect DRM resources to be leased
+pub struct DrmLeaseBuilder
+  pub drm: DrmDeviceFd
+  pub planes: Dict[plane.Handle, PlaneClaim]
+  pub connectors: Set[connector.Handle]
+  pub crtcs: Set[crtc.Handle]
+
+impl Debug for DrmLeaseBuilder
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field4_finish f "DrmLeaseBuilder" "drm" self.drm "planes" self.planes "connectors" self.connectors "crtcs" self.crtcs
+
+impl DrmLeaseBuilder
+  ## Create a new builder from a DRM Device
+  pub def new drm:DrmDevice -> DrmLeaseBuilder
+    DrmLeaseBuilder { drm: drm.device_fd, planes: Dict {}, connectors: Set {}, crtcs: Set {} }
+
+  ## Add a CRTC to the to be leased resources
+  pub def add_crtc inout self crtc:crtc.Handle -> ()
+    self.crtcs.insert crtc
+
+  ## Add a connector to the to be leased resources
+  pub def add_connector inout self conn:connector.Handle -> ()
+    self.connectors.insert conn
+
+  ## Add a plane to the to be leased resources
+  pub def add_plane inout self plane:plane.Handle claim:PlaneClaim -> ()
+    self.planes.insert plane claim
+
+  pub def build self -> Result[DrmLease, String]
+    mut objects: Array[RawResourceHandle] = ((self.planes.keys.map (fn (_x) = Path _x)).chain (self.connectors.map (fn (_x) = Path _x))).chain (self.crtcs.map (fn (_x) = Path _x))
+    mut (id, fd) = (self.drm.create_lease objects OFlags.CLOEXEC.bits)?
+    Ok (DrmLease { drm: self.drm, planes: self.planes, connectors: self.connectors, crtcs: self.crtcs, lease_id: id, obj: Mutex.new None, fd: Mutex.new (Some fd), revoked: sync.AtomicBool.new false })
+
+
+## Active DRM Lease
+##
+## Dropping will revoke the lease
+pub struct DrmLease
+  pub drm: DrmDeviceFd
+  pub planes: Dict[plane.Handle, PlaneClaim]
+  pub connectors: Set[connector.Handle]
+  pub crtcs: Set[crtc.Handle]
+  pub lease_id: i64
+  pub obj: Mutex[Option[wp_drm_lease_v1.WpDrmLeaseV1]]
+  pub fd: Mutex[Option[OwnedFd]]
+  pub revoked: sync.AtomicBool
+
+impl Debug for DrmLease
+  def fmt self inout f:Formatter -> Result
+    mut names = ["drm", "planes", "connectors", "crtcs", "lease_id", "obj", "fd", "revoked"]
+    mut values: Array[dyn Debug] = [self.drm, self.planes, self.connectors, self.crtcs, self.lease_id, self.obj, self.fd, self.revoked]
+    Formatter.debug_struct_fields_finish f "DrmLease" names values
+
+impl DrmLease
+  pub def clone self -> DrmLease
+    DrmLease { drm: Clone.clone self.drm, planes: Clone.clone self.planes, connectors: Clone.clone self.connectors, crtcs: Clone.clone self.crtcs, lease_id: Clone.clone self.lease_id, obj: Clone.clone self.obj, fd: Clone.clone self.fd, revoked: Clone.clone self.revoked }
+
+impl DrmLease
+  ## CRTCs being leased
+  pub def crtcs self -> Iterator
+    self.crtcs
+
+  ## Connectors being leased
+  pub def connectors self -> Iterator
+    self.connectors
+
+  ## Planes being leased
+  pub def planes self -> Iterator
+    self.planes.keys
+
+  ## Lease Id
+  pub def id self -> u32
+    self.lease_id
+
+  pub def set_obj self obj:wp_drm_lease_v1.WpDrmLeaseV1 -> ()
+    self.obj.set (Some obj)
+
+  pub def take_fd inout self -> Option[OwnedFd]
+    self.fd.with_lock (fn (guard) = guard.take)
+
+
+pub struct DrmLeaseRef
+  pub drm: DrmDeviceFd
+  pub obj: Weak[Mutex[Option[wp_drm_lease_v1.WpDrmLeaseV1]]]
+  pub lease_id: i64
+  pub revoked: sync.AtomicBool
+  pub connectors: Set[connector.Handle]
+
+impl Debug for DrmLeaseRef
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field5_finish f "DrmLeaseRef" "drm" self.drm "obj" self.obj "lease_id" self.lease_id "revoked" self.revoked "connectors" self.connectors
+
+impl DrmLease
+  pub def drop inout self -> ()
+    if let Some(obj) = self.obj.with_lock (fn (guard) = guard.take)
+      obj.finished
+    if not (self.revoked.swap true 0)
+      __CALLSITE: DefaultCallsite = do
+        block_val = do
+          NAME: FieldName[__cg920578730_357] = tracing.__macro_support.FieldName.new "self.lease_id"
+          NAME
+        META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/drm_lease/mod.rs:247" "smithay::wayland::drm_lease" tracing.Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/drm_lease/mod.rs") (tracing_core.__macro_support.Option.Some 247) (tracing_core.__macro_support.Option.Some "smithay::wayland::drm_lease") (tracing_core.field.FieldSet.new ["message", block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+        tracing.callsite.DefaultCallsite.new META
+      mut cond = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+      if cond
+        cond = do
+          mut interest = __CALLSITE.interest
+          (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+      mut enabled = cond
+      if (enabled and true)
+        block_val_2 = do
+          __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Revoking lease", tracing.__macro_support.Option.Some (tracing.field.debug self.lease_id)]
+        helper = fn (value_set_in:ValueSet)
+          mut value_set = value_set_in
+          mut meta = __CALLSITE.metadata
+          Event.dispatch meta value_set
+          match_val = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.INFO
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  tracing.__macro_support.__tracing_log meta logger log_meta value_set
+            else
+              ()
+          else
+            ()
+          ()
+        helper block_val_2
+      else
+        match_val_2 = match Level.INFO
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.INFO
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                block_val_3 = do
+                  __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Revoking lease", tracing.__macro_support.Option.Some (tracing.field.debug self.lease_id)]
+                tracing.__macro_support.__tracing_log meta logger log_meta block_val_3
+          else
+            ()
+        else
+          ()
+      if let Err(mut err) = self.drm.revoke_lease self.lease_id
+        __CALLSITE: DefaultCallsite = do
+          block_val_4 = do
+            NAME: FieldName[__cg920578730_358] = tracing.__macro_support.FieldName.new "err"
+            NAME
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/drm_lease/mod.rs:249" "smithay::wayland::drm_lease" Level.WARN (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/drm_lease/mod.rs") (tracing_core.__macro_support.Option.Some 249) (tracing_core.__macro_support.Option.Some "smithay::wayland::drm_lease") (tracing_core.field.FieldSet.new ["message", block_val_4] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        mut cond_2 = ((Level.WARN <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.WARN <= tracing.level_filters.LevelFilter.current))
+        if cond_2
+          cond_2 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut enabled = cond_2
+        if (enabled and true)
+          block_val_5 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Error revoking lease", tracing.__macro_support.Option.Some (tracing.field.debug err)]
+          helper_2 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            match_val_3 = match Level.WARN
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if match_val_3 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                mut level = match Level.WARN
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          helper_2 block_val_5
+        else
+          match_val_4 = match Level.WARN
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_4 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.WARN
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  block_val_6 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Error revoking lease", tracing.__macro_support.Option.Some (tracing.field.debug err)]
+                  tracing.__macro_support.__tracing_log meta logger log_meta block_val_6
+            else
+              ()
+          else
+            ()
+
+impl DrmLeaseRef
+  pub def force_close self -> ()
+    call_res = (Weak.upgrade self.obj).and_then fn (obj:Mutex[Option[wp_drm_lease_v1.WpDrmLeaseV1]])
+      obj.with_lock (fn (guard) = guard.take)
+    if let Some(mut obj) = call_res
+      obj.finished
+    if not (self.revoked.swap true 0)
+      __CALLSITE: DefaultCallsite = do
+        block_val = do
+          NAME: FieldName[__cg920578730_359] = tracing.__macro_support.FieldName.new "self.lease_id"
+          NAME
+        META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/drm_lease/mod.rs:261" "smithay::wayland::drm_lease" Level.INFO (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/drm_lease/mod.rs") (tracing_core.__macro_support.Option.Some 261) (tracing_core.__macro_support.Option.Some "smithay::wayland::drm_lease") (tracing_core.field.FieldSet.new ["message", block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+        tracing.callsite.DefaultCallsite.new META
+      mut cond = ((Level.INFO <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.INFO <= tracing.level_filters.LevelFilter.current))
+      if cond
+        cond = do
+          mut interest = __CALLSITE.interest
+          (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+      mut enabled = cond
+      if (enabled and true)
+        block_val_2 = do
+          __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Revoking lease", tracing.__macro_support.Option.Some (tracing.field.debug self.lease_id)]
+        helper = fn (value_set_in:ValueSet)
+          mut value_set = value_set_in
+          mut meta = __CALLSITE.metadata
+          Event.dispatch meta value_set
+          match_val = match Level.INFO
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.INFO
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  tracing.__macro_support.__tracing_log meta logger log_meta value_set
+            else
+              ()
+          else
+            ()
+          ()
+        helper block_val_2
+      else
+        match_val_2 = match Level.INFO
+          tracing.Level.ERROR -> tracing.log.Level.Error
+          tracing.Level.WARN -> tracing.log.Level.Warn
+          tracing.Level.INFO -> tracing.log.Level.Info
+          tracing.Level.DEBUG -> tracing.log.Level.Debug
+          _ -> tracing.log.Level.Trace
+        if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+          if not tracing.dispatcher.has_been_set
+            mut level = match Level.INFO
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if level <= log.max_level
+              mut meta = __CALLSITE.metadata
+              mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+              mut logger = log.logger
+              if logger.enabled log_meta
+                block_val_3 = do
+                  __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Revoking lease", tracing.__macro_support.Option.Some (tracing.field.debug self.lease_id)]
+                tracing.__macro_support.__tracing_log meta logger log_meta block_val_3
+          else
+            ()
+        else
+          ()
+      if let Err(mut err) = self.drm.revoke_lease self.lease_id
+        __CALLSITE: DefaultCallsite = do
+          block_val_4 = do
+            NAME: FieldName[__cg920578730_360] = tracing.__macro_support.FieldName.new "err"
+            NAME
+          META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/drm_lease/mod.rs:263" "smithay::wayland::drm_lease" Level.WARN (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/drm_lease/mod.rs") (tracing_core.__macro_support.Option.Some 263) (tracing_core.__macro_support.Option.Some "smithay::wayland::drm_lease") (tracing_core.field.FieldSet.new ["message", block_val_4] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+          tracing.callsite.DefaultCallsite.new META
+        mut cond_2 = ((Level.WARN <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.WARN <= tracing.level_filters.LevelFilter.current))
+        if cond_2
+          cond_2 = do
+            mut interest = __CALLSITE.interest
+            (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+        mut enabled = cond_2
+        if (enabled and true)
+          block_val_5 = do
+            __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Error revoking lease", tracing.__macro_support.Option.Some (tracing.field.debug err)]
+          helper_2 = fn (value_set_in:ValueSet)
+            mut value_set = value_set_in
+            mut meta = __CALLSITE.metadata
+            Event.dispatch meta value_set
+            match_val_3 = match Level.WARN
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if match_val_3 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                mut level = match Level.WARN
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    tracing.__macro_support.__tracing_log meta logger log_meta value_set
+              else
+                ()
+            else
+              ()
+            ()
+          helper_2 block_val_5
+        else
+          match_val_4 = match Level.WARN
+            tracing.Level.ERROR -> tracing.log.Level.Error
+            tracing.Level.WARN -> tracing.log.Level.Warn
+            tracing.Level.INFO -> tracing.log.Level.Info
+            tracing.Level.DEBUG -> tracing.log.Level.Debug
+            _ -> tracing.log.Level.Trace
+          if match_val_4 <= tracing.log.STATIC_MAX_LEVEL
+            if not tracing.dispatcher.has_been_set
+              mut level = match Level.WARN
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if level <= log.max_level
+                mut meta = __CALLSITE.metadata
+                mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                mut logger = log.logger
+                if logger.enabled log_meta
+                  block_val_6 = do
+                    __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Error revoking lease", tracing.__macro_support.Option.Some (tracing.field.debug err)]
+                  tracing.__macro_support.__tracing_log meta logger log_meta block_val_6
+            else
+              ()
+          else
+            ()
+
+
+## Data attached to wp_drm_lease_v1 objects
+pub struct DrmLeaseData
+  pub id: u32
+  pub node: DrmNode
+
+impl Debug for DrmLeaseData
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_struct_field2_finish f "DrmLeaseData" "id" self.id "node" self.node
+
+## DRM lease was rejected by the compositor.
+pub struct LeaseRejected
+  pub _0: Option[String]
+
+pub def LeaseRejected _0:Option[String] -> LeaseRejected
+  LeaseRejected { _0 }
+
+impl Debug for LeaseRejected
+  def fmt self inout f:Formatter -> Result
+    Formatter.debug_tuple_field1_finish f "LeaseRejected" self._0
+
+impl LeaseRejected
+  pub def default -> LeaseRejected
+    LeaseRejected Default.default_val
+
+  pub def default_val -> LeaseRejected = LeaseRejected.default
+
+impl fmt.Display for LeaseRejected
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    match self._0
+      Some(reason) ->
+        f.write_fmt "Lease rejected, reason: $reason"
+      None ->
+        f.write_str "Lease rejected"
+
+impl LeaseRejected
+  pub def source self -> Option[String]
+    self._0
+
+impl LeaseRejected
+  ## Wrap any error type in a `LeaseRejected` error to be returned from [`DrmLeaseHandler::lease_request`].
+  pub def with_cause[T] err:T -> LeaseRejected
+    LeaseRejected (Some err)
+
+
+## Handler trait for drm leasing from the compositor.
+## Supertraits: GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+pub protocol DrmLeaseHandler
+  ## Returns a mutable reference to the [`DrmLeaseState`] delegate type
+  def drm_lease_state inout self node:DrmNode -> DrmLeaseState
+  ## A client has issued a new request.
+  ##
+  ## The request only contains connectors and the compositor is lease any resources it may seem fit.
+  ## It is recommended however to lease the requested connectors and any resources necessary to drive them
+  ## (free CRTCs per connector and at least their primary plane) or reject the request.
+  ##
+  ## To reject the request return `Err(LeaseRejected::default())`, otherwise return a [`DrmLeaseBuilder`] with all the resources added.
+  def lease_request inout self node:DrmNode request:DrmLeaseRequest -> Result[DrmLeaseBuilder, LeaseRejected]
+  ## A new DRM lease is active. Dropping the provided [`DrmLease`] will revoke the lease.
+  def new_active_lease inout self node:DrmNode lease:DrmLease -> ()
+  ## A DRM lease was destroyed, the previously given [`DrmLease`] should be cleaned up, if not revoked already.
+  ##
+  ## Note: Destruction might happen explicitly by the client, or implicitly
+  ## when the client quits. In case of implicit destruction the order the
+  ## callbacks are called in is undefined.
+  def lease_destroyed inout self node:DrmNode lease_id:u32 -> ()
+
+## Data attached to a wp_drm_lease_device_v1 global
+pub struct DrmLeaseDeviceGlobalData
+  pub filter: fn (Client) -> bool
+  pub path: Path
+  pub node: DrmNode
+
+impl fmt.Debug for DrmLeaseDeviceGlobalData
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    (((f.debug_struct "DrmLeaseDeviceGlobalData").field "path" self.path).field "node" self.node).finish
+
+## Errors thrown by the DRM lease global
+pub enum Error
+  ## Unable to figure out the path of the drm device used
+  UnableToGetPath
+  ## Unable to get a new file descriptor for the drm device used
+  UnableToGetFd
+  ## Unable to open a new file descriptor for the drm device used
+  UnableToOpenNode(io.Errno)
+  ## Unable to drop DRM Master on a new file descriptor
+  UnableToDropMaster(String)
+
+impl Debug for Error
+  def fmt self inout f:Formatter -> Result
+    match self
+      Error.UnableToGetPath ->
+        Formatter.write_str f "UnableToGetPath"
+      Error.UnableToGetFd ->
+        Formatter.write_str f "UnableToGetFd"
+      Error.UnableToOpenNode(mut __self_0) ->
+        Formatter.debug_tuple_field1_finish f "UnableToOpenNode" __self_0
+      Error.UnableToDropMaster(mut __self_0) ->
+        Formatter.debug_tuple_field1_finish f "UnableToDropMaster" __self_0
+
+impl Error for Error
+  def source self -> Option[String]
+    match self
+      Error.UnableToGetPath ->
+        Option.None
+      Error.UnableToGetFd ->
+        Option.None
+      Error.UnableToOpenNode(source) ->
+        Option.Some source.as_dyn_error
+      Error.UnableToDropMaster(source) ->
+        Option.Some source.as_dyn_error
+
+impl Display for Error
+  def fmt self inout __formatter:Formatter -> Result
+    match self
+      Error.UnableToGetPath ->
+        __formatter.write_str "Unable to get modesetting node for drm device"
+      Error.UnableToGetFd ->
+        __formatter.write_str "Unable to get file descriptor for drm device"
+      Error.UnableToOpenNode(_0) ->
+        __formatter.write_str "Unable to open new file descriptor for drm device"
+      Error.UnableToDropMaster(_0) ->
+        __formatter.write_str "Unable to drop master status on file descriptor for drm device"
+
+pub def get_non_master_fd[P] path:P -> Result[OwnedFd, Error]
+  mut fd = ((rustix.fs.open path (OFlags.RDWR | OFlags.CLOEXEC) rustix.fs.Mode.empty).map_err Error.UnableToOpenNode)?
+  mut is_master = false
+  unsafe
+    is_master = ((drm_ffi.get_client fd.as_fd 0).map (fn (client) = client.auth == 1)) ?? false
+  if is_master
+    ((drm_ffi.auth.release_master fd.as_fd).map_err Error.UnableToDropMaster)?
+  Ok fd
+
+impl DrmLeaseState
+  ## Create a new DRM lease global for a given [`DrmNode`].
+  pub def new[D] display:DisplayHandle drm_node:DrmNode -> Result[DrmLeaseState, Error] where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+    Self__new_with_filter[D] display drm_node (fn (_) = true)
+
+  ## Create a new DRM lease global for a given [`DrmNode`] and a filter.
+  ##
+  ## Filters can be used to limit visibility of a global to certain clients.
+  pub def new_with_filter[D, F] display:DisplayHandle drm_node:DrmNode filter:F -> Result[DrmLeaseState, Error] where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch, F: for
+    let Some(mut path) = drm_node.dev_path_with_type NodeType.Primary else
+      return Err Error.UnableToGetPath
+    (get_non_master_fd path)?
+    mut data = DrmLeaseDeviceGlobalData { filter: filter, path: path, node: drm_node }
+    mut global = display.create_global 1 data
+    Ok (DrmLeaseState { node: drm_node, dh: display, global: Some global, connectors: [], known_lease_devices: [], active_leases: [] })
+
+  ## Add a connector, that is free to be leased to clients.
+  pub def add_connector[D] inout self connector:connector.Handle name:String description:String -> () where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+    if self.connectors.any (fn (conn:DrmLeaseConnector) = conn.handle == connector)
+      return ()
+    mut instances = []
+    for instance in self.known_lease_devices
+      if let Ok(client) = self.dh.get_client instance.id
+        if let Ok(mut lease_connector) = client.create_resource self.dh 1 self.node
+          instance.connector lease_connector
+          lease_connector.name name
+          lease_connector.description description
+          lease_connector.connector_id connector
+          instances.push lease_connector
+          instance.done
+    self.connectors.push (DrmLeaseConnector { name: name, description: description, node: self.node, handle: connector, enabled: true, known_instances: instances })
+
+  ## Withdraw a connector from the set of connectors available for leasing
+  pub def withdraw_connector inout self connector:connector.Handle -> ()
+    mut clients = Set {}
+    if let Some(mut pos) = self.connectors.position (fn (conn) = conn.handle == connector)
+      lease_connector = self.connectors.remove pos
+      for instance in lease_connector.known_instances
+        instance.withdrawn
+        if let Some(client) = instance.client
+          clients.insert client.id
+    for instance in self.known_lease_devices
+      if let Some(client) = instance.client
+        if clients.contains client.id
+          instance.done
+    self.active_leases.retain (fn (lease) = not (lease.connectors.contains connector))
+
+  ## Suspend all connectors temporarily (e.g. upon losing DRM master as the session becomes inactive)
+  pub def suspend inout self -> ()
+    self.suspend_internal None
+
+  pub def suspend_internal inout self connectors:Option[Set[connector.Handle]] -> ()
+    mut clients = Set {}
+    call_res = self.connectors.filter fn (c:DrmLeaseConnector)
+      (connectors.map (fn (filter:Set[connector.Handle]) = filter.contains c.handle)) ?? true
+    for _connector in call_res
+      mut connector = _connector
+      for instance in connector.known_instances.drain (0..9223372036854775807)
+        instance.withdrawn
+        if let Some(client) = instance.client
+          clients.insert client.id
+      connector.enabled = false
+    call_res_2 = self.known_lease_devices.flat_map fn (instance:wp_drm_lease_device_v1.WpDrmLeaseDeviceV1)
+      instance.client.map (fn (client) = (instance, client))
+    for (mut instance, mut client) in call_res_2
+      if clients.contains client.id
+        instance.done
+
+  ## Resume all connectors temporarily (e.g. upon gaining DRM master as the session becomes active)
+  pub def resume[D] inout self -> () where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+    self.resume_internal None
+
+  pub def resume_internal[D] inout self connectors:Option[Set[connector.Handle]] -> () where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+    call_res = self.known_lease_devices.flat_map fn (instance:wp_drm_lease_device_v1.WpDrmLeaseDeviceV1)
+      instance.client.map (fn (client) = (instance, client))
+    for (mut instance, mut client) in call_res
+      mut once = false
+      call_res_2 = self.connectors.filter fn (c:DrmLeaseConnector)
+        (connectors.map (fn (filter:Set[connector.Handle]) = filter.contains c.handle)) ?? true
+      for connector_in in call_res_2
+        mut connector = connector_in
+        if let Some(mut lease_connector) = connector.new_instance self.dh client
+          instance.connector lease_connector
+          connector.send_info lease_connector
+          once = true
+      if (once and true)
+        instance.done
+    call_res_3 = self.connectors.filter fn (c:DrmLeaseConnector)
+      (connectors.map (fn (filter:Set[connector.Handle]) = filter.contains c.handle)) ?? true
+    for _connector in call_res_3
+      mut connector = _connector
+      connector.enabled = true
+
+  pub def remove_lease[D] inout self id:u32 -> Option[DrmLeaseRef] where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+    mut lease_ref = do
+      if let Some(mut pos) = self.active_leases.position (fn (lease) = lease.lease_id.get == id)
+        mut lease = self.active_leases.remove pos
+        self.resume_internal (Some lease.connectors)
+        lease
+      else
+        return None
+        ()
+    lease_ref.force_close
+    Some lease_ref
+
+  ## [`DrmNode`] belonging to this DRM lease global
+  pub def node self -> DrmNode
+    self.node
+
+  ## Disable the global, it will no longer be advertised to new clients
+  pub def disable_global[D] inout self -> () where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+    if let Some(mut global) = self.global.take
+      self.dh.disable_global global
+
+
+impl DrmLeaseState
+  pub def drop inout self -> ()
+    self.active_leases.clear
+    for connector in self.connectors
+      for instance in connector.known_instances
+        instance.withdrawn
+    for device in self.known_lease_devices
+      device.released
+
+impl DrmLeaseConnector
+  pub def new_instance[D] inout self dh:DisplayHandle client:Client -> Option[wp_drm_lease_connector_v1.WpDrmLeaseConnectorV1] where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+    if let Ok(mut lease_connector) = client.create_resource dh 1 self.node
+      self.known_instances.push lease_connector
+      Some lease_connector
+    else
+      None
+
+  pub def send_info self connector:wp_drm_lease_connector_v1.WpDrmLeaseConnectorV1 -> ()
+    connector.name self.name
+    connector.description self.description
+    connector.connector_id self.handle
+    connector.done
+
+
+impl[D] GlobalDispatch[wp_drm_lease_device_v1.WpDrmLeaseDeviceV1, DrmLeaseDeviceGlobalData, D] for DrmLeaseState where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+  def bind inout state:D dh:DisplayHandle client:Client resource:New[wp_drm_lease_device_v1.WpDrmLeaseDeviceV1] global_data:DrmLeaseDeviceGlobalData inout data_init:DataInit[D] -> ()
+    mut drm_lease_state = state.drm_lease_state global_data.node
+    mut wp_drm_lease_device = data_init.init resource global_data.node
+    let Ok(mut fd) = get_non_master_fd global_data.path else
+      wp_drm_lease_device.released
+      return ()
+    wp_drm_lease_device.drm_fd fd.as_fd
+    for connector_in in drm_lease_state.connectors.filter (fn (c) = c.enabled)
+      mut connector = connector_in
+      if let Some(mut id) = connector.new_instance dh client
+        wp_drm_lease_device.connector id
+        connector.send_info id
+    wp_drm_lease_device.done
+    drm_lease_state.known_lease_devices.push wp_drm_lease_device
+  def can_view client:Client global_data:DrmLeaseDeviceGlobalData -> bool
+    global_data.filter client
+
+impl[D] Dispatch[wp_drm_lease_device_v1.WpDrmLeaseDeviceV1, DrmNode, D] for DrmLeaseState where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+  def request inout state:D _client:Client resource:wp_drm_lease_device_v1.WpDrmLeaseDeviceV1 request:Request data:DrmNode _dhandle:DisplayHandle inout data_init:DataInit[D] -> ()
+    mut matched = false
+    if not matched
+      mut id = request.id
+      matched = true
+      data_init.init id (DrmLeaseRequestData { node: data, connectors: Mutex.new [] })
+    if not matched
+      if (request == wp_drm_lease_device_v1.Request.Release)
+        matched = true
+        mut drm_lease_state = state.drm_lease_state data
+        drm_lease_state.known_lease_devices.retain (fn (device) = device != resource)
+        resource.released
+    if not matched
+      matched = true
+      ()
+
+impl[D] Dispatch[wp_drm_lease_connector_v1.WpDrmLeaseConnectorV1, DrmNode, D] for DrmLeaseState where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+  def request inout _state:D _client:Client _resource:wp_drm_lease_connector_v1.WpDrmLeaseConnectorV1 _request:Request _data:DrmNode _dhandle:DisplayHandle inout _data_init:DataInit[D] -> ()
+    ()
+  def destroyed inout state:D _client:backend.ClientId resource:wp_drm_lease_connector_v1.WpDrmLeaseConnectorV1 data:DrmNode -> ()
+    drm_lease_state = state.drm_lease_state data
+    drm_lease_state.connectors.for_each fn (connector_in)
+      mut connector = connector_in
+      connector.known_instances.retain (fn (obj) = obj != resource)
+      ()
+
+impl[D] Dispatch[wp_drm_lease_request_v1.WpDrmLeaseRequestV1, DrmLeaseRequestData, D] for DrmLeaseState where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+  def request inout state:D _client:Client resource:wp_drm_lease_request_v1.WpDrmLeaseRequestV1 request:Request data:DrmLeaseRequestData _dhandle:DisplayHandle inout data_init:DataInit[D] -> ()
+    mut matched = false
+    if not matched
+      mut connector = request.connector
+      matched = true
+      data.connectors.with_lock (fn (guard) = guard.push connector)
+    if not matched
+      mut id = request.id
+      matched = true
+      mut drm_lease_state = state.drm_lease_state data.node
+      mut connector_handles = []
+      for connector in data.connectors.get
+        call_res = drm_lease_state.connectors.find fn (conn)
+          conn.known_instances.any (fn (obj) = obj == connector)
+        if let Some(mut conn) = call_res
+          if connector_handles.any (fn (handle:connector.Handle) = handle == conn.handle)
+            resource.post_error wp_drm_lease_request_v1.Error.DuplicateConnector (fmt.format "Duplicate connector: ${conn.name}")
+            return ()
+          else
+            connector_handles.push conn.handle
+        else
+          resource.post_error wp_drm_lease_request_v1.Error.WrongDevice "Requested lease for wrong device"
+          return ()
+      if connector_handles.is_empty
+        resource.post_error wp_drm_lease_request_v1.Error.EmptyLease "Lease doesn't contain any connectors"
+      match state.lease_request data.node (DrmLeaseRequest { connectors: connector_handles })
+        Ok(builder) ->
+          match builder.build
+            Ok(mut lease) ->
+              lease_obj = data_init.init id (DrmLeaseData { id: lease.lease_id.get, node: data.node })
+              lease.set_obj lease_obj
+              fd = lease.take_fd.unwrap
+              lease_obj.lease_fd fd.as_fd
+              mut lease_ref = DrmLeaseRef { drm: lease.drm, obj: Arc.downgrade lease.obj, lease_id: lease.lease_id, connectors: lease.connectors, revoked: lease.revoked }
+              mut drm_lease_state = state.drm_lease_state data.node
+              drm_lease_state.suspend_internal (Some lease.connectors)
+              drm_lease_state.active_leases.push lease_ref
+              state.new_active_lease data.node lease
+            Err(mut err) ->
+              __CALLSITE: DefaultCallsite = do
+                block_val = do
+                  NAME: FieldName[__cg920578730_361] = tracing.__macro_support.FieldName.new "err"
+                  NAME
+                META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/drm_lease/mod.rs:913" "smithay::wayland::drm_lease" Level.ERROR (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/drm_lease/mod.rs") (tracing_core.__macro_support.Option.Some 913) (tracing_core.__macro_support.Option.Some "smithay::wayland::drm_lease") (tracing_core.field.FieldSet.new ["message", block_val] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+                tracing.callsite.DefaultCallsite.new META
+              mut cond = ((Level.ERROR <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.ERROR <= tracing.level_filters.LevelFilter.current))
+              if cond
+                cond = do
+                  mut interest = __CALLSITE.interest
+                  (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+              mut enabled = cond
+              if (enabled and true)
+                block_val_2 = do
+                  __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Failed to create lease", tracing.__macro_support.Option.Some (tracing.field.debug err)]
+                helper = fn (value_set_in:ValueSet)
+                  mut value_set = value_set_in
+                  mut meta = __CALLSITE.metadata
+                  Event.dispatch meta value_set
+                  match_val = match Level.ERROR
+                    tracing.Level.ERROR -> tracing.log.Level.Error
+                    tracing.Level.WARN -> tracing.log.Level.Warn
+                    tracing.Level.INFO -> tracing.log.Level.Info
+                    tracing.Level.DEBUG -> tracing.log.Level.Debug
+                    _ -> tracing.log.Level.Trace
+                  if match_val <= tracing.log.STATIC_MAX_LEVEL
+                    if not tracing.dispatcher.has_been_set
+                      mut level = match Level.ERROR
+                        tracing.Level.ERROR -> tracing.log.Level.Error
+                        tracing.Level.WARN -> tracing.log.Level.Warn
+                        tracing.Level.INFO -> tracing.log.Level.Info
+                        tracing.Level.DEBUG -> tracing.log.Level.Debug
+                        _ -> tracing.log.Level.Trace
+                      if level <= log.max_level
+                        mut meta = __CALLSITE.metadata
+                        mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                        mut logger = log.logger
+                        if logger.enabled log_meta
+                          tracing.__macro_support.__tracing_log meta logger log_meta value_set
+                    else
+                      ()
+                  else
+                    ()
+                  ()
+                helper block_val_2
+              else
+                match_val_2 = match Level.ERROR
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if match_val_2 <= tracing.log.STATIC_MAX_LEVEL
+                  if not tracing.dispatcher.has_been_set
+                    mut level = match Level.ERROR
+                      tracing.Level.ERROR -> tracing.log.Level.Error
+                      tracing.Level.WARN -> tracing.log.Level.Warn
+                      tracing.Level.INFO -> tracing.log.Level.Info
+                      tracing.Level.DEBUG -> tracing.log.Level.Debug
+                      _ -> tracing.log.Level.Trace
+                    if level <= log.max_level
+                      mut meta = __CALLSITE.metadata
+                      mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                      mut logger = log.logger
+                      if logger.enabled log_meta
+                        block_val_3 = do
+                          __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Failed to create lease", tracing.__macro_support.Option.Some (tracing.field.debug err)]
+                        tracing.__macro_support.__tracing_log meta logger log_meta block_val_3
+                  else
+                    ()
+                else
+                  ()
+              lease_obj = data_init.init id (DrmLeaseData { id: 0, node: data.node })
+              lease_obj.finished
+        Err(mut err) ->
+          __CALLSITE: DefaultCallsite = do
+            block_val_4 = do
+              NAME: FieldName[__cg920578730_362] = tracing.__macro_support.FieldName.new "err"
+              NAME
+            META: tracing_core.metadata.Metadata = tracing_core.metadata.Metadata.new "event vendor/smithay/src/wayland/drm_lease/mod.rs:925" "smithay::wayland::drm_lease" Level.DEBUG (tracing_core.__macro_support.Option.Some "vendor/smithay/src/wayland/drm_lease/mod.rs") (tracing_core.__macro_support.Option.Some 925) (tracing_core.__macro_support.Option.Some "smithay::wayland::drm_lease") (tracing_core.field.FieldSet.new ["message", block_val_4] (tracing_core.callsite.null_identifier)) tracing.metadata.Kind.EVENT
+            tracing.callsite.DefaultCallsite.new META
+          mut cond_2 = ((Level.DEBUG <= tracing.level_filters.STATIC_MAX_LEVEL) and (Level.DEBUG <= tracing.level_filters.LevelFilter.current))
+          if cond_2
+            cond_2 = do
+              mut interest = __CALLSITE.interest
+              (not interest.is_never) and (tracing.__macro_support.__is_enabled __CALLSITE.metadata interest)
+          mut enabled = cond_2
+          if (enabled and true)
+            block_val_5 = do
+              __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Compositor denied lease request", tracing.__macro_support.Option.Some (tracing.field.debug err)]
+            helper_2 = fn (value_set_in:ValueSet)
+              mut value_set = value_set_in
+              mut meta = __CALLSITE.metadata
+              Event.dispatch meta value_set
+              match_val_3 = match Level.DEBUG
+                tracing.Level.ERROR -> tracing.log.Level.Error
+                tracing.Level.WARN -> tracing.log.Level.Warn
+                tracing.Level.INFO -> tracing.log.Level.Info
+                tracing.Level.DEBUG -> tracing.log.Level.Debug
+                _ -> tracing.log.Level.Trace
+              if match_val_3 <= tracing.log.STATIC_MAX_LEVEL
+                if not tracing.dispatcher.has_been_set
+                  mut level = match Level.DEBUG
+                    tracing.Level.ERROR -> tracing.log.Level.Error
+                    tracing.Level.WARN -> tracing.log.Level.Warn
+                    tracing.Level.INFO -> tracing.log.Level.Info
+                    tracing.Level.DEBUG -> tracing.log.Level.Debug
+                    _ -> tracing.log.Level.Trace
+                  if level <= log.max_level
+                    mut meta = __CALLSITE.metadata
+                    mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                    mut logger = log.logger
+                    if logger.enabled log_meta
+                      tracing.__macro_support.__tracing_log meta logger log_meta value_set
+                else
+                  ()
+              else
+                ()
+              ()
+            helper_2 block_val_5
+          else
+            match_val_4 = match Level.DEBUG
+              tracing.Level.ERROR -> tracing.log.Level.Error
+              tracing.Level.WARN -> tracing.log.Level.Warn
+              tracing.Level.INFO -> tracing.log.Level.Info
+              tracing.Level.DEBUG -> tracing.log.Level.Debug
+              _ -> tracing.log.Level.Trace
+            if match_val_4 <= tracing.log.STATIC_MAX_LEVEL
+              if not tracing.dispatcher.has_been_set
+                mut level = match Level.DEBUG
+                  tracing.Level.ERROR -> tracing.log.Level.Error
+                  tracing.Level.WARN -> tracing.log.Level.Warn
+                  tracing.Level.INFO -> tracing.log.Level.Info
+                  tracing.Level.DEBUG -> tracing.log.Level.Debug
+                  _ -> tracing.log.Level.Trace
+                if level <= log.max_level
+                  mut meta = __CALLSITE.metadata
+                  mut log_meta = ((app_log.Metadata.builder.level level).target meta.target).build
+                  mut logger = log.logger
+                  if logger.enabled log_meta
+                    block_val_6 = do
+                      __CALLSITE.metadata.fields.value_set_all [tracing.__macro_support.Option.Some "Compositor denied lease request", tracing.__macro_support.Option.Some (tracing.field.debug err)]
+                    tracing.__macro_support.__tracing_log meta logger log_meta block_val_6
+              else
+                ()
+            else
+              ()
+          lease_obj = data_init.init id (DrmLeaseData { id: 0, node: data.node })
+          lease_obj.finished
+    if not matched
+      matched = true
+      ()
+
+impl[D] Dispatch[wp_drm_lease_v1.WpDrmLeaseV1, DrmLeaseData, D] for DrmLeaseState where D: DrmLeaseHandler + GlobalDispatch + Dispatch + Dispatch + Dispatch + Dispatch
+  def request inout _state:D _client:Client _resource:wp_drm_lease_v1.WpDrmLeaseV1 _request:Request _data:DrmLeaseData _dhandle:DisplayHandle inout _data_init:DataInit[D] -> ()
+    ()
+  def destroyed inout state:D _client:backend.ClientId _resource:wp_drm_lease_v1.WpDrmLeaseV1 data:DrmLeaseData -> ()
+    mut drm_lease_state = state.drm_lease_state data.node
+    if let Some(lease_ref) = drm_lease_state.remove_lease data.id
+      state.lease_destroyed data.node lease_ref.lease_id.get
+
+pub const __cg920578730_357 = tracing.__macro_support.FieldName.len "self.lease_id"
+pub const __cg920578730_358 = tracing.__macro_support.FieldName.len "err"
+pub const __cg920578730_359 = tracing.__macro_support.FieldName.len "self.lease_id"
+pub const __cg920578730_360 = tracing.__macro_support.FieldName.len "err"
+pub const __cg920578730_361 = tracing.__macro_support.FieldName.len "err"
+pub const __cg920578730_362 = tracing.__macro_support.FieldName.len "err"

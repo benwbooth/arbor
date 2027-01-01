@@ -1,0 +1,115 @@
+## Auto-ported from import.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import path
+import kglobalaccel
+pub from kglobalaccel.kconfig import split_list
+pub from kglobalaccel.kconfig import KConfig
+pub from kglobalaccel.keys import keys_from_string
+pub from kglobalaccel.keys import qt_to_key
+pub from kglobalaccel.keys import seq_len
+pub from arbor.global_shortcuts import format_key
+pub from arbor.global_shortcuts import Source
+pub from arbor.global_shortcuts import Store
+pub from arbor.global_shortcuts import StoredShortcut
+
+## Components that belong to Plasma itself (KWin, plasmashell, the session, Plasma's media,
+## volume, brightness and layout handlers, ...). Nothing registers them under arbor; arbor's
+## config binds and hearth do those jobs.
+pub const SKIP_COMPONENTS: Array[String] = ["kwin", "plasmashell", "ksmserver", "mediacontrol", "kmix", "org_kde_powerdevil", "KDE Keyboard Layout Switcher", "kaccess", "ActivityManager", "khotkeys", "kded5", "kcm_touchpad", "org.kde.kglobalaccel"]
+## Plasma launchers in `[services]` that make no sense outside Plasma.
+pub const SKIP_SERVICES: Array[String] = ["org.kde.krunner.desktop", "org.kde.kscreen.desktop", "org.kde.touchpadshortcuts.desktop", "org.kde.plasma-systemmonitor.desktop"]
+@derive(Debug, Default, Eq)
+pub struct ImportReport
+  pub imported: u32
+  pub skipped: u32
+
+impl ImportReport
+  pub def default -> ImportReport
+    ImportReport
+      imported: 0
+      skipped: 0
+  pub def default_val -> ImportReport = ImportReport.default
+
+pub def kglobalshortcutsrc_path -> Option[Path]
+  result = ((env.get "XDG_CONFIG_HOME").map (fn (_p) = Path _p)).or_else fn ()
+    (env.get "HOME").map (fn (h) = (Path h).join ".config")
+  mut dir = result?
+  Some (dir.join "kglobalshortcutsrc")
+
+## Imports `$XDG_CONFIG_HOME/kglobalshortcutsrc` if it exists.
+pub def import_kde_file inout store:Store overwrite:bool -> ImportReport
+  let Some(mut path) = kglobalshortcutsrc_path else
+    return ImportReport.default_val
+  match fs.read_text path
+    Ok(mut text) -> import_kde store text overwrite (fn (mut id) = service_name id)
+    Err(_) -> ImportReport.default_val
+
+pub def service_name storage_id:String -> Option[String]
+  mut path = (kglobalaccel.desktop.find storage_id)?
+  mut text = (fs.read_text path).ok?
+  (((KConfig.parse text).group ["Desktop Entry"])?).get "Name"
+
+## Shortcut ids that Chromium/Electron apps register through the GlobalShortcuts portal
+## (`<32 hex digits>-<name>`): xdg-desktop-portal-kde stores those as kglobalaccel components
+## named after the app id, so they move to the portal side of the store.
+pub def is_portal_shortcut_id id:String -> bool
+  ((id.length > 33) and ((str_byte_at id 32) == 45)) and (id[:32].bytes.all (fn (mut b) = ((b >= 48) and (b <= 57)) or ((b >= 65) and (b <= 70)) or ((b >= 97) and (b <= 102))))
+
+## The first assigned key arbor can bind, in arbor key syntax.
+pub def first_key field:String -> Option[String]
+  (((keys_from_string field).filter (fn (mut seq) = (seq_len seq) == 1)).find_map (fn (mut seq) = qt_to_key seq[0])).map (fn (mut key) = format_key key)
+
+pub def import_kde inout store:Store text:String overwrite:bool desktop_name:fn (String) -> Option[String] -> ImportReport
+  mut config = KConfig.parse text
+  mut report = ImportReport.default_val
+  mut found: Array[(String, String, StoredShortcut)] = []
+  for (path, mut entries) in config.groups
+    if ((path.length != 1) or (path[0] == "services")) or (path[0].ends_with ".desktop")
+      continue
+    component = path[0]
+    ids: Array[String] = entries.keys.filter (fn (k) = k != "_k_friendly_name")
+    if SKIP_COMPONENTS.contains component
+      report.skipped += trunc_u32 ids.length
+      continue
+    portal = (not ids.is_empty) and (ids.all (fn (mut id: String) = is_portal_shortcut_id id))
+    app_name = (entries.get "_k_friendly_name") ?? ""
+    for id in ids
+      mut fields = split_list entries[id]
+      if fields.length != 3
+        continue
+      let Some(trigger) = first_key fields[0] else
+        continue
+      found.push (component, id, StoredShortcut { source: if (portal) == true then Source.Portal else Source.Kde, app_name: if (portal) == true then "" else app_name, description: fields[2], preferred_trigger: first_key fields[1], trigger: Some trigger, user_cleared: false })
+  mut services = ["services"]
+  for service_item in config.subgroups services
+    mut service = service_item
+    mut entries = config.groups[["services", service]]
+    if SKIP_SERVICES.contains service
+      report.skipped += trunc_u32 entries.length
+      continue
+    app_name = (desktop_name service) ?? ""
+    for (id, mut value) in entries
+      let Some(trigger) = first_key value else
+        continue
+      description = if id == "_launch"
+        "Launch ${if (app_name.is_empty) == true then service else app_name}"
+      else
+        id
+      found.push (service, id, StoredShortcut { source: Source.Kde, app_name: app_name, description: description, preferred_trigger: None, trigger: Some trigger, user_cleared: false })
+  for (mut app, mut id, mut shortcut) in found
+    exists = (store.apps.get app).is_some_and (fn (a) = a.contains_key id)
+    if exists and (not overwrite)
+      report.skipped += 1
+      continue
+    result = store.apps.any fn ((a, shortcuts))
+      shortcuts.any fn ((i, s))
+        ((not ((a == app) and (i == id))) and s.trigger.is_some) and (s.trigger == shortcut.trigger)
+    taken = result
+    if (taken and true)
+      report.skipped += 1
+      continue
+    (store.apps.entry app).or_default.insert id shortcut
+    report.imported += 1
+  report

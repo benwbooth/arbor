@@ -1,0 +1,579 @@
+## Auto-ported from mod.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import libc
+import sync
+import net
+import wayland_backend.debug as debug
+import wayland_sys.client
+import wayland_sys.common
+import client_api
+import rustix.io
+pub from net import UnixStream
+pub from sync import AtomicBool
+pub from sync import Ordering
+pub from wayland_backend.core_interfaces import WL_DISPLAY_INTERFACE
+pub from wayland_backend.debug import has_debug_client_env
+pub from wayland_backend.r_protocol import check_for_signature
+pub from wayland_backend.r_protocol import same_interface
+pub from wayland_backend.r_protocol import AllowNull
+pub from wayland_backend.r_protocol import Argument
+pub from wayland_backend.r_protocol import ArgumentType
+pub from wayland_backend.r_protocol import Interface
+pub from wayland_backend.r_protocol import Message
+pub from wayland_backend.r_protocol import ObjectInfo
+pub from wayland_backend.r_protocol import ProtocolError
+pub from wayland_backend.r_protocol import ANONYMOUS_INTERFACE
+pub from scoped_tls import ScopedKey
+pub from smallvec import SmallVec
+pub from wayland_sys import sys import free_arrays
+pub from sys import RUST_MANAGED
+pub from net import IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UnixStream, UnixListener, TcpStream, TcpListener
+
+pub static mut BACKEND: ScopedKey[client_api.Backend] = ScopedKey { slot: Mutex.new None }
+
+## An ID representing a Wayland object
+pub struct InnerObjectId
+  pub id: u32
+  pub ptr: i64
+  pub alive: Option[sync.AtomicBool]
+  pub interface: Interface
+
+impl Send for InnerObjectId
+
+impl Sync for InnerObjectId
+
+impl PartialEq for InnerObjectId
+  def eq self other:InnerObjectId -> bool
+    match (self.alive, other.alive)
+      (Some(mut a), Some(mut b)) -> Arc.ptr_eq a b
+      (None, None) ->
+        ((ptr.eq self.ptr other.ptr) and (self.id == other.id)) and (same_interface self.interface other.interface)
+      _ -> false
+
+impl Eq for InnerObjectId
+
+impl Hash for InnerObjectId
+  def hash[H] self inout state:H -> ()
+    self.id.hash state
+    self.ptr.hash state
+    ((self.alive.map (fn (arc:sync.AtomicBool) = trunc_i64 arc)) ?? 0).hash state
+
+impl InnerObjectId
+  pub def is_null self -> bool
+    self.ptr == 0
+
+  pub def interface self -> Interface
+    self.interface
+
+  pub def protocol_id self -> u32
+    self.id
+
+  pub def from_ptr interface:Interface ptr:i64 -> Result[InnerObjectId, InvalidId]
+    c_str = do
+      unsafe
+        ffi.read_cstr (wl_proxy_get_class ptr)
+    ptr_iface_name = c_str
+    c_str_2 = do
+      unsafe
+        ffi.read_cstr (interface.c_ptr.expect "[wayland-backend-sys] Cannot use Interface without c_ptr!").name
+    provided_iface_name = c_str_2
+    if ptr_iface_name != provided_iface_name
+      return Err InvalidId
+    id = wl_proxy_get_id ptr
+    is_rust_managed = ptr.eq (wl_proxy_get_listener ptr) (trunc_i64 (trunc_i64 RUST_MANAGED))
+    alive = do
+      if (is_rust_managed and true)
+        udata = (wl_proxy_get_user_data ptr) as Ptr[ProxyUserData]
+        Some udata.alive
+      else
+        None
+    Ok (InnerObjectId { id: id, ptr: ptr, alive: alive, interface: interface })
+
+  pub def as_ptr self -> Result[i64, InvalidId]
+    if (self.alive.map (fn (alive:sync.AtomicBool) = alive.load 0)) ?? true
+      match if (self.ptr) != 0 then Some (self.ptr) else None
+        Some(val) -> Ok val
+        None -> Err InvalidId
+    else
+      Err InvalidId
+
+
+impl Display for InnerObjectId
+  def fmt self inout f:Formatter -> Result
+    f += "${self.interface.name}@${self.id}"
+
+impl Debug for InnerObjectId
+  def fmt self inout f:Formatter -> Result
+    f += "ObjectId($self)"
+
+pub struct ProxyUserData
+  pub alive: sync.AtomicBool
+  pub data: dyn ObjectData
+  pub interface: Interface
+
+@derive(Debug)
+pub struct ConnectionState
+  pub display: i64
+  pub owns_display: bool
+  pub evq: i64
+  pub display_id: InnerObjectId
+  pub last_error: Option[WaylandError]
+  pub known_proxies: Set[i64]
+
+impl Send for ConnectionState
+
+@derive(Debug)
+pub struct Dispatcher
+
+@derive(Debug)
+pub struct Inner
+  pub state: Mutex[ConnectionState]
+  pub dispatch_lock: Mutex[Dispatcher]
+  pub debug: bool
+
+@derive(Debug)
+pub struct InnerBackend
+  pub inner: Inner
+
+@derive(Debug)
+pub struct WeakInnerBackend
+  pub inner: Weak[Inner]
+
+impl InnerBackend
+  pub def lock_state self -> MutexGuard[ConnectionState]
+    self.inner.state.get
+
+  pub def downgrade self -> WeakInnerBackend
+    WeakInnerBackend { inner: Arc.downgrade self.inner }
+
+  pub def display_ptr self -> i64
+    self.inner.state.get.display
+
+
+impl WeakInnerBackend
+  pub def upgrade self -> Option[InnerBackend]
+    (Weak.upgrade self.inner).map (fn (inner:InnerBackend) = InnerBackend { inner: inner })
+
+
+impl PartialEq for InnerBackend
+  def eq self rhs:InnerBackend -> bool
+    Arc.ptr_eq self.inner rhs.inner
+
+impl Eq for InnerBackend
+
+impl Send for InnerBackend
+
+impl Sync for InnerBackend
+
+impl InnerBackend
+  pub def connect stream:UnixStream -> Result[InnerBackend, NoWaylandLib]
+    if not is_lib_available
+      return Err NoWaylandLib
+    mut display = wl_display_connect_to_fd stream.into_raw_fd
+    if display == 0
+      panic "[wayland-backend-sys] libwayland reported an allocation failure."
+    Ok (InnerBackend.from_display display true)
+
+  pub def from_foreign_display display:i64 -> InnerBackend
+    InnerBackend.from_display display false
+
+  pub def from_display display:i64 owned:bool -> InnerBackend
+    evq = wl_display_create_queue display
+    display_alive = if (owned) == true then Some (sync.AtomicBool.new true) else None
+    InnerBackend { inner: Inner { state: Mutex.new (ConnectionState { display: display, evq: evq, display_id: InnerObjectId { id: 1, ptr: trunc_i64 display, alive: display_alive, interface: WL_DISPLAY_INTERFACE }, owns_display: owned, last_error: None, known_proxies: Set {} }), debug: has_debug_client_env, dispatch_lock: Mutex.new Dispatcher } }
+
+  pub def flush self -> Result[(), WaylandError]
+    mut guard = self.lock_state
+    guard.no_last_error?
+    ret = wl_display_flush guard.display
+    if ret < 0
+      Err (guard.store_if_not_wouldblock_and_return_error (libc.strerror libc.errno))
+    else
+      Ok ()
+
+  pub def poll_fd self -> BorrowedFd
+    guard = self.lock_state
+    BorrowedFd.borrow_raw (wl_display_get_fd guard.display)
+
+  pub def dispatch_inner_queue self -> Result[i64, WaylandError]
+    self.inner.dispatch_lock.with_lock (fn (guard) = guard.dispatch_pending self.inner)
+
+
+impl ConnectionState
+  pub def no_last_error self -> Result[(), WaylandError]
+    if let Some(err) = self.last_error
+      Err err
+    else
+      Ok ()
+
+  pub def store_and_return_error inout self err:String -> WaylandError
+    mut err = do
+      if (Some libc.errno) == (Some (Some libc.errno))
+        mut object_id = 0
+        mut interface = 0
+        code = wl_display_get_protocol_error self.display interface object_id
+        object_interface = do
+          if interface == 0
+            ""
+          else
+            c_str = do
+              unsafe
+                ffi.read_cstr interface.name
+            cstr = c_str
+            cstr
+        WaylandError.Protocol (ProtocolError { code: code, object_id: object_id, object_interface: object_interface, message: "" })
+      else
+        WaylandError.Io err
+    crate.log_error "{err}"
+    self.last_error = Some err
+    err
+
+  pub def store_if_not_wouldblock_and_return_error inout self e:String -> WaylandError
+    if e.kind != "WouldBlock"
+      self.store_and_return_error e
+    else
+      e
+
+
+impl Dispatcher
+  pub def dispatch_pending self inner:Inner -> Result[i64, WaylandError]
+    block_val = do
+      lock = inner.state
+      mut guard = lock.raw_lock
+      mut lock_held = true
+      defer
+        if lock_held
+          lock.raw_store guard
+          lock.unlock
+      (guard.display, guard.evq)
+    (display, evq) = block_val
+    mut backend = Backend { backend: InnerBackend { inner: inner } }
+    ret = BACKEND.set backend fn ()
+      wl_display_dispatch_queue_pending display evq
+    if ret < 0
+      Err (backend.backend.inner.state.with_lock (fn (guard_2) = guard_2.store_if_not_wouldblock_and_return_error (libc.strerror libc.errno)))
+    else
+      Ok (trunc_i64 ret)
+
+
+@derive(Debug)
+pub struct InnerReadEventsGuard
+  pub inner: Inner
+  pub display: i64
+  pub done: bool
+
+impl InnerReadEventsGuard
+  pub def try_new backend:InnerBackend -> Option[InnerReadEventsGuard]
+    block_val = do
+      guard = backend.lock_state
+      (guard.display, guard.evq)
+    (display, evq) = block_val
+    ret = wl_display_prepare_read_queue display evq
+    if ret < 0
+      None
+    else
+      Some (InnerReadEventsGuard { inner: backend.inner, display: display, done: false })
+
+  pub def connection_fd self -> BorrowedFd
+    BorrowedFd.borrow_raw (wl_display_get_fd self.display)
+
+  pub def read self_in:InnerReadEventsGuard -> Result[i64, WaylandError]
+    mut self = self_in
+    self.read_non_dispatch?
+    self.inner.dispatch_lock.with_lock (fn (guard) = guard.dispatch_pending self.inner)
+
+  pub def read_non_dispatch inout self -> Result[(), WaylandError]
+    self.done = true
+    ret = wl_display_read_events self.display
+    if ret < 0
+      Err (self.inner.state.with_lock (fn (guard) = guard.store_if_not_wouldblock_and_return_error (libc.strerror libc.errno)))
+    else
+      Ok ()
+
+
+impl InnerReadEventsGuard
+  pub def drop inout self -> ()
+    if not self.done
+      wl_display_cancel_read self.display
+
+impl InnerBackend
+  pub def display_id self -> ObjectId
+    ObjectId { id: self.lock_state.display_id }
+
+  pub def last_error self -> Option[WaylandError]
+    self.lock_state.last_error
+
+  pub def info self arg:ObjectId -> Result[ObjectInfo, InvalidId]
+    mut id = arg.id
+    if (not ((id.alive.map (fn (a) = a.load 0)) ?? true)) or (id.ptr == 0)
+      return Err InvalidId
+    version = do
+      if id.id == 1
+        1
+      else
+        wl_proxy_get_version id.ptr
+    Ok (ObjectInfo { id: id.id, interface: id.interface, version: version })
+
+  pub def null_id -> ObjectId
+    ObjectId { id: InnerObjectId { ptr: 0, interface: ANONYMOUS_INTERFACE, id: 0, alive: None } }
+
+  pub def destroy_object_inner self inout guard:MutexGuard[ConnectionState] id:ObjectId -> ()
+    if let Some(alive) = id.id.alive
+      udata = Box.from_raw ((wl_proxy_get_user_data id.id.ptr) as Ptr[ProxyUserData])
+      wl_proxy_set_user_data id.id.ptr 0
+      alive.store false 0
+      udata.data.destroyed id
+    guard.known_proxies.remove id.id.ptr
+    wl_proxy_destroy id.id.ptr
+
+  pub def destroy_object self id:ObjectId -> Result[(), InvalidId]
+    if not ((id.id.alive.map (fn (a) = a.load 0)) ?? false)
+      return Err InvalidId
+    self.destroy_object_inner self.lock_state id
+    Ok ()
+
+  pub def send_request self arg_2:Message[ObjectId, RawFd] data:Option[dyn ObjectData] child_spec:Option[(Interface, u32)] -> Result[ObjectId, InvalidId]
+    mut id = arg_2.sender_id.id
+    mut opcode = arg_2.opcode
+    mut args = arg_2.args
+    mut guard = self.lock_state
+    if id == 0
+      return Err InvalidId
+    mut message_desc = match id.interface.requests.get (trunc_i64 opcode)
+      Some(msg) -> msg
+      None ->
+        panic "Unknown opcode $opcode for object ${id.interface.name}@${id.id}."
+        ()
+    if not ((id.alive.map (fn (a) = a.load 0)) ?? true)
+      if self.inner.debug
+        debug.print_send_message id.interface.name id.id message_desc.name args true
+      return Err InvalidId
+    mut parent_version = do
+      if id.id == 1
+        1
+      else
+        wl_proxy_get_version id.ptr
+    if not (check_for_signature message_desc.signature args)
+      panic "Unexpected signature for request ${id.interface.name}@${id.id}.${message_desc.name}: expected ${message_desc.signature}, got $args."
+    _child_spec31 = do
+      if message_desc.signature.any (fn (arg) = arg == ArgumentType.NewId)
+        if let Some((mut iface, mut version)) = child_spec
+          if let Some(mut child_interface) = message_desc.child_interface
+            if not (same_interface child_interface iface)
+              panic "Wrong placeholder used when sending request ${id.interface.name}@${id.id}.${message_desc.name}: expected interface ${child_interface.name} but got ${iface.name}"
+            if version != parent_version
+              panic "Wrong placeholder used when sending request ${id.interface.name}@${id.id}.${message_desc.name}: expected version $parent_version but got $version"
+          Some (iface, version)
+        elif let Some(child_interface) = message_desc.child_interface
+          Some (child_interface, parent_version)
+        else
+          panic "Wrong placeholder used when sending request ${id.interface.name}@${id.id}.${message_desc.name}: target interface must be specified for a generic constructor."
+          ()
+      else
+        None
+    call_res = _child_spec31.map fn (pair)
+      mut i = pair.0
+      trunc_i64 (i.c_ptr.expect "[wayland-backend-sys] Cannot use Interface without c_ptr!")
+    child_interface_ptr = call_res ?? 0
+    child_version = (_child_spec31.map (fn (pair) = pair.1)) ?? parent_version
+    mut argument_list = SmallVec__with_capacity[Array[wl_argument]] args.length
+    mut arg_interfaces = message_desc.arg_interfaces
+    for (mut i, mut arg) in args.enumerate
+      match arg
+        Argument.Uint(u) ->
+          argument_list.push (wl_argument { raw: trunc_i64 u })
+        Argument.Int(i) ->
+          argument_list.push (wl_argument { raw: trunc_i64 i })
+        Argument.Fixed(f) ->
+          argument_list.push (wl_argument { raw: trunc_i64 f })
+        Argument.Fd(h) ->
+          argument_list.push (wl_argument { raw: trunc_i64 h })
+        Argument.Array(a) ->
+          mut arr = wl_array { size: a.length, alloc: a.length, data: if a.is_empty then 0 else ffi.addr_of a[0] }
+          argument_list.push (wl_argument { raw: ffi.addr_of arr })
+        Argument.Str(msg) ->
+          match msg
+            Some(s) ->
+              argument_list.push (wl_argument { raw: ffi.addr_of s })
+            None ->
+              argument_list.push (wl_argument { raw: 0 })
+        Argument.Object(o) ->
+          mut next_interface = arg_interfaces.next.unwrap
+          if not (o.id.ptr == 0)
+            if not ((o.id.alive.map (fn (a) = a.load 0)) ?? true)
+              free_arrays message_desc.signature argument_list
+              return Err InvalidId
+            if not (same_interface next_interface o.id.interface)
+              panic "Request ${id.interface.name}@${id.id}.${message_desc.name} expects an argument of interface ${next_interface.name} but ${o.id.interface.name} was provided instead."
+          else
+            if not (message_desc.signature[i] is ArgumentType.Object(AllowNull.Yes))
+              panic "Request ${id.interface.name}@${id.id}.${message_desc.name} expects an non-null object argument."
+          argument_list.push (wl_argument { raw: trunc_i64 o.id.ptr })
+        Argument.NewId(_) ->
+          argument_list.push (wl_argument { raw: 0 })
+    ()
+
+
+pub def get_data self arg:ObjectId -> Result[dyn ObjectData, InvalidId]
+  mut id = arg.id
+  if not ((id.alive.map (fn (a) = a.load 0)) ?? false)
+    return Err InvalidId
+  if id.id == 1
+    return Ok DumbObjectData
+  udata = (wl_proxy_get_user_data id.ptr) as Ptr[ProxyUserData]
+  Ok udata.data
+
+pub def set_data self arg:ObjectId data:dyn ObjectData -> Result[(), InvalidId]
+  mut id = arg.id
+  if not ((id.alive.map (fn (a) = a.load 0)) ?? false)
+    return Err InvalidId
+  if id.id == 1
+    return Err InvalidId
+  mut udata = (wl_proxy_get_user_data id.ptr) as Ptr[ProxyUserData]
+  udata.data = data
+  Ok ()
+
+## Start managing a Wayland object.
+##
+## Safety: This will change the event queue the proxy is associated with.
+## Changing the event queue of an existing proxy is not thread-safe.
+## If another thread is concurrently reading the wayland socket and the
+## proxy already received an event it might get enqueued on the old event queue.
+pub def manage_object self interface:Interface proxy:i64 data:dyn ObjectData -> ObjectId
+  mut guard = self.lock_state
+  wl_proxy_set_queue proxy guard.evq
+  self.manage_object_internal interface proxy data guard
+
+## Start managing a Wayland object.
+##
+## Opposed to [`Self::manage_object`], this does not acquire any guards.
+pub def manage_object_internal self interface:Interface proxy:i64 data:dyn ObjectData inout guard:MutexGuard[ConnectionState] -> ObjectId
+  alive = sync.AtomicBool.new true
+  object_id = ObjectId { id: InnerObjectId { ptr: proxy, alive: Some alive, id: wl_proxy_get_id proxy, interface: interface } }
+  guard.known_proxies.insert proxy
+  mut udata = ProxyUserData { alive: alive, data: data, interface: interface }
+  wl_proxy_add_dispatcher proxy dispatcher_func (trunc_i64 (trunc_i64 RUST_MANAGED)) (trunc_i64 0)
+  object_id
+
+pub def dispatcher_func unused:i64 proxy:i64 opcode:u32 unused_2:i64 args:Ptr[wl_argument] -> i32
+  proxy_val = trunc_i64 proxy
+  mut udata_ptr = (wl_proxy_get_user_data proxy_val) as Ptr[ProxyUserData]
+  udata = udata_ptr
+  interface = udata.interface
+  message_desc = match interface.events.get (trunc_i64 opcode)
+    Some(desc) -> desc
+    None ->
+      crate.log_error "Unknown event opcode {} for interface {}." opcode interface.name
+      return -1
+      ()
+  mut parsed_args = SmallVec__with_capacity[Array[Argument[ObjectId, OwnedFd]]] message_desc.signature.length
+  mut arg_interfaces = message_desc.arg_interfaces
+  mut created = None
+  for (mut i, mut typ) in message_desc.signature.enumerate
+    match typ
+      ArgumentType.Uint ->
+        parsed_args.push (Argument.Uint (args.add i).u)
+      ArgumentType.Int ->
+        parsed_args.push (Argument.Int (args.add i).i)
+      ArgumentType.Fixed ->
+        parsed_args.push (Argument.Fixed (args.add i).f)
+      ArgumentType.Fd ->
+        parsed_args.push (Argument.Fd (OwnedFd.from_raw_fd (args.add i).h))
+      ArgumentType.Array ->
+        mut array = (args.add i).a
+        content = slice.from_raw_parts (trunc_i64 array.data) array.size
+        parsed_args.push (Argument.Array content)
+      ArgumentType.Str(_) ->
+        mut ptr = (args.add i).s
+        if not (ptr == 0)
+          c_str = do
+            unsafe
+              ffi.read_cstr ptr
+          cstr = c_str
+          parsed_args.push (Argument.Str (Some cstr))
+        else
+          parsed_args.push (Argument.Str None)
+      ArgumentType.Object(_) ->
+        obj = trunc_i64 (args.add i).o
+        if not (obj == 0)
+          obj_id = wl_proxy_get_id obj
+          mut next_interface = arg_interfaces.next ?? ANONYMOUS_INTERFACE
+          mut listener = wl_proxy_get_listener obj
+          if ptr.eq listener (trunc_i64 (trunc_i64 RUST_MANAGED))
+            mut obj_udata = (wl_proxy_get_user_data obj) as Ptr[ProxyUserData]
+            if not (same_interface next_interface obj_udata.interface)
+              crate.log_error "Received object {}@{} in {}.{} but expected interface {}." obj_udata.interface.name obj_id interface.name message_desc.name next_interface.name
+              return -1
+            parsed_args.push (Argument.Object (ObjectId { id: InnerObjectId { alive: Some obj_udata.alive, ptr: obj, id: obj_id, interface: obj_udata.interface } }))
+          else
+            parsed_args.push (Argument.Object (ObjectId { id: InnerObjectId { alive: None, id: obj_id, ptr: obj, interface: next_interface } }))
+        else
+          parsed_args.push (Argument.Object (ObjectId { id: InnerObjectId { alive: None, id: 0, ptr: 0, interface: ANONYMOUS_INTERFACE } }))
+      ArgumentType.NewId ->
+        obj = trunc_i64 (args.add i).o
+        if not (obj == 0)
+          helper = fn ()
+            crate.log_warn "Event {}.{} creates an anonymous object." interface.name opcode
+            ANONYMOUS_INTERFACE
+          opt_val = message_desc.child_interface
+          block_val = do
+            crate.log_warn "Event {}.{} creates an anonymous object." interface.name opcode
+            ANONYMOUS_INTERFACE
+          child_interface = opt_val ?? block_val
+          child_alive = sync.AtomicBool.new true
+          child_id = InnerObjectId { ptr: obj, alive: Some child_alive, id: wl_proxy_get_id obj, interface: child_interface }
+          child_udata = 0
+          created = Some (child_id, child_udata)
+          wl_proxy_add_dispatcher obj dispatcher_func (trunc_i64 (trunc_i64 RUST_MANAGED)) (trunc_i64 child_udata)
+          parsed_args.push (Argument.NewId (ObjectId { id: child_id }))
+        else
+          parsed_args.push (Argument.NewId (ObjectId { id: InnerObjectId { id: 0, ptr: 0, alive: None, interface: ANONYMOUS_INTERFACE } }))
+  proxy_id = wl_proxy_get_id proxy_val
+  mut id = ObjectId { id: InnerObjectId { alive: Some udata.alive, ptr: proxy_val, id: proxy_id, interface: udata.interface } }
+  callback = fn (backend_in)
+    mut backend = backend_in
+    mut guard = backend.backend.lock_state
+    if let Some(entry) = created
+      mut new_id = entry.0
+      guard.known_proxies.insert new_id.ptr
+    if message_desc.is_destructor
+      guard.known_proxies.remove proxy_val
+    udata.data.event backend (Message { sender_id: id, opcode: trunc_u16 opcode, args: parsed_args })
+  ret = BACKEND.with callback
+  if message_desc.is_destructor
+    udata_val = Box.from_raw udata_ptr
+    wl_proxy_set_user_data proxy_val 0
+    udata_val.alive.store false 0
+    udata_val.data.destroyed id
+    wl_proxy_destroy proxy_val
+  scrutinee = (created, ret)
+  mut matched = false
+  if not matched
+    if ((scrutinee.0.is_some) and (scrutinee.1.is_some))
+      mut child_udata_ptr = ((scrutinee.0.unwrap)).1
+      mut child_data = (scrutinee.1.unwrap)
+      matched = true
+      child_udata_ptr.data = child_data
+  if not matched
+    if ((scrutinee.0.is_some) and (scrutinee.1.is_none))
+      mut child_id = ((scrutinee.0.unwrap)).0
+      matched = true
+      panic "Callback creating object $child_id did not provide any object data."
+  if not matched
+    if ((scrutinee.0.is_none) and (scrutinee.1.is_some))
+      matched = true
+      panic "An object data was returned from a callback not creating any object"
+  if not matched
+    if ((scrutinee.0.is_none) and (scrutinee.1.is_none))
+      matched = true
+      ()
+  0
+
+impl ConnectionState
+  pub def drop inout self -> ()
+    for proxy_ptr in self.known_proxies.drain
+      Box.from_raw ((wl_proxy_get_user_data proxy_ptr) as Ptr[ProxyUserData])
+      wl_proxy_destroy proxy_ptr
+    wl_event_queue_destroy self.evq
+    if self.owns_display
+      wl_display_disconnect self.display

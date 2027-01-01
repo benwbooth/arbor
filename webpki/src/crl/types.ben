@@ -1,0 +1,586 @@
+## Auto-ported from types.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import rustls_webpki.der as der
+import rustls_webpki.signed_data as signed_data
+import untrusted
+pub from pki_types import SignatureVerificationAlgorithm
+pub from pki_types import UnixTime
+pub from rustls_webpki.cert import lenient_certificate_serial_number
+pub from rustls_webpki.crl import crl_signature_err
+pub from rustls_webpki.der import CONSTRUCTED
+pub from rustls_webpki.der import CONTEXT_SPECIFIC
+pub from rustls_webpki.der import DerIterator
+pub from rustls_webpki.der import FromDer
+pub from rustls_webpki.der import Tag
+pub from rustls_webpki.app_error import DerTypeId
+pub from rustls_webpki.app_error import Error
+pub from lib import public_values_eq
+pub from rustls_webpki.signed_data import SignedData
+pub from rustls_webpki.subject_name import GeneralName
+pub from rustls_webpki.verify_cert import Budget
+pub from rustls_webpki.verify_cert import PathNode
+pub from rustls_webpki.verify_cert import Role
+pub from rustls_webpki.x509 import DistributionPointName
+pub from rustls_webpki.x509 import Extension
+pub from rustls_webpki.x509 import UnknownExtensionPolicy
+pub from rustls_webpki.x509 import remember_extension
+pub from rustls_webpki.x509 import set_extension_once
+pub from untrusted import Input
+pub from untrusted import Reader
+
+pub def decode_bool value:untrusted.Input -> Result[bool, Error]
+  mut reader = Reader.new value
+  mut value = (reader.read_byte.map_err der.end_of_input_err)?
+  if not reader.at_end
+    return Err Error.BadDer
+  match value
+    0xFF ->
+      Ok true
+    0x00 ->
+      Ok false
+    _ ->
+      Err Error.BadDer
+
+
+## A RFC 5280[^1] profile Certificate Revocation List (CRL).
+##
+## May be either an owned, or a borrowed representation.
+##
+## [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
+@derive(Debug)
+pub enum CertRevocationList
+  ## An owned representation of a CRL.
+  Owned(OwnedCertRevocationList)
+  ## A borrowed representation of a CRL.
+  Borrowed(BorrowedCertRevocationList)
+
+impl From[OwnedCertRevocationList] for CertRevocationList
+  def r_from crl:OwnedCertRevocationList -> CertRevocationList
+    CertRevocationList.Owned crl
+
+impl From[BorrowedCertRevocationList] for CertRevocationList
+  def r_from crl:BorrowedCertRevocationList -> CertRevocationList
+    CertRevocationList.Borrowed crl
+
+impl CertRevocationList
+  ## Return the DER encoded issuer of the CRL.
+  pub def issuer self -> Array[u8]
+    match self
+      CertRevocationList.Owned(crl) ->
+        crl.issuer
+      CertRevocationList.Borrowed(crl) ->
+        crl.issuer.as_slice_less_safe
+
+  ## Return the DER encoded issuing distribution point of the CRL, if any.
+  pub def issuing_distribution_point self -> Option[Array[u8]]
+    match self
+      CertRevocationList.Owned(crl) ->
+        crl.issuing_distribution_point
+      CertRevocationList.Borrowed(crl) ->
+        crl.issuing_distribution_point.map (fn (idp) = idp.as_slice_less_safe)
+
+  ## Try to find a revoked certificate in the CRL by DER encoded serial number. This
+  ## may yield an error if the CRL has malformed revoked certificates.
+  pub def find_serial self serial:Array[u8] -> Result[Option[BorrowedRevokedCert], Error]
+    match self
+      CertRevocationList.Owned(crl) ->
+        crl.find_serial serial
+      CertRevocationList.Borrowed(crl) ->
+        crl.find_serial serial
+
+  ## Returns true if the CRL can be considered authoritative for the given certificate.
+  ##
+  ## A CRL is considered authoritative for a certificate when:
+  ## * The certificate issuer matches the CRL issuer and,
+  ## * The certificate has no CRL distribution points, and the CRL has no issuing distribution
+  ## point extension.
+  ## * Or, the certificate has no CRL distribution points, but the the CRL has an issuing
+  ## distribution point extension with a scope that includes the certificate.
+  ## * Or, the certificate has CRL distribution points, and the CRL has an issuing
+  ## distribution point extension with a scope that includes the certificate, and at least
+  ## one distribution point full name is a URI type general name that can also be found in
+  ## the CRL issuing distribution point full name general name sequence.
+  ## * Or, the certificate has CRL distribution points, and the CRL has no issuing
+  ## distribution point extension.
+  ##
+  ## In all other circumstances the CRL is not considered authoritative.
+  pub def authoritative self path:PathNode -> bool
+    if self.issuer != path.cert.issuer
+      return false
+    mut crl_idp = match self.issuing_distribution_point
+      Some(mut crl_idp) ->
+        match IssuingDistributionPoint.from_der (untrusted.Input.r_from crl_idp)
+          Ok(crl_idp) ->
+            crl_idp
+          Err(_) ->
+            return false
+      None -> return true
+    crl_idp.authoritative_for path
+
+  ## Verify the CRL signature using the issuer certificate and a list of supported signature
+  ## verification algorithms, consuming signature operations from the [`Budget`].
+  pub def verify_signature self supported_sig_algs:Array[dyn SignatureVerificationAlgorithm] issuer_spki:untrusted.Input inout budget:Budget -> Result[(), Error]
+    match_val = match self
+      CertRevocationList.Owned(crl) -> crl.signed_data
+      CertRevocationList.Borrowed(crl) -> SignedData { data: crl.signed_data.data, algorithm: crl.signed_data.algorithm, signature: crl.signed_data.signature }
+    (signed_data.verify_signed_data supported_sig_algs issuer_spki match_val budget).map_err crl_signature_err
+
+  ## Checks the verification time is before the time in the CRL nextUpdate field.
+  pub def check_expiration self time:UnixTime -> Result[(), Error]
+    next_update = match self
+      CertRevocationList.Owned(crl) -> crl.next_update
+      CertRevocationList.Borrowed(crl) -> crl.next_update
+    if time >= next_update
+      return Err (Error.CrlExpired { time: time, next_update: next_update })
+    Ok ()
+
+
+## Owned representation of a RFC 5280[^1] profile Certificate Revocation List (CRL).
+##
+## [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
+@derive(Debug)
+pub struct OwnedCertRevocationList
+  ## A map of the revoked certificates contained in then CRL, keyed by the DER encoding
+  ## of the revoked cert's serial number.
+  pub revoked_certs: Dict[Array[u8], OwnedRevokedCert]
+  pub issuer: Array[u8]
+  pub issuing_distribution_point: Option[Array[u8]]
+  pub signed_data: signed_data.OwnedSignedData
+  pub next_update: UnixTime
+
+impl OwnedCertRevocationList
+  ## Try to parse the given bytes as a RFC 5280[^1] profile Certificate Revocation List (CRL).
+  ##
+  ## Webpki does not support:
+  ## * CRL versions other than version 2.
+  ## * CRLs missing the next update field.
+  ## * CRLs missing certificate revocation list extensions.
+  ## * Delta CRLs.
+  ## * CRLs larger than (2^32)-1 bytes in size.
+  ##
+  ## See [BorrowedCertRevocationList::from_der] for more details.
+  ##
+  ## [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
+  pub def from_der crl_der:Array[u8] -> Result[OwnedCertRevocationList, Error]
+    (BorrowedCertRevocationList.from_der crl_der)?
+
+  pub def find_serial self serial:Array[u8] -> Result[Option[BorrowedRevokedCert], Error]
+    Ok ((self.revoked_certs.get serial).map (fn (owned_revoked_cert:OwnedRevokedCert) = owned_revoked_cert))
+
+
+## Borrowed representation of a RFC 5280[^1] profile Certificate Revocation List (CRL).
+##
+## [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
+@derive(Debug)
+pub struct BorrowedCertRevocationList
+  ## A `SignedData` structure that can be passed to `verify_signed_data`.
+  pub signed_data: SignedData
+  ## Identifies the entity that has signed and issued this
+  ## CRL.
+  pub issuer: untrusted.Input
+  ## An optional CRL extension that identifies the CRL distribution point and scope for the CRL.
+  pub issuing_distribution_point: Option[untrusted.Input]
+  ## List of certificates revoked by the issuer in this CRL.
+  pub revoked_certs: untrusted.Input
+  pub next_update: UnixTime
+
+impl BorrowedCertRevocationList
+  ## Try to parse the given bytes as a RFC 5280[^1] profile Certificate Revocation List (CRL).
+  ##
+  ## Webpki does not support:
+  ## * CRL versions other than version 2.
+  ## * CRLs missing the next update field.
+  ## * CRLs missing certificate revocation list extensions.
+  ## * Delta CRLs.
+  ## * CRLs larger than (2^32)-1 bytes in size.
+  ##
+  ## [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
+  pub def from_der crl_der:Array[u8] -> Result[BorrowedCertRevocationList, Error]
+    der.read_all (Input.r_from crl_der)
+
+  ## Convert the CRL to an [`OwnedCertRevocationList`]. This may error if any of the revoked
+  ## certificates in the CRL are malformed or contain unsupported features.
+  pub def to_owned self -> Result[OwnedCertRevocationList, Error]
+    crs_val = self
+    crv_val = do
+      mut cro_val = []
+      mut cre_val: Option[String] = None
+      for crx_val in crs_val
+        if crx_val.is_err
+          cre_val = Some (crx_val.unwrap_err)
+          break
+        cro_val.push crx_val.unwrap
+      if (cre_val.is_some) == true then Err (cre_val.unwrap) else Ok cro_val
+    revoked_certs = (crv_val?).map (fn (revoked_cert) = (revoked_cert.serial_number.to_vec, revoked_cert))
+    Ok (OwnedCertRevocationList { signed_data: self.signed_data, issuer: self.issuer.as_slice_less_safe.to_vec, issuing_distribution_point: self.issuing_distribution_point.map (fn (idp:untrusted.Input) = idp.as_slice_less_safe.to_vec), revoked_certs: revoked_certs, next_update: self.next_update })
+
+  pub def remember_extension inout self extension:Extension -> Result[(), Error]
+    remember_extension extension UnknownExtensionPolicy.default_val fn (id)
+      match id
+        20 ->
+          call_res = extension.value.read_all Error.InvalidCrlNumber fn (der_in)
+            mut der = der_in
+            crl_number = (((der.nonnegative_integer der).map_err (fn (_) = Error.InvalidCrlNumber))?).as_slice_less_safe
+            if crl_number.length <= 20
+              Ok crl_number
+            else
+              Err Error.InvalidCrlNumber
+          call_res?
+          Ok ()
+        27 ->
+          Err Error.UnsupportedDeltaCrl
+        28 ->
+          set_extension_once self.issuing_distribution_point (fn () = Ok extension.value)
+        35 ->
+          Ok ()
+        _ ->
+          extension.unsupported UnknownExtensionPolicy.default_val
+
+  pub def find_serial self serial:Array[u8] -> Result[Option[BorrowedRevokedCert], Error]
+    for revoked_cert_result in self
+      mut revoked_cert = revoked_cert_result?
+      if revoked_cert.serial_number.eq serial
+        return Ok (Some revoked_cert)
+    Ok None
+
+
+impl FromDer for BorrowedCertRevocationList
+  ## Try to parse the given bytes as a RFC 5280[^1] profile Certificate Revocation List (CRL).
+  ##
+  ## Webpki does not support:
+  ## * CRL versions other than version 2.
+  ## * CRLs missing the next update field.
+  ## * CRLs missing certificate revocation list extensions.
+  ## * Delta CRLs.
+  ## * CRLs larger than (2^32)-1 bytes in size.
+  ##
+  ## [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
+  def from_der inout reader:untrusted.Reader -> Result[BorrowedCertRevocationList, Error]
+    callback = fn (signed_der_in)
+      mut signed_der = signed_der_in
+      SignedData.from_der signed_der der.MAX_DER_SIZE
+    (tbs_cert_list, signed_data) = (der.nested_limited reader Tag.Sequence (Error.TrailingData BorrowedCertRevocationList.TYPE_ID) callback der.MAX_DER_SIZE)?
+    call_res = tbs_cert_list.read_all Error.BadDer fn (tbs_cert_list_in)
+      mut tbs_cert_list = tbs_cert_list_in
+      if ((u8.from_der tbs_cert_list)?) != 1
+        return Err Error.UnsupportedCrlVersion
+      signature = (der.expect_tag tbs_cert_list Tag.Sequence)?
+      if not (public_values_eq signature signed_data.algorithm)
+        return Err Error.SignatureAlgorithmMismatch
+      issuer = (der.expect_tag tbs_cert_list Tag.Sequence)?
+      (UnixTime.from_der tbs_cert_list)?
+      next_update = (UnixTime.from_der tbs_cert_list)?
+      revoked_certs = if (tbs_cert_list.peek Tag.Sequence) == true then ((der.expect_tag_and_get_value_limited tbs_cert_list Tag.Sequence der.MAX_DER_SIZE)?) else (Input.r_from [])
+      mut crl = BorrowedCertRevocationList { signed_data: signed_data, issuer: issuer, revoked_certs: revoked_certs, issuing_distribution_point: None, next_update: next_update }
+      call_res_2 = der.nested tbs_cert_list Tag.ContextSpecificConstructed0 Error.MalformedExtensions fn (tagged_in)
+        mut tagged = tagged_in
+        der.nested_of_mut tagged Tag.Sequence Tag.Sequence (Error.TrailingData DerTypeId.CertRevocationListExtension) false fn (extension_in)
+          mut extension = extension_in
+          crl.remember_extension ((Extension.from_der extension)?)
+      call_res_2?
+      Ok crl
+    mut crl = call_res?
+    if let Some(mut der) = crl.issuing_distribution_point
+      (IssuingDistributionPoint.from_der der)?
+    Ok crl
+  pub def TYPE_ID -> DerTypeId
+    return DerTypeId.CertRevocationList
+
+impl IntoIterator for BorrowedCertRevocationList
+  type Item = Result[BorrowedRevokedCert, Error]
+  type IntoIter = DerIterator[BorrowedRevokedCert]
+  def into_iter self -> Self.IntoIter
+    DerIterator.new self.revoked_certs
+
+pub struct IssuingDistributionPoint
+  pub distribution_point: Option[untrusted.Input]
+  pub only_contains_user_certs: bool
+  pub only_contains_ca_certs: bool
+  pub only_some_reasons: Option[der.BitStringFlags]
+  pub indirect_crl: bool
+  pub only_contains_attribute_certs: bool
+
+impl IssuingDistributionPoint
+  pub def from_der der:untrusted.Input -> Result[IssuingDistributionPoint, Error]
+    DISTRIBUTION_POINT_TAG: u8 = CONTEXT_SPECIFIC | CONSTRUCTED
+    ONLY_CONTAINS_USER_CERTS_TAG: u8 = CONTEXT_SPECIFIC | 1
+    ONLY_CONTAINS_CA_CERTS_TAG: u8 = CONTEXT_SPECIFIC | 2
+    ONLY_CONTAINS_SOME_REASONS_TAG: u8 = CONTEXT_SPECIFIC | 3
+    INDIRECT_CRL_TAG: u8 = CONTEXT_SPECIFIC | 4
+    ONLY_CONTAINS_ATTRIBUTE_CERTS_TAG: u8 = CONTEXT_SPECIFIC | 5
+    mut result = IssuingDistributionPoint { distribution_point: None, only_contains_user_certs: false, only_contains_ca_certs: false, only_some_reasons: None, indirect_crl: false, only_contains_attribute_certs: false }
+    call_res = der.nested (Reader.new der) Tag.Sequence (Error.TrailingData DerTypeId.IssuingDistributionPoint) fn (der_in)
+      mut der = der_in
+      while not der.at_end
+        (tag, value) = (der.read_tag_and_get_value der)?
+        match tag
+          DISTRIBUTION_POINT_TAG ->
+            (set_extension_once result.distribution_point (fn () = Ok value))?
+          ONLY_CONTAINS_USER_CERTS_TAG ->
+            result.only_contains_user_certs = (decode_bool value)?
+          ONLY_CONTAINS_CA_CERTS_TAG ->
+            result.only_contains_ca_certs = (decode_bool value)?
+          ONLY_CONTAINS_SOME_REASONS_TAG ->
+            call_res_2 = set_extension_once result.only_some_reasons fn ()
+              der.bit_string_flags value
+            call_res_2?
+          INDIRECT_CRL_TAG ->
+            result.indirect_crl = (decode_bool value)?
+          ONLY_CONTAINS_ATTRIBUTE_CERTS_TAG ->
+            result.only_contains_attribute_certs = (decode_bool value)?
+          _ ->
+            return Err Error.BadDer
+      Ok ()
+    call_res?
+    if result.only_contains_attribute_certs
+      return Err Error.MalformedExtensions
+    if result.indirect_crl
+      return Err Error.UnsupportedIndirectCrl
+    if result.only_some_reasons.is_some
+      return Err Error.UnsupportedRevocationReasonsPartitioning
+    scrutinee = result.names
+    mut matched = false
+    mut match_result: Option[Result[IssuingDistributionPoint, Error]] = None
+    if not matched
+      match scrutinee
+        Ok(inner) ->
+          match inner
+            Some(inner_2) ->
+              match inner_2
+                FullName(_) ->
+                  matched = true
+                  match_result = Some (Ok result)
+                _ -> ()
+            _ -> ()
+        _ -> ()
+    if not matched
+      if ((scrutinee.is_ok) and (((scrutinee.unwrap).is_some) and (((scrutinee.unwrap).unwrap) == NameRelativeToCrlIssuer)))
+        matched = true
+        match_result = Some (Err Error.UnsupportedCrlIssuingDistributionPoint)
+    if not matched
+      if ((scrutinee.is_ok) and ((scrutinee.unwrap).is_none))
+        matched = true
+        match_result = Some (Err Error.UnsupportedCrlIssuingDistributionPoint)
+    if not matched
+      match scrutinee
+        Err(_) ->
+          matched = true
+          match_result = Some (Err Error.MalformedExtensions)
+        _ -> ()
+    match_result.unwrap
+
+  ## Return the distribution point names (if any).
+  pub def names self -> Result[Option[DistributionPointName], Error]
+    call_res = self.distribution_point.map fn (input_in:untrusted.Input)
+      mut input = input_in
+      DistributionPointName.from_der (Reader.new input)
+    rs_compat.transpose_opt_result call_res
+
+  ## Returns true if the CRL can be considered authoritative for the given certificate. We make
+  ## this determination using the certificate and CRL issuers, and the distribution point names
+  ## that may be present in extensions found on both.
+  ##
+  ## We consider the CRL authoritative for the certificate if the CRL issuing distribution point
+  ## has a scope that could include the cert and if the cert has CRL distribution points, that
+  ## at least one CRL DP has a valid distribution point full name where one of the general names
+  ## is a Uniform Resource Identifier (URI) general name that can also be found in the CRL
+  ## issuing distribution point.
+  ##
+  ## We do not consider:
+  ## * Distribution point names relative to an issuer.
+  ## * General names of a type other than URI.
+  ## * Malformed names or invalid IDP or CRL DP extensions.
+  pub def authoritative_for self node:PathNode -> bool
+    assert (not self.only_contains_attribute_certs)
+    if (self.only_contains_ca_certs and (node.role != Role.Issuer)) or (self.only_contains_user_certs and (node.role != Role.EndEntity))
+      return false
+    cert_dps = match node.cert.crl_distribution_points
+      None -> return true
+      Some(cert_dps) -> cert_dps
+    for cert_dp in cert_dps
+      let Ok(mut cert_dp) = cert_dp else
+        continue
+      if cert_dp.crl_issuer.is_some or cert_dp.reasons.is_some
+        continue
+      let Ok(Some(DistributionPointName.FullName(mut dp_general_names))) = cert_dp.names else
+        continue
+      for dp_name in dp_general_names
+        dp_uri = match dp_name
+          Ok(GeneralName.UniformResourceIdentifier(dp_uri)) -> dp_uri
+          Ok(_) | Err(_) -> continue
+          _ -> panic "non-exhaustive match"
+        let Ok(Some(DistributionPointName.FullName(mut idp_general_names))) = self.names else
+          return false
+        for idp_name in idp_general_names.flatten
+          match idp_name
+            GeneralName.UniformResourceIdentifier(idp_uri) if dp_uri.as_slice_less_safe == idp_uri.as_slice_less_safe -> return true
+            _ -> continue
+    false
+
+
+## Owned representation of a RFC 5280[^1] profile Certificate Revocation List (CRL) revoked
+## certificate entry.
+##
+## Only available when the "alloc" feature is enabled.
+##
+## [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
+@derive(Debug)
+pub struct OwnedRevokedCert
+  ## Serial number of the revoked certificate.
+  pub serial_number: Array[u8]
+  ## The date at which the CA processed the revocation.
+  pub revocation_date: UnixTime
+  ## Identifies the reason for the certificate revocation. When absent, the revocation reason
+  ## is assumed to be RevocationReason::Unspecified. For consistency with other extensions
+  ## and to ensure only one revocation reason extension may be present we maintain this field
+  ## as optional instead of defaulting to unspecified.
+  pub reason_code: Option[RevocationReason]
+  ## Provides the date on which it is known or suspected that the private key was compromised or
+  ## that the certificate otherwise became invalid. This date may be earlier than the revocation
+  ## date which is the date at which the CA processed the revocation.
+  pub invalidity_date: Option[UnixTime]
+
+impl OwnedRevokedCert
+  ## Convert the owned representation of this revoked cert to a borrowed version.
+  pub def borrow self -> BorrowedRevokedCert
+    BorrowedRevokedCert { serial_number: self.serial_number, revocation_date: self.revocation_date, reason_code: self.reason_code, invalidity_date: self.invalidity_date }
+
+
+## Borrowed representation of a RFC 5280[^1] profile Certificate Revocation List (CRL) revoked
+## certificate entry.
+##
+## [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
+@derive(Debug)
+pub struct BorrowedRevokedCert
+  ## Serial number of the revoked certificate.
+  pub serial_number: Array[u8]
+  ## The date at which the CA processed the revocation.
+  pub revocation_date: UnixTime
+  ## Identifies the reason for the certificate revocation. When absent, the revocation reason
+  ## is assumed to be RevocationReason::Unspecified. For consistency with other extensions
+  ## and to ensure only one revocation reason extension may be present we maintain this field
+  ## as optional instead of defaulting to unspecified.
+  pub reason_code: Option[RevocationReason]
+  ## Provides the date on which it is known or suspected that the private key was compromised or
+  ## that the certificate otherwise became invalid. This date may be earlier than the revocation
+  ## date which is the date at which the CA processed the revocation.
+  pub invalidity_date: Option[UnixTime]
+
+impl BorrowedRevokedCert
+  ## Construct an owned representation of the revoked certificate.
+  pub def to_owned self -> OwnedRevokedCert
+    OwnedRevokedCert { serial_number: self.serial_number.to_vec, revocation_date: self.revocation_date, reason_code: self.reason_code, invalidity_date: self.invalidity_date }
+
+  pub def remember_extension inout self extension:Extension -> Result[(), Error]
+    remember_extension extension UnknownExtensionPolicy.default_val fn (id)
+      match id
+        21 ->
+          set_extension_once self.reason_code (fn () = der.read_all extension.value)
+        24 ->
+          set_extension_once self.invalidity_date fn ()
+            extension.value.read_all Error.BadDer UnixTime.from_der
+        29 ->
+          Err Error.UnsupportedIndirectCrl
+        _ ->
+          extension.unsupported UnknownExtensionPolicy.default_val
+
+
+impl FromDer for BorrowedRevokedCert
+  def from_der inout reader:untrusted.Reader -> Result[BorrowedRevokedCert, Error]
+    der.nested reader Tag.Sequence (Error.TrailingData DerTypeId.RevokedCertEntry) fn (der_in)
+      mut der = der_in
+      serial_number = (((lenient_certificate_serial_number der).map_err (fn (_) = Error.InvalidSerialNumber))?).as_slice_less_safe
+      revocation_date = (UnixTime.from_der der)?
+      mut revoked_cert = BorrowedRevokedCert { serial_number: serial_number, revocation_date: revocation_date, reason_code: None, invalidity_date: None }
+      if der.at_end
+        return Ok revoked_cert
+      ext_seq = (der.expect_tag der Tag.Sequence)?
+      if ext_seq.is_empty
+        return Ok revoked_cert
+      mut reader = Reader.new ext_seq
+      while true
+        call_res = der.nested reader Tag.Sequence (Error.TrailingData DerTypeId.RevokedCertificateExtension) fn (ext_der_in)
+          mut ext_der = ext_der_in
+          revoked_cert.remember_extension ((Extension.from_der ext_der)?)
+        call_res?
+        if reader.at_end
+          break
+      Ok revoked_cert
+  pub def TYPE_ID -> DerTypeId
+    return DerTypeId.RevokedCertificate
+
+## Identifies the reason a certificate was revoked.
+## See [RFC 5280 §5.3.1][1]
+##
+## [1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5.3.1>
+@derive(Debug, Eq)
+pub enum RevocationReason
+  ## Unspecified should not be used, and is instead assumed by the absence of a RevocationReason
+  ## extension.
+  Unspecified = 0
+  KeyCompromise = 1
+  CaCompromise = 2
+  AffiliationChanged = 3
+  Superseded = 4
+  CessationOfOperation = 5
+  CertificateHold = 6
+  ## RemoveFromCrl only appears in delta CRLs that are unsupported.
+  RemoveFromCrl = 8
+  PrivilegeWithdrawn = 9
+  AaCompromise = 10
+
+impl RevocationReason
+  pub def to_i64 self -> i64
+    match self
+      RevocationReason.Unspecified -> 0
+      RevocationReason.KeyCompromise -> 1
+      RevocationReason.CaCompromise -> 2
+      RevocationReason.AffiliationChanged -> 3
+      RevocationReason.Superseded -> 4
+      RevocationReason.CessationOfOperation -> 5
+      RevocationReason.CertificateHold -> 6
+      RevocationReason.RemoveFromCrl -> 8
+      RevocationReason.PrivilegeWithdrawn -> 9
+      RevocationReason.AaCompromise -> 10
+
+impl RevocationReason
+  ## Return an iterator over all possible [RevocationReason] variants.
+  pub def iter -> Iterator
+    [RevocationReason.Unspecified, RevocationReason.KeyCompromise, RevocationReason.CaCompromise, RevocationReason.AffiliationChanged, RevocationReason.Superseded, RevocationReason.CessationOfOperation, RevocationReason.CertificateHold, RevocationReason.RemoveFromCrl, RevocationReason.PrivilegeWithdrawn, RevocationReason.AaCompromise]
+
+
+impl FromDer for RevocationReason
+  def from_der inout reader:untrusted.Reader -> Result[RevocationReason, Error]
+    input = (der.expect_tag reader Tag.Enum)?
+    call_res = input.read_all Error.BadDer fn (reason)
+      reason.read_byte.map_err (fn (_) = Error.BadDer)
+    RevocationReason.try_from (call_res?)
+  pub def TYPE_ID -> DerTypeId
+    return DerTypeId.RevocationReason
+
+impl TryFrom[u8] for RevocationReason
+  type Error = Error
+  def try_from value:u8 -> Result[RevocationReason, Self.Error]
+    match value
+      0 ->
+        Ok RevocationReason.Unspecified
+      1 ->
+        Ok RevocationReason.KeyCompromise
+      2 ->
+        Ok RevocationReason.CaCompromise
+      3 ->
+        Ok RevocationReason.AffiliationChanged
+      4 ->
+        Ok RevocationReason.Superseded
+      5 ->
+        Ok RevocationReason.CessationOfOperation
+      6 ->
+        Ok RevocationReason.CertificateHold
+      8 ->
+        Ok RevocationReason.RemoveFromCrl
+      9 ->
+        Ok RevocationReason.PrivilegeWithdrawn
+      10 ->
+        Ok RevocationReason.AaCompromise
+      _ ->
+        Err Error.UnsupportedRevocationReason

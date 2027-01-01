@@ -1,0 +1,256 @@
+## Auto-ported from main.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import path
+import libc
+import process
+import log
+import tracing
+import sync
+import utils
+import supervisor
+import arbor_config
+import tracy_client
+pub from sync import Ordering
+pub from arbor import State
+pub from app_cli import Cli
+pub from app_cli import CompletionShell
+pub from app_cli import Sub
+pub from ipc.client import handle_msg
+pub from utils.spawning import r_spawn
+pub from utils.spawning import spawn_sh
+pub from utils.spawning import store_and_increase_nofile_rlimit
+pub from utils.spawning import CHILD_DISPLAY
+pub from utils.spawning import CHILD_ENV
+pub from utils.spawning import REMOVE_ENV_RUST_BACKTRACE
+pub from utils.spawning import REMOVE_ENV_RUST_LIB_BACKTRACE
+pub from utils import cause_panic
+pub from utils import version
+pub from utils import watcher
+pub from utils import xwayland
+pub from utils import IS_SYSTEMD_SERVICE
+pub from arbor_config import Config
+pub from arbor_config import ConfigPath
+pub from arbor_ipc.socket import COMPAT_SOCKET_PATH_ENV
+pub from arbor_ipc.socket import SOCKET_PATH_ENV
+pub from calloop import EventLoop
+pub from clap import CommandFactory
+pub from clap import Parser
+pub from clap_complete import Shell
+pub from clap_complete_nushell import Nushell
+pub from directories import ProjectDirs
+pub from sd_notify import NotifyState
+pub from smithay.reexports.wayland_server import Display
+pub from tracy_client import Client
+
+pub const DEFAULT_LOG_FILTER: String = "arbor=debug,smithay::backend::renderer::gles=error"
+pub def main -> Result[(), String]
+  if (env.var_os "RUST_BACKTRACE").is_none
+    env.set_var "RUST_BACKTRACE" "1"
+    REMOVE_ENV_RUST_BACKTRACE.store true 0
+  if (env.var_os "RUST_LIB_BACKTRACE").is_none
+    env.set_var "RUST_LIB_BACKTRACE" "0"
+    REMOVE_ENV_RUST_LIB_BACKTRACE.store true 0
+  mut directives = (env.var "RUST_LOG") ?? DEFAULT_LOG_FILTER
+  mut env_filter = EnvFilter.builder.parse_lossy directives
+  (((log.fmt.compact.with_writer fs.stderr).with_env_filter env_filter).with_ansi_sanitization false).init
+  if (env.var_os "NOTIFY_SOCKET").is_some
+    IS_SYSTEMD_SERVICE.store true 0
+    log.warn "running as a systemd service, but systemd support is compiled out. Are you sure you did not forget to set `--features systemd`?"
+  mut cli = Cli.parse
+  if cli.session
+    if (env.var_os "WSL_DISTRO_NAME").is_none
+      if (env.var_os "DISPLAY").is_some
+        log.warn "running as a session but DISPLAY is set, removing it"
+        env.remove_var "DISPLAY"
+      if (env.var_os "WAYLAND_DISPLAY").is_some
+        log.warn "running as a session but WAYLAND_DISPLAY is set, removing it"
+        env.remove_var "WAYLAND_DISPLAY"
+      if (env.var_os "WAYLAND_SOCKET").is_some
+        log.warn "running as a session but WAYLAND_SOCKET is set, removing it"
+        env.remove_var "WAYLAND_SOCKET"
+    env.set_var "XDG_CURRENT_DESKTOP" utils.XDG_CURRENT_DESKTOP
+    env.set_var "XDG_SESSION_TYPE" "wayland"
+  supervisor.take_from_env
+  mut start_kind = supervisor.start_kind
+  if ((cli.subcommand.is_none and (cli.session or cli.supervise)) and (not supervisor.is_supervised)) and ((env.var_os "ARBOR_NO_SUPERVISOR").is_none_or (fn (x) = x != "1"))
+    mut satellite = match (config_path cli.config).load.config
+      Ok(config) ->
+        if ((not config.xwayland_satellite.off)) == true then Some config.xwayland_satellite.path else None
+      Err(_) -> Some arbor_config.XwaylandSatellite.default_val.path
+    mut args = env.args_os.skip 1
+    store_and_increase_nofile_rlimit
+    mut code = (supervisor.run args satellite)?
+    process.exit code
+  if let Some(subcommand) = cli.subcommand
+    match subcommand
+      Sub.Validate { mut config } ->
+        tracy_client.Client.start
+        (config_path config).load.config?
+        log.info "config is valid"
+        return Ok ()
+      Sub.Msg { mut msg, mut json } ->
+        (handle_msg msg json)?
+        return Ok ()
+      Sub.Panic -> cause_panic
+      Sub.Completions { shell } ->
+        match shell
+          CompletionShell.Nushell ->
+            clap_complete.generate Nushell Cli.command "arbor" fs.stdout
+          mut other ->
+            mut generator = (Shell.try_from other).unwrap
+            clap_complete.generate generator Cli.command "arbor" fs.stdout
+        return Ok ()
+  utils.signals.block_early.unwrap
+  Client.start
+  log.info "starting version $version"
+  mut config_path = config_path cli.config
+  env.remove_var "ARBOR_CONFIG"
+  let (config_created_at, config_load_result) = config_path.load_or_create
+  config_errored = config_load_result.config.is_err
+  value = fn (err)
+    log.warn "$err"
+    Config.load_default
+  value_2 = fn (err)
+    log.warn "$err"
+    Config.load_default
+  mut config = config_load_result.config.unwrap_or_else value_2
+  mut config_includes = config_load_result.includes
+  spawn_at_startup = config.spawn_at_startup
+  spawn_sh_at_startup = config.spawn_sh_at_startup
+  CHILD_ENV.set config.environment
+  store_and_increase_nofile_rlimit
+  mut event_loop = EventLoop__try_new[State].unwrap
+  utils.signals.listen event_loop.handle
+  mut display = Display.new.unwrap
+  set_default_max_buffer_size display (1024 * 1024)
+  mut state = (State.new config event_loop.handle event_loop.get_signal display false true cli.session).unwrap
+  mut socket_name = state.arbor.socket_name.unwrap
+  env.set_var "WAYLAND_DISPLAY" socket_name
+  log.info "listening on Wayland socket: $socket_name"
+  if let Some(ipc) = state.arbor.ipc_server
+    mut socket_path = ipc.socket_path.unwrap
+    env.set_var SOCKET_PATH_ENV socket_path
+    env.set_var COMPAT_SOCKET_PATH_ENV socket_path
+    log.info "IPC listening on: $socket_path"
+  xwayland.satellite.setup state
+  if let Some(mut satellite) = state.arbor.satellite
+    mut name = satellite.display_name
+    CHILD_DISPLAY.set (Some name)
+    env.set_var "DISPLAY" name
+    log.info "listening on X11 socket: $name"
+  elif let Some(mut name) = supervisor.x11_by_supervisor
+    CHILD_DISPLAY.set (Some name)
+    env.set_var "DISPLAY" name
+    log.info "X11 display $name (xwayland-satellite run by the supervisor)"
+  else
+    env.remove_var "DISPLAY"
+  if (cli.session and supervisor.is_supervised) and (env.var_os "QT_WAYLAND_RECONNECT").is_none
+    env.set_var "QT_WAYLAND_RECONNECT" "1"
+  if supervisor.is_proxied
+    env.set_var "ARBOR_WAYLAND_PROXY" "1"
+  if cli.session
+    if start_kind.is_restart
+      _sp0 = fn ()
+        import_environment
+      spawn _sp0
+    else
+      import_environment
+  if supervisor.is_supervised
+    supervisor.notify_ready
+  elif (env.var_os "ARBOR_DISABLE_SYSTEM_MANAGER_NOTIFY").is_none_or (fn (x) = x != "1")
+    if let Err(err) = sd_notify.notify [NotifyState.Ready]
+      log.warn "error notifying systemd: $err"
+    if let Err(err) = notify_fd
+      log.warn "error notifying fd: $err"
+  watcher.setup state config_path config_includes
+  if not start_kind.is_restart
+    r_spawn cli.command None
+    for elem_item in spawn_at_startup
+      mut elem = elem_item
+      r_spawn elem.command None
+    for elem_item_2 in spawn_sh_at_startup
+      mut elem = elem_item_2
+      spawn_sh elem.command None
+  if (config_errored and true)
+    state.arbor.config_error_notification.show
+    state.ipc_config_loaded true
+  elif let Some(mut path) = config_created_at
+    state.arbor.config_error_notification.show_created path
+  if cli.session
+    state.session_start (not start_kind.is_restart)
+  if supervisor.is_supervised
+    state.restart_start start_kind
+  if cli.session
+    utils.realtime.make_main_thread_realtime
+  (event_loop.run None state (fn (mut state) = state.refresh_and_flush_clients)).unwrap
+  state.window_memory_record_all
+  state.arbor.window_memory.flush
+  if cli.session
+    state.session_autosave
+  if supervisor.reload_requested
+    log.info "exiting for an in-place reload"
+    process.exit supervisor.RELOAD_EXIT_CODE
+  Ok ()
+
+pub def import_environment -> ()
+  variables = ["WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "QT_WAYLAND_RECONNECT", "ARBOR_WAYLAND_PROXY", SOCKET_PATH_ENV, COMPAT_SOCKET_PATH_ENV].join " "
+  result = (variables.split " ").filter_map fn (mut n)
+    (env.var n).ok.map (fn (v: String) = (n, v))
+  vars: Array[(String, String)] = result
+  vars
+
+pub def env_config_path -> Option[Path]
+  ((env.var_os "ARBOR_CONFIG").filter (fn (x) = not x.is_empty)).map (fn (_p) = Path _p)
+
+pub def default_config_path -> Option[Path]
+  let Some(mut dirs) = ProjectDirs.r_from "" "" "arbor" else
+    log.warn "error retrieving home directory"
+    return None
+  mut path = dirs.config_dir
+  path += "config.kdl"
+  Some path
+
+pub def system_config_path -> Path
+  Path "/etc/arbor/config.kdl"
+
+pub def config_path cli_path:Option[Path] -> ConfigPath
+  if let Some(explicit) = cli_path.or_else env_config_path
+    return ConfigPath.Explicit explicit
+  system_path = system_config_path
+  if let Some(user_path) = default_config_path
+    ConfigPath.Regular { user_path: user_path, system_path: system_path }
+  else
+    ConfigPath.Explicit system_path
+
+pub def notify_fd -> Result[(), String]
+  mut fd = match env.var "NOTIFY_FD"
+    Ok(notify_fd) ->
+      _prs1 = notify_fd.parse[i64]
+      (if (_prs1.is_some) == true then Ok (_prs1.unwrap) else Err "parse error")?
+    Err(env.VarError.NotPresent) -> return Ok ()
+    Err(err) -> return Err err
+  env.remove_var "NOTIFY_FD"
+  mut notif = unsafe
+    fs.File.from_raw_fd fd
+  (notif.write_all [82, 69, 65, 68, 89, 61, 49, 10])?
+  Ok ()
+
+pub def set_default_max_buffer_size display:Display[State] size:i64 -> ()
+  _ptr2 = unsafe
+    ffi.cstr "libwayland-server.so.0"
+  mut lib = libc.dlopen _ptr2 (libc.RTLD_LAZY | libc.RTLD_NOLOAD)
+  if lib == 0
+    log.warn "cannot set default max buffer size: libwayland-server.so.0 is not loaded"
+    return ()
+  _ptr3 = unsafe
+    ffi.cstr "wl_display_set_default_max_buffer_size"
+  mut sym = libc.dlsym lib _ptr3
+  if sym == 0
+    log.trace "wl_display_set_default_max_buffer_size is missing; skipping"
+  else
+    func: i64 = sym
+    mut display_ptr = display.handle.backend_handle.display_ptr
+    func display_ptr size
+  libc.dlclose lib

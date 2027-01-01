@@ -1,0 +1,574 @@
+## Auto-ported from icon_tile.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+import fs
+import env
+import path
+import sync
+import log
+import resvg
+import resvg.usvg
+import resvg.tiny_skia
+import png
+import tracing
+import pangocairo.pango
+import pangocairo.functions
+pub from pangocairo import cairo
+pub from pangocairo.cairo import ImageSurface
+pub from pangocairo.pango import Alignment
+pub from pangocairo.pango import FontDescription
+pub from smithay.backend.allocator import Fourcc
+pub from smithay.backend.renderer.element import Kind
+pub from smithay.backend.renderer.gles import GlesTexture
+pub from smithay.utils import Logical
+pub from smithay.utils import Physical
+pub from smithay.utils import Point
+pub from smithay.utils import Rectangle
+pub from smithay.utils import Size
+pub from smithay.utils import Transform
+pub from arbor.render_helpers.memory import MemoryBuffer
+pub from arbor.render_helpers.primary_gpu_texture import PrimaryGpuTextureRenderElement
+pub from arbor.render_helpers.renderer import ArborRenderer
+pub from arbor.render_helpers.texture import TextureBuffer
+pub from arbor.render_helpers.texture import TextureRenderElement
+pub from arbor.utils import to_physical_precise_round
+pub from png import Transformations
+
+pub def _ben_utf8_chars s:String -> Array[String]
+  mut out: Array[String] = []
+  n = s.length
+  mut i: i64 = 0
+  while i < n
+    b = str_byte_at s i
+    mut step: i64 = 1
+    if (b & 248) == 240
+      step = 4
+    elif (b & 240) == 224
+      step = 3
+    elif (b & 224) == 192
+      step = 2
+    mut end = i + step
+    if end > n
+      end = n
+    out.push s[i:end]
+    i = end
+  out
+pub type Rect = Rectangle[f64, Logical]
+## A decoded icon: ARGB32 premultiplied (cairo format), row by row.
+@derive(Debug)
+pub struct IconImage
+  pub width: i32
+  pub height: i32
+  pub data: Array[u8]
+
+@derive(Debug)
+pub enum IconState
+  Loading
+  Loaded(Option[IconImage])
+
+pub static mut REDRAW_PING: Option[ping.Ping] = None
+## Sets the ping that asks the compositor to redraw when an icon finished loading.
+pub def set_redraw_ping ping:ping.Ping -> ()
+  REDRAW_PING = Some ping
+  Ok ()
+
+## Asks the compositor to redraw (from any thread), e.g. when a background drawing finished.
+pub def request_redraw -> ()
+  if let Some(mut ping) = REDRAW_PING
+    ping.ping
+
+## Size icons are rasterized at; tiles scale them down.
+pub const ICON_SIZE: u32 = 256
+pub def icon_cache -> Mutex[Dict[String, IconState]]
+  CACHE: Option[Mutex[Dict[String, IconState]]] = None
+  CACHE ?? (Mutex.new (Dict {}))
+
+## The icon of an app if it has been loaded; starts loading it otherwise.
+pub def app_icon app_id:String -> Option[IconImage]
+  lock_mtx = icon_cache
+  mut cache = lock_mtx.raw_lock
+  mut lock_held = true
+  defer
+    if lock_held
+      lock_mtx.raw_store cache
+      lock_mtx.unlock
+  match cache.get app_id
+    Some(IconState.Loaded(icon)) -> icon
+    Some(IconState.Loading) -> None
+    None ->
+      cache.insert app_id IconState.Loading
+      mut app_id_2 = app_id
+      value = fn ()
+        icon = (find_icon app_id_2).and_then (fn (mut path: Path) = load_icon path)
+        found = icon.is_some
+        icon_cache.with_lock (fn (_mg0) = _mg0.insert app_id_2 (IconState.Loaded (icon.map (fn (_x) = _x))))
+        if (found and true)
+          if let Some(mut ping) = REDRAW_PING
+            ping.ping
+            ()
+          else
+            ()
+        else
+          ()
+      result = (sync.ThreadBuilder.new.name "arbor-icon").spawn fn ()
+        icon = (find_icon app_id_2).and_then (fn (mut path: Path) = load_icon path)
+        found = icon.is_some
+        icon_cache.with_lock (fn (_mg0) = _mg0.insert app_id_2 (IconState.Loaded (icon.map (fn (_x) = _x))))
+        if (found and true)
+          if let Some(mut ping) = REDRAW_PING
+            ping.ping
+            ()
+          else
+            ()
+        else
+          ()
+      res = result
+      if let Err(err) = res
+        log.warn "error spawning icon loader thread: $err"
+      None
+
+pub def data_dirs -> Array[Path]
+  mut _dirs_l1 = []
+  match env.get "XDG_DATA_HOME"
+    Some(home) -> _dirs_l1.push (Path home)
+    None ->
+      if let Some(mut home) = env.get "HOME"
+        _dirs_l1.push ((Path home).join ".local/share")
+  system = (env.var "XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+  _dirs_l1.extend (((system.split ":").filter (fn (d) = not d.is_empty)).map (fn (_p) = Path _p))
+  _dirs_l1
+
+## The `Icon=` of the app's desktop entry, or the app id itself.
+pub def icon_name app_id:String dirs:Array[Path] -> String
+  candidates = [app_id, app_id.to_lower]
+  for dir_item in dirs
+    mut dir = dir_item
+    for name in candidates
+      mut path = (dir.join "applications").join "$name.desktop"
+      let Ok(contents) = fs.read_text path else
+        continue
+      mut in_entry = false
+      for line_item in str_lines contents
+        mut line = line_item
+        mut line_2 = line.trim
+        if line_2.starts_with "["
+          in_entry = line_2 == "[Desktop Entry]"
+        elif (in_entry and true)
+          _sp2 = line_2
+          _pfx3 = "Icon="
+          if let Some(icon) = if (_sp2.starts_with _pfx3) == true then Some _sp2[_pfx3.length:] else None
+            return icon.trim
+  app_id
+
+## Icon themes to look in, in order: the configured theme (KDE's kdeglobals), Breeze Dark,
+## Breeze, then hicolor.
+pub def icon_themes -> Array[String]
+  mut themes: Array[String] = []
+  result = ((env.get "XDG_CONFIG_HOME").map (fn (_p) = Path _p)).or_else fn ()
+    (env.get "HOME").map (fn (mut h) = (Path h).join ".config")
+  config_home = result
+  if let Some(mut dir) = config_home
+    if let Ok(contents) = fs.read_text (dir.join "kdeglobals")
+      mut in_icons = false
+      for line_item in str_lines contents
+        mut line = line_item
+        mut line_2 = line.trim
+        if line_2.starts_with "["
+          in_icons = line_2 == "[Icons]"
+        elif (in_icons and true)
+          _sp4 = line_2
+          _pfx5 = "Theme="
+          if let Some(theme) = if (_sp4.starts_with _pfx5) == true then Some _sp4[_pfx5.length:] else None
+            themes.push theme.trim
+  for theme in ["breeze-dark", "breeze", "hicolor"]
+    if not (themes.any (fn (t: String) = t == theme))
+      themes.push theme
+  themes
+
+## Subdirectories of an icon theme with their nominal size (scalable ones count as large).
+pub def theme_dirs theme_dir:Path -> Array[(String, u32)]
+  let Ok(index) = fs.read_text (theme_dir.join "index.theme") else
+    return []
+  mut _dirs_l6: Array[(String, u32)] = []
+  mut section = ""
+  mut listed: Array[String] = []
+  for line_item in str_lines index
+    mut line = line_item
+    mut line_2 = line.trim
+    _sp7 = line_2
+    _pfx8 = "["
+    result = (if (_sp7.starts_with _pfx8) == true then Some _sp7[_pfx8.length:] else None).and_then fn (mut l: String)
+      _ss9 = l
+      _sfx10 = "]"
+      if (_ss9.ends_with _sfx10) == true then Some _ss9[0:(_ss9.length - _sfx10.length)] else None
+    if let Some(name) = result
+      section = name
+      continue
+    _so11 = line_2
+    _dlm12 = "="
+    _soi13 = str_index_of _so11 _dlm12
+    let Some((key, value)) = if _soi13 >= 0 then Some (_so11[0:_soi13], _so11[(_soi13 + _dlm12.length):]) else None else
+      continue
+    let (key, value) = (key.trim, value.trim)
+    if (section == "Icon Theme") and ((key == "Directories") or (key == "ScaledDirectories"))
+      listed.extend ((value.split ",").map (fn (d) = d.trim))
+    elif listed.contains section
+      match key
+        "Size" ->
+          _prs14 = value.parse[i64]
+          size = (if (_prs14.is_some) == true then Ok (_prs14.unwrap) else Err "parse error") ?? 0
+          match _dirs_l6.find (fn ((d, _)) = d == section)
+            Some(mut entry) ->
+              _mx15 = entry.1
+              entry.1 = if (_mx15 > size) == true then _mx15 else size
+            None -> _dirs_l6.push (section, size)
+        "Type" if value == "Scalable" ->
+          match _dirs_l6.find (fn ((d, _)) = d == section)
+            Some(mut entry) ->
+              _mx16 = entry.1
+              _mx17 = 1024
+              entry.1 = if (_mx16 > _mx17) == true then _mx16 else _mx17
+            None -> _dirs_l6.push (section, 1024)
+        _ -> ()
+  _dirs_l6.retain (fn ((dir, _)) = dir.contains "apps")
+  _dirs_l6.sort_by_key (fn ((_, size)) = cmp.Reverse size)
+  _dirs_l6
+
+pub def find_icon app_id:String -> Option[Path]
+  mut _dirs_l18 = data_dirs
+  mut name = icon_name app_id _dirs_l18
+  mut path = Path name
+  if path.is_absolute
+    return if (path.exists) == true then Some path else None
+  for theme_item in icon_themes
+    mut theme = theme_item
+    let Some(subs) = (_dirs_l18.map (fn (mut data: Path) = theme_dirs ((data.join "icons").join theme))).find (fn (subs: Array[(String, u32)]) = not subs.is_empty) else
+      continue
+    for (mut sub, _) in subs
+      for data_item in _dirs_l18
+        mut data = data_item
+        mut sub_dir = ((data.join "icons").join theme).join sub
+        for ext in ["svg", "png"]
+          mut path_2 = sub_dir.join "$name.$ext"
+          if path_2.exists
+            return Some path_2
+  for dir_item in _dirs_l18
+    mut dir = dir_item
+    for ext in ["svg", "png"]
+      mut path_3 = (dir.join "pixmaps").join "$name.$ext"
+      if path_3.exists
+        return Some path_3
+  None
+
+pub def load_icon path:Path -> Option[IconImage]
+  _pext19 = path.extension
+  match (if (_pext19.is_empty) == true then None else Some _pext19).and_then (fn (mut e: String) = Some e)
+    Some("svg") | Some("svgz") -> load_svg path
+    _ -> load_png path
+
+## Rasterizes an SVG icon at `ICON_SIZE`.
+pub def load_svg path:Path -> Option[IconImage]
+  mut data = (fs.read_bytes path).ok?
+  mut tree = (resvg.usvg.Tree.from_data data resvg.usvg.Options.default_val).ok?
+  mut size = tree.size
+  _mx20 = size.width
+  _mx21 = size.height
+  mut k = (ICON_SIZE as f32) / (if (_mx20 > _mx21) == true then _mx20 else _mx21)
+  _mx22 = trunc_u32 (math_round (size.width * k))
+  _mx23 = 1
+  mut w = if (_mx22 > _mx23) == true then _mx22 else _mx23
+  _mx24 = trunc_u32 (math_round (size.height * k))
+  _mx25 = 1
+  mut h = if (_mx24 > _mx25) == true then _mx24 else _mx25
+  mut pixmap = (resvg.tiny_skia.Pixmap.new w h)?
+  mut pm = pixmap.as_mut
+  resvg.render tree (resvg.tiny_skia.Transform.from_scale k k) pm
+  mut out = []
+  for px in pixmap.data.chunks_exact 4
+    argb = ((((u32.r_from px[3]) << 24) | ((u32.r_from px[0]) << 16)) | ((u32.r_from px[1]) << 8)) | (u32.r_from px[2])
+    out.extend_from_slice argb.to_ne_bytes
+  Some (IconImage { width: trunc_i32 w, height: trunc_i32 h, data: out })
+
+pub def load_png path:Path -> Option[IconImage]
+  mut file = (fs.File.open path).ok?
+  mut decoder = png.Decoder.new (BufReader.new file)
+  decoder.set_transformations (Transformations.EXPAND | Transformations.STRIP_16)
+  mut reader = decoder.read_info.ok?
+  mut buf = [0; reader.output_buffer_size?]
+  info = (reader.next_frame buf).ok?
+  let (w, h) = (trunc_i64 info.width, trunc_i64 info.height)
+  mut channels = match info.color_type
+    png.ColorType.Rgba -> 4
+    png.ColorType.Rgb -> 3
+    png.ColorType.GrayscaleAlpha -> 2
+    png.ColorType.Grayscale -> 1
+    png.ColorType.Indexed -> return None
+  mut data = []
+  for px in buf[:((w * h) * channels)].chunks_exact channels
+    matched = match channels
+      4 -> (px[0], px[1], px[2], px[3])
+      3 -> (px[0], px[1], px[2], 255)
+      2 -> (px[0], px[0], px[0], px[1])
+      _ -> (px[0], px[0], px[0], 255)
+    let (mut r, mut g, mut b, a) = matched
+    call_res = do
+      c: u8 = r
+      trunc_u8 ((((u16.r_from c) * (u16.r_from a)) + 127) / 255)
+    call_res_2 = do
+      c: u8 = g
+      trunc_u8 ((((u16.r_from c) * (u16.r_from a)) + 127) / 255)
+    call_res_3 = do
+      c: u8 = b
+      trunc_u8 ((((u16.r_from c) * (u16.r_from a)) + 127) / 255)
+    argb = ((((u32.r_from a) << 24) | ((u32.r_from call_res) << 16)) | ((u32.r_from call_res_2) << 8)) | (u32.r_from call_res_3)
+    data.extend_from_slice argb.to_ne_bytes
+  Some (IconImage { width: trunc_i32 w, height: trunc_i32 h, data: data })
+
+## Background colour for an app: a stable hue from the app id.
+pub def app_color app_id:String -> (f64, f64, f64)
+  mut hash: u32 = (trunc_u32 2166136261)
+  for b in app_id.bytes
+    hash = (hash ^ (u32.r_from b)) * 16777619
+  mut hue = (f64.r_from (hash % 360)) / 360.0
+  hsl_to_rgb hue 0.35 0.32
+
+pub def hsl_to_rgb h:f64 s:f64 l:f64 -> (f64, f64, f64)
+  q = if (l < 0.5) == true then (l * (1.0 + s)) else ((l + s) - (l * s))
+  p = (2.0 * l) - q
+  call_res = do
+    mut t: f64 = h + (1.0 / 3.0)
+    if t < 0.0
+      t += 1.0
+    if t > 1.0
+      t -= 1.0
+    if t < (1.0 / 6.0)
+      p + (((q - p) * 6.0) * t)
+    elif t < 0.5
+      q
+    elif t < (2.0 / 3.0)
+      p + (((q - p) * ((2.0 / 3.0) - t)) * 6.0)
+    else
+      p
+  call_res_2 = do
+    mut t: f64 = h
+    if t < 0.0
+      t += 1.0
+    if t > 1.0
+      t -= 1.0
+    if t < (1.0 / 6.0)
+      p + (((q - p) * 6.0) * t)
+    elif t < 0.5
+      q
+    elif t < (2.0 / 3.0)
+      p + (((q - p) * ((2.0 / 3.0) - t)) * 6.0)
+    else
+      p
+  call_res_3 = do
+    mut t: f64 = h - (1.0 / 3.0)
+    if t < 0.0
+      t += 1.0
+    if t > 1.0
+      t -= 1.0
+    if t < (1.0 / 6.0)
+      p + (((q - p) * 6.0) * t)
+    elif t < 0.5
+      q
+    elif t < (2.0 / 3.0)
+      p + (((q - p) * ((2.0 / 3.0) - t)) * 6.0)
+    else
+      p
+  (call_res, call_res_2, call_res_3)
+
+## The letter shown for an app without an icon: the first letter of the last app id component.
+pub def app_letter app_id:String -> String
+  result = (app_id.rsplit ".").next.and_then fn (s)
+    (_ben_utf8_chars s).find (fn (mut c: String) = c.is_alphanumeric)
+  (result.map (fn (c: String) = c.to_upper)) ?? "?"
+
+## What an icon tile shows.
+@derive(Debug, Eq)
+pub enum TileContent
+  ## One window.
+  App(app_id: String, has_icon: bool)
+  ## A collapsed subtree: outlines of its leaves, relative to the tile (0..1).
+  Group(leaves: Array[Rect], app_id: String)
+
+@derive(Debug, Eq)
+pub struct Key
+  pub size: Size[i32, Physical]
+  pub scale: f64
+  pub content: TileContent
+  pub is_active: bool
+
+@derive(Default)
+pub struct Cached
+  pub key: Option[Key]
+  pub buffer: Option[MemoryBuffer]
+  pub texture: Option[TextureBuffer[GlesTexture]]
+
+impl Cached
+  pub def default -> Cached
+    Cached
+      key: None
+      buffer: None
+      texture: None
+  pub def default_val -> Cached = Cached.default
+
+## Icon tile renderings, cached per tile id.
+@derive(Default)
+pub struct IconTiles
+  pub cache: Dict[u64, Cached]
+
+impl IconTiles
+  pub def default -> IconTiles
+    IconTiles
+      cache: Dict {}
+  pub def default_val -> IconTiles = IconTiles.default
+
+impl Debug for IconTiles
+  def fmt self inout f:Formatter -> Result
+    (f.debug_struct "IconTiles").finish_non_exhaustive
+
+impl IconTiles
+  ## Renders an icon tile with id `id` in `rect` (view coordinates).
+  pub def render[R: ArborRenderer] self inout renderer:R id:u64 rect:Rect scale:f64 content:TileContent is_active:bool -> Option[PrimaryGpuTextureRenderElement]
+    size: Size[i32, Physical] = Size.r_from (to_physical_precise_round[i32] scale rect.size.w, to_physical_precise_round[i32] scale rect.size.h)
+    if (size.w <= 0) or (size.h <= 0)
+      return None
+    icon = match content
+      TileContent.App { mut app_id, .. } -> app_icon app_id
+      TileContent.Group { .. } -> None
+    content_2 = match content
+      TileContent.App { app_id, .. } -> TileContent.App app_id icon.is_some
+      group -> group
+    mut key = Key { size: size, scale: scale, content: content_2, is_active: is_active }
+    mut cache = self.cache
+    mut cached = (cache.entry id).or_default
+    if cached.key != (Some key)
+      matched = match draw key icon
+        Ok(buffer) -> Some buffer
+        Err(err) ->
+          log.warn "error drawing icon tile: $err"
+          None
+      cached.buffer = matched
+      cached.texture = None
+      cached.key = Some key
+    mut buffer = cached.buffer?
+    if cached.texture.is_none
+      cached.texture = (TextureBuffer.from_memory_buffer renderer.as_gles_renderer buffer).ok
+    mut texture = cached.texture?
+    elem = TextureRenderElement.from_texture_buffer texture rect.loc 1.0 None None Kind.Unspecified
+    Some (PrimaryGpuTextureRenderElement elem)
+
+  ## Drops cached tiles whose ids are no longer used.
+  pub def retain self keep:fn (u64) -> bool -> ()
+    self.cache.retain (fn (mut id, _) = keep id)
+
+
+pub def rounded_rect cr:cairo.Context x:f64 y:f64 w:f64 h:f64 r:f64 -> ()
+  _mn26 = w / 2.0
+  _mn27 = if (r < _mn26) == true then r else _mn26
+  _mn28 = h / 2.0
+  _mx29 = if (_mn27 < _mn28) == true then _mn27 else _mn28
+  _mx30 = 0.0
+  mut r_2 = if (_mx29 > _mx30) == true then _mx29 else _mx30
+  cr.new_sub_path
+  cr.arc ((x + w) - r_2) (y + r_2) r_2 ((-PI) / 2.0) 0.0
+  cr.arc ((x + w) - r_2) ((y + h) - r_2) r_2 0.0 (PI / 2.0)
+  cr.arc (x + r_2) ((y + h) - r_2) r_2 (PI / 2.0) PI
+  cr.arc (x + r_2) (y + r_2) r_2 PI (1.5 * PI)
+  cr.close_path
+
+pub def draw key:Key icon:Option[IconImage] -> Result[MemoryBuffer, String]
+  _span = tracing.span "icon_tile::draw"
+  mut s = key.scale
+  let (mut w, mut h) = (key.size.w, key.size.h)
+  let (mut wf, mut hf) = (f64.r_from w, f64.r_from h)
+  mut surface = (ImageSurface.create cairo.Format.ARgb32 w h)?
+  mut cr = (cairo.Context.new surface)?
+  mut app_id = match key.content
+    TileContent.App { app_id, .. } | TileContent.Group { app_id, .. } -> app_id
+  let (mut r, mut g, mut b) = app_color app_id
+  _mn31 = 10.0 * s
+  _mn32 = (if (wf < hf) == true then wf else hf) / 4.0
+  mut radius = if (_mn31 < _mn32) == true then _mn31 else _mn32
+  rounded_rect cr 0.0 0.0 wf hf radius
+  cr.set_source_rgb r g b
+  cr.fill_preserve?
+  if key.is_active
+    cr.set_source_rgba 0.5 0.75 1.0 1.0
+    _mx33 = 2.0 * s
+    _mx34 = 1.0
+    cr.set_line_width (if (_mx33 > _mx34) == true then _mx33 else _mx34)
+  else
+    cr.set_source_rgba 1.0 1.0 1.0 0.15
+    _mx35 = 1.0
+    cr.set_line_width (if (s > _mx35) == true then s else _mx35)
+  cr.stroke?
+  match key.content
+    TileContent.App { .. } ->
+      _mx36 = (if (wf < hf) == true then wf else hf) * 0.5
+      _mx37 = 1.0
+      side = if (_mx36 > _mx37) == true then _mx36 else _mx37
+      if let Some(mut icon) = icon
+        mut img = (ImageSurface.create_for_data icon.data cairo.Format.ARgb32 icon.width icon.height (icon.width * 4))?
+        _mx38 = icon.width
+        _mx39 = icon.height
+        mut k = side / (f64.r_from (if (_mx38 > _mx39) == true then _mx38 else _mx39))
+        cr.save?
+        cr.translate ((wf - ((f64.r_from icon.width) * k)) / 2.0) ((hf - ((f64.r_from icon.height) * k)) / 2.0)
+        cr.scale k k
+        (cr.set_source_surface img 0.0 0.0)?
+        cr.paint?
+        cr.restore?
+      else
+        mut font = FontDescription.from_string "sans bold"
+        font.set_absolute_size ((side * 0.8) * (f64.r_from pangocairo.pango.SCALE))
+        mut layout = pangocairo.functions.create_layout cr
+        layout.set_font_description (Some font)
+        layout.set_alignment Alignment.Center
+        layout.set_text (app_letter app_id)
+        let (tw, th) = layout.pixel_size
+        cr.move_to ((wf - (f64.r_from tw)) / 2.0) ((hf - (f64.r_from th)) / 2.0)
+        cr.set_source_rgba 1.0 1.0 1.0 0.9
+        pangocairo.functions.show_layout cr layout
+    TileContent.Group { leaves, .. } ->
+      _mx40 = 3.0 * s
+      _mx41 = 1.0
+      inset = if (_mx40 > _mx41) == true then _mx40 else _mx41
+      cr.set_source_rgba 1.0 1.0 1.0 0.55
+      _mx42 = 1.0
+      cr.set_line_width (if (s > _mx42) == true then s else _mx42)
+      for leaf in leaves
+        mut x = (leaf.loc.x * wf) + inset
+        mut y = (leaf.loc.y * hf) + inset
+        mut lw = (leaf.size.w * wf) - (inset * 2.0)
+        mut lh = (leaf.size.h * hf) - (inset * 2.0)
+        if (lw > 0.0) and (lh > 0.0)
+          rounded_rect cr x y lw lh (radius / 2.0)
+          cr.stroke?
+  data = surface.take_data.unwrap
+  Ok (MemoryBuffer.new data.to_vec Fourcc.Argb8888 (w, h) s Transform.Normal)
+
+## Paints `icon` scaled to fit a `side` x `side` square at (`x`, `y`).
+pub def paint_icon cr:cairo.Context icon:IconImage x:f64 y:f64 side:f64 -> Result[(), String]
+  mut img = (ImageSurface.create_for_data icon.data cairo.Format.ARgb32 icon.width icon.height (icon.width * 4))?
+  _mx43 = icon.width
+  _mx44 = icon.height
+  mut k = side / (f64.r_from (if (_mx43 > _mx44) == true then _mx43 else _mx44))
+  cr.save?
+  cr.translate (x + ((side - ((f64.r_from icon.width) * k)) / 2.0)) (y + ((side - ((f64.r_from icon.height) * k)) / 2.0))
+  cr.scale k k
+  (cr.set_source_surface img 0.0 0.0)?
+  cr.paint?
+  cr.restore?
+  Ok ()
+
+## Relative rectangle of `inner` within `outer` (0..1 coordinates).
+pub def relative_rect outer:Rect inner:Rect -> Rect
+  _mx45 = outer.size.w
+  _mx46 = 1.0
+  w = if (_mx45 > _mx46) == true then _mx45 else _mx46
+  _mx47 = outer.size.h
+  _mx48 = 1.0
+  h = if (_mx47 > _mx48) == true then _mx47 else _mx48
+  Rect.new (Point.r_from ((inner.loc.x - outer.loc.x) / w, (inner.loc.y - outer.loc.y) / h)) (Size.r_from (inner.size.w / w, inner.size.h / h))

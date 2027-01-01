@@ -1,0 +1,181 @@
+## Auto-ported from bilock.rs via ben-port v3 (AST-based Rust/cxx-qt/Leptos -> BenLang LLVM 21).
+import rs_compat
+pub from futures_core.task import Context
+pub from futures_core.task import Poll
+pub from futures_core.task import Waker
+
+## A type of futures-powered synchronization primitive which is a mutex between
+## two possible owners.
+##
+## This primitive is not as generic as a full-blown mutex but is sufficient for
+## many use cases where there are only two possible owners of a resource. The
+## implementation of `BiLock` can be more optimized for just the two possible
+## owners.
+##
+## Note that it's possible to use this lock through a poll-style interface with
+## the `poll_lock` method but you can also use it as a future with the `lock`
+## method that consumes a `BiLock` and returns a future that will resolve when
+## it's locked.
+##
+## A `BiLock` is typically used for "split" operations where data which serves
+## two purposes wants to be split into two to be worked with separately. For
+## example a TCP stream could be both a reader and a writer or a framing layer
+## could be both a stream and a sink for messages. A `BiLock` enables splitting
+## these two and then using each independently in a futures-powered fashion.
+##
+## This type is only available when the `bilock` feature of this
+## library is activated.
+@derive(Debug)
+pub struct BiLock[T]
+  pub arc: Inner[T]
+
+@derive(Debug)
+pub struct Inner[T]
+  pub state: AtomicPtr[Waker]
+  pub value: Option[T]
+
+impl[T] Send for Inner[T]
+
+impl[T] Sync for Inner[T]
+
+impl[T] BiLock[T]
+  ## Creates a new `BiLock` protecting the provided data.
+  ##
+  ## Two handles to the lock are returned, and these are the only two handles
+  ## that will ever be available to the lock. These can then be sent to separate
+  ## tasks to be managed there.
+  ##
+  ## The data behind the bilock is considered to be pinned, which allows `Pin`
+  ## references to locked data. However, this means that the locked value
+  ## will only be available through `Pin<&mut T>` (not `&mut T`) unless `T` is `Unpin`.
+  ## Similarly, reuniting the lock and extracting the inner value is only
+  ## possible when `T` is `Unpin`.
+  pub def new t:T -> (BiLock[T], BiLock[T])
+    arc = Inner { state: AtomicPtr { inner: atomic_new (__ben_syscall_arg 0) }, value: Some (UnsafeCell.new t) }
+    (BiLock { arc: arc }, BiLock { arc: arc })
+
+  ## Attempt to acquire this lock, returning `Pending` if it can't be
+  ## acquired.
+  ##
+  ## This function will acquire the lock in a nonblocking fashion, returning
+  ## immediately if the lock is already held. If the lock is successfully
+  ## acquired then `Poll::Ready` is returned with a value that represents
+  ## the locked value (and can be used to access the protected data). The
+  ## lock is unlocked when the returned `BiLockGuard` is dropped.
+  ##
+  ## If the lock is already held then this function will return
+  ## `Poll::Pending`. In this case the current task will also be scheduled
+  ## to receive a notification when the lock would otherwise become
+  ## available.
+  ##
+  ## # Panics
+  ##
+  ## This function will panic if called outside the context of a future's
+  ## task.
+  pub def poll_lock self inout cx:Context -> Poll[BiLockGuard[T]]
+    mut waker = None
+    while true
+      mut n = self.arc.state.swap (invalid_ptr 1) SeqCst
+      match trunc_i64 n
+        0 ->
+          return Poll.Ready (BiLockGuard { bilock: self })
+        1 ->
+          ()
+        _ ->
+          mut prev = Box.from_raw n
+          prev = cx.waker
+          waker = Some prev
+      mut me: Waker = (waker.take) ?? cx.waker
+      mut me = 0
+      match self.arc.state.compare_exchange (invalid_ptr 1) me SeqCst SeqCst
+        Ok(_) -> return Poll.Pending
+        Err(n) if n == 0 -> waker = Some (Box.from_raw me)
+        Err(n) -> panic "invalid state: ${trunc_i64 n}"
+    ()
+
+  ## Returns `true` only if the other `BiLock<T>` originated from the same call to `BiLock::new`.
+  pub def is_pair_of self other:BiLock[T] -> bool
+    Arc.ptr_eq self.arc other.arc
+
+  ## Attempts to put the two "halves" of a `BiLock<T>` back together and
+  ## recover the original value. Succeeds only if the two `BiLock<T>`s
+  ## originated from the same call to `BiLock::new`.
+  pub def reunite self other:BiLock[T] -> Result[T, ReuniteError[T]]
+    if self.is_pair_of other
+      inner = (Arc.try_unwrap self.arc).ok.expect "futures: try_unwrap failed in BiLock<T>::reunite"
+      Ok inner.into_value
+    else
+      Err (ReuniteError self other)
+
+  pub def unlock self -> ()
+    mut n = self.arc.state.swap 0 SeqCst
+    match trunc_i64 n
+      0 ->
+        panic "invalid unlocked state"
+      1 ->
+        ()
+      _ ->
+        (Box.from_raw n).wake
+
+
+impl[T] Inner[T]
+  pub def into_value self_in:Inner -> T
+    mut self = self_in
+    self.value.take.unwrap.into_inner
+
+
+impl[T] Inner[T]
+  pub def drop inout self -> ()
+    assert ((self.state.load SeqCst) == 0)
+
+## Error indicating two `BiLock<T>`s were not two halves of a whole, and
+## thus could not be `reunite`d.
+pub struct ReuniteError[T]
+  pub _0: BiLock[T]
+  pub _1: BiLock[T]
+
+pub def ReuniteError[T] _0:BiLock[T] _1:BiLock[T] -> ReuniteError[T]
+  ReuniteError { _0, _1 }
+
+impl[T] fmt.Debug for ReuniteError[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    ((f.debug_tuple "ReuniteError").field ("...")).finish
+
+impl[T] fmt.Display for ReuniteError[T]
+  def fmt self inout f:fmt.Formatter -> fmt.Result
+    f += "tried to reunite two BiLocks that don't form a pair"
+
+impl[T] ReuniteError[T]
+
+## Returned RAII guard from the `poll_lock` method.
+##
+## This structure acts as a sentinel to the data in the `BiLock<T>` itself,
+## implementing `Deref` and `DerefMut` to `T`. When dropped, the lock will be
+## unlocked.
+@derive(Debug)
+pub struct BiLockGuard[T]
+  pub bilock: BiLock[T]
+
+impl[T] Sync for BiLockGuard[T]
+
+impl[T] Deref for BiLockGuard[T]
+  type Target = T
+  def deref self -> T
+    self.bilock.arc.value.unwrap.get
+
+impl[T] DerefMut for BiLockGuard[T]
+  def deref_mut inout self -> T
+    self.bilock.arc.value.unwrap.get
+
+impl[T] BiLockGuard[T]
+  ## Get a mutable pinned reference to the locked value.
+  pub def as_pin_mut inout self -> T
+    Pin.new_unchecked self.bilock.arc.value.unwrap.get
+
+
+impl[T] BiLockGuard[T]
+  pub def drop inout self -> ()
+    self.bilock.unlock
+
+pub def invalid_ptr[T] addr:i64 -> Ptr[T]
+  addr
